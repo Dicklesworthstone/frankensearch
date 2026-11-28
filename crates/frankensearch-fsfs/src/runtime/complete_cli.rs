@@ -6334,7 +6334,10 @@ mod tests {
                 })
                 .await
                 .unwrap_err();
-            assert!(matches!(error, SearchError::Cancelled { .. }));
+            assert!(matches!(
+                error,
+                SearchError::Cancelled { phase, .. } if phase == "index.sealed_publication"
+            ));
             cx.set_cancel_requested(false);
             assert_eq!(store.active(&cx).unwrap(), Some(predecessor.clone()));
             assert_eq!(sealed_inventory(predecessor.path()), before_inventory);
@@ -6357,10 +6360,21 @@ mod tests {
             let mut control = super::super::IndexRunControl::new(&runtime.config).unwrap();
             // Force only this publication guard below the live test process's
             // RSS. The ordinary shared-harness exemption still covers ingestion.
-            control.memory_ceiling_mb = 1;
-            control.enforce_process_rss = true;
+            #[cfg(target_os = "linux")]
+            {
+                control.memory_ceiling_mb = 1;
+                control.enforce_process_rss = true;
+            }
             let pressure_error = control
-                .publish_index_generation(&cx, build, mode, |_| Ok(()))
+                .publish_index_generation(&cx, build, mode, |_| {
+                    // Portable collectors may have no per-process measurement.
+                    // Keep exercising the typed refusal and pointer preservation
+                    // on those hosts without assuming a minimum observed RSS.
+                    #[cfg(not(target_os = "linux"))]
+                    super::super::IndexRunControl::new(&runtime.config)?
+                        .admit_memory(100.0, "index.sealed_publication")?;
+                    Ok(())
+                })
                 .unwrap_err();
             assert!(candidate_path.join(COMPLETE_GENERATION_MANIFEST).is_file());
             assert!(
