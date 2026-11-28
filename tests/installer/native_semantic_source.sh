@@ -49,6 +49,7 @@ case "$1" in
       [[ "$#" == 2 || "$3" == --verify ]]
     fi ;;
   doctor)
+    [[ "${FRANKENSEARCH_PRESSURE_DEGRADATION_OVERRIDE:-}" == auto ]]
     [[ "$2 $3 $4 $5" == '--offline --format json --index-dir' ]]
     [[ "$6" == "$TMPDIR/"* && -d "$6" && -z "$(ls -A "$6")" ]]
     [[ "$7" == --config && "$9" == --no-fast-only ]]
@@ -113,6 +114,7 @@ for conflicting in '--lite' '--offline' '--verify' '--artifact-url archive' '--c
 done
 # Request the ordinary semantic profile from a local release archive. A
 # checksum and two verified model files still cannot qualify a lite binary.
+export FRANKENSEARCH_PRESSURE_DEGRADATION_OVERRIDE=force_embed_deferred
 export FSFS_TEST_STANDARD=1 FSFS_TEST_OFFLINE=1 FSFS_INSTALL_MIN_STAGE_ARTIFACT_MB=1
 mkdir "$work/archive"
 cp "$work/candidate" "$work/archive/fsfs"

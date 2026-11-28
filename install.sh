@@ -601,7 +601,10 @@ PY
 fast_model = "potion-multilingual-128m"
 quality_model = "$quality_model"
 TOML
-  FRANKENSEARCH_MODEL_DIR="$model_root" "$binary" doctor --offline --format json \
+  # Probe both compiled loaders even when the caller defers quality indexing.
+  # The override only applies to this offline doctor process.
+  FRANKENSEARCH_PRESSURE_DEGRADATION_OVERRIDE=auto FRANKENSEARCH_MODEL_DIR="$model_root" \
+    "$binary" doctor --offline --format json \
     --index-dir "$directory" --config "$directory.toml" --no-fast-only >"$directory.json" || return 1
   python3 - "$directory.json" "$quality_model" <<'PY'
 import json
