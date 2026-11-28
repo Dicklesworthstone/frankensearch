@@ -5819,6 +5819,80 @@ impl QuillSearchSession {
             .scored_results_on(cx, query, limit, true, self.snapshot.as_ref())
     }
 
+    /// Rank and highlight documents from this session's retained publication.
+    ///
+    /// Scores, snippets and metadata all use the same stored content and
+    /// statistics, even after the originating index replaces or deletes a
+    /// document. Uses the schema's default string parser, like
+    /// [`Self::search_results`].
+    ///
+    /// # Errors
+    /// Returns typed cancellation, parsing, scoring, stored-content, snippet,
+    /// UTF-8, fuel or allocation failures.
+    pub fn search_with_snippets(
+        &self,
+        cx: &Cx,
+        query: &str,
+        limit: usize,
+        snippet_config: &SnippetConfig,
+    ) -> Result<Vec<QuillSnippetHit>, QuillIndexError> {
+        self.reader.search_with_snippets_on(
+            cx,
+            query,
+            limit,
+            snippet_config,
+            self.snapshot.as_ref(),
+        )
+    }
+
+    /// Generate snippets for selected identities from this retained publication.
+    ///
+    /// Results follow the input order, including duplicates. Missing documents
+    /// return `None`; later replacements and deletions do not change the
+    /// session's stored source. Source analysis is bounded by `max_source_bytes`
+    /// at a UTF-8 boundary, with the same rules as
+    /// [`QuillSearchIndex::snippets_for_documents`].
+    ///
+    /// # Errors
+    /// Returns typed cancellation, parsing, snippet-term, stored-content,
+    /// UTF-8, fuel or allocation failures.
+    pub fn snippets_for_documents(
+        &self,
+        cx: &Cx,
+        query: &str,
+        document_ids: &[&str],
+        snippet_config: &SnippetConfig,
+        max_source_bytes: usize,
+    ) -> Result<Vec<Option<String>>, QuillIndexError> {
+        self.reader.snippets_for_documents_on(
+            cx,
+            query,
+            document_ids,
+            snippet_config,
+            max_source_bytes,
+            self.snapshot.as_ref(),
+        )
+    }
+
+    /// Explain a document's score using this session's retained statistics.
+    ///
+    /// The document's membership, content, field boosts and query clauses are
+    /// those used by this session's ranked search. Returns `None` when the
+    /// document is absent or does not match in this publication.
+    ///
+    /// # Errors
+    /// Returns typed cancellation, parsing, lowering, scoring, dictionary,
+    /// fuel or allocation failures.
+    pub fn explain_document(
+        &self,
+        cx: &Cx,
+        query: &str,
+        document_id: &str,
+    ) -> Result<Option<QuillScoreExplanation>, QuillIndexError> {
+        self.reader
+            .explain_document_on(cx, query, document_id, self.snapshot.as_ref())
+    }
+
     /// Execute a ranked page against this session's retained publication.
     ///
     /// Offset, exact count, and subsequent refills all observe the same
@@ -6069,6 +6143,74 @@ impl QuillSnapshotIndex {
         limit: usize,
     ) -> Result<Vec<ScoredResult>, QuillIndexError> {
         self.reader.scored_results(cx, query, limit, true)
+    }
+
+    /// Rank and highlight documents from this admitted immutable image.
+    ///
+    /// Scores, stored metadata, snippet text and term frequencies all come
+    /// from the exact retained image. This uses the schema's default string
+    /// parser and never opens the originating index directory.
+    ///
+    /// # Errors
+    /// Returns typed publication-state, cancellation, parsing, scoring,
+    /// stored-content, snippet, UTF-8, fuel or allocation failures.
+    pub fn search_with_snippets(
+        &self,
+        cx: &Cx,
+        query: &str,
+        limit: usize,
+        snippet_config: &SnippetConfig,
+    ) -> Result<Vec<QuillSnippetHit>, QuillIndexError> {
+        let snapshot = self.reader.checked_published_snapshot()?;
+        self.reader
+            .search_with_snippets_on(cx, query, limit, snippet_config, snapshot.as_ref())
+    }
+
+    /// Generate selected-document snippets from this admitted immutable image.
+    ///
+    /// Results follow the input order, including duplicates. Missing documents
+    /// return `None`. The source-byte bound and UTF-8 handling match
+    /// [`QuillSearchIndex::snippets_for_documents`].
+    ///
+    /// # Errors
+    /// Returns typed publication-state, cancellation, parsing, snippet-term,
+    /// stored-content, UTF-8, fuel or allocation failures.
+    pub fn snippets_for_documents(
+        &self,
+        cx: &Cx,
+        query: &str,
+        document_ids: &[&str],
+        snippet_config: &SnippetConfig,
+        max_source_bytes: usize,
+    ) -> Result<Vec<Option<String>>, QuillIndexError> {
+        let snapshot = self.reader.checked_published_snapshot()?;
+        self.reader.snippets_for_documents_on(
+            cx,
+            query,
+            document_ids,
+            snippet_config,
+            max_source_bytes,
+            snapshot.as_ref(),
+        )
+    }
+
+    /// Explain a document's lexical score entirely within this retained image.
+    ///
+    /// Returns `None` when the document is absent or does not match the query.
+    /// A newer publication at the original path cannot change the explanation.
+    ///
+    /// # Errors
+    /// Returns typed publication-state, cancellation, parsing, lowering,
+    /// scoring, dictionary, fuel or allocation failures.
+    pub fn explain_document(
+        &self,
+        cx: &Cx,
+        query: &str,
+        document_id: &str,
+    ) -> Result<Option<QuillScoreExplanation>, QuillIndexError> {
+        let snapshot = self.reader.checked_published_snapshot()?;
+        self.reader
+            .explain_document_on(cx, query, document_id, snapshot.as_ref())
     }
 
     /// Execute a ranked page with an optional exact match count.
