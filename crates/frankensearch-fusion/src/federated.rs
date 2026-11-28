@@ -84,7 +84,8 @@ pub struct FederatedConfig {
     /// Maximum number of indices to query.
     pub max_indices: usize,
     /// Latency/recall trade-off: stop gathering (cancelling still-in-flight
-    /// shards) once this many shards have responded successfully. `usize::MAX`
+    /// shards) once this many shards have responded successfully and the
+    /// `min_indices` response floor is satisfied. `usize::MAX`
     /// (the default) and `0` both mean "wait for every dispatched shard"
     /// (bounded per shard by `per_index_timeout_ms`). Cancelled shards are
     /// reported in [`FederatedCoverage::cancelled_in_flight`] (bd-3zh67).
@@ -784,6 +785,7 @@ impl FederatedSearcher {
 
         let mut shard_results = Vec::new();
         let mut first_shard_error: Option<SearchError> = None;
+        let stop_after = self.config.wait_for_indices.max(self.config.min_indices);
         while !pending.is_empty() {
             let ready_batch = poll_fn(|task_cx| {
                 let mut ready = Vec::new();
@@ -858,12 +860,9 @@ impl FederatedSearcher {
                 }
             }
 
-            // bd-3zh67: the early stop is gated on `wait_for_indices` alone.
-            // `min_indices` is a floor (validated by the caller after the
-            // gather) and must never cancel in-flight shards.
-            if self.config.wait_for_indices > 0
-                && shard_results.len() >= self.config.wait_for_indices
-            {
+            // Only an explicit wait target enables early stopping. Do not
+            // discard healthy pending shards while the response floor is unmet.
+            if self.config.wait_for_indices > 0 && shard_results.len() >= stop_after {
                 revalidate_shards(
                     cx,
                     &shard_filters,
@@ -871,7 +870,7 @@ impl FederatedSearcher {
                     &mut coverage,
                     &mut first_shard_error,
                 )?;
-                if shard_results.len() >= self.config.wait_for_indices {
+                if shard_results.len() >= stop_after {
                     break;
                 }
             }
@@ -2543,6 +2542,50 @@ mod tests {
                 elapsed < Duration::from_millis(130),
                 "scatter-gather should bound latency near one timeout budget; elapsed={elapsed:?}"
             );
+        });
+    }
+
+    #[test]
+    fn early_stop_waits_for_the_response_floor_in_both_search_modes() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let shard = |doc_id: &str, quality: Arc<dyn Embedder>| {
+                build_counted_quality_searcher(
+                    &[(doc_id, &[1.0, 0.0], &[1.0, 0.0])],
+                    Some(quality),
+                    Arc::default(),
+                    Arc::default(),
+                )
+            };
+            let (_fast_dir, fast) = shard("fast", Arc::new(StubEmbedder::new("quality", 2)));
+            let (_slow_dir, slow) =
+                shard("slow", Arc::new(YieldingEmbedder::new("quality", 2, 32)));
+            let (_pending_dir, pending) =
+                shard("pending", Arc::new(PendingEmbedder::new("quality", 2)));
+            let federated = FederatedSearcher::new()
+                .with_config(FederatedConfig {
+                    wait_for_indices: 1,
+                    min_indices: 2,
+                    per_index_timeout_ms: 60_000,
+                    ..FederatedConfig::default()
+                })
+                .add_index("fast", fast, 1.0)
+                .add_index("slow", slow, 1.0)
+                .add_index("pending", pending, 1.0);
+
+            let query = "find related retry behavior";
+            for quality_only in [false, true] {
+                let response = if quality_only {
+                    federated.search_quality_only(&cx, query, 2, |_| None).await
+                } else {
+                    federated.search(&cx, query, 2, |_| None).await
+                }
+                .expect("both healthy shards can satisfy the response floor");
+
+                assert_eq!(response.coverage.answered, ["fast", "slow"]);
+                assert_eq!(response.coverage.cancelled_in_flight, ["pending"]);
+                assert!(response.coverage.timed_out.is_empty());
+                assert_eq!(response.hits.len(), 2);
+            }
         });
     }
 
