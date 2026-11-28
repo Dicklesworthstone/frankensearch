@@ -43,6 +43,28 @@ struct RetainedBuildProducers {
     legacy_evidence: Option<retained_reuse::LegacyReuseReceipt>,
 }
 
+impl IndexRunControl {
+    /// Opening serving resources and sealing the candidate can raise RSS after
+    /// the indexer's final batch. Recheck after both, while refusal can still
+    /// preserve the selected generation.
+    fn publish_index_generation(
+        &mut self,
+        cx: &Cx,
+        build: crate::generation_store::GenerationBuild,
+        mode: SearchExecutionMode,
+        precommit: impl FnOnce(&Cx) -> SearchResult<()>,
+    ) -> SearchResult<crate::generation_store::GenerationPublication> {
+        build.publish_with_precommit(
+            cx,
+            |_, path| FsfsRuntime::validate_search_generation_at_root(path, mode),
+            |cx| {
+                precommit(cx)?;
+                self.checkpoint(cx, "index.sealed_publication", true)
+            },
+        )
+    }
+}
+
 /// A reusable search reader bound to one admitted complete generation.
 ///
 /// Publishing a successor does not retarget this reader. Open a new reader to
@@ -725,9 +747,10 @@ impl FsfsRuntime {
         let (build, summary, candidate_mode) = self
             .build_retained_generation(cx, store_root, RetainedBuildKind::Index)
             .await?;
-        let publication = build.publish_with_precommit(
+        let publication = IndexRunControl::new(&self.config)?.publish_index_generation(
             cx,
-            |_, path| Self::validate_search_generation_at_root(path, candidate_mode),
+            build,
+            candidate_mode,
             precommit,
         )?;
         Ok((publication, summary))

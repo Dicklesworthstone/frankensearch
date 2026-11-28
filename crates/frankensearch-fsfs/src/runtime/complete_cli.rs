@@ -6349,15 +6349,25 @@ mod tests {
             cx.set_cancel_requested(false);
             assert_eq!(store.active(&cx).unwrap(), Some(predecessor.clone()));
 
-            let mut pressure_cfg = runtime.config.clone();
-            pressure_cfg.pressure.memory_ceiling_mb = 128;
-            let pressure_error = runtime
-                .rebuild_retained_generation_with_precommit(&cx, &root, |_| {
-                    super::super::IndexRunControl::new(&pressure_cfg)?
-                        .admit_memory(100.0, "index.semantic_batch")
-                })
+            let (build, _, mode) = runtime
+                .build_retained_generation(&cx, &root, super::super::RetainedBuildKind::Index)
                 .await
+                .unwrap();
+            let candidate_path = build.path().to_path_buf();
+            let mut control = super::super::IndexRunControl::new(&runtime.config).unwrap();
+            // Force only this publication guard below the live test process's
+            // RSS. The ordinary shared-harness exemption still covers ingestion.
+            control.memory_ceiling_mb = 1;
+            control.enforce_process_rss = true;
+            let pressure_error = control
+                .publish_index_generation(&cx, build, mode, |_| Ok(()))
                 .unwrap_err();
+            assert!(candidate_path.join(COMPLETE_GENERATION_MANIFEST).is_file());
+            assert!(
+                pressure_error
+                    .to_string()
+                    .contains("index.sealed_publication")
+            );
             assert!(matches!(
                 &pressure_error,
                 SearchError::SubsystemError {

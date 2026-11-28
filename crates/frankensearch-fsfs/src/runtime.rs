@@ -3048,6 +3048,7 @@ struct IndexRunControl {
     sample_interval: Duration,
     last_sample: Instant,
     memory_ceiling_mb: usize,
+    enforce_process_rss: bool,
 }
 
 impl IndexRunControl {
@@ -3058,6 +3059,7 @@ impl IndexRunControl {
             sample_interval: Duration::from_millis(config.pressure.sample_interval_ms.max(1)),
             last_sample: Instant::now(),
             memory_ceiling_mb: config.pressure.memory_ceiling_mb,
+            enforce_process_rss: !cfg!(test),
         })
     }
 
@@ -3088,7 +3090,7 @@ impl IndexRunControl {
             // run and refuses runs by timing alone. Those tests cover
             // admission through `admit_memory`; the fsfs binary and the
             // integration tests act on the real sample.
-            if cfg!(not(test)) {
+            if self.enforce_process_rss {
                 self.admit_memory(sample.memory_pct, phase)?;
             }
         }

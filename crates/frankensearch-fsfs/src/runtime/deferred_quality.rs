@@ -1333,11 +1333,8 @@ impl FsfsRuntime {
             .await?;
         control.admit_work(cx, "complete_quality.publish").await?;
         admitted.check_current_identity()?;
-        let publication = build.publish_with_precommit(
-            cx,
-            |_, path| Self::validate_search_generation_at_root(path, SearchExecutionMode::Full),
-            precommit,
-        )?;
+        let publication =
+            control.publish_index_generation(cx, build, SearchExecutionMode::Full, precommit)?;
         Ok(DeferredQualityAttempt::Completed(
             DeferredQualityCompletion {
                 publication,

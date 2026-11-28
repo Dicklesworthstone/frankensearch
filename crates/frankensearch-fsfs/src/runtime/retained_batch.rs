@@ -1076,11 +1076,7 @@ impl FsfsRuntime {
             producer.recheck()?;
         }
         retained_search_checkpoint(cx)?;
-        let publication = build.publish_with_precommit(
-            cx,
-            |_, path| Self::validate_search_generation_at_root(path, candidate_mode),
-            precommit,
-        )?;
+        let publication = control.publish_index_generation(cx, build, candidate_mode, precommit)?;
         Ok(RetainedBatchResult {
             publication: Some(publication),
             upserted,
