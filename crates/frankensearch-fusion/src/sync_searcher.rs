@@ -3069,9 +3069,32 @@ fn search_filtered_vectors(
     filter: Option<&dyn SearchFilter>,
     mut retrieve: impl FnMut(usize, Option<&dyn SearchFilter>) -> SearchResult<ClassifiedHits>,
 ) -> SearchResult<ClassifiedHits> {
-    let Some(filter) = filter.filter(|_| context.source.is_some()) else {
-        return retrieve(target, filter);
+    let Some(filter) = filter else {
+        return retrieve(target, None);
     };
+    if context.source.is_none() {
+        // No hydration is possible. Keep the caller's complete predicate in
+        // the scan, including its policy for missing metadata.
+        let mut limit = target.min(physical_upper_bound.max(1));
+        let mut batch = retrieve(limit, Some(filter))?;
+        while !batch.hits.is_empty() && batch.hits.len() < target && limit < physical_upper_bound {
+            // The classified cutoff counts physical rows. Probe the remaining
+            // IDs so a genuinely exhausted selective filter terminates after
+            // one empty probe, even when the underlying corpus is very large.
+            let remaining = frankensearch_core::filter::ExcludeDocIdsFilter::new(
+                Some(filter),
+                batch.hits.iter().map(|hit| hit.doc_id.as_str()),
+            );
+            limit = limit.saturating_mul(2).min(physical_upper_bound);
+            let next = retrieve(limit, Some(&remaining))?;
+            if next.hits.is_empty() {
+                break;
+            }
+            let missing = target - batch.hits.len();
+            batch.hits.extend(next.hits.into_iter().take(missing));
+        }
+        return Ok(batch);
+    }
     let candidates = MetadataCandidateFilter(filter);
     let mut limit = target.min(physical_upper_bound.max(1));
     loop {
@@ -6706,6 +6729,82 @@ mod tests {
             unfiltered[0].metadata.as_deref().unwrap()["doc_type"],
             "keep"
         );
+    }
+
+    #[test]
+    fn vector_only_filters_fill_distinct_document_budget_on_each_tier() {
+        use frankensearch_index::{Quantization, VectorIndex};
+
+        let dir = temp_dir("filtered-vector-document-budget");
+        let fast = semantic_identity("fast", 2);
+        let quality = semantic_identity("quality", 2);
+        for (filename, identity, tail) in [
+            ("vector.fast.idx", &fast, "fast-tail"),
+            ("vector.quality.idx", &quality, "quality-tail"),
+        ] {
+            let mut writer = VectorIndex::create_with_revision(
+                &dir.path().join(filename),
+                &identity.space.logical_model_id,
+                &identity.fingerprint(),
+                2,
+                Quantization::F16,
+            )
+            .unwrap();
+            for (id, score) in [
+                ("filtered-out", 1.0_f32),
+                ("repeat", 1.0),
+                ("repeat", 0.9),
+                ("repeat", 0.8),
+                (tail, 0.5),
+            ] {
+                writer
+                    .write_record(id, &[score, (1.0 - score * score).sqrt()])
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let searcher = SyncTwoTierSearcher::new(
+            Arc::new(InMemoryTwoTierIndex::from_dir(dir.path()).unwrap()),
+            TwoTierConfig {
+                candidate_multiplier: 1,
+                ..TwoTierConfig::default()
+            },
+        );
+        let filter = IncludeDocIdsFilter::new(["repeat", "fast-tail", "quality-tail"]);
+        let fast_query = || BoundQueryEmbedding::new(vec![1.0, 0.0], fast.clone()).unwrap();
+        let quality_query = || BoundQueryEmbedding::new(vec![1.0, 0.0], quality.clone()).unwrap();
+        for (query, expected_tail) in [
+            (TieredQueryEmbeddings::fast_only(fast_query()), "fast-tail"),
+            (
+                TieredQueryEmbeddings::quality_only(quality_query()),
+                "quality-tail",
+            ),
+        ] {
+            let (hits, _) = searcher
+                .search_collect_with_filter(&query, 2, Some(&filter))
+                .unwrap();
+            assert_eq!(
+                hits.iter().map(|hit| hit.doc_id.as_str()).collect::<Vec<_>>(),
+                ["repeat", expected_tail]
+            );
+            assert_eq!(hits[0].quality_score.or(hits[0].fast_score), Some(1.0));
+        }
+        let progressive = TieredQueryEmbeddings::progressive(fast_query(), quality_query());
+        let phases: Vec<_> = searcher
+            .search_iter_with_filter(&progressive, 2, Some(&filter))
+            .collect();
+        let [
+            SearchPhase::Initial { results: initial, .. },
+            SearchPhase::Refined { results: refined, metrics, .. },
+        ] = phases.as_slice()
+        else {
+            panic!("expected both filtered semantic phases");
+        };
+        assert_eq!(initial.len(), 2);
+        assert_eq!(refined.len(), 2);
+        assert_eq!(metrics.vectors_searched, 2);
+        assert!(refined.iter().all(|hit| hit.doc_id != "filtered-out"));
     }
 
     #[test]
