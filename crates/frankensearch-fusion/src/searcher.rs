@@ -4271,12 +4271,17 @@ impl TwoTierSearcher {
 
         cancellation_checkpoint(cx, "quality_embed_to_prf")?;
 
-        if let Some(identity) = &quality_identity
-            && self.index.quality_admitted_binding().is_some()
-        {
+        let quality_owner_backed = self.index.quality_admitted_binding().is_some();
+        if quality_owner_backed {
             // Admit the identity that actually accompanied this response before
             // reading feedback vectors, scoring or traversing the graph. The
             // provider's advertised identity cannot relabel a foreign response.
+            let identity = quality_identity.as_ref().ok_or_else(|| SearchError::InvalidConfig {
+                field: "query_embedding.quality.identity".to_owned(),
+                value: "missing_bound_response".to_owned(),
+                reason: "owner-backed quality search requires the actual bound response identity"
+                    .to_owned(),
+            })?;
             let bound = BoundQueryEmbedding::new(quality_vec.clone(), identity.clone())?;
             let embeddings = TieredQueryEmbeddings::quality_only(bound);
             self.index.activate_owner_backed_search(cx, &embeddings)?;
@@ -4284,12 +4289,12 @@ impl TwoTierSearcher {
         }
 
         if quality_vec.iter().all(|&value| value == 0.0) {
-            // Keep the legacy index's dimension check even when its embedder
-            // has no identity. An empty pool validates width without scoring
-            // any vector. Identity and cancellation above still take priority
-            // over this no-signal outcome, including a foreign zero response.
-            self.index
-                .quality_scores_for_hits_cancellable(cx, &quality_vec, &[])?;
+            // V2 activation above already validated width and the actual producer.
+            // Preserve the legacy dimension check when its embedder has no identity.
+            if !quality_owner_backed {
+                self.index
+                    .quality_scores_for_hits_cancellable(cx, &quality_vec, &[])?;
+            }
             cancellation_checkpoint(cx, "quality_zero_signal_to_skip")?;
             return Ok(Phase2Outcome::SkippedZeroSignal);
         }
@@ -4345,6 +4350,15 @@ impl TwoTierSearcher {
         }
 
         cancellation_checkpoint(cx, "prf_to_fast_pool")?;
+
+        // Keep the actual producer attached to the PRF-expanded vector for both
+        // independent retrieval and supplemental exact quality evidence.
+        let quality_embeddings = quality_identity
+            .map(|identity| {
+                BoundQueryEmbedding::new(quality_vec.clone(), identity)
+                    .map(TieredQueryEmbeddings::quality_only)
+            })
+            .transpose()?;
 
         // Get quality scores for the full retained semantic pool (not just
         // the displayed page): quality can promote candidates that never
@@ -4417,15 +4431,15 @@ impl TwoTierSearcher {
                 // construction: it is a convex mix of this query and vectors
                 // read out of this very index. Preserve the identity that
                 // accompanied the admitted response through that expansion.
-                let quality_identity = quality_identity.ok_or_else(|| SearchError::InvalidConfig {
-                    field: "query_embedding.quality.identity".to_owned(),
-                    value: "missing_bound_response".to_owned(),
-                    reason: "owner-backed quality search requires the actual bound response identity".to_owned(),
-                })?;
+                let embeddings =
+                    quality_embeddings.as_ref().ok_or_else(|| SearchError::InvalidConfig {
+                        field: "query_embedding.quality.identity".to_owned(),
+                        value: "missing_bound_response".to_owned(),
+                        reason: "owner-backed quality search requires the actual bound response identity"
+                            .to_owned(),
+                    })?;
                 cancellation_checkpoint(cx, "quality_identity_to_activation")?;
-                let bound = BoundQueryEmbedding::new(quality_vec.clone(), quality_identity)?;
-                let embeddings = TieredQueryEmbeddings::quality_only(bound);
-                let activated = self.index.activate_owner_backed_search(cx, &embeddings)?;
+                let activated = self.index.activate_owner_backed_search(cx, embeddings)?;
                 cancellation_checkpoint(cx, "quality_activation_to_search")?;
                 let mut quality_window = None;
                 let mut retrieve = |limit| {
@@ -4490,18 +4504,21 @@ impl TwoTierSearcher {
                 // Their quality tier can retrieve its own candidates after that join;
                 // rescoring only the fast pool would limit quality-tier recall.
                 // This is still a v1 read, with no fabricated v2 coverage witness.
-                let quality_identity = quality_identity.ok_or_else(|| SearchError::InvalidConfig {
-                    field: "query_embedding.quality.identity".to_owned(),
-                    value: "missing_bound_response".to_owned(),
-                    reason: "producer-stamped quality search requires the actual bound response identity".to_owned(),
-                })?;
-                let bound = BoundQueryEmbedding::new(quality_vec.clone(), quality_identity)?;
+                let bound = quality_embeddings
+                    .as_ref()
+                    .and_then(TieredQueryEmbeddings::quality)
+                    .ok_or_else(|| SearchError::InvalidConfig {
+                        field: "query_embedding.quality.identity".to_owned(),
+                        value: "missing_bound_response".to_owned(),
+                        reason: "producer-stamped quality search requires the actual bound response identity"
+                            .to_owned(),
+                    })?;
                 cancellation_checkpoint(cx, "quality_identity_to_search")?;
                 let retrieve = |limit| {
                     self.index
                         .search_quality_classified_with_producer(
                             cx,
-                            &bound,
+                            bound,
                             limit,
                             self.search_params,
                         )
@@ -4613,8 +4630,22 @@ impl TwoTierSearcher {
             // these score-only observations must not inflate its contribution.
             complete_quality_evidence(&fast_hits, hits, |missing| {
                 cancellation_checkpoint(cx, "quality_search_to_candidate_evidence")?;
-                self.index
-                    .quality_scores_for_hits_cancellable(cx, &quality_vec, missing)
+                if quality_owner_backed {
+                    let bound = quality_embeddings
+                        .as_ref()
+                        .and_then(TieredQueryEmbeddings::quality)
+                        .ok_or_else(|| SearchError::InvalidConfig {
+                            field: "query_embedding.quality.identity".to_owned(),
+                            value: "missing_bound_response".to_owned(),
+                            reason: "quality evidence requires the actual bound response identity"
+                                .to_owned(),
+                        })?;
+                    self.index
+                        .quality_scores_for_hits_with_producer(cx, bound, missing)
+                } else {
+                    self.index
+                        .quality_scores_for_hits_cancellable(cx, &quality_vec, missing)
+                }
             })?;
         }
         if let Some(coverage) = quality_coverage.as_ref() {
@@ -12990,6 +13021,18 @@ mod tests {
         asupersync::test_utils::run_test_with_cx(|cx| async move {
             for layout in ["stamped-v1", "exact-v2", "native-v2"] {
                 let (_dir, index) = query_admission_index(layout);
+                if layout != "stamped-v1" {
+                    assert!(matches!(
+                        index.search_fast(&[1.0, 0.0, 0.0, 0.0], 0),
+                        Err(SearchError::InvalidConfig { field, .. })
+                            if field == "search_activation.fast.query_identity"
+                    ));
+                    assert!(matches!(
+                        index.quality_scores_for_hits(&[0.0; 6], &[]),
+                        Err(SearchError::InvalidConfig { field, .. })
+                            if field == "search_activation.quality.query_identity"
+                    ));
+                }
                 for prefer_quality in [false, true] {
                     for calibrated in [false, true] {
                         let mut searcher = TwoTierSearcher::new(

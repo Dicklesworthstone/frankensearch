@@ -1430,8 +1430,11 @@ bound embedding, including through cached providers. Bound requests bypass the
 raw-vector cache because that cache does not retain response identities.
 An explicit `SearchParams` override uses an exact fast-tier scan after identity
 admission, bypassing native ANN and MRL candidate selection. Native retrieval is
-available through `ActivatedTierSearch` and `TwoTierSearcher`; the raw-vector
-`TwoTierIndex::search_fast` API keeps its existing path.
+available through `ActivatedTierSearch` and `TwoTierSearcher`. Admitted FSVI v2
+tiers require producer-bound queries even for zero-result requests and empty
+rescoring batches; use `quality_scores_for_hits_with_producer` for exact quality
+evidence. Raw `TwoTierIndex` search and rescoring remain available for legacy v1
+tiers.
 
 Graph construction through these low-level index methods is synchronous.
 For document-to-index construction, `NativeIndexBuilder` uses the blocking pool

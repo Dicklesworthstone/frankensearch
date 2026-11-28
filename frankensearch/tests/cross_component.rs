@@ -805,8 +805,25 @@ mod exact_cache_ann_policy {
             let fixture = Fixture::new(&cx);
             let retained = fixture.cache.current();
             assert!(!retained.has_fast_ann());
-            let query = [0.0, 1.0, 0.0, 0.0];
-            let expected_hits = retained.search_fast(&query, 3).unwrap();
+            let mut identity = fixture.binding.frozen_identity().identity.clone();
+            "in-memory-f32".clone_into(&mut identity.storage.format);
+            "native-f32-values".clone_into(&mut identity.storage.endianness);
+            let query = frankensearch_core::BoundQueryEmbedding::new(
+                vec![0.0, 1.0, 0.0, 0.0],
+                identity,
+            )
+            .unwrap();
+            let embeddings = frankensearch_core::TieredQueryEmbeddings::fast_only(query);
+            let search = |index: &TwoTierIndex| {
+                index
+                    .activate_owner_backed_search(&cx, &embeddings)
+                    .unwrap()
+                    .search_configured_fast_with_candidate_window(3, None)
+                    .unwrap()
+                    .0
+                    .hits
+            };
+            let expected_hits = search(&retained);
             let source_bytes = std::fs::read(fixture.paths.fast_index()).unwrap();
 
             for entry in 0..3 {
@@ -828,7 +845,7 @@ mod exact_cache_ann_policy {
                 assert!(Arc::ptr_eq(&retained, &fixture.cache.current()));
                 assert!(!fixture.cache.current().has_fast_ann());
                 assert_eq!(
-                    fixture.cache.current().search_fast(&query, 3).unwrap(),
+                    search(&fixture.cache.current()),
                     expected_hits
                 );
                 assert_eq!(
@@ -846,7 +863,7 @@ mod exact_cache_ann_policy {
             );
             fixture.cache.reload().unwrap();
             assert!(!fixture.cache.current().has_fast_ann());
-            assert_eq!(retained.search_fast(&query, 3).unwrap(), expected_hits);
+            assert_eq!(search(&retained), expected_hits);
         });
     }
 

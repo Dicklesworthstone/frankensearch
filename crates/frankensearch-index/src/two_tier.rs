@@ -432,6 +432,19 @@ impl TierSource {
         }
     }
 
+    /// Raw queries cannot establish the producer of an admitted v2 tier.
+    fn require_legacy_raw_query(&self, tier: &str) -> SearchResult<()> {
+        if matches!(self, Self::AdmittedV2 { .. }) {
+            return Err(SearchError::InvalidConfig {
+                field: format!("search_activation.{tier}.query_identity"),
+                value: "unbound_vector".to_owned(),
+                reason: "admitted FSVI v2 search requires a bound query and producer admission"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// The on-disk artifact this tier serves.
     fn artifact_path(&self) -> &Path {
         match self {
@@ -1665,10 +1678,14 @@ impl TwoTierIndex {
             .and_then(TierSource::admitted_owner)
     }
 
-    /// Search the fast tier only.
+    /// Search a legacy fast tier only.
+    ///
+    /// Admitted v2 tiers require [`Self::activate_owner_backed_search`] so the
+    /// actual query producer is checked before retrieval.
     ///
     /// # Errors
     ///
+    /// Returns [`SearchError::InvalidConfig`] for an admitted v2 tier.
     /// Propagates errors from source-aware HNSW candidate retrieval (when ANN
     /// is selected) or `VectorIndex::search_top_k` (brute-force fallback).
     pub fn search_fast(&self, query_vec: &[f32], k: usize) -> SearchResult<Vec<VectorHit>> {
@@ -1684,6 +1701,7 @@ impl TwoTierIndex {
     ///
     /// # Errors
     ///
+    /// Returns [`SearchError::InvalidConfig`] for an admitted v2 tier.
     /// Propagates errors from source-aware HNSW candidate retrieval (when ANN
     /// is selected) or `VectorIndex::search_top_k_with_params` / `search_top_k`.
     pub fn search_fast_with_params(
@@ -1692,6 +1710,7 @@ impl TwoTierIndex {
         k: usize,
         params: Option<SearchParams>,
     ) -> SearchResult<Vec<VectorHit>> {
+        self.fast_source.require_legacy_raw_query("fast")?;
         self.search_fast_candidates(query_vec, k, params, UncancelledScan)
             .map(deduplicate_ranked_hits)
     }
@@ -1827,6 +1846,7 @@ impl TwoTierIndex {
         k: usize,
         params: Option<SearchParams>,
     ) -> SearchResult<ClassifiedHits> {
+        self.fast_source.require_legacy_raw_query("fast")?;
         self.search_fast_classified_controlled(query_vec, k, params, UncancelledScan)
     }
 
@@ -1848,6 +1868,8 @@ impl TwoTierIndex {
         k: usize,
         params: Option<SearchParams>,
     ) -> SearchResult<ClassifiedHits> {
+        tier_checkpoint(cx, "search_activation.fast")?;
+        self.fast_source.require_legacy_raw_query("fast")?;
         self.search_fast_classified_controlled(query_vec, k, params, cx)
     }
 
@@ -2083,12 +2105,14 @@ impl TwoTierIndex {
         Ok(hits)
     }
 
-    /// Retrieve quality candidates from a v1 index bound to its producer.
+    /// Retrieve exact quality candidates bound to their actual query producer.
     ///
-    /// The existing revision header must contain the query producer's complete
-    /// fingerprint, as written by [`TwoTierIndexBuilder::set_quality_identity`].
-    /// This compares provenance but does not mint an admitted v2 owner or coverage
-    /// witness. Admitted v2 callers use [`Self::activate_owner_backed_search`].
+    /// Admitted v2 tiers validate the complete retained space and producer
+    /// binding. Legacy v1 tiers must carry the query producer's complete
+    /// fingerprint in their revision header, as written by
+    /// [`TwoTierIndexBuilder::set_quality_identity`].
+    /// This method does not mint a retrieval coverage witness; callers needing
+    /// one use [`Self::activate_owner_backed_search`].
     ///
     /// # Errors
     ///
@@ -2123,6 +2147,15 @@ impl TwoTierIndex {
         k: usize,
         params: Option<SearchParams>,
     ) -> SearchResult<ClassifiedHits> {
+        tier_checkpoint(cx, "search_activation.quality")?;
+        if let Some(pair) = self
+            .quality_source
+            .as_ref()
+            .and_then(TierSource::admitted_pair)
+        {
+            return activate_tier(cx, Some(pair), query, "quality", None)?
+                .search_exact_classified(k, params);
+        }
         self.search_quality_classified_with_producer_controlled(query, k, params, cx)
     }
 
@@ -2212,13 +2245,16 @@ impl TwoTierIndex {
         Ok(result.hits)
     }
 
-    /// Compute quality-tier scores for fast-index document positions.
+    /// Compute legacy quality-tier scores for fast-index document positions.
     ///
     /// Missing or unusable vectors and non-finite scores produce `None`.
     /// A resident WAL row shadows the main row even when it has no usable score.
+    /// Admitted v2 tiers require [`Self::quality_scores_for_hits_with_producer`],
+    /// including when the supplied hit batch is empty.
     ///
     /// # Errors
     ///
+    /// Returns [`SearchError::InvalidConfig`] for an admitted v2 quality tier.
     /// Returns `SearchError::DimensionMismatch` if `query_vec` does not match
     /// the quality index dimensionality (when a quality index is present), and
     /// propagates decode/corruption errors from the quality index.
@@ -2227,6 +2263,9 @@ impl TwoTierIndex {
         query_vec: &[f32],
         hits: &[VectorHit],
     ) -> SearchResult<Vec<Option<f32>>> {
+        if let Some(source) = &self.quality_source {
+            source.require_legacy_raw_query("quality")?;
+        }
         self.quality_scores_for_hits_controlled(query_vec, hits, UncancelledScan)
     }
 
@@ -2245,7 +2284,53 @@ impl TwoTierIndex {
         query_vec: &[f32],
         hits: &[VectorHit],
     ) -> SearchResult<Vec<Option<f32>>> {
+        tier_checkpoint(cx, "search_activation.quality")?;
+        if let Some(source) = &self.quality_source {
+            source.require_legacy_raw_query("quality")?;
+        }
         self.quality_scores_for_hits_controlled(query_vec, hits, cx)
+    }
+
+    /// Complete exact quality evidence using the actual query producer.
+    ///
+    /// The returned scores remain aligned with `hits`; absent, deleted and
+    /// unusable quality vectors contribute `None`. Admitted v2 tiers check
+    /// their complete retained space and producer binding before any row is
+    /// read. A legacy tier must carry the query's complete producer fingerprint
+    /// in its revision header. Empty batches still perform admission.
+    ///
+    /// This only scores supplied document IDs and does not mint retrieval
+    /// coverage or expand a fast candidate pool.
+    ///
+    /// # Errors
+    /// Returns identity, dimension, decode or cancellation errors, including
+    /// a missing quality tier or a same-width query from a different producer.
+    pub fn quality_scores_for_hits_with_producer(
+        &self,
+        cx: &Cx,
+        query: &BoundQueryEmbedding,
+        hits: &[VectorHit],
+    ) -> SearchResult<Vec<Option<f32>>> {
+        tier_checkpoint(cx, "quality_candidate_evidence")?;
+        let source = self
+            .quality_source
+            .as_ref()
+            .ok_or_else(|| SearchError::InvalidConfig {
+                field: "search_activation.quality".to_owned(),
+                value: "absent".to_owned(),
+                reason: "quality evidence requires a quality index".to_owned(),
+            })?;
+        if let Some(pair) = source.admitted_pair() {
+            activate_tier(cx, Some(pair), query, "quality", None)?;
+        } else if source.index().embedder_revision() != query.identity_fingerprint() {
+            return Err(SearchError::InvalidConfig {
+                field: "search_activation.quality.producer_revision".to_owned(),
+                value: source.index().embedder_revision().to_owned(),
+                reason: "quality evidence requires the query's complete producer identity"
+                    .to_owned(),
+            });
+        }
+        self.quality_scores_for_hits_controlled(query.vector(), hits, cx)
     }
 
     fn quality_scores_for_hits_controlled(
@@ -3691,11 +3776,11 @@ impl<'index, 'query> ActivatedTierSearch<'index, 'query> {
             let tier = self.requested_tier(EmbedderTierTag::Fast)?;
             // Activation and configured retrieval read the same retained
             // fast source. Use the query admitted to that source.
-            let classified = self.index.search_fast_classified_cancellable(
-                &tier.cx,
+            let classified = self.index.search_fast_classified_controlled(
                 tier.query.vector(),
                 k,
                 None,
+                &tier.cx,
             )?;
             (classified, tier)
         };
@@ -9076,8 +9161,7 @@ mod tests {
         );
         assert!(index.quality_declared_identity().is_none());
         assert_eq!(index.doc_count(), 2);
-        let hits = index
-            .search_fast(&[0.0, 1.0, 0.0, 0.0], 1)
+        let hits = search_admitted_fast_fixture(&index, &[0.0, 1.0, 0.0, 0.0], 1)
             .expect("search admitted v2 fast tier");
         assert_eq!(hits[0].doc_id, "doc-b");
     }
@@ -9282,8 +9366,7 @@ mod tests {
             .expect("retained owner")
             .witness()
             .clone();
-        let hits_before = index
-            .search_fast(&[0.0, 1.0, 0.0, 0.0], 1)
+        let hits_before = search_admitted_fast_fixture(&index, &[0.0, 1.0, 0.0, 0.0], 1)
             .expect("search before replacement");
         assert_eq!(hits_before[0].doc_id, "doc-b");
 
@@ -9298,8 +9381,7 @@ mod tests {
             &witness_before,
             "witness is part of the sealed owner, not re-derived from the path"
         );
-        let hits_after = index
-            .search_fast(&[0.0, 1.0, 0.0, 0.0], 1)
+        let hits_after = search_admitted_fast_fixture(&index, &[0.0, 1.0, 0.0, 0.0], 1)
             .expect("search after replacement");
         assert_eq!(
             hits_after[0].doc_id, "doc-b",
@@ -9364,8 +9446,7 @@ mod tests {
                 "{label}: space fingerprint"
             );
             assert_eq!(index.doc_count(), 2, "{label}: doc count");
-            let hits = index
-                .search_fast(&[0.0, 1.0, 0.0, 0.0], 1)
+            let hits = search_admitted_fast_fixture(&index, &[0.0, 1.0, 0.0, 0.0], 1)
                 .unwrap_or_else(|error| panic!("{label}: search failed: {error}"));
             assert_eq!(hits[0].doc_id, "doc-b", "{label}: served rows");
         };
@@ -9468,8 +9549,7 @@ mod tests {
             "the quality tier must serve its own vectors, not the fast tier's"
         );
         assert_eq!(
-            index
-                .search_fast(&[0.0, 1.0, 0.0, 0.0], 1)
+            search_admitted_fast_fixture(&index, &[0.0, 1.0, 0.0, 0.0], 1)
                 .expect("fast search")[0]
                 .doc_id,
             "doc-b",
@@ -9545,8 +9625,7 @@ mod tests {
             "a refused candidate must not modify or evict the retained owner"
         );
         assert_eq!(
-            index
-                .search_fast(&[0.0, 1.0, 0.0, 0.0], 1)
+            search_admitted_fast_fixture(&index, &[0.0, 1.0, 0.0, 0.0], 1)
                 .expect("incumbent still serves")[0]
                 .doc_id,
             "doc-b"
@@ -9572,8 +9651,7 @@ mod tests {
         );
         assert_eq!(index.doc_count(), 3);
         assert_eq!(
-            index
-                .search_fast(&[0.0, 0.0, 1.0, 0.0], 1)
+            search_admitted_fast_fixture(&index, &[0.0, 0.0, 1.0, 0.0], 1)
                 .expect("successor serves")[0]
                 .doc_id,
             "doc-c"
@@ -9592,15 +9670,13 @@ mod tests {
         );
         assert_eq!(reader.doc_count(), 2);
         assert_eq!(
-            reader
-                .search_fast(&[0.0, 1.0, 0.0, 0.0], 1)
+            search_admitted_fast_fixture(&reader, &[0.0, 1.0, 0.0, 0.0], 1)
                 .expect("reader still serves generation one")[0]
                 .doc_id,
             "doc-b"
         );
         assert!(
-            !reader
-                .search_fast(&[0.0, 0.0, 1.0, 0.0], 3)
+            !search_admitted_fast_fixture(&reader, &[0.0, 0.0, 1.0, 0.0], 3)
                 .expect("reader exhaustive search")
                 .iter()
                 .any(|hit| hit.doc_id == "doc-c"),
@@ -9711,9 +9787,9 @@ mod tests {
                         // prove a complete read of the retained owner after
                         // the pathname holds the successor's bytes.
                         let after_rewrite = pathname_rewritten_ref.load(Ordering::Acquire);
-                        let hits = index_ref
-                            .search_fast(&[0.0, 1.0, 0.0, 0.0], 3)
-                            .expect("a retained owner never fails a concurrent read");
+                        let hits =
+                            search_admitted_fast_fixture(index_ref, &[0.0, 1.0, 0.0, 0.0], 3)
+                                .expect("a retained owner never fails a concurrent read");
                         assert_eq!(
                             hits.len(),
                             2,
@@ -9964,8 +10040,7 @@ mod tests {
         );
         let witness_one = owner_one.witness().clone();
         assert_eq!(
-            first
-                .search_fast(&[0.0, 0.0, 1.0, 0.0], 1)
+            search_admitted_fast_fixture(&first, &[0.0, 0.0, 1.0, 0.0], 1)
                 .expect("generation 31 serves")[0]
                 .doc_id,
             "doc-c"
@@ -10019,8 +10094,7 @@ mod tests {
                 .owner_and_search_share_allocation()
         );
         assert_eq!(
-            successor
-                .search_fast(&[0.0, 0.0, 1.0, 0.0], 1)
+            search_admitted_fast_fixture(&successor, &[0.0, 0.0, 1.0, 0.0], 1)
                 .expect("generation 32 serves")[0]
                 .doc_id,
             "doc-c"
@@ -10107,8 +10181,7 @@ mod tests {
         );
         assert_eq!(index.doc_count(), 2, "no half-installed successor");
         assert!(
-            !index
-                .search_fast(&[0.0, 0.0, 1.0, 0.0], 3)
+            !search_admitted_fast_fixture(&index, &[0.0, 0.0, 1.0, 0.0], 3)
                 .expect("incumbent still serves")
                 .iter()
                 .any(|hit| hit.doc_id == "doc-c"),
@@ -10351,6 +10424,239 @@ mod tests {
         "native-f32-values".clone_into(&mut query_identity.storage.endianness);
         BoundQueryEmbedding::new(vector.to_vec(), query_identity)
             .expect("bind a query embedding in the fixture's space")
+    }
+
+    fn search_admitted_fast_fixture(
+        index: &TwoTierIndex,
+        vector: &[f32],
+        limit: usize,
+    ) -> SearchResult<Vec<VectorHit>> {
+        let identity = &index
+            .fast_admitted_binding()
+            .expect("fixture retains an admitted fast owner")
+            .frozen_identity()
+            .identity;
+        let embeddings = TieredQueryEmbeddings::fast_only(bound_query(identity, vector));
+        let cx = Cx::for_testing();
+        let activated = index.activate_owner_backed_search(&cx, &embeddings)?;
+        Ok(activated
+            .search_configured_fast_with_candidate_window(limit, None)?
+            .0
+            .hits)
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn admitted_v2_raw_tier_queries_cannot_bypass_bound_activation() {
+        for native in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let fast_path = directory.path().join("fast.fsvi");
+            let quality_path = directory.path().join("quality.fsvi");
+            let (fast, fast_identity) = fsvi_v2_binding("raw-guard-fast", 2, 1);
+            let (quality, quality_identity) = fsvi_v2_binding("raw-guard-quality", 2, 1);
+            write_v2_tier(
+                &fast_path,
+                &fast,
+                &[("a", &[1.0, 0.0]), ("b", &[0.0, 1.0])],
+            );
+            write_v2_tier(
+                &quality_path,
+                &quality,
+                &[("a", &[0.0, 1.0]), ("b", &[1.0, 0.0])],
+            );
+            let paths = TwoTierIndexPaths::new(fast_path).with_quality_index(quality_path);
+            let mut index = TwoTierIndex::open_admitted_v2_with_paths(
+                &paths,
+                TwoTierConfig::default(),
+                &fast,
+                Some(&quality),
+            )
+            .unwrap();
+            let cx = Cx::for_testing();
+            if native {
+                index
+                    .enable_native_fast_hnsw(&cx, HnswParams::default(), 17)
+                    .unwrap();
+                index
+                    .enable_native_quality_hnsw(&cx, HnswParams::default(), 19)
+                    .unwrap();
+            }
+            let embeddings = TieredQueryEmbeddings::progressive(
+                bound_query(&fast_identity, &[1.0, 0.0]),
+                bound_query(&quality_identity, &[1.0, 0.0]),
+            );
+            let activated = index
+                .activate_owner_backed_search(&cx, &embeddings)
+                .unwrap();
+            assert_eq!(activated.search_fast(1).unwrap()[0].doc_id, "a");
+            assert_eq!(activated.search_quality(1).unwrap()[0].doc_id, "b");
+            for params in [None, Some(SearchParams::default())] {
+                let (hits, _) = activated
+                    .search_configured_fast_with_candidate_window(1, params)
+                    .unwrap();
+                assert_eq!(hits.hits[0].doc_id, "a");
+            }
+
+            // Identical widths and vector bytes do not identify a producer.
+            let foreign = embeddings.quality().unwrap();
+            let wrong_fast = TieredQueryEmbeddings::fast_only(foreign.clone());
+            assert!(matches!(
+                index.activate_owner_backed_search(&cx, &wrong_fast),
+                Err(SearchError::InvalidConfig { field, .. })
+                    if field == "query_embedding.fast.space_identity"
+            ));
+            for limit in [0, 1] {
+                for result in [
+                    index.search_fast(foreign.vector(), limit).map(|_| ()),
+                    index
+                        .search_fast_with_params(
+                            foreign.vector(),
+                            limit,
+                            Some(SearchParams::default()),
+                        )
+                        .map(|_| ()),
+                    index.search_fast_classified(foreign.vector(), limit).map(|_| ()),
+                    index
+                        .search_fast_classified_with_params(foreign.vector(), limit, None)
+                        .map(|_| ()),
+                    index
+                        .search_fast_classified_cancellable(&cx, foreign.vector(), limit, None)
+                        .map(|_| ()),
+                ] {
+                    assert!(matches!(
+                        result,
+                        Err(SearchError::InvalidConfig { field, .. })
+                            if field == "search_activation.fast.query_identity"
+                    ));
+                }
+            }
+            let hits = activated.search_fast(1).unwrap();
+            for batch in [&[][..], hits.as_slice()] {
+                for result in [
+                    index.quality_scores_for_hits(embeddings.fast().unwrap().vector(), batch),
+                    index.quality_scores_for_hits_cancellable(
+                        &cx,
+                        embeddings.fast().unwrap().vector(),
+                        batch,
+                    ),
+                ] {
+                    assert!(matches!(
+                        result,
+                        Err(SearchError::InvalidConfig { field, .. })
+                            if field == "search_activation.quality.query_identity"
+                    ));
+                }
+                let scores = index
+                    .quality_scores_for_hits_with_producer(&cx, foreign, batch)
+                    .unwrap();
+                assert_eq!(scores, vec![Some(0.0); batch.len()]);
+            }
+            assert_eq!(
+                index.search_quality_with_producer(&cx, foreign, 1).unwrap()[0].doc_id,
+                "b"
+            );
+            cx.set_cancel_requested(true);
+            assert!(matches!(
+                index.search_fast_classified_cancellable(&cx, foreign.vector(), 0, None),
+                Err(SearchError::Cancelled { .. })
+            ));
+            assert!(matches!(
+                index.quality_scores_for_hits_with_producer(&cx, foreign, &[]),
+                Err(SearchError::Cancelled { .. })
+            ));
+            assert!(matches!(
+                index.search_quality_with_producer(&cx, foreign, 0),
+                Err(SearchError::Cancelled { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn quality_evidence_rejects_foreign_spaces_and_producers_before_empty_shortcuts() {
+        let directory = tempfile::tempdir().unwrap();
+        let fast_path = directory.path().join("fast.fsvi");
+        let quality_path = directory.path().join("quality.fsvi");
+        let (fast, fast_identity) = fsvi_v2_binding("evidence-fast", 2, 1);
+        let (quality, quality_identity) = fsvi_v2_binding("evidence-quality", 2, 1);
+        write_v2_tier(&fast_path, &fast, &[("fast", &[1.0, 0.0])]);
+        write_v2_tier(
+            &quality_path,
+            &quality,
+            &[("a", &[1.0, 0.0]), ("b", &[0.0, 1.0])],
+        );
+        let index = TwoTierIndex::open_admitted_v2_with_paths(
+            &TwoTierIndexPaths::new(fast_path).with_quality_index(quality_path),
+            TwoTierConfig::default(),
+            &fast,
+            Some(&quality),
+        )
+        .unwrap();
+        let cx = Cx::for_testing();
+        let hits: Vec<_> = ["b", "absent", "a", "b"]
+            .into_iter()
+            .map(|doc_id| VectorHit {
+                index: u32::MAX,
+                score: 1.0,
+                doc_id: doc_id.into(),
+            })
+            .collect();
+        let query = bound_query(&quality_identity, &[0.0, 1.0]);
+        assert_eq!(
+            index.quality_scores_for_hits_with_producer(&cx, &query, &hits).unwrap(),
+            [Some(1.0), None, Some(0.0), Some(1.0)]
+        );
+        let mut foreign_producer = quality_identity.clone();
+        "a-different-producer".clone_into(&mut foreign_producer.producer.backend);
+        assert_eq!(foreign_producer.space, quality_identity.space);
+        for (identity, field) in [
+            (&fast_identity, "query_embedding.quality.space_identity"),
+            (&foreign_producer, "search_activation.quality.producer_conformance"),
+        ] {
+            let foreign = bound_query(identity, &[0.0, 0.0]);
+            for batch in [&[][..], hits.as_slice()] {
+                assert!(matches!(
+                    index.quality_scores_for_hits_with_producer(&cx, &foreign, batch),
+                    Err(SearchError::InvalidConfig { field: actual, .. }) if actual == field
+                ));
+            }
+            for limit in [0, 1] {
+                assert!(matches!(
+                    index.search_quality_with_producer(&cx, &foreign, limit),
+                    Err(SearchError::InvalidConfig { field: actual, .. }) if actual == field
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn producer_bound_quality_evidence_preserves_legacy_revision_and_cancellation_contracts() {
+        let directory = tempfile::tempdir().unwrap();
+        let fast = EmbeddingIdentityBundleV1::explicit_test_model("evidence-fast-v1", 2);
+        let quality = EmbeddingIdentityBundleV1::explicit_test_model("evidence-quality-v1", 2);
+        let mut builder = TwoTierIndex::create(directory.path(), TwoTierConfig::default()).unwrap();
+        builder.set_fast_identity(&fast).unwrap();
+        builder.set_quality_identity(&quality).unwrap();
+        builder.add_record("a", &[1.0, 0.0], Some(&[0.0, 1.0])).unwrap();
+        let index = builder.finish().unwrap();
+        let hits = index.search_fast(&[1.0, 0.0], 1).unwrap();
+        let query = BoundQueryEmbedding::new(vec![0.0, 1.0], quality).unwrap();
+        let cx = Cx::for_testing();
+        assert_eq!(index.quality_scores_for_hits(query.vector(), &hits).unwrap(), [Some(1.0)]);
+        assert_eq!(
+            index.quality_scores_for_hits_with_producer(&cx, &query, &hits).unwrap(),
+            [Some(1.0)]
+        );
+        let wrong = BoundQueryEmbedding::new(vec![0.0, 1.0], fast).unwrap();
+        assert!(matches!(
+            index.quality_scores_for_hits_with_producer(&cx, &wrong, &[]),
+            Err(SearchError::InvalidConfig { field, .. })
+                if field == "search_activation.quality.producer_revision"
+        ));
+        cx.set_cancel_requested(true);
+        assert!(matches!(
+            index.quality_scores_for_hits_with_producer(&cx, &query, &[]),
+            Err(SearchError::Cancelled { .. })
+        ));
     }
 
     #[test]

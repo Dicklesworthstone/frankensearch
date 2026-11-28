@@ -4855,7 +4855,7 @@ mod tests {
             let worker = RefreshWorker::new(
                 RefreshWorkerConfig::new(&dir),
                 queue.clone(),
-                embedder,
+                embedder.clone(),
                 cache,
             );
             let staged = worker
@@ -4872,10 +4872,17 @@ mod tests {
             );
             assert_eq!(owner.witness().record_count, 2, "old-1 + doc-2");
             let witness_before = owner.witness().clone();
-            let hits_before = staged
-                .index
-                .search_fast(&normalized(V2_DIM, 0.25), 1)
-                .expect("search staged");
+            let mut query_identity = embedder.identity_bundle().clone();
+            query_identity.storage.quantization = QuantizationFormat::F32;
+            "in-memory-f32".clone_into(&mut query_identity.storage.format);
+            "native-f32-values".clone_into(&mut query_identity.storage.endianness);
+            let query = BoundQueryEmbedding::new(normalized(V2_DIM, 0.25), query_identity)
+                .expect("bind a query in the staged generation's space");
+            let embeddings = TieredQueryEmbeddings::fast_only(query);
+            let activated = staged
+                .activate_search(&cx, &embeddings)
+                .expect("activate retained staged owners");
+            let hits_before = activated.search_fast(1).expect("search staged");
             assert_eq!(hits_before.len(), 1);
 
             // Replace the staged file with garbage: the retained owner's
@@ -4890,9 +4897,8 @@ mod tests {
                 &witness_before,
                 "the witness lives in the sealed owner, not the pathname"
             );
-            let hits_after = staged
-                .index
-                .search_fast(&normalized(V2_DIM, 0.25), 1)
+            let hits_after = activated
+                .search_fast(1)
                 .expect("search staged after clobber");
             assert_eq!(
                 hits_after[0].doc_id, hits_before[0].doc_id,
