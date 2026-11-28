@@ -4102,7 +4102,7 @@ pub struct SearchMetrics {
     pub result_count: usize,
     /// Number of lexical candidates retrieved.
     pub lexical_candidates: usize,
-    /// Number of semantic candidates retrieved.
+    /// Number of distinct semantic candidates in this retrieval phase.
     ///
     /// Hash/fnv/JL control hits are counted in [`Self::hash_control_candidates`],
     /// not here.

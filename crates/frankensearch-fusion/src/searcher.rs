@@ -190,9 +190,9 @@ pub(crate) fn search_metrics_payload(
     query_class: Option<QueryClass>,
     metrics: &TwoTierMetrics,
     result_count: usize,
-    refined: bool,
+    refined_candidates: Option<usize>,
 ) -> SearchMetrics {
-    let phase2_latency_ms = refined.then_some(metrics.phase2_total_ms);
+    let phase2_latency_ms = refined_candidates.map(|_| metrics.phase2_total_ms);
     SearchMetrics {
         mode,
         query_class,
@@ -201,9 +201,9 @@ pub(crate) fn search_metrics_payload(
         phase2_latency_ms,
         result_count,
         lexical_candidates: metrics.lexical_candidates,
-        semantic_candidates: metrics.semantic_candidates,
+        semantic_candidates: refined_candidates.unwrap_or(metrics.semantic_candidates),
         hash_control_candidates: metrics.hash_control_candidates,
-        refined,
+        refined: refined_candidates.is_some(),
         coverage: metrics.coverage.clone(),
     }
 }
@@ -664,7 +664,10 @@ enum QualityPool {
 /// from successful refinement so it cannot publish Refined or train a success
 /// gate. Explicit final ranking may still use the valid Initial results.
 enum Phase2Outcome {
-    Refined(Vec<ScoredResult>),
+    Refined {
+        results: Vec<ScoredResult>,
+        semantic_candidates: usize,
+    },
     SkippedZeroSignal,
 }
 
@@ -2060,7 +2063,7 @@ impl TwoTierSearcher {
             query_class,
             &metrics,
             display_hits.len(),
-            false,
+            None,
         );
 
         // Initial has been delivered. Either callback may cancel the
@@ -2262,7 +2265,10 @@ impl TwoTierSearcher {
                         metrics.skip_reason = Some("quality_query_zero_norm".to_owned());
                         self.maybe_record_quality_completion(phase2_latency, None);
                     }
-                    Ok(Phase2Outcome::Refined(refined_results)) => {
+                    Ok(Phase2Outcome::Refined {
+                        results: refined_results,
+                        semantic_candidates,
+                    }) => {
                         if let Err(cancellation) = cancellation_checkpoint(cx, "phase2_to_refined")
                         {
                             let (phase, reason) = match cancellation {
@@ -2299,7 +2305,7 @@ impl TwoTierSearcher {
                                 SearchEventPhase::Refined,
                                 refined_count,
                                 metrics.lexical_candidates,
-                                metrics.semantic_candidates,
+                                semantic_candidates,
                                 metrics.hash_control_candidates,
                                 phase2_latency,
                                 root_request_id,
@@ -2319,7 +2325,7 @@ impl TwoTierSearcher {
                             query_class,
                             &metrics,
                             refined_count,
-                            true,
+                            Some(semantic_candidates),
                         );
                         on_phase(SearchPhase::Refined {
                             results: refined_display,
@@ -2359,7 +2365,7 @@ impl TwoTierSearcher {
                             return Err(SearchError::Cancelled { phase, reason });
                         }
 
-                        refined_ranking_pool = Some(refined_results);
+                        refined_ranking_pool = Some((refined_results, semantic_candidates));
                     }
                     Err(SearchError::Cancelled { phase, reason }) => {
                         // Cancellation describes this request, not the quality
@@ -2483,7 +2489,8 @@ impl TwoTierSearcher {
                 }
                 return Err(SearchError::Cancelled { phase, reason });
             }
-            let final_candidates = refined_ranking_pool.unwrap_or(initial_hits);
+            let (final_candidates, semantic_candidates) =
+                refined_ranking_pool.unwrap_or((initial_hits, metrics.semantic_candidates));
             // Public phase callbacks and asynchronous rankers can change a
             // request predicate. Hidden candidates belong to the same policy
             // boundary as the displayed prefix. Retain only their identities,
@@ -2542,7 +2549,7 @@ impl TwoTierSearcher {
                             SearchEventPhase::Reranked,
                             reranked_count,
                             metrics.lexical_candidates,
-                            metrics.semantic_candidates,
+                            semantic_candidates,
                             metrics.hash_control_candidates,
                             phase3_latency,
                             root_request_id,
@@ -5048,7 +5055,10 @@ impl TwoTierSearcher {
                 metrics.coverage = Some(coverage);
             }
             request_filter.attach_metadata(&mut results);
-            return Ok(Phase2Outcome::Refined(results));
+            return Ok(Phase2Outcome::Refined {
+                results,
+                semantic_candidates: blended.len(),
+            });
         }
 
         cancellation_checkpoint(cx, "quality_result_preparation_to_construction")?;
@@ -5100,7 +5110,10 @@ impl TwoTierSearcher {
             metrics.coverage = Some(coverage);
         }
         request_filter.attach_metadata(&mut results);
-        Ok(Phase2Outcome::Refined(results))
+        Ok(Phase2Outcome::Refined {
+            results,
+            semantic_candidates: blended.len(),
+        })
     }
 
     /// Load one complete MMR candidate pool from a single embedding space.
@@ -5298,13 +5311,18 @@ impl TwoTierSearcher {
         query_class: QueryClass,
         metrics: &TwoTierMetrics,
         result_count: usize,
-        refined: bool,
+        refined_candidates: Option<usize>,
     ) {
         let Some(exporter) = self.config.metrics_exporter.as_ref() else {
             return;
         };
-        let payload =
-            search_metrics_payload(mode, Some(query_class), metrics, result_count, refined);
+        let payload = search_metrics_payload(
+            mode,
+            Some(query_class),
+            metrics,
+            result_count,
+            refined_candidates,
+        );
         exporter.on_search_completed(&payload);
     }
 
@@ -14226,16 +14244,20 @@ mod tests {
                     )
                     .with_bound_response_identity(identity),
                 );
-                let searcher =
-                    TwoTierSearcher::new(Arc::clone(&index), fast, TwoTierConfig::default())
-                        .with_quality_embedder(quality.clone())
-                        .with_prf_config(PrfConfig {
-                            enabled: true,
-                            alpha: 0.5,
-                            top_k_feedback: 1,
-                            min_feedback_docs: 1,
-                            score_weighted: false,
-                        });
+                let exporter = Arc::new(RecordingExporter::default());
+                let searcher = TwoTierSearcher::new(
+                    Arc::clone(&index),
+                    fast,
+                    TwoTierConfig::default().with_metrics_exporter(exporter.clone()),
+                )
+                .with_quality_embedder(quality.clone())
+                .with_prf_config(PrfConfig {
+                    enabled: true,
+                    alpha: 0.5,
+                    top_k_feedback: 1,
+                    min_feedback_docs: 1,
+                    score_weighted: false,
+                });
 
                 let mut phases = Vec::new();
                 let mut initial = Vec::new();
@@ -14275,6 +14297,17 @@ mod tests {
                 assert_eq!(quality.bound_embeds.load(Ordering::Relaxed), 1);
                 assert_eq!(quality.embed_count(), 1);
                 assert_eq!(quality.identity_count(), 3);
+                {
+                    let events = exporter.search.lock().unwrap();
+                    let [initial_event, refined_event] = events.as_slice() else {
+                        panic!("progressive search must emit two retrieval events");
+                    };
+                    assert_eq!(initial_event.semantic_candidates, 2);
+                    assert_eq!(
+                        refined_event.semantic_candidates, 3,
+                        "Refined must count the distinct union of the two overlapping tiers"
+                    );
+                }
                 let observed = (snapshot(&initial), snapshot(&refined), metrics.coverage);
                 if let Some(expected) = &exact_results {
                     assert_eq!(

@@ -996,15 +996,19 @@ impl SyncTwoTierSearcher {
             exporter.on_search_completed(
                 &prepared
                     .initial
-                    .search_metrics(self.initial_search_mode(query), false),
+                    .search_metrics(self.initial_search_mode(query), None),
             );
         }
         let outcome = if let Some(refinement) = prepared.refinement {
             let refined = self.search_refined(prepared.initial, refinement, context, false);
             context.checkpoint("sync_search.refinement")?;
-            let (refined, quality_completed) = refined.map_err(|failure| failure.error)?;
-            if quality_completed && let Some(exporter) = exporter {
-                exporter.on_search_completed(&refined.search_metrics(SearchMode::TwoTier, true));
+            let (refined, refined_candidates) = refined.map_err(|failure| failure.error)?;
+            if refined_candidates.is_some()
+                && let Some(exporter) = exporter
+            {
+                exporter.on_search_completed(
+                    &refined.search_metrics(SearchMode::TwoTier, refined_candidates),
+                );
             }
             refined
         } else {
@@ -1661,8 +1665,8 @@ impl SyncTwoTierSearcher {
         results
     }
 
-    /// An eligible fallback returns the prior outcome with quality completion
-    /// set to false, even when collection does not request a phase payload.
+    /// Returns the blended candidate count on success, or the prior outcome
+    /// and no count when a failure permits falling back to Initial.
     #[allow(clippy::too_many_lines)]
     fn search_refined(
         &self,
@@ -1670,7 +1674,7 @@ impl SyncTwoTierSearcher {
         refinement: SyncRefinement<'_>,
         context: SyncSearchContext<'_>,
         want_phase: bool,
-    ) -> Result<(SyncSearchOutcome, bool), Box<SyncRefinementFailure>> {
+    ) -> Result<(SyncSearchOutcome, Option<usize>), Box<SyncRefinementFailure>> {
         let filter = context.filter;
         let SyncSearchOutcome {
             final_results: initial_results,
@@ -1906,7 +1910,7 @@ impl SyncTwoTierSearcher {
                         metrics,
                         final_ranking,
                     },
-                    false,
+                    None,
                 ));
             }
         };
@@ -1995,6 +1999,7 @@ impl SyncTwoTierSearcher {
                 blended
             }
         };
+        let semantic_candidates = blended.len();
         metrics.blend_ms = ms(blend_started.elapsed());
         metrics.quality_search_ms =
             ms(phase2_started.elapsed().saturating_sub(lexical_refill_time));
@@ -2151,7 +2156,7 @@ impl SyncTwoTierSearcher {
                 metrics,
                 final_ranking,
             },
-            true,
+            Some(semantic_candidates),
         ))
     }
 
@@ -2447,8 +2452,14 @@ struct SyncSearchOutcome {
 }
 
 impl SyncSearchOutcome {
-    fn search_metrics(&self, mode: SearchMode, refined: bool) -> SearchMetrics {
-        search_metrics_payload(mode, None, &self.metrics, self.final_results.len(), refined)
+    fn search_metrics(&self, mode: SearchMode, refined_candidates: Option<usize>) -> SearchMetrics {
+        search_metrics_payload(
+            mode,
+            None,
+            &self.metrics,
+            self.final_results.len(),
+            refined_candidates,
+        )
     }
 }
 
@@ -2727,11 +2738,8 @@ impl Iterator for SyncSearchIterator<'_> {
                     Ok(mut prepared) => {
                         let phase = prepared.initial.phase.take();
                         if phase.is_some() && exporter.is_some() {
-                            search_metrics =
-                                Some(prepared.initial.search_metrics(
-                                    self.searcher.initial_search_mode(query),
-                                    false,
-                                ));
+                            let mode = self.searcher.initial_search_mode(query);
+                            search_metrics = Some(prepared.initial.search_metrics(mode, None));
                         }
                         if let Some(refinement) = prepared.refinement {
                             self.state =
@@ -2758,11 +2766,12 @@ impl Iterator for SyncSearchIterator<'_> {
                     self.context,
                     true,
                 ) {
-                    Ok((mut outcome, quality_completed)) => {
+                    Ok((mut outcome, refined_candidates)) => {
                         let phase = outcome.phase.take();
-                        if quality_completed && exporter.is_some() {
-                            search_metrics =
-                                Some(outcome.search_metrics(SearchMode::TwoTier, true));
+                        if refined_candidates.is_some() && exporter.is_some() {
+                            search_metrics = Some(
+                                outcome.search_metrics(SearchMode::TwoTier, refined_candidates),
+                            );
                         }
                         if outcome.final_ranking.is_some() {
                             self.state = SyncIteratorState::Rank(Box::new(outcome));
@@ -5789,6 +5798,7 @@ mod tests {
             assert_eq!(event.query_class, None);
             assert_eq!(event.result_count, initial_results.len());
             assert_eq!(event.coverage, initial.coverage);
+            assert_eq!(event.semantic_candidates, 2);
             assert!(event.phase2_latency_ms.is_none());
             assert!(!event.refined);
         }
@@ -5796,6 +5806,10 @@ mod tests {
             assert_eq!(event.mode, SearchMode::TwoTier);
             assert_eq!(event.result_count, refined_results.len());
             assert_eq!(event.coverage, refined.coverage);
+            assert_eq!(
+                event.semantic_candidates, 3,
+                "Refined must count the distinct union of the two overlapping tiers"
+            );
             assert!(event.phase2_latency_ms.is_some());
             assert!(event.refined);
         }
@@ -8876,6 +8890,7 @@ mod tests {
                 tier_witness(31, 2, 2),
             ))
         );
+        let collected_events = exporter.take();
 
         let phases = searcher.search_iter(&query, 1).collect::<Vec<_>>();
         let [
@@ -8903,7 +8918,17 @@ mod tests {
         );
 
         let direct = TieredQueryEmbeddings::quality_only(query.quality().unwrap().clone());
-        let _ = exporter.take();
+        let iter_events = exporter.take();
+        for events in [&collected_events, &iter_events] {
+            let [initial, refined] = events.as_slice() else {
+                panic!("both retrievals must be exported");
+            };
+            assert_eq!(initial.semantic_candidates, 0);
+            assert_eq!(
+                refined.semantic_candidates, 2,
+                "quality retrieval found two distinct candidates even with zero fast signal"
+            );
+        }
         let mut phases = searcher.search_iter(&direct, 1);
         let Some(SearchPhase::Initial {
             metrics: direct_metrics,

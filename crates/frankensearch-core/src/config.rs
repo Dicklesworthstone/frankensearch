@@ -497,7 +497,7 @@ pub struct TwoTierMetrics {
     pub query_class: Option<QueryClass>,
     /// Number of candidates retrieved from lexical search.
     pub lexical_candidates: usize,
-    /// Number of candidates retrieved from semantic search.
+    /// Number of semantic candidates retrieved for Initial, including direct quality-only search.
     ///
     /// Hash/fnv/JL control hits are counted in [`Self::hash_control_candidates`],
     /// not here.
