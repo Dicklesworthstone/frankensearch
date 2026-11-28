@@ -361,6 +361,16 @@ install_route() {
   fi
 }
 
+# A source build has no release archive against which to check a caller's
+# selected URL, digest or checksum manifest.
+admit_source_route() {
+  if [ -n "$ARTIFACT_URL$CHECKSUM$CHECKSUM_URL" ]; then
+    err "install.preflight.archive_required: the selected archive or checksum requires an artifact installation."
+    err "Supply an available release archive, or omit the archive and checksum options to build from source."
+    return 1
+  fi
+}
+
 # Archive basename for a release download. Prebuilt Linux artifacts have been
 # published under the "-lite-" name since v1.5.0 (the full/model-embedded
 # archive is Linux-absent), so a --lite install resolves the published lite
@@ -519,7 +529,7 @@ check_release_endpoint_reachable() {
     info "Preflight: release endpoint is reachable"
     return 0
   fi
-  warn "install.preflight.release_endpoint_unreachable: $url did not respond; the installer will fall back to the loader-capable source build if the download fails"
+  warn "install.preflight.release_endpoint_unreachable: $url did not respond; attempting the release download"
   return 0
 }
 
@@ -732,7 +742,8 @@ Options:
   --offline          Never touch the network; requires --version plus a local
                      --artifact-url and --checksum; full installs also require
                      the verified default models in the local cache
-  --from-source      Build from source instead of downloading binary
+  --from-source      Build from source. Archive and checksum options require
+                     an artifact installation and disable source fallback.
   --native           Build ONNX-free semantic search from source with Potion and
                      native English MiniLM (including Intel macOS and older Linux).
   --lite             Install the model-free profile (~15MB). Prefers the
@@ -1067,6 +1078,10 @@ fi
 # Offline inputs are validated before anything reaches for the network.
 check_offline_preconditions "$OFFLINE" "$VERSION" "$FROM_SOURCE" "$ARTIFACT_URL" "$CHECKSUM" || exit 1
 
+if [ "$FROM_SOURCE" -eq 1 ] || { [ -z "$TARGET" ] && [ -z "$ARTIFACT_URL" ]; }; then
+  admit_source_route || exit 1
+fi
+
 # Version lookup may use the network. Unsupported ordinary profiles are
 # rejected above before any release lookup, artifact probe, or filesystem
 # installation mutation. Explicit --native and --lite builds can proceed on Intel macOS.
@@ -1268,6 +1283,8 @@ if [ "$FROM_SOURCE" -eq 0 ]; then
       err "The existing fsfs installation was not replaced."
       exit 1
     fi
+    admit_source_route || exit 1
+    check_disk_floor "$TMP" "$MIN_STAGE_SOURCE_MB" "source build staging area" || exit 1
     ROUTE=$(install_route "$LITE" 0 "$TARGET")
     case "$ROUTE" in
       source-default)

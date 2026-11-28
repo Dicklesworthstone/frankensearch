@@ -873,6 +873,52 @@ SH
     fi
   done
 
+  # Simulate an unavailable release with a reachable source route. An
+  # explicitly selected archive, digest or manifest must never start a build.
+  local source_marker="$work/source-build.log" fallback_case expected_reason source_floor
+  mkdir "$work/fallback-stage"
+  local -a selectors
+  cat >"$work/no-network/git" <<'SH'
+#!/bin/sh
+[ "$1" = clone ] || exit 99
+echo clone >>"$FSFS_TEST_SOURCE_MARKER"
+exit 98
+SH
+  chmod +x "$work/no-network/git"
+  for fallback_case in local-archive checksum manifest explicit-source disk-floor unpinned; do
+    selectors=()
+    expected_reason=install.preflight.archive_required
+    source_floor=1
+    case "$fallback_case" in
+      local-archive) selectors=(--artifact-url "$work/missing.tar.gz") ;;
+      checksum) selectors=(--checksum "$digest") ;;
+      manifest) selectors=(--checksum-url https://example.invalid/checksums) ;;
+      explicit-source) selectors=(--from-source --checksum "$digest") ;;
+      disk-floor)
+        source_floor=9999999999
+        expected_reason="install.preflight.disk_space_low: source build staging area ($work/fallback-stage/"
+        ;;
+      unpinned) expected_reason="" ;;
+    esac
+    status=0
+    output=$(env "PATH=$work/no-network:$PATH" "TMPDIR=$work/fallback-stage" RUSTUP_INIT_SKIP=1 NO_COLOR=1 \
+      "FSFS_TEST_CURL_MARKER=$work/download-attempts" "FSFS_TEST_SOURCE_MARKER=$source_marker" \
+      FSFS_INSTALL_MIN_STAGE_ARTIFACT_MB=1 "FSFS_INSTALL_MIN_STAGE_SOURCE_MB=$source_floor" \
+      "FSFS_INSTALL_LOCK_FILE=$work/install.lock" "$installer_shell" "$installer" \
+      --version v9.9.9 --lite --dest "$dest" ${selectors[@]+"${selectors[@]}"} 2>&1) || status=$?
+    after_digest=$(installer_file_digest "$dest/fsfs")
+    if [[ "$fallback_case" == unpinned && "$status" == 98 && -s "$source_marker" \
+      && "$before_digest" == "$after_digest" ]]; then
+      echo "[installer][OK]   an ordinary missing release still reaches its source fallback"
+    elif [[ -n "$expected_reason" && "$status" -ne 0 && "$output" == *"$expected_reason"* \
+      && ! -e "$source_marker" && "$before_digest" == "$after_digest" ]]; then
+      echo "[installer][OK]   $fallback_case refuses source build and preserves incumbent"
+    else
+      echo "[installer][FAIL] source admission $fallback_case status=$status output=$output"
+      FAILURES=$((FAILURES + 1))
+    fi
+  done
+
   # 8. The regular path still provisions both selected models before replacing
   # the incumbent. Local archive and model-command fixtures keep this offline.
   status=0
