@@ -2118,7 +2118,7 @@ impl VectorIndex {
     /// Returns all other lock, I/O, and artifact validation failures unchanged.
     pub fn try_open_writer(path: &Path) -> SearchResult<Option<Self>> {
         Self::try_lock_writer(path)?
-            .map(|lock| Self::open_locked(path, lock))
+            .map(Self::open_locked)
             .transpose()
     }
 
@@ -2160,12 +2160,18 @@ impl VectorIndex {
         paths: impl IntoIterator<Item = &'a Path>,
     ) -> Result<Vec<Self>, FsviOpenError> {
         let mut locked = Vec::new();
+        let mut base = PathBuf::new();
         for path in paths {
-            locked.push((path, Self::acquire_map_lock(path, true)?));
+            // Resolve the group's relative roles against a single directory.
+            // Absolute-only groups work even if the current directory is gone.
+            if path.is_relative() && base.as_os_str().is_empty() {
+                base = std::env::current_dir().map_err(SearchError::Io)?;
+            }
+            locked.push(Self::acquire_map_lock(&base.join(path), true)?);
         }
         let admitted = locked
             .into_iter()
-            .map(|(path, lock)| Self::prepare_locked(path, lock, false))
+            .map(|lock| Self::prepare_locked(lock, false))
             .collect::<SearchResult<Vec<_>>>()?;
         admitted
             .into_iter()
@@ -2190,10 +2196,14 @@ impl VectorIndex {
 
     fn open_with_lock(path: &Path, writer: bool) -> Result<Self, FsviOpenError> {
         let map_lock = Self::acquire_map_lock(path, writer)?;
-        Ok(Self::open_locked(path, map_lock)?)
+        Ok(Self::open_locked(map_lock)?)
     }
 
     fn acquire_map_lock(path: &Path, writer: bool) -> Result<FsviMapLock, FsviOpenError> {
+        // The map, its lock, and all later WAL and compaction operations
+        // must refer to the directory selected at admission.
+        let absolute = std::path::absolute(path).map_err(SearchError::Io)?;
+        let path = absolute.as_path();
         let file = open_fsvi_main_file(path, writer).map_err(|e| fsvi_open_error(path, e))?;
         let acquired = Instant::now();
         let map_lock = if writer {
@@ -2241,9 +2251,9 @@ impl VectorIndex {
         Ok(map_lock)
     }
 
-    fn open_locked(path: &Path, map_lock: FsviMapLock) -> SearchResult<Self> {
+    fn open_locked(map_lock: FsviMapLock) -> SearchResult<Self> {
         let writer = map_lock.is_writer();
-        let (index, recovery) = Self::prepare_locked(path, map_lock, writer)?;
+        let (index, recovery) = Self::prepare_locked(map_lock, writer)?;
         if writer {
             index.recover_wal_after_open(recovery)?;
         }
@@ -2252,10 +2262,10 @@ impl VectorIndex {
 
     #[allow(unsafe_code)] // memmap constructors require unsafe for memory-mapped I/O.
     fn prepare_locked(
-        path: &Path,
         map_lock: FsviMapLock,
         recover_torn_header: bool,
     ) -> SearchResult<(Self, WalOpenRecovery)> {
+        let path = map_lock.path();
         let data = match &map_lock {
             FsviMapLock::Exclusive { file, .. } => VectorIndexData::Mutable(unsafe {
                 MmapMut::map_mut(file).map_err(SearchError::Io)?
@@ -7012,7 +7022,8 @@ mod tests {
             let admitted = VectorIndex::open_admitted_v2(&original.join("bound.fsvi"), &binding)
                 .expect("identity-bound output remains in the original directory");
             assert_eq!(admitted.doc_id_at(0).unwrap(), "bound-doc");
-            let tiers = TwoTierIndex::open(&original.join("tiers"), TwoTierConfig::default()).unwrap();
+            let tiers =
+                TwoTierIndex::open(&original.join("tiers"), TwoTierConfig::default()).unwrap();
             assert_eq!(tiers.doc_count(), 1);
             assert_eq!(tiers.quality_dimension(), Some(2));
             assert!(std::fs::read_dir(other).unwrap().next().is_none());
@@ -7031,6 +7042,59 @@ mod tests {
         legacy.finish().unwrap();
         bound.finish().unwrap();
         tiers.finish().unwrap();
+    }
+
+    #[test]
+    fn mapped_writers_keep_wal_and_compaction_in_the_locked_directory() {
+        const CHILD: &str = "FRANKENSEARCH_TEST_MAPPED_WRITER_CWD";
+        if let Some(other) = std::env::var_os(CHILD) {
+            let mut single = VectorIndex::try_open_writer(Path::new("single.fsvi"))
+                .unwrap()
+                .expect("uncontended writer");
+            let mut group =
+                VectorIndex::open_writers([Path::new("a.fsvi"), Path::new("b.fsvi")]).unwrap();
+            std::env::set_current_dir(other).unwrap();
+            single.append("single-append", &[1.0, 0.0]).unwrap();
+            for writer in &mut group {
+                writer.append("group-append", &[0.0, 1.0]).unwrap();
+            }
+            group[0].compact().unwrap();
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original");
+        let other = root.path().join("other");
+        for dir in [&original, &other] {
+            std::fs::create_dir(dir).unwrap();
+            for name in ["single.fsvi", "a.fsvi", "b.fsvi"] {
+                let mut seed = VectorIndex::create(&dir.join(name), "model", 2).unwrap();
+                seed.write_record("seed", &[1.0, 0.0]).unwrap();
+                seed.finish().unwrap();
+            }
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::mapped_writers_keep_wal_and_compaction_in_the_locked_directory",
+            ])
+            .env(CHILD, &other)
+            .current_dir(&original)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        for (name, appended) in [
+            ("single.fsvi", "single-append"),
+            ("a.fsvi", "group-append"),
+            ("b.fsvi", "group-append"),
+        ] {
+            let intended = VectorIndex::open_read_only(&original.join(name)).unwrap();
+            assert!(intended.live_doc_ids().unwrap().contains(appended));
+            let untouched = VectorIndex::open_read_only(&other.join(name)).unwrap();
+            assert_eq!(untouched.live_doc_ids().unwrap().len(), 1);
+            assert_eq!(untouched.doc_id_at(0).unwrap(), "seed");
+            assert!(!wal_path_for(&other.join(name)).exists());
+        }
     }
 
     fn sample_vector(base: f32, dim: usize) -> Vec<f32> {
