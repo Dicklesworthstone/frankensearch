@@ -2019,3 +2019,256 @@ fn pinned_default_schema_raw_pagination_preserves_count_and_historical_rows() {
         );
     });
 }
+
+
+fn assert_scoreless_cass_selection(
+    session: &frankensearch_quill::QuillSearchSession,
+    cx: &Cx,
+    query: &frankensearch_quill::Query,
+    expected: &[&str],
+) -> Vec<u32> {
+    let ids = session
+        .collect_preparsed_docids(cx, query)
+        .expect("collect the complete matching set");
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    let mut actual: Vec<_> = ids
+        .iter()
+        .map(|&id| {
+            session
+                .materialize_document_id(id)
+                .expect("every selected identity belongs to the retained publication")
+                .to_string()
+        })
+        .collect();
+    actual.sort_unstable();
+    let mut expected: Vec<_> = expected.iter().map(|id| (*id).to_owned()).collect();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+    let page = session
+        .search_preparsed_paginated(cx, query, 1, 0, true)
+        .expect("rank one result while counting all matches");
+    assert_eq!(
+        page.total_count,
+        Some(u64::try_from(expected.len()).expect("fixture count fits u64"))
+    );
+    assert_eq!(page.hits.len(), expected.len().min(1));
+    ids
+}
+
+#[test]
+fn typed_scoreless_selection_covers_mixed_cass_and_retained_images() {
+    use std::ops::Bound::Included;
+
+    use frankensearch_core::generation::{CommitRange, SourceCheckpointV1};
+    use frankensearch_quill::cass::field;
+    use frankensearch_quill::{
+        CASS_SEMANTIC_SCHEMA, CassQueryFilters, CassQueryParser, Query, QueryValue,
+        QuillSnapshotIndex,
+    };
+
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let directory = tempfile::tempdir().expect("scoreless CASS directory");
+        let index = QuillIndex::create_with_schema(
+            &cx,
+            directory.path(),
+            CASS_SEMANTIC_SCHEMA,
+            QuillConfig {
+                delta_budget_bytes: usize::MAX,
+                max_visibility_lag_ms: u64::MAX,
+                ..config()
+            },
+        )
+        .await
+        .expect("create a production CASS writer");
+        let first = cass_query_document(0).to_schema_document();
+        let mut second = cass_query_document(1);
+        second.created_at = Some(151);
+        let second = second.to_schema_document();
+        let mut third = cass_query_document(2);
+        third.content = "beta beacon".to_owned();
+        third.title = None;
+        third.agent = "claude".to_owned();
+        third.created_at = Some(300);
+        let third = third.to_schema_document();
+        let mut fourth = cass_query_document(3);
+        fourth.content = "gamma comet".to_owned();
+        fourth.title = None;
+        fourth.created_at = Some(400);
+        let fourth = fourth.to_schema_document();
+        index
+            .index_schema_documents(&cx, &[first.clone(), third.clone()])
+            .await
+            .expect("stage the sealed half");
+        index.commit(&cx).await.expect("seal the first publication");
+        let reader = QuillSearchIndex::open_with_schema(
+            &cx,
+            directory.path(),
+            CASS_SEMANTIC_SCHEMA,
+            config(),
+        )
+        .await
+        .expect("open a durable read-only view");
+        assert_eq!(
+            reader.collect_preparsed_docids(&cx, &Query::all()).unwrap().len(),
+            2
+        );
+        index
+            .index_schema_documents_visible(&cx, &[second.clone(), fourth.clone()])
+            .await
+            .expect("publish the unsealed half");
+        assert!(index.search_snapshot().unwrap().delta_count() > 0);
+        let held = index.pin_search(&cx).expect("retain the mixed publication");
+        let parser = CassQueryParser::new(CASS_SEMANTIC_SCHEMA).unwrap();
+        let filters = CassQueryFilters::default();
+        let first_two = [first.id.as_str(), second.id.as_str()];
+        let all_ids = [
+            first.id.as_str(),
+            second.id.as_str(),
+            third.id.as_str(),
+            fourth.id.as_str(),
+        ];
+        let all = assert_scoreless_cass_selection(&held, &cx, &Query::all(), &all_ids);
+        assert_eq!(index.collect_preparsed_docids(&cx, &Query::all()).unwrap(), all);
+        for raw in ["alpha", "\"alpha lantern\"", "alp*"] {
+            let parsed = parser.parse(raw, &filters);
+            assert_scoreless_cass_selection(&held, &cx, &parsed.query, &first_two);
+        }
+        let scoped = parser.parse(
+            "alpha",
+            &CassQueryFilters {
+                agents: vec!["codex".to_owned()],
+                created_from: Some(150),
+                created_to: Some(151),
+                ..CassQueryFilters::default()
+            },
+        );
+        let selected = assert_scoreless_cass_selection(&held, &cx, &scoped.query, &first_two);
+        let range = Query::range(
+            field::CREATED_AT,
+            Included(QueryValue::I64(150)),
+            Included(QueryValue::I64(151)),
+        );
+        assert_scoreless_cass_selection(&held, &cx, &range, &first_two);
+        let complement = parser.parse("NOT alpha", &filters);
+        assert_scoreless_cass_selection(
+            &held,
+            &cx,
+            &complement.query,
+            &[third.id.as_str(), fourth.id.as_str()],
+        );
+        assert!(
+            held.materialize_document_id(u32::MAX).is_none(),
+            "a numeric ID alone cannot invent a document"
+        );
+
+        index.commit(&cx).await.expect("seal the visible Delta");
+        assert!(reader.refresh(&cx).await.unwrap());
+        assert_eq!(reader.collect_preparsed_docids(&cx, &scoped.query).unwrap(), selected);
+        assert_eq!(index.collect_preparsed_docids(&cx, &scoped.query).unwrap(), selected);
+        let checkpoint = SourceCheckpointV1::derive(&CommitRange { low: 1, high: 4 });
+        let budget = 16 * 1024 * 1024;
+        let image = index
+            .snapshot()
+            .unwrap()
+            .export_exact_image(&cx, checkpoint, budget)
+            .expect("export the actual sealed publication");
+        let admitted = KeeperSnapshot::from_exact_image(
+            &cx,
+            image.bytes(),
+            CASS_SEMANTIC_SCHEMA,
+            checkpoint,
+            image.receipt(),
+            budget,
+        )
+        .expect("admit the retained image against its independent receipt");
+        let immutable = QuillSnapshotIndex::new(&cx, admitted, config()).unwrap();
+        assert_eq!(
+            immutable.collect_preparsed_docids(&cx, &scoped.query).unwrap(),
+            selected
+        );
+
+        index.delete_all(&cx).await.expect("publish an empty successor");
+        assert!(index.collect_preparsed_docids(&cx, &Query::all()).unwrap().is_empty());
+        assert!(reader.refresh(&cx).await.unwrap());
+        assert!(reader.collect_preparsed_docids(&cx, &Query::all()).unwrap().is_empty());
+        assert_eq!(
+            immutable.collect_preparsed_docids(&cx, &Query::all()).unwrap(),
+            all
+        );
+        assert_eq!(assert_scoreless_cass_selection(&held, &cx, &Query::all(), &all_ids), all);
+
+        let invalid = Query::boost(Query::empty(), f32::NAN);
+        assert!(index.collect_preparsed_docids(&cx, &invalid).is_err());
+        assert!(held.collect_preparsed_docids(&cx, &invalid).is_err());
+        assert!(reader.collect_preparsed_docids(&cx, &invalid).is_err());
+        assert!(immutable.collect_preparsed_docids(&cx, &invalid).is_err());
+        cx.set_cancel_requested(true);
+        assert!(matches!(
+            index.collect_preparsed_docids(&cx, &Query::all()),
+            Err(QuillIndexError::Cancelled { .. })
+        ));
+        assert!(matches!(
+            held.collect_preparsed_docids(&cx, &Query::all()),
+            Err(QuillIndexError::Cancelled { .. })
+        ));
+        assert!(matches!(
+            reader.collect_preparsed_docids(&cx, &Query::all()),
+            Err(QuillIndexError::Cancelled { .. })
+        ));
+        assert!(matches!(
+            immutable.collect_preparsed_docids(&cx, &Query::all()),
+            Err(QuillIndexError::Cancelled { .. })
+        ));
+    });
+}
+
+#[test]
+fn scoreless_sessions_preserve_string_selection_and_enforce_query_fuel() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let control = QuillIndex::in_memory(config()).expect("default-schema control");
+        let documents = [
+            IndexableDocument::new("first", "alpha lantern"),
+            IndexableDocument::new("second", "alpha beacon"),
+        ];
+        control
+            .index_documents_visible(&cx, &documents)
+            .await
+            .expect("publish the control rows");
+        let control_pin = control.pin_search(&cx).unwrap();
+        let ids = control_pin.collect_docids(&cx, "alpha").unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(
+            control_pin
+                .collect_preparsed_docids(&cx, &frankensearch_quill::Query::all())
+                .unwrap(),
+            ids
+        );
+        control.commit(&cx).await.expect("seal before deleting all rows");
+        control.delete_all(&cx).await.unwrap();
+        assert_eq!(control_pin.collect_docids(&cx, "alpha").unwrap(), ids);
+        let mut retained: Vec<_> = ids
+            .iter()
+            .map(|&id| control_pin.materialize_document_id(id).unwrap().to_string())
+            .collect();
+        retained.sort_unstable();
+        assert_eq!(retained, vec!["first".to_owned(), "second".to_owned()]);
+
+        let index = QuillIndex::in_memory(QuillConfig {
+            query_fuel_budget: 1,
+            ..config()
+        })
+        .expect("bounded query index");
+        index
+            .index_documents_visible(&cx, &documents)
+            .await
+            .expect("visible documents for fuel enforcement");
+        let held = index.pin_search(&cx).unwrap();
+        for result in [
+            held.collect_docids(&cx, "alpha"),
+            held.collect_preparsed_docids(&cx, &frankensearch_quill::Query::all()),
+            index.collect_preparsed_docids(&cx, &frankensearch_quill::Query::all()),
+        ] {
+            assert!(matches!(result, Err(QuillIndexError::QueryFuelExhausted { .. })));
+        }
+    });
+}

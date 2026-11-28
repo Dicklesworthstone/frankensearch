@@ -5872,6 +5872,45 @@ impl QuillSearchSession {
         )
     }
 
+    /// Collect the complete sorted set of matching global IDs on this publication.
+    ///
+    /// This uses the schema's string parser without computing relevance scores.
+    /// Resolve returned IDs with [`Self::materialize_document_id`] or read stored
+    /// columns through this session so later publications cannot change their meaning.
+    ///
+    /// # Errors
+    /// Returns typed cancellation, parsing, lowering, cursor or allocation failures.
+    pub fn collect_docids(&self, cx: &Cx, query: &str) -> Result<Vec<u32>, QuillIndexError> {
+        self.reader
+            .collect_docids_on(cx, query, self.snapshot.as_ref())
+    }
+
+    /// Collect all matches of a schema-specific query without ranking or truncation.
+    ///
+    /// Boolean, phrase, glob and numeric filters use the same validated query
+    /// engine as ranked search. IDs are sorted and unique within this retained
+    /// publication, including its visible Delta epochs.
+    ///
+    /// # Errors
+    /// Returns typed cancellation, lowering, cursor, fuel or allocation failures.
+    pub fn collect_preparsed_docids(
+        &self,
+        cx: &Cx,
+        query: &Query,
+    ) -> Result<Vec<u32>, QuillIndexError> {
+        self.reader
+            .collect_preparsed_docids_on(cx, query, self.snapshot.as_ref())
+    }
+
+    /// Resolve a live global ID against the publication that produced it.
+    ///
+    /// An ID from another publication must not be used with this session.
+    /// Missing or deleted documents return `None`.
+    #[must_use]
+    pub fn materialize_document_id(&self, global_docid: u32) -> Option<DocId> {
+        self.snapshot.materialize_document_id(global_docid)
+    }
+
     /// Read a stored column from the publication that produced this session's hits.
     ///
     /// The source byte length is checked before allocating or copying. Global
@@ -6069,6 +6108,24 @@ impl QuillSnapshotIndex {
             exact_count,
             published.as_ref(),
         )
+    }
+
+    /// Collect every match of a schema-specific query from this retained image.
+    ///
+    /// The result is a sorted, unique set of global document IDs with no score
+    /// computation or top-k cutoff. IDs belong to this image's [`Self::snapshot`].
+    ///
+    /// # Errors
+    /// Returns typed cancellation, publication-state, lowering, cursor, fuel or
+    /// allocation failures.
+    pub fn collect_preparsed_docids(
+        &self,
+        cx: &Cx,
+        query: &Query,
+    ) -> Result<Vec<u32>, QuillIndexError> {
+        let snapshot = self.reader.checked_published_snapshot()?;
+        self.reader
+            .collect_preparsed_docids_on(cx, query, snapshot.as_ref())
     }
 
     /// Read one schema-stored column for a live document in this image.
@@ -12268,7 +12325,6 @@ impl QuillReader {
         Ok(result)
     }
 
-    #[cfg(feature = "bench-internals")]
     fn collect_preparsed_docids_on(
         &self,
         cx: &Cx,
@@ -12278,7 +12334,9 @@ impl QuillReader {
         check_cancel(cx, "collect_preparsed_docids")?;
         let mut canonical = query.clone();
         let _canonicalization = canonicalize_query(&mut canonical);
-        self.execute_docid_query(cx, &canonical, snapshot)
+        let docids = self.execute_docid_query(cx, &canonical, snapshot)?;
+        check_cancel(cx, "collect_preparsed_docids")?;
+        Ok(docids)
     }
 
     #[cfg(feature = "bench-internals")]
@@ -14122,6 +14180,26 @@ impl QuillSearchIndex {
     pub fn collect_docids(&self, cx: &Cx, query: &str) -> Result<Vec<u32>, QuillIndexError> {
         self.reader.collect_docids(cx, query)
     }
+
+    /// Collect every match of a schema-specific query from one admitted publication.
+    ///
+    /// Unlike ranked search, this has no top-k cutoff and computes no relevance
+    /// scores. Returned global IDs are sorted and unique. For related reads,
+    /// call [`Self::pin_search`] first and collect through that session so ID
+    /// resolution and stored fields remain on the same publication after refresh.
+    ///
+    /// # Errors
+    /// Returns typed cancellation, publication-state, lowering, cursor, fuel or
+    /// allocation failures.
+    pub fn collect_preparsed_docids(
+        &self,
+        cx: &Cx,
+        query: &Query,
+    ) -> Result<Vec<u32>, QuillIndexError> {
+        let snapshot = self.reader.checked_published_snapshot()?;
+        self.reader
+            .collect_preparsed_docids_on(cx, query, snapshot.as_ref())
+    }
 }
 
 impl QuillIndex {
@@ -15434,12 +15512,15 @@ impl QuillIndex {
         )
     }
 
-    /// Execute one already-built query tree through the scoreless id-set path.
+    /// Collect every match of a schema-specific query without ranking or truncation.
+    ///
+    /// Returns sorted, unique global document IDs from one admitted publication,
+    /// including visible Delta epochs. Use [`Self::pin_search`] and collect through
+    /// that session when the IDs will be resolved or hydrated after another write.
     ///
     /// # Errors
-    ///
-    /// Returns typed cancellation, query execution, or allocation failures.
-    #[cfg(feature = "bench-internals")]
+    /// Returns typed cancellation, publication-reconciliation, lowering, cursor,
+    /// fuel or allocation failures.
     pub fn collect_preparsed_docids(
         &self,
         cx: &Cx,
