@@ -287,7 +287,7 @@ fn probe(cx: &Cx, index: &QuillIndex, parser: &CassQueryParser) -> Vec<ProbeResu
         .map(|(_, raw)| {
             let parsed = parser.parse(raw, &CassQueryFilters::default());
             let result = index
-                .search_preparsed_paginated(cx, &parsed.query, 50, 0, true)
+                .bench_search_preparsed_paginated_cached(cx, &parsed.query, 50, 0, true)
                 .expect("probe query");
             let hits = result
                 .hits
@@ -350,7 +350,13 @@ fn query_ratio(
         for query in &parsed {
             black_box(
                 index
-                    .search_preparsed_paginated(cx, black_box(&query.query), limit, 0, false)
+                    .bench_search_preparsed_paginated_cached(
+                        cx,
+                        black_box(&query.query),
+                        limit,
+                        0,
+                        false,
+                    )
                     .expect("timed query"),
             );
         }

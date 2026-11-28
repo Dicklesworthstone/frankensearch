@@ -1616,3 +1616,406 @@ fn interrupted_bounded_bulk_finish_resumes_after_a_group_has_been_published() {
         assert_gap_reopened(&cx, directory.path(), &expected, &documents).await;
     });
 }
+
+fn cass_query_document(msg_idx: u64) -> frankensearch_quill::cass::CassDocument {
+    frankensearch_quill::cass::CassDocument {
+        agent: "codex".to_owned(),
+        workspace: Some("/project".to_owned()),
+        workspace_original: None,
+        source_path: "/logs/session.jsonl".to_owned(),
+        msg_idx,
+        created_at: Some(150),
+        title: Some("旧い title".to_owned()),
+        content: "alpha lantern".to_owned(),
+        source_id: "source-fixture".to_owned(),
+        origin_kind: "local".to_owned(),
+        origin_host: None,
+        conversation_id: Some(7),
+    }
+}
+
+#[test]
+fn cass_typed_writer_and_pinned_sessions_survive_delta_seal_replacement_and_reopen() {
+    use frankensearch_quill::cass::field;
+    use frankensearch_quill::query::{CassQueryFilters, CassQueryParser, CassSourceFilter};
+    use frankensearch_quill::schema::CASS_SEMANTIC_SCHEMA;
+
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let directory = tempfile::tempdir().expect("create CASS fixture directory");
+        let index = QuillIndex::create_with_schema(
+            &cx,
+            directory.path(),
+            CASS_SEMANTIC_SCHEMA,
+            QuillConfig {
+                delta_budget_bytes: usize::MAX,
+                max_visibility_lag_ms: u64::MAX,
+                ..config()
+            },
+        )
+        .await
+        .expect("create CASS writer");
+        let mut documents: Vec<_> = (0..6).map(cass_query_document).collect();
+        documents[2].agent = "other".to_owned();
+        documents[3].created_at = Some(300);
+        documents[4].source_id = "other-source".to_owned();
+        documents[5].workspace = Some("/elsewhere".to_owned());
+        let projected: Vec<_> = documents
+            .iter()
+            .map(frankensearch_quill::cass::CassDocument::to_schema_document)
+            .collect();
+        index
+            .index_schema_documents_visible(&cx, &projected)
+            .await
+            .expect("publish live CASS rows");
+        assert!(index.has_uncommitted_changes());
+        assert!(
+            index
+                .search_snapshot()
+                .expect("capture visible view")
+                .delta_count()
+                > 0
+        );
+
+        let parser = CassQueryParser::new(CASS_SEMANTIC_SCHEMA).expect("bind CASS parser");
+        let query = parser
+            .parse(
+                "alpha",
+                &CassQueryFilters {
+                    agents: vec!["codex".to_owned()],
+                    workspaces: vec!["/project".to_owned()],
+                    created_from: Some(100),
+                    created_to: Some(200),
+                    source_filter: CassSourceFilter::SourceId("source-fixture".to_owned()),
+                },
+            )
+            .query;
+        let original = index
+            .search_preparsed_paginated(&cx, &query, 10, 0, true)
+            .expect("search live custom-schema writer without benchmark features");
+        assert_eq!(original.total_count, Some(2));
+        assert_eq!(original.doc_count, 6);
+        assert_eq!(original.hits.len(), 2);
+        assert!(original.diagnostics.is_empty());
+        for document in &projected[..2] {
+            assert!(original.hits.iter().any(|hit| hit.document_id == document.id));
+        }
+
+        let held = index.pin_search(&cx).expect("pin live CASS publication");
+        assert_eq!(
+            held.search_preparsed_paginated(&cx, &query, 10, 0, true)
+                .expect("search pinned Delta"),
+            original
+        );
+        let page = held
+            .search_preparsed_paginated(&cx, &query, 1, 1, true)
+            .expect("page the same publication");
+        assert_eq!(page.hits.as_ref(), &original.hits[1..2]);
+        assert_eq!(page.total_count, Some(2));
+        let count = held
+            .search_preparsed_paginated(&cx, &query, 0, 0, true)
+            .expect("count without materializing hits");
+        assert!(count.hits.is_empty());
+        assert_eq!(count.total_count, Some(2));
+        assert!(matches!(
+            held.search_paginated(&cx, "alpha", 10, 0, true),
+            Err(QuillIndexError::Parser(_))
+        ));
+
+        let old_hit = original
+            .hits
+            .iter()
+            .find(|hit| hit.document_id == projected[0].id)
+            .expect("find row that will be replaced");
+        assert_eq!(
+            held.stored_field_value_bounded(field::TITLE, old_hit.global_docid, 64)
+                .expect("hydrate original CASS title"),
+            Some("旧い title".as_bytes().to_vec())
+        );
+        assert_eq!(
+            held.stored_text_prefix_bounded(field::TITLE, old_hit.global_docid, 2, 6)
+                .expect("bound a Unicode prefix by characters and bytes"),
+            Some("旧い".as_bytes().to_vec())
+        );
+        assert!(matches!(
+            held.stored_text_prefix_bounded(field::TITLE, old_hit.global_docid, 2, 5),
+            Err(QuillIndexError::StoredFieldBudgetExceeded {
+                field_ord: field::TITLE,
+                required: 6,
+                limit: 5,
+            })
+        ));
+        assert_eq!(
+            held.stored_field_value_bounded(field::CONTENT, old_hit.global_docid, 0)
+                .expect("unstored content remains absent"),
+            None
+        );
+        assert_eq!(
+            held.stored_field_value_bounded(field::WORKSPACE_ORIGINAL, old_hit.global_docid, 0)
+                .expect("an absent optional stored value requires no budget"),
+            None
+        );
+        assert_eq!(
+            held.stored_field_value_bounded(field::CREATED_AT, old_hit.global_docid, 8)
+                .expect("hydrate typed timestamp"),
+            Some(150_i64.to_le_bytes().to_vec())
+        );
+
+        let reader = QuillSearchIndex::open_with_schema(
+            &cx,
+            directory.path(),
+            CASS_SEMANTIC_SCHEMA,
+            config(),
+        )
+        .await
+        .expect("open read-only durable publication");
+        assert_eq!(
+            reader
+                .search_preparsed_paginated(&cx, &query, 10, 0, true)
+                .expect("search before sealing")
+                .total_count,
+            Some(0)
+        );
+        index.commit(&cx).await.expect("seal visible CASS rows");
+        assert!(reader.refresh(&cx).await.expect("refresh sealed rows"));
+        let reader_held = reader.pin_search(&cx).expect("pin sealed reader");
+        let sealed_original = reader_held
+            .search_preparsed_paginated(&cx, &query, 10, 0, true)
+            .expect("query sealed pin");
+        assert_eq!(sealed_original.total_count, Some(2));
+
+        documents[0].title = Some("new title".to_owned());
+        documents[0].content = "gamma replacement".to_owned();
+        documents[0].created_at = Some(300);
+        let replacement = documents[0].to_schema_document();
+        assert_eq!(replacement.id, projected[0].id);
+        index
+            .upsert_schema_documents(&cx, &[replacement])
+            .await
+            .expect("replace a CASS message under its durable identity");
+        index.commit(&cx).await.expect("seal replacement");
+        assert!(
+            index
+                .delete_document(&cx, &projected[1].id)
+                .await
+                .expect("delete the other matching message")
+        );
+        index.commit(&cx).await.expect("seal final publication");
+        let current = index
+            .search_preparsed_paginated(&cx, &query, 10, 0, true)
+            .expect("query current filters");
+        assert_eq!(current.total_count, Some(0));
+        assert_eq!(current.doc_count, 5);
+        let gamma = parser.parse("gamma", &CassQueryFilters::default()).query;
+        let current_pin = index.pin_search(&cx).expect("pin replacement view");
+        let updated = current_pin
+            .search_preparsed_paginated(&cx, &gamma, 10, 0, true)
+            .expect("find replacement content");
+        assert_eq!(updated.total_count, Some(1));
+        assert_eq!(updated.hits[0].document_id, projected[0].id);
+        assert_eq!(
+            current_pin
+                .stored_field_value_bounded(field::TITLE, updated.hits[0].global_docid, 64)
+                .expect("hydrate replacement title"),
+            Some(b"new title".to_vec())
+        );
+        assert!(reader.refresh(&cx).await.expect("refresh replacements"));
+        assert_eq!(
+            reader
+                .search_preparsed_paginated(&cx, &query, 10, 0, true)
+                .expect("reader sees successor")
+                .total_count,
+            Some(0)
+        );
+
+        drop(index);
+        let reopened =
+            QuillIndex::open_with_schema(&cx, directory.path(), CASS_SEMANTIC_SCHEMA, config())
+                .await
+                .expect("reopen while historical pins remain alive");
+        assert_eq!(
+            reopened
+                .search_preparsed_paginated(&cx, &query, 10, 0, true)
+                .expect("reopened writer keeps deletes")
+                .total_count,
+            Some(0)
+        );
+        let persisted = reopened
+            .search_preparsed_paginated(&cx, &gamma, 10, 0, true)
+            .expect("reopened writer keeps replacement");
+        assert_eq!(persisted.total_count, Some(1));
+        assert_eq!(persisted.hits[0].document_id, projected[0].id);
+
+        for (session, expected) in [(&held, &original), (&reader_held, &sealed_original)] {
+            assert_eq!(
+                session
+                    .search_preparsed_paginated(&cx, &query, 10, 0, true)
+                    .expect("historical query remains coherent"),
+                *expected
+            );
+            for hit in expected.hits.iter() {
+                assert_eq!(
+                    session
+                        .stored_field_value_bounded(field::TITLE, hit.global_docid, 64)
+                        .expect("hydrate historical replaced or deleted row"),
+                    Some("旧い title".as_bytes().to_vec())
+                );
+                assert_eq!(
+                    session
+                        .stored_text_prefix_bounded(field::PREVIEW, hit.global_docid, 5, 5)
+                        .expect("hydrate historical preview prefix"),
+                    Some(b"alpha".to_vec())
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn public_typed_queries_validate_empty_and_count_only_requests_and_observe_cancellation() {
+    use std::ops::Bound;
+
+    use frankensearch_quill::cass::field;
+    use frankensearch_quill::query::{PositionedTerm, Query, QueryField, QueryValue};
+    use frankensearch_quill::schema::CASS_SEMANTIC_SCHEMA;
+
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        for populated in [false, true] {
+            let directory = tempfile::tempdir().expect("create query validation directory");
+            let index = QuillIndex::create_with_schema(
+                &cx,
+                directory.path(),
+                CASS_SEMANTIC_SCHEMA,
+                config(),
+            )
+            .await
+            .expect("create CASS validation writer");
+            if populated {
+                index
+                    .index_schema_documents_visible(
+                        &cx,
+                        &[cass_query_document(0).to_schema_document()],
+                    )
+                    .await
+                    .expect("publish validation row");
+                index.commit(&cx).await.expect("seal validation row");
+            }
+            let session = index.pin_search(&cx).expect("pin validation publication");
+            let reader = QuillSearchIndex::open_with_schema(
+                &cx,
+                directory.path(),
+                CASS_SEMANTIC_SCHEMA,
+                config(),
+            )
+            .await
+            .expect("open validation reader");
+            let invalid = [
+                Query::term(vec![QueryField::new(u16::MAX, 1.0)], "alpha".to_owned()),
+                Query::term(
+                    vec![QueryField::new(field::SOURCE_PATH, 1.0)],
+                    "alpha".to_owned(),
+                ),
+                Query::boost(Query::all(), f32::INFINITY),
+                Query::range(
+                    field::CREATED_AT,
+                    Bound::Included(QueryValue::Str("not-an-integer".to_owned())),
+                    Bound::Unbounded,
+                ),
+                Query::phrase(
+                    vec![QueryField::new(field::TITLE_PREFIX, 1.0)],
+                    vec![
+                        PositionedTerm::new(0, "alpha"),
+                        PositionedTerm::new(1, "lantern"),
+                    ],
+                    0,
+                    false,
+                ),
+            ];
+            for query in &invalid {
+                for limit in [0, 1] {
+                    for result in [
+                        index.search_preparsed_paginated(&cx, query, limit, 0, true),
+                        session.search_preparsed_paginated(&cx, query, limit, 0, true),
+                        reader.search_preparsed_paginated(&cx, query, limit, 0, true),
+                    ] {
+                        assert!(
+                            result.is_err(),
+                            "invalid typed query escaped validation: {result:?}"
+                        );
+                    }
+                }
+            }
+
+            cx.set_cancel_requested(true);
+            assert!(matches!(
+                index.pin_search(&cx),
+                Err(QuillIndexError::Cancelled { .. })
+            ));
+            for limit in [0, 1] {
+                for result in [
+                    index.search_preparsed_paginated(&cx, &Query::all(), limit, 0, true),
+                    session.search_preparsed_paginated(&cx, &Query::all(), limit, 0, true),
+                    reader.search_preparsed_paginated(&cx, &Query::all(), limit, 0, true),
+                    session.search_paginated(&cx, "alpha", limit, 0, true),
+                ] {
+                    assert!(
+                        matches!(result, Err(QuillIndexError::Cancelled { .. })),
+                        "query ignored cancellation: {result:?}"
+                    );
+                }
+            }
+            cx.set_cancel_requested(false);
+            assert_eq!(
+                session
+                    .search_preparsed_paginated(&cx, &Query::all(), 0, 0, true)
+                    .expect("uncancelled count-only query remains usable")
+                    .total_count,
+                Some(u64::from(populated))
+            );
+        }
+    });
+}
+
+#[test]
+fn pinned_default_schema_raw_pagination_preserves_count_and_historical_rows() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let index = QuillIndex::in_memory(config()).expect("create default-schema writer");
+        index
+            .index_documents_visible(
+                &cx,
+                &[
+                    IndexableDocument::new("first", "alpha first"),
+                    IndexableDocument::new("second", "alpha second"),
+                ],
+            )
+            .await
+            .expect("publish default-schema rows");
+        let held = index.pin_search(&cx).expect("pin default-schema rows");
+        let all = index
+            .search_paginated(&cx, "alpha", 10, 0, true)
+            .expect("search writer");
+        let page = held
+            .search_paginated(&cx, "alpha", 1, 1, true)
+            .expect("page raw query on pinned session");
+        assert_eq!(page.hits.as_ref(), &all.hits[1..2]);
+        assert_eq!(page.total_count, Some(2));
+        index.commit(&cx).await.expect("seal default-schema rows");
+        assert!(
+            index
+                .delete_document(&cx, "first")
+                .await
+                .expect("delete current row")
+        );
+        assert_eq!(
+            index
+                .search_paginated(&cx, "alpha", 0, 0, true)
+                .expect("count current rows")
+                .total_count,
+            Some(1)
+        );
+        assert_eq!(
+            held.search_paginated(&cx, "alpha", 10, 0, true)
+                .expect("search historical raw query"),
+            all
+        );
+    });
+}

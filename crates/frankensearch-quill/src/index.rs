@@ -5819,6 +5819,93 @@ impl QuillSearchSession {
             .scored_results_on(cx, query, limit, true, self.snapshot.as_ref())
     }
 
+    /// Execute a ranked page against this session's retained publication.
+    ///
+    /// Offset, exact count, and subsequent refills all observe the same
+    /// Keeper-plus-Delta snapshot, including after the originating handle
+    /// publishes or refreshes.
+    ///
+    /// # Errors
+    /// Returns typed cancellation, parsing, lowering, scoring or collection errors.
+    pub fn search_paginated(
+        &self,
+        cx: &Cx,
+        query: &str,
+        limit: usize,
+        offset: usize,
+        exact_count: bool,
+    ) -> Result<QuillSearchResult, QuillIndexError> {
+        self.reader.search_paginated_on(
+            cx,
+            query,
+            limit,
+            offset,
+            exact_count,
+            self.snapshot.as_ref(),
+        )
+    }
+
+    /// Execute a schema-specific query tree on this session's publication.
+    ///
+    /// Uses the same validated, uncached query path as
+    /// [`QuillSearchIndex::search_preparsed_paginated`]. A caller can use
+    /// [`crate::CassQueryParser`] for CASS filters while retaining process-local
+    /// Delta visibility and stable pagination across later publications.
+    ///
+    /// # Errors
+    /// Returns typed cancellation, lowering, scoring or collection errors.
+    pub fn search_preparsed_paginated(
+        &self,
+        cx: &Cx,
+        query: &Query,
+        limit: usize,
+        offset: usize,
+        exact_count: bool,
+    ) -> Result<QuillSearchResult, QuillIndexError> {
+        self.reader.search_preparsed_uncached_on(
+            cx,
+            query,
+            limit,
+            offset,
+            exact_count,
+            self.snapshot.as_ref(),
+        )
+    }
+
+    /// Read a stored column from the publication that produced this session's hits.
+    ///
+    /// The source byte length is checked before allocating or copying. Global
+    /// document IDs returned by a session's searches remain bound to that same
+    /// publication even after the originating handle publishes replacements.
+    ///
+    /// # Errors
+    /// Returns typed field-budget, section validation or allocation failures.
+    pub fn stored_field_value_bounded(
+        &self,
+        field_ord: u16,
+        global_docid: u32,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, QuillIndexError> {
+        self.snapshot
+            .stored_field_value_bounded(field_ord, global_docid, max_bytes)
+    }
+
+    /// Read a Unicode-safe stored text prefix from this session's publication.
+    ///
+    /// # Errors
+    /// Propagates field, UTF-8 and byte-budget failures from
+    /// [`QuillSearchSnapshot::stored_text_prefix_bounded`].
+    pub fn stored_text_prefix_bounded(
+        &self,
+        field_ord: u16,
+        global_docid: u32,
+        max_chars: usize,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, QuillIndexError> {
+        self.snapshot
+            .stored_text_prefix_bounded(field_ord, global_docid, max_chars, max_bytes)
+    }
+
     /// Hydrate selected identities from the exact publication used for scoring.
     ///
     /// Results follow the input order, including repeated identities. Missing
@@ -14322,6 +14409,24 @@ impl QuillIndex {
         self.reader.checked_published_snapshot()
     }
 
+    /// Pin one admitted publication for related searches and stored-field reads.
+    ///
+    /// The session includes visible process-local Delta epochs. Later commits,
+    /// upserts and deletions never change its membership, scores or stored
+    /// values. Pinning does not acquire the writer lock.
+    ///
+    /// # Errors
+    /// Returns typed cancellation or publication-reconciliation failures.
+    pub fn pin_search(&self, cx: &Cx) -> Result<QuillSearchSession, QuillIndexError> {
+        check_cancel(cx, "pin lexical search")?;
+        let snapshot = self.checked_published_snapshot()?;
+        check_cancel(cx, "pin lexical search")?;
+        Ok(QuillSearchSession {
+            reader: self.reader.clone(),
+            snapshot,
+        })
+    }
+
     /// Current authoritative immutable Keeper snapshot.
     ///
     /// # Errors
@@ -15269,13 +15374,48 @@ impl QuillIndex {
         self.reader.collect_docids_on(cx, query, snapshot.as_ref())
     }
 
-    /// Execute one already-built query tree through the ranked mixed-state path.
+    /// Execute a schema-specific query tree against one admitted publication.
+    ///
+    /// This is the writer-side counterpart of
+    /// [`QuillSearchIndex::search_preparsed_paginated`]. It uses the same
+    /// validated, uncached path and includes visible process-local Delta epochs.
+    /// Use [`Self::pin_search`] when several pages or stored-field reads must
+    /// observe one publication while the writer continues ingesting.
     ///
     /// # Errors
-    ///
-    /// Returns typed cancellation, query execution, cursor, or allocation failures.
-    #[cfg(feature = "bench-internals")]
+    /// Returns typed cancellation, publication-reconciliation, lowering,
+    /// scoring or collection failures.
     pub fn search_preparsed_paginated(
+        &self,
+        cx: &Cx,
+        query: &Query,
+        limit: usize,
+        offset: usize,
+        exact_count: bool,
+    ) -> Result<QuillSearchResult, QuillIndexError> {
+        let snapshot = self.checked_published_snapshot()?;
+        self.reader.search_preparsed_uncached_on(
+            cx,
+            query,
+            limit,
+            offset,
+            exact_count,
+            snapshot.as_ref(),
+        )
+    }
+
+    /// Retain the canonicalized, cached AST route used by existing benchmarks.
+    ///
+    /// Shipping typed queries use [`Self::search_preparsed_paginated`].
+    /// This separate entry point keeps historical benchmark setup and cache
+    /// behavior explicit when measuring other engine changes.
+    ///
+    /// # Errors
+    /// Returns typed cancellation, publication-reconciliation, query execution,
+    /// cursor or allocation failures.
+    #[cfg(feature = "bench-internals")]
+    #[doc(hidden)]
+    pub fn bench_search_preparsed_paginated_cached(
         &self,
         cx: &Cx,
         query: &Query,
@@ -15788,15 +15928,10 @@ impl LexicalRead for QuillIndex {
 
     fn pin_search<'a>(&'a self, cx: &'a Cx) -> SearchFuture<'a, Option<Arc<dyn LexicalRead>>> {
         Box::pin(async move {
-            check_cancel(cx, "pin lexical search").map_err(SearchError::from)?;
-            let snapshot = self
-                .checked_published_snapshot()
-                .map_err(SearchError::from)?;
-            check_cancel(cx, "pin lexical search").map_err(SearchError::from)?;
-            Ok(Some(Arc::new(QuillSearchSession {
-                reader: self.reader.clone(),
-                snapshot,
-            }) as Arc<dyn LexicalRead>))
+            Ok(Some(
+                Arc::new(Self::pin_search(self, cx).map_err(SearchError::from)?)
+                    as Arc<dyn LexicalRead>,
+            ))
         })
     }
 
@@ -22309,7 +22444,7 @@ mod tests {
                         trace_case,
                     );
                     let _entered = span.enter();
-                    index.search_preparsed_paginated(request_cx, &query, 10, 0, true)
+                    index.bench_search_preparsed_paginated_cached(request_cx, &query, 10, 0, true)
                 };
 
                 run_raw("raw-miss", &cx).expect("raw cache miss executes");
