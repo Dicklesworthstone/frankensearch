@@ -714,6 +714,108 @@ run_self_test() {
     '[workspace]' \
     'members = []' >"${source_root}/Cargo.toml"
 
+  # TOML package tables need no blank separators; the same audited graph
+  # remains valid in compact form.
+  local readable_lock compact_receipt compact_case compact_version compact_source
+  local registry_source="registry+https://github.com/rust-lang/crates.io-index"
+  readable_lock="${temp_dir}/lock-readable.toml"
+  compact_receipt="${temp_dir}/receipt-lock-compact.json"
+  write_registry_universe_lock "$readable_lock"
+  sed '/^[[:space:]]*$/d' "$readable_lock" >"${source_root}/Cargo.lock"
+  bash "$script_path" \
+    --mode gate --scope facade --metadata "$metadata_path" \
+    --registry-census "$census_path" --release-tag "crates-v0.4.0" \
+    --source-sha "$source_sha" --allow-dirty --output "$compact_receipt"
+  jq -e '.status == "ready" and .blocker_codes == []' "$compact_receipt" >/dev/null
+
+  # The extra runtime immediately precedes the audited one without a blank
+  # line. Paragraph-based parsing loses it and sees only the final identity.
+  for compact_case in version source; do
+    compact_version="0.7.0"
+    compact_source="$registry_source"
+    if [[ "$compact_case" == "source" ]]; then
+      compact_version="$AUDITED_ASUPERSYNC_VERSION"
+      compact_source="git+https://example.invalid/asupersync?rev=0000000000000000000000000000000000000000#0000000000000000000000000000000000000000"
+    fi
+    awk -v version="$compact_version" -v source="$compact_source" '
+      $0 == "[[package]]" && !inserted {
+        print "[[package]]"
+        print "name = \"asupersync\""
+        printf "version = \"%s\"\n", version
+        printf "source = \"%s\"\n", source
+        inserted = 1
+      }
+      { print }
+    ' "$readable_lock" >"${source_root}/Cargo.lock"
+    compact_receipt="${temp_dir}/receipt-lock-compact-${compact_case}.json"
+    if bash "$script_path" \
+      --mode gate --scope facade --metadata "$metadata_path" \
+      --registry-census "$census_path" --release-tag "crates-v0.4.0" \
+      --source-sha "$source_sha" --allow-dirty --output "$compact_receipt"; then
+      echo "ERROR: compact duplicate runtime ${compact_case} self-test unexpectedly passed" >&2
+      return 1
+    fi
+    jq -e '
+      .status == "blocked"
+      and .blocker_codes == ["DEPENDENCY_UNIVERSE_ASUPERSYNC_LOCK_IDENTITY_INVALID"]
+    ' "$compact_receipt" >/dev/null
+  done
+
+  # A failed TOML process must block even when it returns no records or emits
+  # a plausible partial inventory that omits a forbidden SQLite patch.
+  local parser_bin real_python parser_case parser_receipt partial_inventory
+  parser_bin="${temp_dir}/parser-failure-bin"
+  real_python="$(command -v python3)"
+  partial_inventory="${temp_dir}/parser-partial-inventory.txt"
+  mkdir -p "$parser_bin"
+  cat >"${parser_bin}/python3" <<'PYTHON_SHIM'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "-" && ( "${2:-}" == */Cargo.lock || "${2:-}" == */Cargo.toml ) ]]; then
+  if [[ -n "${FRANKENSEARCH_TEST_PARSER_OUTPUT:-}" ]]; then
+    cat "$FRANKENSEARCH_TEST_PARSER_OUTPUT"
+  fi
+  echo "ERROR: injected TOML parser failure" >&2
+  exit 42
+fi
+exec "$FRANKENSEARCH_TEST_REAL_PYTHON" "$@"
+PYTHON_SHIM
+  chmod +x "${parser_bin}/python3"
+  printf 'asupersync\tasupersync@%s|%s\nfsqlite\tfsqlite|%s|%s\n' \
+    "$AUDITED_ASUPERSYNC_VERSION" "$registry_source" \
+    "$AUDITED_FSQLITE_FAMILY_VERSION" "$registry_source" >"$partial_inventory"
+  write_registry_universe_lock "${source_root}/Cargo.lock"
+  printf '%s\n' \
+    '[workspace]' \
+    'members = []' \
+    '[patch.crates-io]' \
+    'fsqlite = { path = "../unapproved-fsqlite" }' >"${source_root}/Cargo.toml"
+  for parser_case in empty partial; do
+    local parser_output=""
+    if [[ "$parser_case" == "partial" ]]; then
+      parser_output="$partial_inventory"
+    fi
+    parser_receipt="${temp_dir}/receipt-parser-failure-${parser_case}.json"
+    if PATH="${parser_bin}:$PATH" \
+      FRANKENSEARCH_TEST_REAL_PYTHON="$real_python" \
+      FRANKENSEARCH_TEST_PARSER_OUTPUT="$parser_output" \
+      bash "$script_path" \
+      --mode gate --scope facade --metadata "$metadata_path" \
+      --registry-census "$census_path" --release-tag "crates-v0.4.0" \
+      --source-sha "$source_sha" --allow-dirty --output "$parser_receipt"; then
+      echo "ERROR: failed TOML parser ${parser_case} self-test unexpectedly passed" >&2
+      return 1
+    fi
+    jq -e '
+      .status == "blocked"
+      and .blocker_codes == ["DEPENDENCY_UNIVERSE_INPUT_INVALID"]
+    ' "$parser_receipt" >/dev/null
+  done
+  printf '%s\n' \
+    '[workspace]' \
+    'members = []' >"${source_root}/Cargo.toml"
+  write_registry_universe_lock "${source_root}/Cargo.lock"
+
   # ── Rule 1: Asupersync identity ─────────────────────────────────────────
 
   # The immediately preceding audited versions remain invalid for this
@@ -942,42 +1044,106 @@ add_blocker() {
 validate_dependency_universe_lock() {
   local asupersync_identity_csv fsqlite_patch_csv fsqlite_lock_csv
   local fsqlite_lock_entry fsqlite_package fsqlite_version fsqlite_source
+  local inventory inventory_kind inventory_value
   local -a asupersync_identities fsqlite_patch_entries fsqlite_lock_entries invalid_fsqlite_entries
+  asupersync_identities=()
+  fsqlite_patch_entries=()
+  fsqlite_lock_entries=()
   invalid_fsqlite_entries=()
   local registry_source="registry+https://github.com/rust-lang/crates.io-index"
   local expected_asupersync="asupersync@${AUDITED_ASUPERSYNC_VERSION}|${registry_source}"
 
+  # TOML table boundaries do not require blank lines. Parse both inputs before
+  # consuming any records, and check the producer status explicitly: mapfile
+  # with process substitution hides parser/import failures as an empty result.
+  if ! inventory="$(
+    python3 - "$LOCKFILE" "${ROOT_DIR}/Cargo.toml" <<'PY'
+import sys
+import tomllib
+
+
+def field(value, label, allow_empty=False):
+    if not isinstance(value, str) or (not value and not allow_empty):
+        raise ValueError(f"{label} must be a string")
+    if any(character in value for character in "\0\r\n\t|"):
+        raise ValueError(f"{label} contains an invalid identity separator")
+    return value
+
+
+try:
+    with open(sys.argv[1], "rb") as lock_file:
+        lock = tomllib.load(lock_file)
+    with open(sys.argv[2], "rb") as manifest_file:
+        manifest = tomllib.load(manifest_file)
+
+    packages = lock.get("package")
+    if not isinstance(packages, list):
+        raise ValueError("Cargo.lock package must be an array of tables")
+
+    records = []
+    for index, package in enumerate(packages):
+        if not isinstance(package, dict):
+            raise ValueError(f"Cargo.lock package[{index}] must be a table")
+        name = field(package.get("name"), f"package[{index}].name")
+        version = field(package.get("version"), f"package[{index}].version")
+        source = field(package.get("source", ""), f"package[{index}].source", allow_empty=True)
+        if name == "asupersync":
+            records.append(("asupersync", f"{name}@{version}|{source}"))
+        elif name.startswith("fsqlite"):
+            records.append(("fsqlite", f"{name}|{version}|{source}"))
+
+    patch = manifest.get("patch", {})
+    if not isinstance(patch, dict):
+        raise ValueError("Cargo.toml patch must be a table")
+    patch_entries = set()
+    for registry, patches in patch.items():
+        if not isinstance(patches, dict):
+            raise ValueError(f"Cargo.toml patch.{registry} must be a table")
+        for alias, spec in patches.items():
+            package = spec.get("package") if isinstance(spec, dict) else None
+            if package is not None and not isinstance(package, str):
+                raise ValueError(f"Cargo.toml patch.{registry}.{alias}.package must be a string")
+            if alias.startswith("fsqlite") or (package is not None and package.startswith("fsqlite")):
+                patch_entries.add(f"{field(registry, 'patch registry')}:{field(alias, 'patch alias')}")
+    records.extend(("patch", entry) for entry in sorted(patch_entries))
+except (OSError, ValueError) as error:
+    print(f"ERROR: dependency-universe TOML input is invalid: {error}", file=sys.stderr)
+    raise SystemExit(1)
+
+for kind, value in records:
+    print(f"{kind}\t{value}")
+PY
+  )"; then
+    add_blocker \
+      "DEPENDENCY_UNIVERSE_INPUT_INVALID" \
+      "" \
+      "" \
+      "bd-rnb6l" \
+      "Cargo.lock and Cargo.toml could not be parsed for the dependency-universe audit." \
+      "Repair the TOML inputs or Python TOML parser and rerun; missing parser output is not a valid dependency audit."
+    return
+  fi
+
+  if [[ -n "$inventory" ]]; then
+    while IFS=$'\t' read -r inventory_kind inventory_value; do
+      case "$inventory_kind" in
+        asupersync) asupersync_identities+=("$inventory_value") ;;
+        fsqlite) fsqlite_lock_entries+=("$inventory_value") ;;
+        patch) fsqlite_patch_entries+=("$inventory_value") ;;
+        *)
+          add_blocker \
+            "DEPENDENCY_UNIVERSE_INPUT_INVALID" "" "" "bd-rnb6l" \
+            "The dependency-universe parser returned an unexpected record." \
+            "Repair the parser and rerun before admitting the dependency universe."
+          return
+          ;;
+      esac
+    done <<<"$inventory"
+  fi
+
   # Rule 1: exactly one Asupersync identity, registry-sourced, at the audited
   # version. Two identities split the runtime universe (Cx/Budget types stop
   # unifying); a non-registry source is an unaudited build input.
-  mapfile -t asupersync_identities < <(
-    awk '
-      BEGIN { RS = ""; FS = "\\n" }
-      $1 == "[[package]]" {
-        name = ""
-        version = ""
-        source = ""
-        for (i = 2; i <= NF; i++) {
-          if ($i ~ /^name = "/) {
-            name = $i
-            sub(/^name = "/, "", name)
-            sub(/"$/, "", name)
-          } else if ($i ~ /^version = "/) {
-            version = $i
-            sub(/^version = "/, "", version)
-            sub(/"$/, "", version)
-          } else if ($i ~ /^source = "/) {
-            source = $i
-            sub(/^source = "/, "", source)
-            sub(/"$/, "", source)
-          }
-        }
-        if (name == "asupersync") {
-          printf "%s@%s|%s\n", name, version, source
-        }
-      }
-    ' "$LOCKFILE"
-  )
   if (( ${#asupersync_identities[@]} != 1 )) \
     || [[ "${asupersync_identities[0]:-}" != "$expected_asupersync" ]]; then
     asupersync_identity_csv="$(IFS=,; printf '%s' "${asupersync_identities[*]:-<none>}")"
@@ -995,39 +1161,6 @@ validate_dependency_universe_lock() {
   # published family is the only audited source; a patch (git, path, or
   # registry) re-opens the dependency-smuggling hole the cutover closed.
   # A manifest that cannot be parsed fails closed.
-  mapfile -t fsqlite_patch_entries < <(
-    python3 - "${ROOT_DIR}/Cargo.toml" <<'PY' | LC_ALL=C sort -u
-import sys
-import tomllib
-
-sentinel = "<invalid-manifest>"
-
-try:
-    with open(sys.argv[1], "rb") as manifest_file:
-        manifest = tomllib.load(manifest_file)
-except (OSError, tomllib.TOMLDecodeError):
-    print(f"{sentinel}:parse")
-    raise SystemExit
-
-patch = manifest.get("patch")
-if patch is None:
-    raise SystemExit
-if not isinstance(patch, dict):
-    print(f"{sentinel}:type")
-    raise SystemExit
-
-for registry, patches in patch.items():
-    if not isinstance(patches, dict):
-        print(f"{sentinel}:type")
-        continue
-    for alias, spec in patches.items():
-        package = spec.get("package") if isinstance(spec, dict) else None
-        alias_hit = isinstance(alias, str) and alias.startswith("fsqlite")
-        package_hit = isinstance(package, str) and package.startswith("fsqlite")
-        if alias_hit or package_hit:
-            print(f"{registry}:{alias}")
-PY
-  )
   if (( ${#fsqlite_patch_entries[@]} > 0 )); then
     fsqlite_patch_csv="$(IFS=,; printf '%s' "${fsqlite_patch_entries[*]}")"
     add_blocker \
@@ -1043,34 +1176,6 @@ PY
   # the whole published family to 0.5.0 (UPGRADE_LOG 2026-11-14). This exact
   # identity check does not waive combined dependency, platform, or
   # release-artifact qualification.
-  mapfile -t fsqlite_lock_entries < <(
-    awk '
-      BEGIN { RS = ""; FS = "\\n" }
-      $1 == "[[package]]" {
-        name = ""
-        version = ""
-        source = ""
-        for (i = 2; i <= NF; i++) {
-          if ($i ~ /^name = "/) {
-            name = $i
-            sub(/^name = "/, "", name)
-            sub(/"$/, "", name)
-          } else if ($i ~ /^version = "/) {
-            version = $i
-            sub(/^version = "/, "", version)
-            sub(/"$/, "", version)
-          } else if ($i ~ /^source = "/) {
-            source = $i
-            sub(/^source = "/, "", source)
-            sub(/"$/, "", source)
-          }
-        }
-        if (name ~ /^fsqlite/) {
-          printf "%s|%s|%s\n", name, version, source
-        }
-      }
-    ' "$LOCKFILE"
-  )
   for fsqlite_lock_entry in "${fsqlite_lock_entries[@]}"; do
     fsqlite_package="${fsqlite_lock_entry%%|*}"
     fsqlite_version="${fsqlite_lock_entry#*|}"
