@@ -203,10 +203,10 @@ impl NativeAnnIndex {
 
     /// Embed text for this exact retained retrieval arm, with no fallback.
     ///
-    /// The configured embedder is admitted before inference, and its actual
-    /// bound response is admitted again after inference. An implementation
-    /// whose response disagrees with its advertised identity cannot substitute
-    /// a vector from another space or producer. No raw embedding is exposed.
+    /// Before inference the configured provider must declare a native f32
+    /// output of the correct width for this owner. On completion both its
+    /// current contract and the response must match that original admission.
+    /// No raw embedding is exposed.
     ///
     /// This split API lets callers run inference asynchronously and dispatch
     /// [`Self::search`] separately on their own blocking/CPU lane.
@@ -222,17 +222,46 @@ impl NativeAnnIndex {
         text: &str,
     ) -> SearchResult<BoundQueryEmbedding> {
         checkpoint(cx, "native_ann.before_embedding")?;
-        self.admit_identity(embedder.identity()?)?;
+        let expected = self.admit_embedder(cx, embedder)?;
         let response =
             frankensearch_core::with_cancellation(cx, "native_ann.after_embedding", async {
                 embedder.embed_bound(cx, text).await
             })
             .await;
         checkpoint(cx, "native_ann.after_embedding")?;
+        if let Err(error @ SearchError::Cancelled { .. }) = response {
+            return Err(error);
+        }
+        // A custom bound method can return a previously admitted stamp after
+        // switching models. Check the provider independently, including on an
+        // ordinary inference error that a caller might otherwise retry.
+        let current = embedder.identity();
+        checkpoint(cx, "native_ann.after_embedding")?;
+        if let Err(error @ SearchError::Cancelled { .. }) = current {
+            return Err(error);
+        }
+        let dimension = embedder.dimension();
+        checkpoint(cx, "native_ann.after_embedding")?;
+        if !current.is_ok_and(|actual| actual == expected)
+            || usize::try_from(expected.space.dimension).ok() != Some(dimension)
+        {
+            return Err(SearchError::UnverifiableRemoteSpace {
+                producer: "native_ann.query".to_owned(),
+                reason: "query producer changed during native inference".to_owned(),
+            });
+        }
         let bound = response?;
-        let query = BoundQueryEmbedding::new(bound.values, bound.identity)?;
-        self.admit_identity(query.identity())?;
-        Ok(query)
+        // The owner joins space, producer, and input; its on-disk storage
+        // intentionally differs. The two query-side representations must match.
+        if &bound.identity != expected {
+            self.admit_identity(&bound.identity)?;
+            return Err(SearchError::InvalidConfig {
+                field: "query_embedding.native_ann.storage".to_owned(),
+                value: "bound_response".to_owned(),
+                reason: "query response storage differs from the admitted provider".to_owned(),
+            });
+        }
+        BoundQueryEmbedding::new(bound.values, bound.identity)
     }
 
     /// Execute a text query through the caller's embedder and this native graph.
@@ -278,7 +307,7 @@ impl NativeAnnIndex {
         F: Fn(&str) -> bool + Send,
     {
         checkpoint(cx, "native_ann.search_text")?;
-        self.admit_identity(embedder.identity()?)?;
+        self.admit_embedder(cx, embedder)?;
         if k == 0 || self.live_count() == 0 {
             return Ok(Vec::new());
         }
@@ -480,8 +509,27 @@ impl NativeAnnIndex {
         }
     }
 
+    fn admit_embedder<'a>(
+        &self,
+        cx: &Cx,
+        embedder: &'a dyn Embedder,
+    ) -> SearchResult<&'a EmbeddingIdentityBundleV1> {
+        let declared = embedder.identity();
+        checkpoint(cx, "native_ann.provider_admission")?;
+        let identity = declared?;
+        let dimension = embedder.dimension();
+        checkpoint(cx, "native_ann.provider_admission")?;
+        frankensearch_core::traits::validate_embedder_identity(identity, dimension)?;
+        self.match_owner_identity(identity)?;
+        Ok(identity)
+    }
+
     fn admit_identity(&self, identity: &EmbeddingIdentityBundleV1) -> SearchResult<()> {
         identity.validate()?;
+        self.match_owner_identity(identity)
+    }
+
+    fn match_owner_identity(&self, identity: &EmbeddingIdentityBundleV1) -> SearchResult<()> {
         let expected = self.owner.identity_v2();
         for (field, actual, fingerprint) in [
             (
@@ -691,6 +739,8 @@ mod tests {
         ForeignSpace,
         ForeignProducer,
         WrongDimension,
+        ForeignStorage,
+        Failed,
         Cancelled,
         CancelWithZero,
         Pending,
@@ -698,6 +748,8 @@ mod tests {
 
     struct ProbeEmbedder {
         identity: EmbeddingIdentityBundleV1,
+        after_inference: Option<EmbeddingIdentityBundleV1>,
+        reported_dimension: usize,
         reply: Reply,
         calls: AtomicUsize,
     }
@@ -706,6 +758,8 @@ mod tests {
         fn new(reply: Reply) -> Self {
             Self {
                 identity: identity(),
+                after_inference: None,
+                reported_dimension: 4,
                 reply,
                 calls: AtomicUsize::new(0),
             }
@@ -742,8 +796,17 @@ mod tests {
                     Reply::ForeignProducer => {
                         identity.producer.backend = "substituted-backend".to_owned();
                     }
+                    Reply::ForeignStorage => {
+                        "in-memory-alternate".clone_into(&mut identity.storage.format);
+                    }
                     Reply::WrongDimension => {
                         let _ = values.pop();
+                    }
+                    Reply::Failed => {
+                        return Err(SearchError::EmbedderUnavailable {
+                            model: self.id().to_owned(),
+                            reason: "test provider unavailable".to_owned(),
+                        });
                     }
                     Reply::Cancelled => {
                         return Err(SearchError::Cancelled {
@@ -762,6 +825,11 @@ mod tests {
         }
 
         fn identity(&self) -> SearchResult<&EmbeddingIdentityBundleV1> {
+            if self.calls.load(Ordering::SeqCst) > 0
+                && let Some(changed) = &self.after_inference
+            {
+                return Ok(changed);
+            }
             Ok(&self.identity)
         }
 
@@ -774,7 +842,7 @@ mod tests {
         }
 
         fn dimension(&self) -> usize {
-            4
+            self.reported_dimension
         }
 
         fn is_ready(&self) -> bool {
@@ -1113,7 +1181,9 @@ mod tests {
                         Reply::CancelWithZero => assert!(matches!(result,
                             Err(SearchError::Cancelled { phase, .. })
                             if phase == "native_ann.after_embedding")),
-                        Reply::Cancelled | Reply::Pending => unreachable!(),
+                        Reply::Cancelled | Reply::Pending | Reply::ForeignStorage | Reply::Failed => {
+                            unreachable!()
+                        }
                     }
                     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
                     assert_eq!(filters.load(Ordering::SeqCst), 0);
@@ -1268,6 +1338,53 @@ mod tests {
     }
 
     #[test]
+    fn declared_width_and_representation_are_checked_before_inference_or_empty_success() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let owner = owner(&rows(), 1, QuantizationFormat::F16);
+            let index = NativeAnnIndex::build(&cx, owner, HnswParams::default(), 7).unwrap();
+            let mut wrong_width = ProbeEmbedder::new(Reply::Correct);
+            wrong_width.reported_dimension = 3;
+            let mut on_disk = ProbeEmbedder::new(Reply::Correct);
+            "fsvi-v2".clone_into(&mut on_disk.identity.storage.format);
+            for provider in [&wrong_width, &on_disk] {
+                for k in [0, 1] {
+                    assert!(matches!(
+                        index.search_text(&cx, provider, "query", k, None).await,
+                        Err(SearchError::InvalidConfig { .. })
+                    ));
+                }
+                assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn native_query_refuses_an_old_response_when_the_provider_changes_during_inference() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let owner = owner(&rows(), 1, QuantizationFormat::F32);
+            let index = NativeAnnIndex::build(&cx, owner, HnswParams::default(), 7).unwrap();
+            for reply in [Reply::Correct, Reply::Failed, Reply::Cancelled] {
+                let mut provider = ProbeEmbedder::new(reply);
+                let mut changed = provider.identity.clone();
+                "new-backend".clone_into(&mut changed.producer.backend);
+                provider.after_inference = Some(changed);
+                let error = index
+                    .search_text_filtered(&cx, &provider, "horizontal", 1, None, |_| {
+                        panic!("no filter or search may see the old response")
+                    })
+                    .await
+                    .unwrap_err();
+                if matches!(reply, Reply::Cancelled) {
+                    assert!(matches!(error, SearchError::Cancelled { .. }));
+                } else {
+                    assert!(matches!(error, SearchError::UnverifiableRemoteSpace { .. }));
+                }
+                assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+            }
+        });
+    }
+
+    #[test]
     fn actual_foreign_response_cannot_rely_on_advertised_identity() {
         asupersync::test_utils::run_test_with_cx(|cx| async move {
             let owner = owner(&rows(), 1, QuantizationFormat::F32);
@@ -1281,6 +1398,7 @@ mod tests {
                     Reply::ForeignProducer,
                     "query_embedding.native_ann.producer_conformance",
                 ),
+                (Reply::ForeignStorage, "query_embedding.native_ann.storage"),
             ] {
                 let embedder = ProbeEmbedder::new(reply);
                 let filter_calls = AtomicUsize::new(0);

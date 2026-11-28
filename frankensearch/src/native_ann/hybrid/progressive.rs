@@ -725,8 +725,7 @@ impl<'a> NativeProgressiveSearch<'a> {
             return admit_pair(self.cx, self.fast, self.fast_embedder, quality);
         }
         checkpoint(self.cx, "native_ann.progressive_admission")?;
-        let identity = self.fast_embedder.identity()?;
-        self.fast.admit_identity(identity)?;
+        let identity = self.fast.admit_embedder(self.cx, self.fast_embedder)?;
         // Classify the same admitted reference, not a second provider call.
         Ok(matches!(
             identity.space.kind,
@@ -2294,6 +2293,34 @@ mod tests {
                 fast_index.search_hybrid_progressive(&cx, &fast, None, &lexical, "query", usize::MAX),
                 Err(SearchError::InvalidConfig { ref field, .. }) if field == "native_ann.progressive.candidate_budget"
             ));
+            assert_eq!(fast.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(quality.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(lexical.calls.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn invalid_quality_output_refuses_progressive_admission_before_the_fast_arm() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let fast = Provider::new("fast", 2);
+            let mut quality = Provider::new("quality", 3);
+            let fast_index = fast_index(&cx, &fast);
+            let quality_index = quality_index(&cx, &quality);
+            "fsvi-v2".clone_into(&mut quality.identity.storage.format);
+            let lexical = Lexical::new(&[]);
+            for k in [0, 1] {
+                assert!(matches!(
+                    fast_index.search_hybrid_progressive(
+                        &cx,
+                        &fast,
+                        Some((&quality_index, &quality)),
+                        &lexical,
+                        "query",
+                        k,
+                    ),
+                    Err(SearchError::InvalidConfig { .. })
+                ));
+            }
             assert_eq!(fast.calls.load(Ordering::SeqCst), 0);
             assert_eq!(quality.calls.load(Ordering::SeqCst), 0);
             assert_eq!(lexical.calls.load(Ordering::SeqCst), 0);

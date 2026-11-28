@@ -284,7 +284,7 @@ impl NativeAnnIndex {
         F: Fn(&str) -> bool + Send + 'static,
     {
         checkpoint(cx, "native_ann.candidate_retrieval")?;
-        self.admit_identity(embedder.identity()?)?;
+        self.admit_embedder(cx, embedder)?;
         if let Some((_, pool)) = &worker {
             NativeWorker::QUERY.require_pool(cx, pool)?;
         }
@@ -427,10 +427,8 @@ pub(super) fn admit_pair(
     quality: (&NativeAnnIndex, &dyn Embedder),
 ) -> SearchResult<bool> {
     checkpoint(cx, "native_ann.tier_pair")?;
-    let fast_identity = fast_embedder.identity()?;
-    let quality_identity = quality.1.identity()?;
-    fast.admit_identity(fast_identity)?;
-    quality.0.admit_identity(quality_identity)?;
+    let fast_identity = fast.admit_embedder(cx, fast_embedder)?;
+    let quality_identity = quality.0.admit_embedder(cx, quality.1)?;
     if fast.owner_witness().generation != quality.0.owner_witness().generation {
         return Err(invalid(
             "tier_generation",

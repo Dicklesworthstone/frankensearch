@@ -399,7 +399,7 @@ impl NativeShardSet {
                 "missing admitted shard identity",
             )
         })?;
-        first.admit_identity(embedder.identity()?)?;
+        first.admit_embedder(cx, embedder)?;
         if let Some((_, pool)) = &worker {
             NativeWorker::QUERY.require_pool(cx, pool)?;
         }
@@ -1116,8 +1116,7 @@ fn admit_tiers(
         // Reuse the existing cross-tier generation/input/kind admission exactly.
         return admit_pair(cx, first, fast_embedder, (quality, embedder));
     }
-    let identity = fast_embedder.identity()?;
-    first.admit_identity(identity)?;
+    let identity = first.admit_embedder(cx, fast_embedder)?;
     Ok(matches!(
         identity.space.kind,
         EmbeddingSpaceKindV1::HashControl

@@ -145,7 +145,7 @@ impl NativeAnnIndex {
         k: usize,
     ) -> SearchResult<(Vec<FusedHit>, LexicalCandidateBatch)> {
         checkpoint(cx, "native_ann.hybrid_start")?;
-        self.admit_identity(embedder.identity()?)?;
+        self.admit_embedder(cx, embedder)?;
         query::reject_unbound_exclusions(cx, text)?;
         if k == 0 {
             return Ok((Vec::new(), LexicalCandidateBatch::eager(Vec::new())));
@@ -196,7 +196,7 @@ impl NativeAnnIndex {
         pool: BlockingPoolHandle,
     ) -> SearchResult<(Vec<FusedHit>, LexicalCandidateBatch)> {
         checkpoint(cx, "native_ann.hybrid_pool_start")?;
-        self.admit_identity(embedder.identity()?)?;
+        self.admit_embedder(cx, embedder)?;
         query::reject_unbound_exclusions(cx, text)?;
         if k == 0 {
             return Ok((Vec::new(), LexicalCandidateBatch::eager(Vec::new())));

@@ -111,7 +111,17 @@ fn validate_embedding_identity(identity: &EmbeddingIdentityBundleV1) -> SearchRe
     Ok(dimension)
 }
 
-fn validate_embedder_identity(
+/// Validate a provider's declared in-process output and its reported width.
+///
+/// This performs the same admission as the default bound embedding methods,
+/// without invoking inference. Consumers of overridable provider methods can
+/// use it before dispatch, including on empty or zero-result requests.
+///
+/// # Errors
+///
+/// Returns an identity or configuration error for an invalid bundle,
+/// non-native output representation, or inconsistent vector width.
+pub fn validate_embedder_identity(
     identity: &EmbeddingIdentityBundleV1,
     reported_dimension: usize,
 ) -> SearchResult<usize> {

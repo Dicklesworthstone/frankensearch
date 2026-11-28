@@ -565,7 +565,7 @@ impl NativeShardSet {
     {
         checkpoint(cx, "native_ann.shards.text")?;
         let reference = &self.shards[0];
-        reference.admit_identity(embedder.identity()?)?;
+        reference.admit_embedder(cx, embedder)?;
         if k == 0 || self.live_count == 0 {
             return Ok(Vec::new());
         }
@@ -1034,6 +1034,15 @@ mod tests {
                         .unwrap()
                         .is_empty()
                 );
+                let mut foreign_storage = Provider::new();
+                "fsvi-v2".clone_into(&mut foreign_storage.identity.storage.format);
+                for k in [0, 1] {
+                    assert!(matches!(
+                        set.search_text(&cx, &foreign_storage, "query", k, None).await,
+                        Err(SearchError::InvalidConfig { .. })
+                    ));
+                }
+                assert_eq!(foreign_storage.calls.load(AtomicOrdering::SeqCst), 0);
                 assert_eq!(provider.calls.load(AtomicOrdering::SeqCst), 0);
             }
         });
