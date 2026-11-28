@@ -5268,6 +5268,7 @@ impl TwoTierSearcher {
             semantic_candidates: metrics.semantic_candidates,
             hash_control_candidates: metrics.hash_control_candidates,
             refined,
+            coverage: metrics.coverage.clone(),
         };
         exporter.on_search_completed(&payload);
     }
@@ -9234,13 +9235,15 @@ mod tests {
                 asupersync::test_utils::run_test_with_cx(|cx| async move {
                     let (_dir, index) = query_admission_index(layout);
                     let quality = Arc::new(query_admission_embedder("quality"));
+                    let exporter = Arc::new(RecordingExporter::default());
                     let mut searcher = quality_only_test_searcher(
                         index,
                         quality.clone(),
                         TwoTierConfig {
                             explain: true,
                             ..TwoTierConfig::default()
-                        },
+                        }
+                        .with_metrics_exporter(exporter.clone()),
                     );
                     if exact_override {
                         searcher = searcher.with_search_params(SearchParams {
@@ -9305,6 +9308,18 @@ mod tests {
                             .as_ref()
                             .map(|receipt| serde_json::to_value(receipt).unwrap())
                     );
+                    {
+                        let events = exporter.search.lock().unwrap();
+                        let [event] = events.as_slice() else {
+                            panic!("direct quality must export one search event");
+                        };
+                        assert_eq!(event.mode, SearchMode::Semantic);
+                        assert!(!event.refined);
+                        assert_eq!(
+                            serde_json::to_value(event).unwrap().get("coverage"),
+                            phase_coverage.as_ref()
+                        );
+                    }
                     if layout == "stamped-v1" {
                         assert!(metrics.coverage.is_none(), "v1 cannot mint v2 coverage");
                     } else {
@@ -22718,13 +22733,15 @@ mod tests {
                             cancel_fast_tail: case == "cancel",
                             lookups: AtomicU64::new(0),
                         });
+                        let exporter = Arc::new(RecordingExporter::default());
                         let mut searcher = TwoTierSearcher::new(
                             Arc::clone(&index),
                             fast.clone(),
                             TwoTierConfig {
                                 candidate_multiplier: 1,
                                 ..TwoTierConfig::default()
-                            },
+                            }
+                            .with_metrics_exporter(exporter.clone()),
                         )
                         .with_quality_embedder(quality.clone())
                         .with_lexical(lexical.clone());
@@ -22779,9 +22796,19 @@ mod tests {
                             initial_wire.get("coverage").cloned(),
                             initial_receipt.map(|receipt| serde_json::to_value(receipt).unwrap())
                         );
+                        let events = exporter.search.lock().unwrap();
+                        let [initial_event, remaining @ ..] = events.as_slice() else {
+                            panic!("{layout}/{case}/{parallel}: missing Initial export");
+                        };
+                        assert!(!initial_event.refined);
+                        assert_eq!(
+                            serde_json::to_value(initial_event).unwrap().get("coverage"),
+                            initial_wire.get("coverage")
+                        );
                         if case == "cancel" {
                             assert!(matches!(outcome, Err(SearchError::Cancelled { .. })));
                             assert_eq!(phases.len(), 1);
+                            assert!(remaining.is_empty());
                             continue;
                         }
                         let metrics = outcome.unwrap();
@@ -22833,6 +22860,14 @@ mod tests {
                                 .coverage
                                 .as_ref()
                                 .map(|receipt| serde_json::to_value(receipt).unwrap())
+                        );
+                        let [refined_event] = remaining else {
+                            panic!("{layout}/{case}/{parallel}: expected one Refined export");
+                        };
+                        assert!(refined_event.refined);
+                        assert_eq!(
+                            serde_json::to_value(refined_event).unwrap().get("coverage"),
+                            refined_wire.get("coverage")
                         );
                         if layout == "stamped-v1" {
                             assert!(metrics.coverage.is_none());

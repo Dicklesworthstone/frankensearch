@@ -1954,7 +1954,10 @@ pub trait LexicalWrite: Send + Sync {
 /// Implementations must be non-blocking and fast, because callbacks are invoked
 /// directly from hot paths.
 pub trait MetricsExporter: fmt::Debug + Send + Sync {
-    /// Called when a search request completes.
+    /// Called when a search result is reported to the metrics exporter.
+    ///
+    /// Progressive search can report Initial followed by a successful Refined
+    /// result. Each payload carries the retrieval evidence for that result.
     fn on_search_completed(&self, metrics: &SearchMetrics);
 
     /// Called when an embedding operation completes.
@@ -2367,6 +2370,7 @@ mod tests {
             semantic_candidates: 25,
             hash_control_candidates: 0,
             refined: true,
+            coverage: None,
         };
         let embedding_metrics = EmbeddingMetrics {
             embedder_id: "fnv-hash-384".into(),

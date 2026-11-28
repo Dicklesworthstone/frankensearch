@@ -180,8 +180,8 @@
     {
       "file": "crates/frankensearch-fusion/src/searcher.rs",
       "callee": ".coverage.clone(),",
-      "count": 3,
-      "note": "Initial, Refined and Reranked callbacks carry the owner-backed receipt available at that phase."
+      "count": 4,
+      "note": "Initial, Refined and Reranked callbacks and the search metrics exporter carry the owner-backed receipt available at publication."
     },
     {
       "file": "crates/frankensearch-fusion/src/sync_searcher.rs",

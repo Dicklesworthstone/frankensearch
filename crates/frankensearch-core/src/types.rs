@@ -4114,6 +4114,9 @@ pub struct SearchMetrics {
     pub hash_control_candidates: usize,
     /// Whether quality refinement was applied.
     pub refined: bool,
+    /// Owner-backed retrieval evidence for this metrics emission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<SearchCoverageV1>,
 }
 
 #[allow(
@@ -6490,6 +6493,7 @@ mod tests {
             semantic_candidates: 45,
             hash_control_candidates: 0,
             refined: true,
+            coverage: None,
         };
 
         let json = serde_json::to_string(&metrics).expect("serialize");
@@ -6512,6 +6516,34 @@ mod tests {
         .expect("legacy SearchMetrics without hash_control_candidates");
         assert_eq!(legacy.semantic_candidates, 3);
         assert_eq!(legacy.hash_control_candidates, 0);
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("coverage")
+                .is_none()
+        );
+
+        let receipt = serde_json::to_value(SearchCoverageV1::new(
+            RetrievalTopology::FullProgressive,
+            TierQueryCoverageV1::Witnessed {
+                generation_sequence: 17,
+                live_count: 500,
+                contributed_candidates: 45,
+            },
+            TierQueryCoverageV1::Witnessed {
+                generation_sequence: 17,
+                live_count: 400,
+                contributed_candidates: 30,
+            },
+        ))
+        .unwrap();
+        let mut witnessed_wire = serde_json::to_value(metrics).unwrap();
+        witnessed_wire["coverage"] = receipt.clone();
+        let witnessed: SearchMetrics = serde_json::from_value(witnessed_wire).unwrap();
+        assert_eq!(
+            serde_json::to_value(witnessed).unwrap()["coverage"],
+            receipt
+        );
     }
 
     #[test]

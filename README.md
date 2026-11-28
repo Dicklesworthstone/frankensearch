@@ -1399,6 +1399,10 @@ retrieved, Refined includes the reconciled contributions, and Reranked carries
 the receipt for the retrieval it reordered. Older phase payloads and searches
 without an admitted retrieval can omit the field.
 
+An async `MetricsExporter` configured through
+`TwoTierConfig::with_metrics_exporter` also receives this receipt in
+`SearchMetrics.coverage` for Initial and successful Refined results.
+
 ### Native ANN on admitted v2 indexes (opt-in)
 
 An index opened through `TwoTierIndex::open_admitted_v2_with_paths` can use
