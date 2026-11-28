@@ -1147,6 +1147,11 @@ pub enum QueryCapabilityError {
     },
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static CAPABILITY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Capabilities `query` requires that `schema` does not provide.
 ///
 /// Position-independent operators — `Term`, `Range`, `Set`, `Glob`, `Boolean`,
@@ -1165,6 +1170,8 @@ pub fn validate_index_capabilities(
     query: &Query,
     schema: SchemaDescriptor,
 ) -> Result<(), QueryCapabilityError> {
+    #[cfg(test)]
+    CAPABILITY_SCANS.with(|scans| scans.set(scans.get() + 1));
     let mut pending = Vec::new();
     if pending.try_reserve_exact(query.node_count()).is_err() {
         return Err(QueryCapabilityError::ArenaAllocation {

@@ -13344,6 +13344,7 @@ impl QuillReader {
         }
         let mut parsed = self.default_parser()?.parse_lenient(query);
         let _canonicalization = canonicalize_query(&mut parsed.query);
+        validate_query_lowering(&parsed.query, 1.0, self.schema)?;
         let (content_field, analyzer) = self.snippet_content_field()?;
         let work_upper_bound = snippet_tail_work_upper_bound(
             &parsed.query,
@@ -17926,6 +17927,7 @@ fn validate_query_lowering(
             count: query.node_count(),
         })?;
     pending.push((query.root_id(), inherited_boost));
+    let mut checked_phrase_capabilities = false;
     while let Some((node_id, inherited_boost)) = pending.pop() {
         match query.node(node_id) {
             QueryNode::Empty | QueryNode::All => {}
@@ -17958,7 +17960,13 @@ fn validate_query_lowering(
                     // Capability errors take precedence over operator refinements:
                     // slop and phrase-prefix queries also consume positions, so a
                     // positionless schema must receive the same typed failure.
-                    validate_index_capabilities(query, schema)?;
+                    // The capability check covers the whole query. Run it at
+                    // the first positioned phrase to retain error precedence
+                    // without rescanning the arena for every subsequent phrase.
+                    if !checked_phrase_capabilities {
+                        validate_index_capabilities(query, schema)?;
+                        checked_phrase_capabilities = true;
+                    }
                     if terms
                         .windows(2)
                         .any(|pair| pair[0].position > pair[1].position)
@@ -20893,6 +20901,45 @@ fn owned_fieldnorm_bridge_calls() -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn many_phrases_share_one_capability_scan_and_preserve_error_precedence() {
+        use crate::query::{CAPABILITY_SCANS, PositionedTerm, QueryField};
+
+        let phrase = |field, first, second| {
+            Query::phrase(
+                vec![QueryField::new(field, 1.0)],
+                vec![
+                    PositionedTerm::new(first, "red"),
+                    PositionedTerm::new(second, "fox"),
+                ],
+                0,
+                false,
+            )
+        };
+        let disjunction = |phrases: Vec<Query>| {
+            Query::boolean(
+                phrases
+                    .into_iter()
+                    .map(|phrase| BooleanClause::new(Occur::Should, phrase))
+                    .collect(),
+                None,
+            )
+        };
+        let wide = disjunction((0..256).map(|_| phrase(CONTENT_FIELD, 0, 1)).collect());
+        CAPABILITY_SCANS.set(0);
+        validate_query_lowering(&wide, 1.0, DEFAULT_SCHEMA)
+            .expect("all phrase fields have positions");
+        assert_eq!(CAPABILITY_SCANS.get(), 1);
+
+        // A later positionless field still takes precedence over malformed
+        // offsets on an earlier phrase, as it does for a single phrase.
+        let invalid = disjunction(vec![phrase(CONTENT_FIELD, 1, 0), phrase(ID_FIELD, 0, 1)]);
+        assert!(matches!(
+            validate_query_lowering(&invalid, 1.0, DEFAULT_SCHEMA),
+            Err(QuillIndexError::QueryCapability(QueryCapabilityError::PositionsRequired { field, .. })) if field == "id"
+        ));
+    }
+
     #[test]
     fn cass_prefix_work_admission_uses_complete_expansion_bound() {
         use crate::query::{CASS_PREFIX_EXPANSION_LIMIT, PositionedTerm, QueryField};
@@ -37941,6 +37988,10 @@ mod tests {
                 .collect_docids(&cx, query)
                 .expect_err("the scoreless path must preserve the capability error");
             assert_positions_error(&docset);
+            let snippets = index
+                .snippets_for_documents(&cx, query, &["alpha"], &SnippetConfig::default(), 1024)
+                .expect_err("deferred snippets must reject before resolving document IDs");
+            assert_positions_error(&snippets);
             let bench_ranked = index
                 .bench_search_sealed_forced(&cx, query, 10, false, None)
                 .expect_err("the QG ranked harness must reject before sealed collection");
