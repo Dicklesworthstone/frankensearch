@@ -185,6 +185,29 @@ pub(crate) fn cancellation_checkpoint(cx: &Cx, phase: &'static str) -> SearchRes
     })
 }
 
+pub(crate) fn search_metrics_payload(
+    mode: SearchMode,
+    query_class: Option<QueryClass>,
+    metrics: &TwoTierMetrics,
+    result_count: usize,
+    refined: bool,
+) -> SearchMetrics {
+    let phase2_latency_ms = refined.then_some(metrics.phase2_total_ms);
+    SearchMetrics {
+        mode,
+        query_class,
+        total_latency_ms: metrics.phase1_total_ms + phase2_latency_ms.unwrap_or_default(),
+        phase1_latency_ms: Some(metrics.phase1_total_ms),
+        phase2_latency_ms,
+        result_count,
+        lexical_candidates: metrics.lexical_candidates,
+        semantic_candidates: metrics.semantic_candidates,
+        hash_control_candidates: metrics.hash_control_candidates,
+        refined,
+        coverage: metrics.coverage.clone(),
+    }
+}
+
 fn missing_query_identity(error: &SearchError) -> bool {
     matches!(error, SearchError::InvalidConfig { field, .. } if field == "embedder.identity")
 }
@@ -2022,11 +2045,26 @@ impl TwoTierSearcher {
                 coverage: metrics.coverage.clone(),
             },
         });
+        self.export_search_metrics(
+            if lexical_complement {
+                SearchMode::Lexical
+            } else if mode == SearchExecutionMode::QualityOnly {
+                if self.lexical.is_some() {
+                    SearchMode::Hybrid
+                } else {
+                    SearchMode::Semantic
+                }
+            } else {
+                SearchMode::TwoTier
+            },
+            query_class,
+            &metrics,
+            display_hits.len(),
+            false,
+        );
 
-        // The Initial callback is a public phase boundary: a consumer may
-        // cancel the invocation after accepting the fast result. Observe that
-        // authority before starting quality embedding or its synchronous
-        // vector work.
+        // Initial has been delivered. Either callback may cancel the
+        // remaining work without discarding the published retrieval metrics.
         if let Err(error) = cx.checkpoint() {
             let phase = if mode == SearchExecutionMode::QualityOnly {
                 "initial_to_rerank"
@@ -2053,23 +2091,6 @@ impl TwoTierSearcher {
             }
             return Err(cancellation);
         }
-        self.export_search_metrics(
-            if lexical_complement {
-                SearchMode::Lexical
-            } else if mode == SearchExecutionMode::QualityOnly {
-                if self.lexical.is_some() {
-                    SearchMode::Hybrid
-                } else {
-                    SearchMode::Semantic
-                }
-            } else {
-                SearchMode::TwoTier
-            },
-            query_class,
-            &metrics,
-            display_hits.len(),
-            false,
-        );
 
         // Phase 2: Quality refinement (optional).
         // Independent quality retrieval can answer a successful but empty fast
@@ -5248,28 +5269,8 @@ impl TwoTierSearcher {
         let Some(exporter) = self.config.metrics_exporter.as_ref() else {
             return;
         };
-        let payload = SearchMetrics {
-            mode,
-            query_class: Some(query_class),
-            total_latency_ms: metrics.phase1_total_ms
-                + if refined {
-                    metrics.phase2_total_ms
-                } else {
-                    0.0
-                },
-            phase1_latency_ms: Some(metrics.phase1_total_ms),
-            phase2_latency_ms: if refined {
-                Some(metrics.phase2_total_ms)
-            } else {
-                None
-            },
-            result_count,
-            lexical_candidates: metrics.lexical_candidates,
-            semantic_candidates: metrics.semantic_candidates,
-            hash_control_candidates: metrics.hash_control_candidates,
-            refined,
-            coverage: metrics.coverage.clone(),
-        };
+        let payload =
+            search_metrics_payload(mode, Some(query_class), metrics, result_count, refined);
         exporter.on_search_completed(&payload);
     }
 
@@ -15330,11 +15331,17 @@ mod tests {
             let (_index_dir, index) = build_test_index_with_quality(4);
             let fast = Arc::new(StubEmbedder::new("fast", 4));
             let adapter = Arc::new(RecordingHostAdapter::new("post_initial_cancellation"));
-            let searcher = TwoTierSearcher::new(index, fast, TwoTierConfig::default())
-                .with_quality_embedder(quality)
-                .with_host_adapter(adapter.clone());
+            let exporter = Arc::new(RecordingExporter::default());
+            let searcher = TwoTierSearcher::new(
+                index,
+                fast,
+                TwoTierConfig::default().with_metrics_exporter(exporter.clone()),
+            )
+            .with_quality_embedder(quality)
+            .with_host_adapter(adapter.clone());
 
             let mut phases = Vec::new();
+            let mut initial_count = 0;
             let error = searcher
                 .search(
                     &cx,
@@ -15342,8 +15349,9 @@ mod tests {
                     5,
                     |_| None,
                     |phase| match phase {
-                        SearchPhase::Initial { .. } => {
+                        SearchPhase::Initial { results, .. } => {
                             phases.push("initial");
+                            initial_count = results.len();
                             cx.cancel_with(
                                 asupersync::CancelKind::User,
                                 Some("cancel after initial callback"),
@@ -15362,6 +15370,14 @@ mod tests {
                 SearchError::Cancelled { phase, .. } if phase == "initial_to_quality"
             ));
             assert_eq!(phases, vec!["initial"]);
+            {
+                let events = exporter.search.lock().unwrap();
+                let [initial] = events.as_slice() else {
+                    panic!("the delivered Initial must produce one export");
+                };
+                assert_eq!(initial.result_count, initial_count);
+                assert!(!initial.refined);
+            }
             assert_eq!(
                 quality_calls.load(std::sync::atomic::Ordering::Relaxed),
                 0,

@@ -1399,9 +1399,11 @@ retrieved, Refined includes the reconciled contributions, and Reranked carries
 the receipt for the retrieval it reordered. Older phase payloads and searches
 without an admitted retrieval can omit the field.
 
-An async `MetricsExporter` configured through
-`TwoTierConfig::with_metrics_exporter` also receives this receipt in
-`SearchMetrics.coverage` for Initial and successful Refined results.
+A `MetricsExporter` configured through `TwoTierConfig::with_metrics_exporter`
+also receives this receipt in `SearchMetrics.coverage` for Initial and
+successful Refined results from either searcher. The synchronous iterator
+exports each retrieval when advanced. Synchronous exports omit the query
+class because these searches take precomputed, bound embeddings.
 
 ### Native ANN on admitted v2 indexes (opt-in)
 

@@ -20,7 +20,9 @@ use frankensearch_core::explanation::{
 };
 use frankensearch_core::filter::{DocIdHashSet, IncludeDocIdsFilter, SearchFilter, fnv1a_hash};
 use frankensearch_core::generation::EmbeddingSpaceKindV1;
-use frankensearch_core::types::{BoundQueryEmbedding, TieredQueryEmbeddings};
+use frankensearch_core::types::{
+    BoundQueryEmbedding, SearchMetrics, SearchMode, TieredQueryEmbeddings,
+};
 use frankensearch_core::{
     DocId, FusedHit, PhaseMetrics, RetrievalTopology, ScoreSource, ScoredResult, SearchCoverageV1,
     SearchError, SearchPhase, SearchResult, SpaceIdentityAdmission, TierQueryCoverageV1,
@@ -40,7 +42,7 @@ use crate::rrf::{
     FusionExplanation, RrfConfig, RrfTiebreak, candidate_count, fuse_by_strategy,
     fuse_by_strategy_for_vector_lane,
 };
-use crate::searcher::promoted_quality_source;
+use crate::searcher::{promoted_quality_source, search_metrics_payload};
 
 #[cfg(feature = "rerank")]
 use frankensearch_core::traits::SyncRerank;
@@ -987,10 +989,24 @@ impl SyncTwoTierSearcher {
         let prepared = self.search_initial(query, k, context, false);
         context.checkpoint("sync_search.initial")?;
         let prepared = prepared?;
+        let exporter = self.config.metrics_exporter();
+        if let Some(exporter) = exporter
+            && k != 0
+        {
+            exporter.on_search_completed(
+                &prepared
+                    .initial
+                    .search_metrics(self.initial_search_mode(query), false),
+            );
+        }
         let outcome = if let Some(refinement) = prepared.refinement {
             let refined = self.search_refined(prepared.initial, refinement, context, false);
             context.checkpoint("sync_search.refinement")?;
-            refined.map_err(|failure| failure.error)?
+            let (refined, quality_completed) = refined.map_err(|failure| failure.error)?;
+            if quality_completed && let Some(exporter) = exporter {
+                exporter.on_search_completed(&refined.search_metrics(SearchMode::TwoTier, true));
+            }
+            refined
         } else {
             prepared.initial
         };
@@ -998,6 +1014,16 @@ impl SyncTwoTierSearcher {
         context.checkpoint("sync_search.final")?;
         let outcome = outcome?;
         Ok((outcome.final_results, outcome.metrics))
+    }
+
+    fn initial_search_mode(&self, query: &TieredQueryEmbeddings) -> SearchMode {
+        if query.fast().is_some() {
+            SearchMode::TwoTier
+        } else if self.lexical.is_some() {
+            SearchMode::Hybrid
+        } else {
+            SearchMode::Semantic
+        }
     }
 
     /// Execute a synchronous search and stream progressive phases via iterator.
@@ -1635,6 +1661,8 @@ impl SyncTwoTierSearcher {
         results
     }
 
+    /// An eligible fallback returns the prior outcome with quality completion
+    /// set to false, even when collection does not request a phase payload.
     #[allow(clippy::too_many_lines)]
     fn search_refined(
         &self,
@@ -1642,7 +1670,7 @@ impl SyncTwoTierSearcher {
         refinement: SyncRefinement<'_>,
         context: SyncSearchContext<'_>,
         want_phase: bool,
-    ) -> Result<SyncSearchOutcome, Box<SyncRefinementFailure>> {
+    ) -> Result<(SyncSearchOutcome, bool), Box<SyncRefinementFailure>> {
         let filter = context.filter;
         let SyncSearchOutcome {
             final_results: initial_results,
@@ -1871,12 +1899,15 @@ impl SyncTwoTierSearcher {
                     error,
                     latency,
                 });
-                return Ok(SyncSearchOutcome {
-                    phase,
-                    final_results: initial_results,
-                    metrics,
-                    final_ranking,
-                });
+                return Ok((
+                    SyncSearchOutcome {
+                        phase,
+                        final_results: initial_results,
+                        metrics,
+                        final_ranking,
+                    },
+                    false,
+                ));
             }
         };
         // Retrieval and metadata callbacks can revoke an earlier admission.
@@ -2113,12 +2144,15 @@ impl SyncTwoTierSearcher {
             rank_changes,
         });
 
-        Ok(SyncSearchOutcome {
-            phase,
-            final_results: refined_results,
-            metrics,
-            final_ranking,
-        })
+        Ok((
+            SyncSearchOutcome {
+                phase,
+                final_results: refined_results,
+                metrics,
+                final_ranking,
+            },
+            true,
+        ))
     }
 
     fn mmr_embeddings(
@@ -2412,6 +2446,12 @@ struct SyncSearchOutcome {
     final_ranking: Option<SyncFinalRanking>,
 }
 
+impl SyncSearchOutcome {
+    fn search_metrics(&self, mode: SearchMode, refined: bool) -> SearchMetrics {
+        search_metrics_payload(mode, None, &self.metrics, self.final_results.len(), refined)
+    }
+}
+
 /// Terminal refinement failures propagate to collected searches. Iterators keep
 /// an eligible published Initial for cancellation, but an invalidated fallback
 /// has an empty payload and cannot schedule final ranking. This is boxed only on
@@ -2679,11 +2719,20 @@ impl Iterator for SyncSearchIterator<'_> {
         }
         // Consume the pending state before doing work. Errors and terminal
         // phases cannot replay a retrieval on a subsequent call.
+        let exporter = self.searcher.config.metrics_exporter();
+        let mut search_metrics = None;
         let phase = match std::mem::replace(&mut self.state, SyncIteratorState::Done) {
             SyncIteratorState::Initial { query, k } => {
                 match self.searcher.search_initial(query, k, self.context, true) {
                     Ok(mut prepared) => {
                         let phase = prepared.initial.phase.take();
+                        if phase.is_some() && exporter.is_some() {
+                            search_metrics =
+                                Some(prepared.initial.search_metrics(
+                                    self.searcher.initial_search_mode(query),
+                                    false,
+                                ));
+                        }
                         if let Some(refinement) = prepared.refinement {
                             self.state =
                                 SyncIteratorState::Refine(Box::new(SyncPendingRefinement {
@@ -2709,8 +2758,12 @@ impl Iterator for SyncSearchIterator<'_> {
                     self.context,
                     true,
                 ) {
-                    Ok(mut outcome) => {
+                    Ok((mut outcome, quality_completed)) => {
                         let phase = outcome.phase.take();
+                        if quality_completed && exporter.is_some() {
+                            search_metrics =
+                                Some(outcome.search_metrics(SearchMode::TwoTier, true));
+                        }
                         if outcome.final_ranking.is_some() {
                             self.state = SyncIteratorState::Rank(Box::new(outcome));
                         }
@@ -2752,6 +2805,9 @@ impl Iterator for SyncSearchIterator<'_> {
                 error,
                 latency: Duration::ZERO,
             });
+        }
+        if let Some((exporter, metrics)) = exporter.zip(search_metrics.as_ref()) {
+            exporter.on_search_completed(metrics);
         }
         phase
     }
@@ -3294,8 +3350,31 @@ mod tests {
     use frankensearch_core::generation::{
         EmbeddingArtifactIdentityV1, EmbeddingIdentityBundleV1, EmbeddingSpaceKindV1,
     };
+    use frankensearch_core::traits::MetricsExporter;
+    use frankensearch_core::types::{EmbeddingMetrics, IndexMetrics};
     use frankensearch_index::{InMemoryTwoTierIndex, InMemoryVectorIndex};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct RecordingSearchMetrics(Mutex<Vec<SearchMetrics>>);
+
+    impl RecordingSearchMetrics {
+        fn take(&self) -> Vec<SearchMetrics> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    impl MetricsExporter for RecordingSearchMetrics {
+        fn on_search_completed(&self, metrics: &SearchMetrics) {
+            self.0.lock().unwrap().push(metrics.clone());
+        }
+
+        fn on_embedding_completed(&self, _: &EmbeddingMetrics) {}
+
+        fn on_index_updated(&self, _: &IndexMetrics) {}
+
+        fn on_error(&self, _: &SearchError) {}
+    }
 
     fn tier_witness(generation_sequence: u64, live_count: u64, count: u64) -> TierQueryCoverageV1 {
         TierQueryCoverageV1::Witnessed {
@@ -5568,6 +5647,7 @@ mod tests {
     /// phase retrieves independently, so a document the fast tier does not
     /// contain at all becomes reachable.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn an_attested_quality_tier_reaches_a_document_outside_the_fast_pool() {
         let dir = temp_dir("attested-union");
         let (fast, fast_identity) = attested_tier(
@@ -5596,12 +5676,24 @@ mod tests {
         let index = Arc::new(
             InMemoryTwoTierIndex::new(fast, Some(quality)).expect("compatible fixture tiers"),
         );
-        let searcher = SyncTwoTierSearcher::new(index, TwoTierConfig::default());
-
+        let exporter = Arc::new(RecordingSearchMetrics::default());
+        let searcher = SyncTwoTierSearcher::new(
+            index,
+            TwoTierConfig::default().with_metrics_exporter(exporter.clone()),
+        );
         let query = TieredQueryEmbeddings::progressive(
             BoundQueryEmbedding::new(vec![1.0, 0.0, 0.0], fast_identity).expect("bind fast"),
             BoundQueryEmbedding::new(vec![0.0, 1.0, 0.0], quality_identity).expect("bind quality"),
         );
+        assert!(searcher.search_collect(&query, 0).unwrap().0.is_empty());
+        assert!(searcher.search_iter(&query, 0).next().is_none());
+        let wrong_tier = TieredQueryEmbeddings::fast_only(query.quality().unwrap().clone());
+        assert!(searcher.search_collect(&wrong_tier, 3).is_err());
+        assert!(matches!(
+            searcher.search_iter(&wrong_tier, 3).next(),
+            Some(SearchPhase::RefinementFailed { .. })
+        ));
+        assert!(exporter.take().is_empty());
         let (results, metrics) = searcher.search_collect(&query, 3).unwrap();
         assert_eq!(
             metrics.coverage,
@@ -5634,13 +5726,30 @@ mod tests {
             candidate_pool: 3,
             ..MmrConfig::default()
         });
-        let phases: Vec<_> = searcher.search_iter(&query, 3).collect();
+        let collected = exporter.take();
+        let mut phases = searcher.search_iter(&query, 3);
+        assert!(exporter.take().is_empty(), "iterator construction is lazy");
+        let initial = phases.next().unwrap();
+        let from_initial = exporter.take();
+        let refined = phases.next().unwrap();
+        let from_refined = exporter.take();
+        let reranked = phases.next().unwrap();
+        assert!(phases.next().is_none());
+        assert!(
+            exporter.take().is_empty(),
+            "ranking emits no retrieval event"
+        );
+        let phases = [initial, refined, reranked];
         let [
             SearchPhase::Initial {
-                metrics: initial, ..
+                results: initial_results,
+                metrics: initial,
+                ..
             },
             SearchPhase::Refined {
-                metrics: refined, ..
+                results: refined_results,
+                metrics: refined,
+                ..
             },
             SearchPhase::Reranked {
                 metrics: reranked, ..
@@ -5666,6 +5775,30 @@ mod tests {
             serde_json::to_value(metrics.coverage.unwrap()).unwrap()
         );
         assert_eq!(reranked_wire["coverage"], refined_wire["coverage"]);
+        let [collected_initial, collected_refined] = collected.as_slice() else {
+            panic!("collection must export both retrievals");
+        };
+        let [iter_initial] = from_initial.as_slice() else {
+            panic!("iterator must export Initial on its first advance");
+        };
+        let [iter_refined] = from_refined.as_slice() else {
+            panic!("iterator must export Refined on its second advance");
+        };
+        for event in [collected_initial, iter_initial] {
+            assert_eq!(event.mode, SearchMode::TwoTier);
+            assert_eq!(event.query_class, None);
+            assert_eq!(event.result_count, initial_results.len());
+            assert_eq!(event.coverage, initial.coverage);
+            assert!(event.phase2_latency_ms.is_none());
+            assert!(!event.refined);
+        }
+        for event in [collected_refined, iter_refined] {
+            assert_eq!(event.mode, SearchMode::TwoTier);
+            assert_eq!(event.result_count, refined_results.len());
+            assert_eq!(event.coverage, refined.coverage);
+            assert!(event.phase2_latency_ms.is_some());
+            assert!(event.refined);
+        }
     }
 
     /// bd-dbp10 acceptance 3: a legacy tier carries no identity to join
@@ -8494,12 +8627,14 @@ mod tests {
         );
         let filter = DocTypeFilter::new(["keep"]);
         for malformed in [false, true] {
+            let exporter = Arc::new(RecordingSearchMetrics::default());
             let searcher = SyncTwoTierSearcher::new(
                 Arc::clone(&index),
                 TwoTierConfig {
                     candidate_multiplier: 1,
                     ..TwoTierConfig::default()
-                },
+                }
+                .with_metrics_exporter(exporter.clone()),
             )
             .with_lexical(Arc::new(FailingMetadata { malformed }));
             let mut phases = searcher.search_iter_with_filter(&query, 1, Some(&filter));
@@ -8522,10 +8657,20 @@ mod tests {
             assert_eq!(fallback.len(), 1);
             assert_eq!(fallback[0].doc_id, "a");
             assert!(metrics.skip_reason.is_some());
+            let events = exporter.take();
+            let [iter_initial, collected_initial] = events.as_slice() else {
+                panic!("each search must report Initial exactly once on fallback");
+            };
+            for event in [iter_initial, collected_initial] {
+                assert_eq!(event.result_count, 1);
+                assert!(event.phase2_latency_ms.is_none());
+                assert!(!event.refined);
+            }
             assert!(matches!(
                 searcher.search_collect_with_filter(&quality_only, 1, Some(&filter)),
                 Err(SearchError::InvalidConfig { .. }),
             ));
+            assert!(exporter.take().is_empty());
             let fast =
                 InMemoryVectorIndex::from_vectors(vec!["b".to_owned()], vec![vec![1.0, 0.0]], 2)
                     .unwrap();
@@ -8696,11 +8841,12 @@ mod tests {
                 ("quality-only", &[0.0, 1.0]),
             ],
         );
+        let exporter = Arc::new(RecordingSearchMetrics::default());
         let searcher = SyncTwoTierSearcher::new(
             Arc::new(
                 InMemoryTwoTierIndex::new(fast, Some(quality)).expect("compatible fixture tiers"),
             ),
-            TwoTierConfig::default(),
+            TwoTierConfig::default().with_metrics_exporter(exporter.clone()),
         );
         let query = TieredQueryEmbeddings::progressive(
             BoundQueryEmbedding::new(vec![0.0, 0.0], fast_identity).expect("bind zero fast"),
@@ -8757,6 +8903,7 @@ mod tests {
         );
 
         let direct = TieredQueryEmbeddings::quality_only(query.quality().unwrap().clone());
+        let _ = exporter.take();
         let mut phases = searcher.search_iter(&direct, 1);
         let Some(SearchPhase::Initial {
             metrics: direct_metrics,
@@ -8767,6 +8914,13 @@ mod tests {
         };
         assert_eq!(direct_metrics.coverage, metrics.coverage);
         assert!(phases.next().is_none());
+        let direct_events = exporter.take();
+        let [event] = direct_events.as_slice() else {
+            panic!("direct quality must export one event");
+        };
+        assert_eq!(event.mode, SearchMode::Semantic);
+        assert!(!event.refined);
+        assert_eq!(event.coverage, direct_metrics.coverage);
     }
 
     #[test]

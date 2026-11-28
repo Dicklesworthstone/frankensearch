@@ -188,6 +188,12 @@
       "callee": ".coverage.clone(),",
       "count": 4,
       "note": "Both Initial routes, Refined and Reranked carry the owner-backed receipt to the iterator caller."
+    },
+    {
+      "file": "crates/frankensearch-fusion/src/sync_searcher.rs",
+      "callee": "search_metrics_payload(",
+      "count": 1,
+      "note": "Collected and lazy synchronous retrievals share the same bounded search metrics projection as the async searcher."
     }
   ]
 }

@@ -1956,8 +1956,10 @@ pub trait LexicalWrite: Send + Sync {
 pub trait MetricsExporter: fmt::Debug + Send + Sync {
     /// Called when a search result is reported to the metrics exporter.
     ///
-    /// Progressive search can report Initial followed by a successful Refined
-    /// result. Each payload carries the retrieval evidence for that result.
+    /// Both searchers report Initial followed by a successful Refined result
+    /// when refinement runs. Each payload carries the retrieval evidence
+    /// available for that result. The synchronous iterator reports a retrieval
+    /// only when the caller advances it to that phase.
     fn on_search_completed(&self, metrics: &SearchMetrics);
 
     /// Called when an embedding operation completes.
