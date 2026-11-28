@@ -30,6 +30,12 @@ cat >"$work/candidate" <<'SH'
 #!/usr/bin/env bash
 set -eu
 echo "$*" >> "$FSFS_TEST_WORK/calls"
+if [[ "${FSFS_TEST_OFFLINE:-0}" == 1 ]] && {
+  [[ "${FRANKENSEARCH_OFFLINE:-}" != 1 || "${FSFS_OFFLINE:-}" != 1 ]] ||
+  [[ "${FRANKENSEARCH_CHECK_UPDATES:-}" != 0 || "${FSFS_CHECK_UPDATES:-}" != 0 ]];
+}; then
+  echo "$1" >> "$FSFS_TEST_WORK/offline-policy-violations"
+fi
 quality=all-minilm-l6-v2-native
 if [[ "${FSFS_TEST_STANDARD:-0}" == 1 ]]; then quality=all-minilm-l6-v2; fi
 case "$1" in
@@ -116,6 +122,8 @@ done
 # checksum and two verified model files still cannot qualify a lite binary.
 export FRANKENSEARCH_PRESSURE_DEGRADATION_OVERRIDE=force_embed_deferred
 export FSFS_TEST_STANDARD=1 FSFS_TEST_OFFLINE=1 FSFS_INSTALL_MIN_STAGE_ARTIFACT_MB=1
+# Explicit CLI intent must override the parent shell's online/update policy.
+export FRANKENSEARCH_OFFLINE=0 FSFS_OFFLINE=0 FRANKENSEARCH_CHECK_UPDATES=1 FSFS_CHECK_UPDATES=1
 mkdir "$work/archive"
 cp "$work/candidate" "$work/archive/fsfs"
 tar -czf "$work/standard.tar.gz" -C "$work/archive" fsfs
@@ -146,4 +154,9 @@ for FSFS_TEST_CASE in loader doctor wrong-model warn envelope failure loader-fai
       grep -q '^doctor --offline --format json --index-dir ' "$work/calls" ;;
   esac
 done
+if [[ -s "$work/offline-policy-violations" ]]; then
+  echo "Offline install launched these fsfs commands with online policy:" >&2
+  cat "$work/offline-policy-violations" >&2
+  exit 1
+fi
 echo "Native source and standard archive installs verified loader selection and incumbent preservation."

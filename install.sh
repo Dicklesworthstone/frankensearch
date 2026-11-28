@@ -1022,6 +1022,14 @@ case "$PARSE_STATUS" in
   *) exit "$PARSE_STATUS";;
 esac
 
+# Install-time probes also execute fsfs. In particular, help can refresh the
+# release cache at startup. Apply the offline policy before any fsfs process,
+# including the incumbent version probe and the staged capability probe.
+if [ "$OFFLINE" -eq 1 ]; then
+  export FRANKENSEARCH_OFFLINE=1 FSFS_OFFLINE=1
+  export FRANKENSEARCH_CHECK_UPDATES=0 FSFS_CHECK_UPDATES=0
+fi
+
 # Show header
 if [ "$QUIET" -eq 0 ]; then
   if [ "$NO_COLOR_MODE" -eq 1 ]; then
