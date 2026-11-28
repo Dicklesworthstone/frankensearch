@@ -29,11 +29,10 @@ use frankensearch::{
     IndexableDocument, ScoredResult, SearchError,
 };
 #[cfg(test)]
-use frankensearch_core::generation::AuthoritySlotV1;
+use frankensearch_core::generation::{ArtifactGenerationIdentityV1, AuthoritySlotV1};
 use frankensearch_core::generation::{
-    ArtifactGenerationIdentityV1, AuthorityRefV1, CommitRange, EmbedderTierTag,
-    FrozenEmbeddingIdentityBundleV1, GenerationAuthorityActionV1, GenerationRootSecurityProfileV1,
-    QuantizationFormat,
+    AuthorityRefV1, CommitRange, EmbedderTierTag, FrozenEmbeddingIdentityBundleV1,
+    GenerationAuthorityActionV1, GenerationRootSecurityProfileV1, QuantizationFormat,
 };
 use frankensearch_index::FsviV2IdentityBinding;
 use frankensearch_index::generation_root::authority_publisher::{
