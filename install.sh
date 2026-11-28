@@ -568,17 +568,17 @@ install_binary() (
   install_fs_command mv -f -- "$staged_binary" "$destination_binary"
 )
 
-# Earlier semantic-native releases expose real loader admission through doctor.
+# Earlier releases expose real loader admission through doctor.
 # Use a fresh index so the caller's existing generation cannot affect the probe.
-verify_native_doctor() {
-  local binary="$1" directory="$2" receipt="$3" model_root
+verify_semantic_doctor() {
+  local binary="$1" directory="$2" receipt="$3" quality_model="$4" model_root
   if ! command -v python3 >/dev/null 2>&1; then
     err "Python 3 is required to check loader results from this older fsfs release."
     return 1
   fi
   # Keep the exact cache used by download-models, including a model_dir set in
-  # user/project config. The installer's probe selects the native pair explicitly.
-  model_root=$(python3 - "$receipt" <<'PY'
+  # user/project config. The installer's probe selects the requested pair explicitly.
+  model_root=$(python3 - "$receipt" "$quality_model" <<'PY'
 import json
 import sys
 
@@ -588,22 +588,22 @@ if envelope.get("ok") is not True or envelope.get("error") is not None:
     sys.exit("model verification returned an error")
 data = envelope["data"]
 models = data["models"]
-if (len(models) != 1 or models[0]["id"] != "all-minilm-l6-v2-native"
+if (len(models) != 1 or models[0]["id"] != sys.argv[2]
         or models[0]["verified"] is not True or not isinstance(data["model_root"], str)
         or not data["model_root"]):
-    sys.exit("native quality model verification did not identify its cache")
+    sys.exit("quality model verification did not identify the expected model and cache")
 print(data["model_root"])
 PY
   ) || return 1
   mkdir "$directory" || return 1
-  cat >"$directory.toml" <<'TOML'
+  cat >"$directory.toml" <<TOML
 [indexing]
 fast_model = "potion-multilingual-128m"
-quality_model = "all-minilm-l6-v2-native"
+quality_model = "$quality_model"
 TOML
   FRANKENSEARCH_MODEL_DIR="$model_root" "$binary" doctor --offline --format json \
     --index-dir "$directory" --config "$directory.toml" --no-fast-only >"$directory.json" || return 1
-  python3 - "$directory.json" <<'PY'
+  python3 - "$directory.json" "$quality_model" <<'PY'
 import json
 import sys
 
@@ -614,7 +614,7 @@ if envelope.get("ok") is not True or envelope.get("error") is not None:
 data = envelope["data"]
 if data["overall"] not in ("pass", "warn"):
     sys.exit("fsfs doctor reported a failed inspection")
-for tier, model in (("fast", "potion-multilingual-128m"), ("quality", "all-minilm-l6-v2-native")):
+for tier, model in (("fast", "potion-multilingual-128m"), ("quality", sys.argv[2])):
     checks = [check for check in data["checks"] if check["name"] == "model." + tier]
     if len(checks) != 1 or checks[0]["verdict"] != "pass" or not checks[0]["detail"].lower().startswith(
         model + " is manifest-verified and loadable at "
@@ -648,8 +648,8 @@ provision_default_semantic_models() {
         return 1
       fi
     fi
-    if [ "$NATIVE" -eq 1 ] && [ "$verify_loader" -eq 0 ] && [ "$model_id" = "$quality_model" ]; then
-      if ! "$staged_binary" download-models "$model_id" --verify --format json >"$TMP/native-model.json"; then
+    if [ "$verify_loader" -eq 0 ] && [ "$model_id" = "$quality_model" ]; then
+      if ! "$staged_binary" download-models "$model_id" "${verify_flags[@]}" --format json >"$TMP/quality-model.json"; then
         err "Semantic model verification failed for $model_id. The existing fsfs installation was not replaced."
         return 1
       fi
@@ -659,17 +659,11 @@ provision_default_semantic_models() {
     fi
   done
 
-  if [ "$verify_loader" -eq 1 ]; then
-    ok "Fast and quality models loaded successfully."
-  elif [ "$NATIVE" -eq 1 ]; then
-    if ! verify_native_doctor "$staged_binary" "$TMP/native-doctor" "$TMP/native-model.json"; then
-      err "Native semantic doctor could not verify both model loaders. The existing fsfs installation was not replaced."
-      return 1
-    fi
-    ok "Native fast and quality models loaded successfully."
-  else
-    ok "Default search model artifacts are present and verified."
+  if [ "$verify_loader" -eq 0 ] && ! verify_semantic_doctor "$staged_binary" "$TMP/model-doctor" "$TMP/quality-model.json" "$quality_model"; then
+    err "The staged fsfs could not load both requested models. Install a release with download-models --verify-loader support or use --lite for keyword-only search."
+    return 1
   fi
+  ok "Fast and quality models loaded successfully."
 }
 
 # Highest glibc symbol version a dynamic-loader failure names, e.g. "2.43" from
@@ -840,7 +834,11 @@ run_installer_contract_test() {
       ;;
     provision)
       [ "$#" -eq 2 ] || { err "contract provision requires STAGED_BINARY"; return 2; }
-      provision_default_semantic_models "$2"
+      (
+        TMP=$(mktemp -d) || exit 1
+        trap 'rm -rf -- "$TMP"' EXIT
+        provision_default_semantic_models "$2"
+      )
       ;;
     verify-staged)
       [ "$#" -eq 2 ] || { err "contract verify-staged requires STAGED_BINARY"; return 2; }

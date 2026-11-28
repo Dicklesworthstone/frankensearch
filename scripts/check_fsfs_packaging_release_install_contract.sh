@@ -358,11 +358,11 @@ check_installer_behavior() {
     FAILURES=$((FAILURES + 1))
   fi
 
-  if FSFS_INSTALL_CONTRACT_TEST=1 "$installer_shell" "$installer" provision "$success_executable" >/dev/null; then
-    echo "[installer][OK]   staged semantic provisioning admits verified success"
-  else
-    echo "[installer][FAIL] staged semantic provisioning rejected verified success"
+  if FSFS_INSTALL_CONTRACT_TEST=1 "$installer_shell" "$installer" provision "$success_executable" >/dev/null 2>&1; then
+    echo "[installer][FAIL] empty verification output admitted a semantic candidate"
     FAILURES=$((FAILURES + 1))
+  else
+    echo "[installer][OK]   empty verification output cannot establish either loader"
   fi
 
   if FSFS_INSTALL_CONTRACT_TEST=1 \
@@ -657,6 +657,7 @@ case "\${1:-}" in
     fi
     printf 'fsfs $version (frankensearch $version)\n'
     ;;
+  help) echo 'download-models --verify-loader' ;;
   download-models)
     # GH#70: exercise the environment received by the staged executable, not
     # the installer's own shell. Keep fixture credentials out of its output.
@@ -686,7 +687,8 @@ case "\${1:-}" in
       potion-multilingual-128m|all-minilm-l6-v2) ;;
       *) exit 72 ;;
     esac
-    if [ "\${3:-}" = "--verify" ]; then
+    if [ "\${3:-}" = "--verify-loader" ]; then
+      [ "\${4:-}" = "--offline" ] || exit 74
       if [ "\${FSFS_STUB_FAIL_MODEL:-}" = "\${2:-}" ]; then exit 74; fi
       exit "\${FSFS_STUB_VERIFY_STATUS:-0}"
     fi
@@ -912,10 +914,10 @@ SH
       NO_COLOR=1 "FSFS_INSTALL_LOCK_FILE=$work/install.lock"
       "FSFS_STUB_PROXY_ENV=$proxy_case" "FSFS_STUB_MODEL_CALLS=$proxy_calls"
     )
-    expected_calls=$'download-models potion-multilingual-128m\ndownload-models potion-multilingual-128m --verify\ndownload-models all-minilm-l6-v2\ndownload-models all-minilm-l6-v2 --verify'
+    expected_calls=$'download-models potion-multilingual-128m\ndownload-models potion-multilingual-128m --verify-loader --offline\ndownload-models all-minilm-l6-v2\ndownload-models all-minilm-l6-v2 --verify-loader --offline'
     if [[ "$proxy_case" == offline ]]; then
       proxy_env+=(FSFS_STUB_DOWNLOAD_STATUS=73)
-      expected_calls=$'download-models potion-multilingual-128m --verify --offline\ndownload-models all-minilm-l6-v2 --verify --offline'
+      expected_calls=$'download-models potion-multilingual-128m --verify-loader --offline\ndownload-models all-minilm-l6-v2 --verify-loader --offline'
     fi
     if [[ "$proxy_case" != unset ]]; then
       for proxy_name in http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY; do

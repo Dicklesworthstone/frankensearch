@@ -30,20 +30,21 @@ cat >"$work/candidate" <<'SH'
 #!/usr/bin/env bash
 set -eu
 echo "$*" >> "$FSFS_TEST_WORK/calls"
+quality=all-minilm-l6-v2-native
+if [[ "${FSFS_TEST_STANDARD:-0}" == 1 ]]; then quality=all-minilm-l6-v2; fi
 case "$1" in
   version) echo 'fsfs 1.13.0' ;;
   help)
     case "$FSFS_TEST_CASE" in loader*) echo 'download-models --verify-loader';; *) echo 'fsfs doctor';; esac ;;
   download-models)
-    quality=all-minilm-l6-v2-native
-    if [[ "${FSFS_TEST_STANDARD:-0}" == 1 ]]; then quality=all-minilm-l6-v2; fi
+    if [[ "${FSFS_TEST_OFFLINE:-0}" == 1 ]]; then [[ " $* " == *' --offline '* ]]; fi
     [ "$2" = potion-multilingual-128m ] || [ "$2" = "$quality" ]
     if [[ "${3:-}" == --verify-loader ]]; then
       [[ "$4" == --offline ]]
-      [[ "$FSFS_TEST_CASE" != loader-fail || "$2" != all-minilm-l6-v2-native ]]
-    elif [[ "${4:-}" == --format ]]; then
-      [[ "$3 $4 $5" == '--verify --format json' && "$2" == all-minilm-l6-v2-native ]]
-      printf '{"ok":true,"data":{"model_root":"%s/custom model cache","models":[{"id":"all-minilm-l6-v2-native","verified":true}]}}\n' "$FSFS_TEST_WORK"
+      [[ "$FSFS_TEST_CASE" != loader-fail || "$2" != "$quality" ]]
+    elif [[ " $* " == *' --format json '* ]]; then
+      [[ "$3" == --verify && "$2" == "$quality" ]]
+      printf '{"ok":true,"data":{"model_root":"%s/custom model cache","models":[{"id":"%s","verified":true}]}}\n' "$FSFS_TEST_WORK" "$quality"
     else
       [[ "$#" == 2 || "$3" == --verify ]]
     fi ;;
@@ -52,14 +53,13 @@ case "$1" in
     [[ "$6" == "$TMPDIR/"* && -d "$6" && -z "$(ls -A "$6")" ]]
     [[ "$7" == --config && "$9" == --no-fast-only ]]
     [[ "$FRANKENSEARCH_MODEL_DIR" == "$FSFS_TEST_WORK/custom model cache" ]]
-    grep -Fxq 'quality_model = "all-minilm-l6-v2-native"' "$8"
+    grep -Fxq "quality_model = \"$quality\"" "$8"
     grep -Fxq 'fast_model = "potion-multilingual-128m"' "$8"
     case "$FSFS_TEST_CASE" in
       failure) exit 1;;
       envelope) echo '{"ok":false,"error":{"code":"doctor_failed"}}'; exit;;
     esac
-    quality=all-minilm-l6-v2-native
-    [[ "$FSFS_TEST_CASE" != wrong-model ]] || quality=all-minilm-l6-v2
+    [[ "$FSFS_TEST_CASE" != wrong-model ]] || quality=some-other-quality-model
     verdict=pass
     [[ "$FSFS_TEST_CASE" != warn ]] || verdict=warn
     printf '{"ok":true,"data":{"overall":"warn","checks":[{"name":"model.fast","verdict":"pass","detail":"potion-multilingual-128M is manifest-verified and loadable at /m"},{"name":"model.quality","verdict":"%s","detail":"%s is manifest-verified and loadable at /q"}]}}\n' "$verdict" "$quality"
@@ -111,18 +111,37 @@ for conflicting in '--lite' '--offline' '--verify' '--artifact-url archive' '--c
   [[ ! -s "$work/calls" ]]
   cmp "$work/dest/fsfs" "$work/candidate"
 done
-# A standard candidate that advertises loader admission receives its own pair;
-# an older standard candidate keeps the established download + verify sequence.
-export FSFS_TEST_STANDARD=1
-for FSFS_TEST_CASE in loader doctor; do
+# Request the ordinary semantic profile from a local release archive. A
+# checksum and two verified model files still cannot qualify a lite binary.
+export FSFS_TEST_STANDARD=1 FSFS_TEST_OFFLINE=1 FSFS_INSTALL_MIN_STAGE_ARTIFACT_MB=1
+mkdir "$work/archive"
+cp "$work/candidate" "$work/archive/fsfs"
+tar -czf "$work/standard.tar.gz" -C "$work/archive" fsfs
+if command -v sha256sum >/dev/null 2>&1; then
+  digest=$(sha256sum "$work/standard.tar.gz" | awk '{print $1}')
+else
+  digest=$(shasum -a 256 "$work/standard.tar.gz" | awk '{print $1}')
+fi
+for FSFS_TEST_CASE in loader doctor wrong-model warn envelope failure loader-fail; do
   export FSFS_TEST_CASE
+  cp "$work/incumbent" "$work/dest/fsfs"
   : >"$work/calls"
-  FSFS_INSTALL_CONTRACT_TEST=1 bash "$installer" provision "$work/candidate" >/dev/null
-  if [[ "$FSFS_TEST_CASE" == loader ]]; then
-    grep -Fxq "download-models all-minilm-l6-v2 --verify-loader --offline" "$work/calls"
-  else
-    grep -Fxq 'download-models all-minilm-l6-v2 --verify' "$work/calls"
-    if grep -Eq -- '--verify-loader|^doctor ' "$work/calls"; then exit 1; fi
-  fi
+  status=0
+  bash "$installer" --version v1.13.0 --quiet --offline --dest "$work/dest" \
+    --artifact-url "$work/standard.tar.gz" --checksum "$digest" >"$work/output" 2>&1 || status=$?
+  case "$FSFS_TEST_CASE" in
+    loader|doctor)
+      if [[ "$status" != 0 ]]; then cat "$work/output" >&2; exit 1; fi
+      cmp "$work/dest/fsfs" "$work/candidate" ;;
+    *)
+      [[ "$status" != 0 ]]
+      cmp "$work/dest/fsfs" "$work/incumbent" ;;
+  esac
+  case "$FSFS_TEST_CASE" in
+    loader*) grep -Fxq 'download-models all-minilm-l6-v2 --verify-loader --offline' "$work/calls" ;;
+    *)
+      grep -Fxq 'download-models all-minilm-l6-v2 --verify --offline --format json' "$work/calls"
+      grep -q '^doctor --offline --format json --index-dir ' "$work/calls" ;;
+  esac
 done
-echo "Native installer source routing, staged loader checks, tagged doctor fallback, and incumbent preservation passed."
+echo "Native source and standard archive installs verified loader selection and incumbent preservation."
