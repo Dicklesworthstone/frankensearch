@@ -140,7 +140,11 @@ registered cache returns a typed nonzero error rather than a successful payload.
 `verified`). Use `fsfs download-models MODEL --verify-loader --offline` with an
 exact registered embedding model ID to verify its bytes and open it with this
 executable. A successful probe reports `loadable`. To also check the configured
-models against the index generation, use `fsfs doctor`. A hard doctor verdict exits nonzero with
+models against the index generation, use `fsfs doctor`. For a standalone quality
+generation, `fsfs doctor --quality-only` checks its configured model, vectors,
+and durability sidecar. Use `fsfs doctor --fast-only` for the fast tier.
+Both commands exit nonzero when the requested tier cannot serve semantic results.
+A hard doctor verdict exits nonzero with
 one stable `subsystem_error` report with the failing checks in its context. If the cache is absent or offline mode
 forbids acquisition, indexing fails with an actionable typed error; it never
 substitutes hash control embeddings for semantic results. Building with

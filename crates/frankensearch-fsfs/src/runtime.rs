@@ -19870,7 +19870,22 @@ impl FsfsRuntime {
         // 2. Model cache checks
         let model_root = PathBuf::from(&self.config.indexing.model_dir);
         let index_root = self.resolve_status_index_root()?;
-        let model_statuses = self.collect_model_statuses()?;
+        // Plain doctor inventories the installation. An explicit tier narrows
+        // the probes themselves, so an unrelated model cache is never opened.
+        let scope = if self.cli_input.quality_only {
+            SearchExecutionMode::QualityOnly
+        } else if self.cli_input.overrides.fast_only == Some(true) {
+            SearchExecutionMode::FastOnly
+        } else {
+            SearchExecutionMode::Full
+        };
+        if SEMANTIC_LOADERS_COMPILED && scope != SearchExecutionMode::Full {
+            let policy = self.config.pressure.degradation_override;
+            if degraded_search_mode(policy, scope)? != scope {
+                return Err(degradation_refusal(policy, "requested semantic tier"));
+            }
+        }
+        let model_statuses = self.collect_model_statuses_for(scope)?;
         for status in &model_statuses {
             let mut problem = None;
             checks.push(Self::model_doctor_check(status, &index_root, &mut problem));
@@ -19970,23 +19985,25 @@ impl FsfsRuntime {
         checks.push(Self::collect_lexical_engine_doctor_check(&index_root)?);
         checks.push(self.collect_shadow_oracle_doctor_check(&index_root)?);
         if SEMANTIC_LOADERS_COMPILED {
-            let (zero_signal_check, _) =
-                Self::collect_zero_signal_doctor_check_with_reason(&index_root);
-            checks.push(zero_signal_check);
-            let mut fast_problem = None;
-            checks.push(Self::collect_vector_generation_doctor_check(
-                &index_root,
-                &mut fast_problem,
-            ));
-            semantic_facts.fast_generation = DoctorSemanticProbe::completed(fast_problem);
-            if self.quality_work_deferred() {
+            if scope != SearchExecutionMode::QualityOnly {
+                let (zero_signal_check, _) =
+                    Self::collect_zero_signal_doctor_check_with_reason(&index_root);
+                checks.push(zero_signal_check);
+                let mut fast_problem = None;
+                checks.push(Self::collect_vector_generation_doctor_check(
+                    &index_root,
+                    &mut fast_problem,
+                ));
+                semantic_facts.fast_generation = DoctorSemanticProbe::completed(fast_problem);
+            }
+            if self.quality_work_deferred() && scope != SearchExecutionMode::FastOnly {
                 checks.push(DoctorCheck {
                     name: "semantic.quality_generation".to_owned(),
                     verdict: DoctorVerdict::Pass,
                     detail: "not evaluated: force_embed_deferred disables quality work; fast semantic readiness is checked independently".to_owned(),
                     suggestion: Some("clear force_embed_deferred and rerun `fsfs index <dir>` to build the quality tier".to_owned()),
                 });
-            } else {
+            } else if scope != SearchExecutionMode::FastOnly {
                 let mut quality_problem = None;
                 checks.push(Self::collect_quality_generation_doctor_check(
                     &index_root,
@@ -19998,6 +20015,7 @@ impl FsfsRuntime {
             }
             checks.push(Self::collect_vector_durability_doctor_check(
                 &index_root,
+                scope,
                 &mut semantic_facts.fast_durability,
                 &mut semantic_facts.quality_durability,
             ));
@@ -20010,6 +20028,13 @@ impl FsfsRuntime {
                 "semantic.quality_generation",
                 "durability.vector_sidecars",
             ] {
+                if (scope == SearchExecutionMode::QualityOnly
+                    && matches!(name, "semantic.zero_signal" | "semantic.vector_generation"))
+                    || (scope == SearchExecutionMode::FastOnly
+                        && name == "semantic.quality_generation")
+                {
+                    continue;
+                }
                 checks.push(DoctorCheck {
                     name: name.to_owned(),
                     verdict: DoctorVerdict::Pass,
@@ -20045,6 +20070,22 @@ impl FsfsRuntime {
             suggestion: None,
         });
 
+        let readiness = Self::derive_doctor_semantic_readiness(
+            &semantic_facts,
+            self.doctor_requested_mode(),
+        );
+        if scope != SearchExecutionMode::Full && !readiness.semantic_available() {
+            checks.push(DoctorCheck {
+                name: "semantic.requested_tier".to_owned(),
+                verdict: DoctorVerdict::Fail,
+                detail: format!(
+                    "requested semantic tier is unavailable: {}",
+                    readiness.state_code()
+                ),
+                suggestion: None,
+            });
+        }
+
         // Tally
         let pass_count = checks
             .iter()
@@ -20065,10 +20106,6 @@ impl FsfsRuntime {
         } else {
             DoctorVerdict::Pass
         };
-        let semantic_readiness = Some(Self::derive_doctor_semantic_readiness(
-            &semantic_facts,
-            self.doctor_requested_mode(),
-        ));
 
         let mut payload = FsfsDoctorPayload {
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -20077,7 +20114,7 @@ impl FsfsRuntime {
             warn_count,
             fail_count,
             overall,
-            semantic_readiness,
+            semantic_readiness: Some(readiness),
             recovery_plan: None,
             semantic_coverage,
         };
@@ -20713,6 +20750,7 @@ impl FsfsRuntime {
     /// by doctor.
     fn collect_vector_durability_doctor_check(
         index_root: &Path,
+        scope: SearchExecutionMode,
         fast_probe: &mut DoctorSemanticProbe,
         quality_probe: &mut DoctorSemanticProbe,
     ) -> DoctorCheck {
@@ -20737,6 +20775,11 @@ impl FsfsRuntime {
         let mut unprotected = false;
         let mut corrupted = false;
         for (tier, rel) in FSFS_VECTOR_GENERATION_FILES {
+            if (tier == "fast" && scope == SearchExecutionMode::QualityOnly)
+                || (tier == "quality" && scope == SearchExecutionMode::FastOnly)
+            {
+                continue;
+            }
             let probe = if tier == "fast" {
                 &mut *fast_probe
             } else {
@@ -20835,8 +20878,21 @@ impl FsfsRuntime {
         if matches!(fs::metadata(&quality_path), Err(error) if error.kind() == ErrorKind::NotFound)
         {
             *problem = Some(SemanticReadiness::GenerationIncomplete);
-            if mode != SearchExecutionMode::QualityOnly
-                && let Ok(fast) = VectorIndex::open_read_only(&fast_path)
+            if mode == SearchExecutionMode::QualityOnly {
+                return DoctorCheck {
+                    name: NAME.to_owned(),
+                    verdict: DoctorVerdict::Fail,
+                    detail: format!(
+                        "no standalone quality generation at {}",
+                        quality_path.display()
+                    ),
+                    suggestion: Some(
+                        "run `fsfs index <dir> --quality-only` with the configured quality model"
+                            .to_owned(),
+                    ),
+                };
+            }
+            if let Ok(fast) = VectorIndex::open_read_only(&fast_path)
                 && semantic_windows::load_mapping(index_root, &fast).is_ok()
                 && let Ok(rows) = fast.live_doc_ids()
             {
@@ -22250,15 +22306,25 @@ impl FsfsRuntime {
     }
 
     fn collect_model_statuses(&self) -> SearchResult<Vec<FsfsModelStatus>> {
+        self.collect_model_statuses_for(SearchExecutionMode::Full)
+    }
+
+    fn collect_model_statuses_for(
+        &self,
+        scope: SearchExecutionMode,
+    ) -> SearchResult<Vec<FsfsModelStatus>> {
         let model_root = PathBuf::from(&self.config.indexing.model_dir);
-        let mut statuses = vec![Self::collect_model_status(
-            "fast",
-            &self.config.indexing.fast_model,
-            &model_root,
-        )?];
+        let mut statuses = Vec::new();
+        if scope != SearchExecutionMode::QualityOnly {
+            statuses.push(Self::collect_model_status(
+                "fast",
+                &self.config.indexing.fast_model,
+                &model_root,
+            )?);
+        }
         // Banner/progress/status collection must not inspect or hash an expensive
         // quality cache merely to report an explicitly deferred operation.
-        if self.indexing_quality_deferral().is_none() {
+        if scope != SearchExecutionMode::FastOnly && self.indexing_quality_deferral().is_none() {
             statuses.push(Self::collect_model_status(
                 "quality",
                 &self.config.indexing.quality_model,
@@ -30861,6 +30927,7 @@ Search flags: --limit/-l <n|all> --filter \"lang:rust path:src\" --fast-only --q
               --recover-source DIR --index-dir STORE always rebuilds locally, verifies the original query, then publishes and searches once.
               Recovery uses installed models by default. Add --acquire-models to download missing required models first; --offline still forbids acquisition.
               After provisioning, recovery captures the current selection; changes during rebuilding or preview prevent publication. It never retries automatically.
+Doctor flags: --quality-only or --fast-only checks readiness for the selected semantic tier.
 Index flags:  --watch --force/--full --roots <a,b> --exclude <glob,glob> --index-dir <dir>
               --quality-only builds a standalone quality tier without a fast producer.
               Online interactive table runs can offer the missing quality model before building; offline and machine output never prompt.
@@ -69309,6 +69376,7 @@ mod tests {
         let check_durability = || {
             super::FsfsRuntime::collect_vector_durability_doctor_check(
                 &index_root,
+                super::SearchExecutionMode::Full,
                 &mut super::DoctorSemanticProbe::default(),
                 &mut super::DoctorSemanticProbe::default(),
             )
@@ -70185,6 +70253,54 @@ mod tests {
     }
 
     #[test]
+    fn doctor_explicit_tier_checks_only_requested_producer_and_fails_for_missing_model() {
+        use frankensearch_core::recovery_plan::SemanticReadiness;
+        use frankensearch_core::traits::ModelTier;
+
+        let temp = tempfile::tempdir().unwrap();
+        let tiers = [(false, ModelTier::Fast), (true, ModelTier::Quality)];
+        for (quality_only, expected_tier) in tiers {
+            let mut config = FsfsConfig::default();
+            config.indexing.model_dir = temp.path().display().to_string();
+            // An unregistered producer in the other tier would fail a full audit.
+            let (requested_check, skipped_check) = if quality_only {
+                config.indexing.fast_model = "invalid-fast-producer".to_owned();
+                config.indexing.quality_model = "all-minilm-l6-v2".to_owned();
+                ("model.quality", "model.fast")
+            } else {
+                config.indexing.fast_model = "potion-128m".to_owned();
+                config.indexing.quality_model = "invalid-quality-producer".to_owned();
+                ("model.fast", "model.quality")
+            };
+            let mut input = CliInput {
+                command: CliCommand::Doctor,
+                index_dir: Some(temp.path().join("index")),
+                quality_only,
+                ..CliInput::default()
+            };
+            input.overrides.fast_only = Some(!quality_only);
+            let payload = FsfsRuntime::new(config)
+                .with_cli_input(input)
+                .collect_doctor_payload()
+                .unwrap();
+            assert_eq!(payload.overall, super::DoctorVerdict::Fail);
+            assert_eq!(
+                payload.semantic_readiness,
+                Some(SemanticReadiness::ModelMissing { tier: expected_tier })
+            );
+            let has = |name: &str| payload.checks.iter().any(|check| check.name == name);
+            assert!(has(requested_check));
+            assert!(!has(skipped_check));
+            assert_eq!(has("semantic.vector_generation"), !quality_only);
+            assert_eq!(has("semantic.zero_signal"), !quality_only);
+            assert_eq!(has("semantic.quality_generation"), quality_only);
+            let plan = payload.recovery_plan.as_ref().unwrap();
+            assert!(!plan.semantic_available());
+            assert_eq!(plan.state_code(), "recovery.state.model_missing");
+        }
+    }
+
+    #[test]
     fn doctor_quality_only_membership_does_not_depend_on_fast_generation() {
         let temp = tempfile::tempdir().unwrap();
         write_doctor_vector_membership(
@@ -70660,10 +70776,18 @@ mod tests {
             let mut facts = admitted_doctor_semantic_facts();
             let check = FsfsRuntime::collect_vector_durability_doctor_check(
                 temp.path(),
+                SearchExecutionMode::Full,
                 &mut facts.fast_durability,
                 &mut facts.quality_durability,
             );
             assert_eq!(check.verdict, super::DoctorVerdict::Fail);
+            let independent = FsfsRuntime::collect_vector_durability_doctor_check(
+                temp.path(),
+                independent_mode,
+                &mut super::DoctorSemanticProbe::default(),
+                &mut super::DoctorSemanticProbe::default(),
+            );
+            assert_eq!(independent.verdict, super::DoctorVerdict::Pass);
             assert!(matches!(
                 FsfsRuntime::derive_doctor_semantic_readiness(&facts, independent_mode),
                 SemanticReadiness::Ready { .. }

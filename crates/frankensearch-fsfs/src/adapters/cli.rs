@@ -203,7 +203,7 @@ pub struct CliInput {
     pub format_explicit: bool,
     /// Search query text (for search command).
     pub query: Option<String>,
-    /// Search or build only the independently admitted quality vector tier.
+    /// Search, build, or diagnose the independently admitted quality vector tier.
     pub quality_only: bool,
     /// Explicit trusted native fixed-authority selection receipt for search.
     pub authority_receipt: Option<PathBuf>,
@@ -434,9 +434,9 @@ impl CliInput {
         }
         let reason = if !matches!(
             self.command,
-            CliCommand::Search | CliCommand::Index | CliCommand::Watch
+            CliCommand::Search | CliCommand::Index | CliCommand::Watch | CliCommand::Doctor
         ) {
-            Some("--quality-only is only valid for search, index and watch commands")
+            Some("--quality-only is only valid for search, index, watch and doctor commands")
         } else if self.overrides.fast_only == Some(true) {
             Some("quality-only and fast-only are mutually exclusive")
         } else if self.command == CliCommand::Index && self.complete_quality {
@@ -2300,7 +2300,7 @@ mod tests {
             ],
             vec!["watch", "--quality-only", "--fast-only"],
             vec!["serve", "--quality-only"],
-            vec!["doctor", "--quality-only"],
+            vec!["doctor", "--quality-only", "--fast-only"],
         ] {
             let error = parse_cli_args(args).expect_err("invalid quality-only request");
             assert!(matches!(error, SearchError::InvalidConfig { field, .. }
@@ -2310,6 +2310,8 @@ mod tests {
             .expect("literal query after separator");
         assert!(!input.quality_only);
         assert_eq!(input.query.as_deref(), Some("--quality-only"));
+        let doctor = parse_cli_args(["doctor", "--quality-only"]).unwrap();
+        assert!(doctor.quality_only);
     }
 
     #[test]
@@ -3635,6 +3637,8 @@ mod tests {
         "fsfs index . --full --index-dir <X>",
         "fsfs watch",
         "fsfs doctor",
+        "fsfs doctor --fast-only",
+        "fsfs doctor --quality-only",
         "fsfs doctor --index-dir <X> --format json",
         "fsfs status",
         "fsfs status --format json",
