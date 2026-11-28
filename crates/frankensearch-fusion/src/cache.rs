@@ -199,9 +199,10 @@ impl fmt::Debug for dyn StalenessDetector {
 /// 1. The sentinel file is missing (first run or deleted) or has an unsupported version
 /// 2. The document count in the sentinel differs from the current index or caller expectation
 /// 3. An expected source hash is provided but the sentinel hash is missing or different
+/// 4. The recorded embedder, dimension, or presence of either tier differs from the index
 ///
-/// Without an expected hash, freshness is count-based only; it does not prove
-/// that a count-identical source corpus still has the same content.
+/// Without an expected hash, corpus freshness is count-based. The tier checks
+/// compare the model names and dimensions recorded in the v1 sentinel.
 #[derive(Debug, Clone)]
 pub struct SentinelFileDetector {
     /// Expected source document count, if known by the caller.
@@ -305,6 +306,23 @@ impl StalenessDetector for SentinelFileDetector {
             if let Some(reason) = reason {
                 return Ok(IndexStaleness::stale(index.doc_count(), reason));
             }
+        }
+
+        if sentinel.fast_embedder != index.fast_embedder_id()
+            || sentinel.fast_dimension != index.fast_dimension()
+        {
+            return Ok(IndexStaleness::stale(
+                index.doc_count(),
+                "fast tier differs from sentinel",
+            ));
+        }
+        if sentinel.quality_embedder.as_deref() != index.quality_embedder_id()
+            || sentinel.quality_dimension != index.quality_dimension()
+        {
+            return Ok(IndexStaleness::stale(
+                index.doc_count(),
+                "quality tier differs from sentinel",
+            ));
         }
 
         Ok(IndexStaleness::fresh(index.doc_count()))
@@ -885,9 +903,9 @@ mod tests {
             source_count: count,
             source_hash: None,
             fast_embedder: "potion-128M".to_owned(),
-            quality_embedder: Some("MiniLM-L6-v2".to_owned()),
+            quality_embedder: None,
             fast_dimension: 4,
-            quality_dimension: Some(8),
+            quality_dimension: None,
         }
     }
 
@@ -896,7 +914,11 @@ mod tests {
     #[test]
     fn sentinel_write_read_roundtrip() {
         let dir = temp_dir("sentinel-roundtrip");
-        let sentinel = sample_sentinel(100);
+        let sentinel = IndexSentinel {
+            quality_embedder: Some("MiniLM-L6-v2".to_owned()),
+            quality_dimension: Some(8),
+            ..sample_sentinel(100)
+        };
         sentinel.write_to(&dir).expect("write");
         let read = IndexSentinel::read_from(&dir)
             .expect("read")
@@ -967,6 +989,74 @@ mod tests {
         let report = detector.check(&dir, &index).expect("check");
         assert!(!report.is_stale);
         assert!(report.reason.is_none());
+    }
+
+    #[test]
+    fn sentinel_tier_drift_is_stale_even_with_matching_count_and_hash() {
+        let dir = temp_dir("stale-tier-contract");
+        write_fast_index(&dir, &sample_records());
+        let detector = SentinelFileDetector::new().with_expected_hash("same-corpus");
+        let mut expected = IndexSentinel {
+            source_hash: Some("same-corpus".to_owned()),
+            ..sample_sentinel(3)
+        };
+        for has_quality in [false, true] {
+            if has_quality {
+                write_index(&dir.join(VECTOR_INDEX_QUALITY_FILENAME), &sample_records());
+                expected.quality_embedder = Some("potion-128M".to_owned());
+                expected.quality_dimension = Some(4);
+            }
+            let index = TwoTierIndex::open(&dir, TwoTierConfig::default()).expect("open");
+            expected.write_to(&dir).unwrap();
+            assert!(!detector.is_stale(&dir, &index).unwrap());
+            for (sentinel, reason) in [
+                (
+                    IndexSentinel {
+                        fast_embedder: "other".into(),
+                        ..expected.clone()
+                    },
+                    "fast tier differs from sentinel",
+                ),
+                (
+                    IndexSentinel {
+                        fast_dimension: 128,
+                        ..expected.clone()
+                    },
+                    "fast tier differs from sentinel",
+                ),
+                (
+                    IndexSentinel {
+                        quality_embedder: Some("other".into()),
+                        ..expected.clone()
+                    },
+                    "quality tier differs from sentinel",
+                ),
+                (
+                    IndexSentinel {
+                        quality_dimension: Some(384),
+                        ..expected.clone()
+                    },
+                    "quality tier differs from sentinel",
+                ),
+                (
+                    IndexSentinel {
+                        quality_embedder: if has_quality {
+                            None
+                        } else {
+                            Some("potion-128M".into())
+                        },
+                        quality_dimension: if has_quality { None } else { Some(4) },
+                        ..expected.clone()
+                    },
+                    "quality tier differs from sentinel",
+                ),
+            ] {
+                sentinel.write_to(&dir).unwrap();
+                let report = detector.check(&dir, &index).unwrap();
+                assert!(report.is_stale);
+                assert_eq!(report.reason.as_deref(), Some(reason));
+            }
+        }
     }
 
     #[test]
