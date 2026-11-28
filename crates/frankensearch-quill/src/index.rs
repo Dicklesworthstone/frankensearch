@@ -1112,22 +1112,27 @@ impl QuillSearchSnapshot {
             })
     }
 
+    fn resolve_delta_document(&self, document_id: &str) -> Option<(&DeltaSnapshot, u32)> {
+        self.deltas.iter().rev().find_map(|delta| {
+            let global_docid = delta.segment().probe_id(document_id)?;
+            Some((delta.as_ref(), global_docid))
+        })
+    }
+
     fn resolve_document_witness(
         &self,
         document_id: &str,
     ) -> Result<Option<QuillDocumentWitness>, QuillIndexError> {
-        for delta in self.deltas.iter().rev() {
-            if let Some(global_docid) = delta.segment().probe_id(document_id) {
-                let content_hash = delta.content_hash(global_docid).ok_or_else(|| {
-                    invalid_state(format!(
-                        "live Delta document {document_id:?} has no resumable content witness"
-                    ))
-                })?;
-                return Ok(Some(QuillDocumentWitness {
-                    global_docid,
-                    content_hash,
-                }));
-            }
+        if let Some((delta, global_docid)) = self.resolve_delta_document(document_id) {
+            let content_hash = delta.content_hash(global_docid).ok_or_else(|| {
+                invalid_state(format!(
+                    "live Delta document {document_id:?} has no resumable content witness"
+                ))
+            })?;
+            return Ok(Some(QuillDocumentWitness {
+                global_docid,
+                content_hash,
+            }));
         }
         Ok(self
             .keeper
@@ -1139,8 +1144,15 @@ impl QuillSearchSnapshot {
     }
 
     fn resolve_document_id(&self, document_id: &str) -> Result<Option<u32>, QuillIndexError> {
-        self.resolve_document_witness(document_id)
-            .map(|witness| witness.map(|witness| witness.global_docid))
+        // A process-local Delta row has an identity even when it lacks the
+        // content hash required for resumable indexing and durable sealing.
+        if let Some((_, global_docid)) = self.resolve_delta_document(document_id) {
+            return Ok(Some(global_docid));
+        }
+        Ok(self
+            .keeper
+            .resolve_document_id(document_id)?
+            .map(|resolved| resolved.global_docid))
     }
 
     /// Read one stored column for a live document.
@@ -31444,6 +31456,42 @@ mod tests {
             ),
             Err(FlushError::MissingDeltaContentHash { global_docid: 0 })
         ));
+
+        run_with_cx(|cx| async move {
+            let index = QuillIndex::in_memory(deterministic_config()).expect("create index");
+            let generation = index
+                .snapshot()
+                .unwrap()
+                .loaded_manifest()
+                .manifest
+                .generation;
+            index
+                .publish_delta_table(vec![Arc::new(frozen.rebind_keeper_generation(generation))])
+                .expect("publish process-local row");
+
+            let batch = LexicalRead::search_candidates(&index, &cx, "alpha", 10)
+                .await
+                .expect("rank process-local row");
+            let (mut winners, context) = batch.into_parts();
+            assert_eq!(winners.len(), 1);
+            assert_eq!(winners[0].doc_id.as_str(), "convenience");
+            LexicalRead::hydrate_candidates(&index, &cx, context.as_ref(), &mut winners)
+                .await
+                .expect("absent stored metadata is a valid hydration result");
+            assert!(winners[0].metadata.is_none());
+            assert_eq!(
+                LexicalRead::metadata_for_documents(&index, &cx, &["convenience"])
+                    .await
+                    .expect("selected metadata for a live process-local row"),
+                vec![None],
+            );
+            let explanation = index
+                .explain_document(&cx, "alpha", "convenience")
+                .expect("explain process-local row")
+                .expect("ranked row matches");
+            assert_eq!(explanation.score.to_bits(), winners[0].score.to_bits());
+            assert!(index.document_witness("convenience").is_err());
+        });
     }
 
     #[test]
