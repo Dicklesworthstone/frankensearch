@@ -1181,7 +1181,10 @@ mod tests {
                         Reply::CancelWithZero => assert!(matches!(result,
                             Err(SearchError::Cancelled { phase, .. })
                             if phase == "native_ann.after_embedding")),
-                        Reply::Cancelled | Reply::Pending | Reply::ForeignStorage | Reply::Failed => {
+                        Reply::Cancelled
+                        | Reply::Pending
+                        | Reply::ForeignStorage
+                        | Reply::Failed => {
                             unreachable!()
                         }
                     }

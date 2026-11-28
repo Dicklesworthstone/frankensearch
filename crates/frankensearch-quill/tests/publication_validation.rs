@@ -1697,7 +1697,12 @@ fn cass_typed_writer_and_pinned_sessions_survive_delta_seal_replacement_and_reop
         assert_eq!(original.hits.len(), 2);
         assert!(original.diagnostics.is_empty());
         for document in &projected[..2] {
-            assert!(original.hits.iter().any(|hit| hit.document_id == document.id));
+            assert!(
+                original
+                    .hits
+                    .iter()
+                    .any(|hit| hit.document_id == document.id)
+            );
         }
 
         let held = index.pin_search(&cx).expect("pin live CASS publication");
@@ -2021,7 +2026,6 @@ fn pinned_default_schema_raw_pagination_preserves_count_and_historical_rows() {
     });
 }
 
-
 fn assert_scoreless_cass_selection(
     session: &frankensearch_quill::QuillSearchSession,
     cx: &Cx,
@@ -2110,7 +2114,10 @@ fn typed_scoreless_selection_covers_mixed_cass_and_retained_images() {
         .await
         .expect("open a durable read-only view");
         assert_eq!(
-            reader.collect_preparsed_docids(&cx, &Query::all()).unwrap().len(),
+            reader
+                .collect_preparsed_docids(&cx, &Query::all())
+                .unwrap()
+                .len(),
             2
         );
         index
@@ -2129,7 +2136,10 @@ fn typed_scoreless_selection_covers_mixed_cass_and_retained_images() {
             fourth.id.as_str(),
         ];
         let all = assert_scoreless_cass_selection(&held, &cx, &Query::all(), &all_ids);
-        assert_eq!(index.collect_preparsed_docids(&cx, &Query::all()).unwrap(), all);
+        assert_eq!(
+            index.collect_preparsed_docids(&cx, &Query::all()).unwrap(),
+            all
+        );
         for raw in ["alpha", "\"alpha lantern\"", "alp*"] {
             let parsed = parser.parse(raw, &filters);
             assert_scoreless_cass_selection(&held, &cx, &parsed.query, &first_two);
@@ -2164,8 +2174,14 @@ fn typed_scoreless_selection_covers_mixed_cass_and_retained_images() {
 
         index.commit(&cx).await.expect("seal the visible Delta");
         assert!(reader.refresh(&cx).await.unwrap());
-        assert_eq!(reader.collect_preparsed_docids(&cx, &scoped.query).unwrap(), selected);
-        assert_eq!(index.collect_preparsed_docids(&cx, &scoped.query).unwrap(), selected);
+        assert_eq!(
+            reader.collect_preparsed_docids(&cx, &scoped.query).unwrap(),
+            selected
+        );
+        assert_eq!(
+            index.collect_preparsed_docids(&cx, &scoped.query).unwrap(),
+            selected
+        );
         let checkpoint = SourceCheckpointV1::derive(&CommitRange { low: 1, high: 4 });
         let budget = 16 * 1024 * 1024;
         let image = index
@@ -2184,13 +2200,16 @@ fn typed_scoreless_selection_covers_mixed_cass_and_retained_images() {
         .expect("admit the retained image against its independent receipt");
         let immutable = QuillSnapshotIndex::new(&cx, admitted, config()).unwrap();
         assert_eq!(
-            immutable.collect_preparsed_docids(&cx, &scoped.query).unwrap(),
+            immutable
+                .collect_preparsed_docids(&cx, &scoped.query)
+                .unwrap(),
             selected
         );
 
         let snippet_config = frankensearch_quill::SnippetConfig::default();
         for result in [
-            held.search_with_snippets(&cx, "alpha", 10, &snippet_config).map(drop),
+            held.search_with_snippets(&cx, "alpha", 10, &snippet_config)
+                .map(drop),
             held.snippets_for_documents(&cx, "alpha", &first_two, &snippet_config, 4096)
                 .map(drop),
             held.explain_document(&cx, "alpha", first_two[0]).map(drop),
@@ -2200,7 +2219,9 @@ fn typed_scoreless_selection_covers_mixed_cass_and_retained_images() {
             immutable
                 .snippets_for_documents(&cx, "alpha", &first_two, &snippet_config, 4096)
                 .map(drop),
-            immutable.explain_document(&cx, "alpha", first_two[0]).map(drop),
+            immutable
+                .explain_document(&cx, "alpha", first_two[0])
+                .map(drop),
         ] {
             assert!(matches!(
                 result,
@@ -2209,15 +2230,33 @@ fn typed_scoreless_selection_covers_mixed_cass_and_retained_images() {
             ));
         }
 
-        index.delete_all(&cx).await.expect("publish an empty successor");
-        assert!(index.collect_preparsed_docids(&cx, &Query::all()).unwrap().is_empty());
+        index
+            .delete_all(&cx)
+            .await
+            .expect("publish an empty successor");
+        assert!(
+            index
+                .collect_preparsed_docids(&cx, &Query::all())
+                .unwrap()
+                .is_empty()
+        );
         assert!(reader.refresh(&cx).await.unwrap());
-        assert!(reader.collect_preparsed_docids(&cx, &Query::all()).unwrap().is_empty());
+        assert!(
+            reader
+                .collect_preparsed_docids(&cx, &Query::all())
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
-            immutable.collect_preparsed_docids(&cx, &Query::all()).unwrap(),
+            immutable
+                .collect_preparsed_docids(&cx, &Query::all())
+                .unwrap(),
             all
         );
-        assert_eq!(assert_scoreless_cass_selection(&held, &cx, &Query::all(), &all_ids), all);
+        assert_eq!(
+            assert_scoreless_cass_selection(&held, &cx, &Query::all(), &all_ids),
+            all
+        );
 
         let invalid = Query::boost(Query::empty(), f32::NAN);
         assert!(index.collect_preparsed_docids(&cx, &invalid).is_err());
@@ -2265,7 +2304,10 @@ fn scoreless_sessions_preserve_string_selection_and_enforce_query_fuel() {
                 .unwrap(),
             ids
         );
-        control.commit(&cx).await.expect("seal before deleting all rows");
+        control
+            .commit(&cx)
+            .await
+            .expect("seal before deleting all rows");
         control.delete_all(&cx).await.unwrap();
         assert_eq!(control_pin.collect_docids(&cx, "alpha").unwrap(), ids);
         let mut retained: Vec<_> = ids
@@ -2290,7 +2332,10 @@ fn scoreless_sessions_preserve_string_selection_and_enforce_query_fuel() {
             held.collect_preparsed_docids(&cx, &frankensearch_quill::Query::all()),
             index.collect_preparsed_docids(&cx, &frankensearch_quill::Query::all()),
         ] {
-            assert!(matches!(result, Err(QuillIndexError::QueryFuelExhausted { .. })));
+            assert!(matches!(
+                result,
+                Err(QuillIndexError::QueryFuelExhausted { .. })
+            ));
         }
     });
 }
@@ -2343,9 +2388,11 @@ fn retained_enriched_sessions_survive_replacement_deletion_and_sealing() {
         index
             .index_documents_visible(
                 &cx,
-                &[IndexableDocument::new("deleted", "alpha lantern <delta> ember")
-                    .with_title("Alpha note")
-                    .with_metadata("revision", "old")],
+                &[
+                    IndexableDocument::new("deleted", "alpha lantern <delta> ember")
+                        .with_title("Alpha note")
+                        .with_metadata("revision", "old"),
+                ],
             )
             .await
             .expect("publish the unsealed row");
@@ -2363,7 +2410,10 @@ fn retained_enriched_sessions_survive_replacement_deletion_and_sealing() {
             .expect("current-handle enriched control");
         assert_eq!(expected.len(), 2);
         for hit in &expected {
-            let snippet = hit.snippet.as_deref().expect("stored source is highlighted");
+            let snippet = hit
+                .snippet
+                .as_deref()
+                .expect("stored source is highlighted");
             assert!(snippet.contains("<mark>alpha</mark>"));
             assert!(snippet.contains("&lt;"));
             assert_eq!(hit.metadata.as_deref().unwrap()["revision"], "old");
@@ -2395,7 +2445,12 @@ fn retained_enriched_sessions_survive_replacement_deletion_and_sealing() {
             .unwrap();
         let sealed_explanations: Vec<_> = sealed_expected
             .iter()
-            .map(|hit| reader.explain_document(&cx, query, &hit.document_id).unwrap().unwrap())
+            .map(|hit| {
+                reader
+                    .explain_document(&cx, query, &hit.document_id)
+                    .unwrap()
+                    .unwrap()
+            })
             .collect();
 
         index
@@ -2416,22 +2471,33 @@ fn retained_enriched_sessions_survive_replacement_deletion_and_sealing() {
             )
             .await
             .expect("publish a different matching row");
-        index.commit(&cx).await.expect("seal deletion and successor");
+        index
+            .commit(&cx)
+            .await
+            .expect("seal deletion and successor");
         assert!(reader.refresh(&cx).await.unwrap());
         let current = reader
             .search_with_snippets(&cx, query, 10, &snippet_config)
             .unwrap();
         assert_eq!(current.len(), 1);
         assert_eq!(current[0].document_id, "successor");
-        assert_eq!(reader.explain_document(&cx, query, "replaced").unwrap(), None);
-        assert_eq!(reader.explain_document(&cx, query, "deleted").unwrap(), None);
+        assert_eq!(
+            reader.explain_document(&cx, query, "replaced").unwrap(),
+            None
+        );
+        assert_eq!(
+            reader.explain_document(&cx, query, "deleted").unwrap(),
+            None
+        );
         drop(index);
 
         let reopened = QuillSearchIndex::open(&cx, directory.path(), config())
             .await
             .expect("fresh open after the writer is gone");
         assert_enriched_hits_match(
-            &reopened.search_with_snippets(&cx, query, 10, &snippet_config).unwrap(),
+            &reopened
+                .search_with_snippets(&cx, query, 10, &snippet_config)
+                .unwrap(),
             &current,
         );
         for (session, expected, explanations) in [
@@ -2439,7 +2505,9 @@ fn retained_enriched_sessions_survive_replacement_deletion_and_sealing() {
             (&sealed, &sealed_expected, &sealed_explanations),
         ] {
             assert_enriched_hits_match(
-                &session.search_with_snippets(&cx, query, 10, &snippet_config).unwrap(),
+                &session
+                    .search_with_snippets(&cx, query, 10, &snippet_config)
+                    .unwrap(),
                 expected,
             );
             assert_eq!(
@@ -2450,11 +2518,17 @@ fn retained_enriched_sessions_survive_replacement_deletion_and_sealing() {
             );
             for (hit, explanation) in expected.iter().zip(explanations) {
                 assert_eq!(
-                    session.explain_document(&cx, query, &hit.document_id).unwrap().as_ref(),
+                    session
+                        .explain_document(&cx, query, &hit.document_id)
+                        .unwrap()
+                        .as_ref(),
                     Some(explanation)
                 );
             }
-            assert_eq!(session.explain_document(&cx, query, "successor").unwrap(), None);
+            assert_eq!(
+                session.explain_document(&cx, query, "successor").unwrap(),
+                None
+            );
             assert_eq!(
                 session
                     .snippets_for_documents(&cx, query, &["plain"], &snippet_config, 2)
@@ -2530,7 +2604,10 @@ fn retained_enriched_image_reopens_without_the_original_index() {
         std::fs::write(&image_path, image.bytes()).expect("persist the image");
         drop(image);
 
-        index.delete_all(&cx).await.expect("publish an empty successor");
+        index
+            .delete_all(&cx)
+            .await
+            .expect("publish an empty successor");
         assert!(index.search_results(&cx, "alpha", 10).unwrap().is_empty());
         drop(index);
         std::fs::rename(&source, directory.path().join("retired-source"))
@@ -2551,7 +2628,9 @@ fn retained_enriched_image_reopens_without_the_original_index() {
             let immutable = QuillSnapshotIndex::new(&cx, admitted, config())
                 .expect("construct an image-only reader");
             assert_enriched_hits_match(
-                &immutable.search_with_snippets(&cx, query, 10, &snippet_config).unwrap(),
+                &immutable
+                    .search_with_snippets(&cx, query, 10, &snippet_config)
+                    .unwrap(),
                 &expected,
             );
             assert_eq!(
@@ -2562,13 +2641,25 @@ fn retained_enriched_image_reopens_without_the_original_index() {
             );
             for (hit, explanation) in expected.iter().zip(&expected_explanations) {
                 assert_eq!(
-                    immutable.explain_document(&cx, query, &hit.document_id).unwrap().as_ref(),
+                    immutable
+                        .explain_document(&cx, query, &hit.document_id)
+                        .unwrap()
+                        .as_ref(),
                     Some(explanation)
                 );
             }
-            assert_eq!(immutable.explain_document(&cx, query, "missing").unwrap(), None);
-            assert_eq!(immutable.explain_document(&cx, query, "other").unwrap(), None);
-            assert!(!source.exists(), "enriched reads must not recreate or consult the source");
+            assert_eq!(
+                immutable.explain_document(&cx, query, "missing").unwrap(),
+                None
+            );
+            assert_eq!(
+                immutable.explain_document(&cx, query, "other").unwrap(),
+                None
+            );
+            assert!(
+                !source.exists(),
+                "enriched reads must not recreate or consult the source"
+            );
         }
     });
 }
@@ -2625,7 +2716,8 @@ fn retained_enriched_reads_keep_cancellation_and_fuel_limits() {
                 .map(drop),
             held.snippets_for_documents(&cx, "alpha lantern", &selected, &snippet_config, 4096)
                 .map(drop),
-            held.explain_document(&cx, "alpha lantern", "first").map(drop),
+            held.explain_document(&cx, "alpha lantern", "first")
+                .map(drop),
             immutable
                 .search_with_snippets(&cx, "alpha lantern", 10, &snippet_config)
                 .map(drop),
@@ -2644,7 +2736,8 @@ fn retained_enriched_reads_keep_cancellation_and_fuel_limits() {
 
         cx.set_cancel_requested(true);
         for result in [
-            held.search_with_snippets(&cx, "", 0, &snippet_config).map(drop),
+            held.search_with_snippets(&cx, "", 0, &snippet_config)
+                .map(drop),
             held.snippets_for_documents(&cx, "", &[], &snippet_config, 0)
                 .map(drop),
             held.explain_document(&cx, "", "missing").map(drop),
@@ -2659,13 +2752,20 @@ fn retained_enriched_reads_keep_cancellation_and_fuel_limits() {
             assert!(matches!(result, Err(QuillIndexError::Cancelled { .. })));
         }
         cx.set_cancel_requested(false);
-        assert!(held.search_with_snippets(&cx, "", 0, &snippet_config).unwrap().is_empty());
+        assert!(
+            held.search_with_snippets(&cx, "", 0, &snippet_config)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             immutable
                 .snippets_for_documents(&cx, "", &selected, &snippet_config, 0)
                 .unwrap(),
             vec![None, None]
         );
-        assert_eq!(immutable.explain_document(&cx, "", "missing").unwrap(), None);
+        assert_eq!(
+            immutable.explain_document(&cx, "", "missing").unwrap(),
+            None
+        );
     });
 }

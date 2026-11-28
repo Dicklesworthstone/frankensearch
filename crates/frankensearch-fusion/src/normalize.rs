@@ -730,17 +730,11 @@ mod tests {
         z_score_normalize(&mut scores);
         // Three symmetric observations have z-scores -sqrt(3/2), 0, sqrt(3/2).
         let offset = 1.5_f32.sqrt() / 6.0;
-        assert_approx_slice(
-            &scores,
-            &[0.5 - offset, 0.5, 0.5 + offset, 0.0, 0.0, 0.0],
-        );
+        assert_approx_slice(&scores, &[0.5 - offset, 0.5, 0.5 + offset, 0.0, 0.0, 0.0]);
         assert!(scores.iter().all(|score| score.is_finite()));
 
         // These spans fit in f32; only their squared deviations overflow.
-        for mut pair in [
-            [f32::MAX / 2.0, f32::MAX],
-            [-f32::MAX, -f32::MAX / 2.0],
-        ] {
+        for mut pair in [[f32::MAX / 2.0, f32::MAX], [-f32::MAX, -f32::MAX / 2.0]] {
             z_score_normalize(&mut pair);
             assert_approx_slice(&pair, &[1.0 / 3.0, 2.0 / 3.0]);
         }

@@ -4276,12 +4276,15 @@ impl TwoTierSearcher {
             // Admit the identity that actually accompanied this response before
             // reading feedback vectors, scoring or traversing the graph. The
             // provider's advertised identity cannot relabel a foreign response.
-            let identity = quality_identity.as_ref().ok_or_else(|| SearchError::InvalidConfig {
-                field: "query_embedding.quality.identity".to_owned(),
-                value: "missing_bound_response".to_owned(),
-                reason: "owner-backed quality search requires the actual bound response identity"
-                    .to_owned(),
-            })?;
+            let identity = quality_identity
+                .as_ref()
+                .ok_or_else(|| SearchError::InvalidConfig {
+                    field: "query_embedding.quality.identity".to_owned(),
+                    value: "missing_bound_response".to_owned(),
+                    reason:
+                        "owner-backed quality search requires the actual bound response identity"
+                            .to_owned(),
+                })?;
             let bound = BoundQueryEmbedding::new(quality_vec.clone(), identity.clone())?;
             let embeddings = TieredQueryEmbeddings::quality_only(bound);
             self.index.activate_owner_backed_search(cx, &embeddings)?;

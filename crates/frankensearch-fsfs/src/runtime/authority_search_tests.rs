@@ -1533,7 +1533,6 @@ fn authority_search_model_loading_initial_and_refinement_share_one_budget() {
     });
 }
 
-
 const RERANK_QUERY: &str = "semantic-query how can network failures be recovered";
 
 #[derive(Clone, Copy)]
@@ -1611,16 +1610,18 @@ impl frankensearch_core::Reranker for RerankProbe {
             let mut scores: Vec<_> = documents
                 .iter()
                 .enumerate()
-                .map(|(original_rank, document)| frankensearch_core::RerankScore {
-                    doc_id: document.doc_id.clone(),
-                    score: if document.doc_id == self.preferred {
-                        1.0
-                    } else {
-                        0.0
+                .map(
+                    |(original_rank, document)| frankensearch_core::RerankScore {
+                        doc_id: document.doc_id.clone(),
+                        score: if document.doc_id == self.preferred {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        original_rank,
+                        raw_logit: None,
                     },
-                    original_rank,
-                    raw_logit: None,
-                })
+                )
                 .collect();
             if matches!(self.behavior, RerankBehavior::Malformed) {
                 scores[0].doc_id = "foreign-document".to_owned();
@@ -1802,7 +1803,10 @@ fn authority_rerank_stream_delivers_retrieval_before_scoring_and_keeps_failures_
                 let frames = authority_frames(&wire.flushed.lock().unwrap());
                 assert_eq!(model.calls.load(Ordering::SeqCst), 1);
                 assert_eq!(
-                    frames.iter().filter(|frame| frame["event"] == "terminal").count(),
+                    frames
+                        .iter()
+                        .filter(|frame| frame["event"] == "terminal")
+                        .count(),
                     1
                 );
                 let pages: Vec<_> = frames
@@ -1828,9 +1832,11 @@ fn authority_rerank_stream_delivers_retrieval_before_scoring_and_keeps_failures_
                     );
                 } else {
                     assert!(result.is_err());
-                    assert!(pages.iter().all(|page| {
-                        page["native_authority"]["rerank_applied"] == false
-                    }));
+                    assert!(
+                        pages
+                            .iter()
+                            .all(|page| { page["native_authority"]["rerank_applied"] == false })
+                    );
                 }
                 assert_eq!(phases, expected);
                 for (seq, frame) in frames.iter().enumerate() {
@@ -1856,12 +1862,19 @@ fn authority_rerank_stream_delivers_retrieval_before_scoring_and_keeps_failures_
 fn authority_rerank_admission_skips_non_rerank_shapes_and_refuses_missing_providers() {
     run_test_with_cx(|cx| async move {
         let fixture = Fixture::new(&cx, Topology::Fast).await;
-        for case in ["missing", "filter", "receipt", "empty", "complement", "disabled"] {
+        for case in [
+            "missing",
+            "filter",
+            "receipt",
+            "empty",
+            "complement",
+            "disabled",
+        ] {
             let mut runtime = fixture.runtime(Some("fast"), RERANK_QUERY, 1);
             runtime.config.search.rerank = true;
-            runtime.reranker = Arc::new(std::sync::OnceLock::from(
-                crate::runtime::RerankerSlot(None),
-            ));
+            runtime.reranker = Arc::new(std::sync::OnceLock::from(crate::runtime::RerankerSlot(
+                None,
+            )));
             match case {
                 "filter" => runtime.cli_input.filter = Some("metadata:lang".to_owned()),
                 "receipt" => {
@@ -1958,20 +1971,19 @@ fn authority_rerank_uses_its_own_deadline_after_quality_is_delivered() {
         runtime.cli_input.format = OutputFormat::Jsonl;
         let mut wire = RerankTransport::default();
         let flushed = Arc::clone(&wire.flushed);
-        let mut query = Box::pin(runtime.run_authority_search_with_writer_and_loader(
-            &cx,
-            &mut wire,
-            |tier| {
-                let producer: Arc<dyn Embedder> = match tier {
-                    EmbedderTierTag::Fast => fixture.fast.clone(),
-                    EmbedderTierTag::Quality => {
-                        clock.advance(4_000_000);
-                        fixture.quality.clone()
-                    }
-                };
-                ready(Ok(producer))
-            },
-        ));
+        let mut query =
+            Box::pin(
+                runtime.run_authority_search_with_writer_and_loader(&cx, &mut wire, |tier| {
+                    let producer: Arc<dyn Embedder> = match tier {
+                        EmbedderTierTag::Fast => fixture.fast.clone(),
+                        EmbedderTierTag::Quality => {
+                            clock.advance(4_000_000);
+                            fixture.quality.clone()
+                        }
+                    };
+                    ready(Ok(producer))
+                }),
+            );
         assert!(
             query
                 .as_mut()

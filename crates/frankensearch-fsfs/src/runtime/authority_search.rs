@@ -16,8 +16,7 @@ use frankensearch::native_ann::{
     NativePhaseCandidates, NativeSearchPhase,
 };
 use frankensearch_core::{
-    Embedder, EmbedderTierTag, Reranker, ScoredResult, SearchError, SearchResult,
-    with_cancellation,
+    Embedder, EmbedderTierTag, Reranker, ScoredResult, SearchError, SearchResult, with_cancellation,
 };
 use frankensearch_fusion::RrfConfig;
 use serde::Serialize;
@@ -700,8 +699,7 @@ impl FsfsRuntime {
                     max_source_bytes,
                 )?;
             }
-            let progressive_delivery =
-                self.cli_input.stream && (defer_quality || rerank.is_some());
+            let progressive_delivery = self.cli_input.stream && (defer_quality || rerank.is_some());
             let mut published_phase = false;
             let mut final_page = None;
             let mut quality_started = mode.needs_quality() && !defer_quality;

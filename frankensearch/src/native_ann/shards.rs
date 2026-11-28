@@ -1038,7 +1038,8 @@ mod tests {
                 "fsvi-v2".clone_into(&mut foreign_storage.identity.storage.format);
                 for k in [0, 1] {
                     assert!(matches!(
-                        set.search_text(&cx, &foreign_storage, "query", k, None).await,
+                        set.search_text(&cx, &foreign_storage, "query", k, None)
+                            .await,
                         Err(SearchError::InvalidConfig { .. })
                     ));
                 }

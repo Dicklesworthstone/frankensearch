@@ -808,11 +808,9 @@ mod exact_cache_ann_policy {
             let mut identity = fixture.binding.frozen_identity().identity.clone();
             "in-memory-f32".clone_into(&mut identity.storage.format);
             "native-f32-values".clone_into(&mut identity.storage.endianness);
-            let query = frankensearch_core::BoundQueryEmbedding::new(
-                vec![0.0, 1.0, 0.0, 0.0],
-                identity,
-            )
-            .unwrap();
+            let query =
+                frankensearch_core::BoundQueryEmbedding::new(vec![0.0, 1.0, 0.0, 0.0], identity)
+                    .unwrap();
             let embeddings = frankensearch_core::TieredQueryEmbeddings::fast_only(query);
             let search = |index: &TwoTierIndex| {
                 index
@@ -844,10 +842,7 @@ mod exact_cache_ann_policy {
                 ));
                 assert!(Arc::ptr_eq(&retained, &fixture.cache.current()));
                 assert!(!fixture.cache.current().has_fast_ann());
-                assert_eq!(
-                    search(&fixture.cache.current()),
-                    expected_hits
-                );
+                assert_eq!(search(&fixture.cache.current()), expected_hits);
                 assert_eq!(
                     std::fs::read(fixture.paths.fast_index()).unwrap(),
                     source_bytes

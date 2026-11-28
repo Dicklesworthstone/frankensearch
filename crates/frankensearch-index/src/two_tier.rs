@@ -9549,8 +9549,7 @@ mod tests {
             "the quality tier must serve its own vectors, not the fast tier's"
         );
         assert_eq!(
-            search_admitted_fast_fixture(&index, &[0.0, 1.0, 0.0, 0.0], 1)
-                .expect("fast search")[0]
+            search_admitted_fast_fixture(&index, &[0.0, 1.0, 0.0, 0.0], 1).expect("fast search")[0]
                 .doc_id,
             "doc-b",
             "the fast tier keeps serving its own vectors"
@@ -10454,11 +10453,7 @@ mod tests {
             let quality_path = directory.path().join("quality.fsvi");
             let (fast, fast_identity) = fsvi_v2_binding("raw-guard-fast", 2, 1);
             let (quality, quality_identity) = fsvi_v2_binding("raw-guard-quality", 2, 1);
-            write_v2_tier(
-                &fast_path,
-                &fast,
-                &[("a", &[1.0, 0.0]), ("b", &[0.0, 1.0])],
-            );
+            write_v2_tier(&fast_path, &fast, &[("a", &[1.0, 0.0]), ("b", &[0.0, 1.0])]);
             write_v2_tier(
                 &quality_path,
                 &quality,
@@ -10515,7 +10510,9 @@ mod tests {
                             Some(SearchParams::default()),
                         )
                         .map(|_| ()),
-                    index.search_fast_classified(foreign.vector(), limit).map(|_| ()),
+                    index
+                        .search_fast_classified(foreign.vector(), limit)
+                        .map(|_| ()),
                     index
                         .search_fast_classified_with_params(foreign.vector(), limit, None)
                         .map(|_| ()),
@@ -10602,7 +10599,9 @@ mod tests {
             .collect();
         let query = bound_query(&quality_identity, &[0.0, 1.0]);
         assert_eq!(
-            index.quality_scores_for_hits_with_producer(&cx, &query, &hits).unwrap(),
+            index
+                .quality_scores_for_hits_with_producer(&cx, &query, &hits)
+                .unwrap(),
             [Some(1.0), None, Some(0.0), Some(1.0)]
         );
         let mut foreign_producer = quality_identity.clone();
@@ -10610,7 +10609,10 @@ mod tests {
         assert_eq!(foreign_producer.space, quality_identity.space);
         for (identity, field) in [
             (&fast_identity, "query_embedding.quality.space_identity"),
-            (&foreign_producer, "search_activation.quality.producer_conformance"),
+            (
+                &foreign_producer,
+                "search_activation.quality.producer_conformance",
+            ),
         ] {
             let foreign = bound_query(identity, &[0.0, 0.0]);
             for batch in [&[][..], hits.as_slice()] {
@@ -10636,14 +10638,23 @@ mod tests {
         let mut builder = TwoTierIndex::create(directory.path(), TwoTierConfig::default()).unwrap();
         builder.set_fast_identity(&fast).unwrap();
         builder.set_quality_identity(&quality).unwrap();
-        builder.add_record("a", &[1.0, 0.0], Some(&[0.0, 1.0])).unwrap();
+        builder
+            .add_record("a", &[1.0, 0.0], Some(&[0.0, 1.0]))
+            .unwrap();
         let index = builder.finish().unwrap();
         let hits = index.search_fast(&[1.0, 0.0], 1).unwrap();
         let query = BoundQueryEmbedding::new(vec![0.0, 1.0], quality).unwrap();
         let cx = Cx::for_testing();
-        assert_eq!(index.quality_scores_for_hits(query.vector(), &hits).unwrap(), [Some(1.0)]);
         assert_eq!(
-            index.quality_scores_for_hits_with_producer(&cx, &query, &hits).unwrap(),
+            index
+                .quality_scores_for_hits(query.vector(), &hits)
+                .unwrap(),
+            [Some(1.0)]
+        );
+        assert_eq!(
+            index
+                .quality_scores_for_hits_with_producer(&cx, &query, &hits)
+                .unwrap(),
             [Some(1.0)]
         );
         let wrong = BoundQueryEmbedding::new(vec![0.0, 1.0], fast).unwrap();
