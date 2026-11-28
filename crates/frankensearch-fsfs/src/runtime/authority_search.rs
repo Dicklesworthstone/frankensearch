@@ -7,14 +7,18 @@
 use std::future::Future;
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::time::Instant;
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use asupersync::Cx;
 use frankensearch::native_ann::{
     NativeGenerationReceipt, NativeGenerationSnapshot, NativeGenerationTopology,
     NativePhaseCandidates, NativeSearchPhase,
 };
-use frankensearch_core::{Embedder, EmbedderTierTag, ScoredResult, SearchError, SearchResult};
+use frankensearch_core::{
+    Embedder, EmbedderTierTag, Reranker, ScoredResult, SearchError, SearchResult,
+    with_cancellation,
+};
 use frankensearch_fusion::RrfConfig;
 use serde::Serialize;
 
@@ -27,6 +31,7 @@ use crate::adapters::format_emitter::{
 };
 use crate::config::DegradationOverrideMode;
 use crate::output_schema::{OutputEnvelope, output_error_from};
+use crate::query_planning::QueryPlanner;
 use crate::stream_protocol::{
     StreamEvent, StreamFrame, StreamProgressEvent, StreamResultEvent, StreamStartedEvent,
     terminal_event_completed, terminal_event_from_error,
@@ -127,6 +132,11 @@ struct AuthorityPage {
     results: Vec<AuthoritySearchHit>,
 }
 
+struct AuthorityRerank {
+    model: Arc<dyn Reranker>,
+    window: usize,
+}
+
 fn refused(field: &str, reason: &str) -> SearchError {
     SearchError::InvalidConfig {
         field: format!("search.authority_{field}"),
@@ -163,6 +173,13 @@ impl FsfsRuntime {
             .await
     }
 
+    fn authority_rerank_requested(&self) -> bool {
+        self.cli_input
+            .overrides
+            .rerank
+            .unwrap_or(self.config.search.rerank)
+    }
+
     fn validate_authority_policy(&self, mode: AuthorityMode) -> SearchResult<()> {
         if self.config.search.explain || self.cli_input.overrides.explain == Some(true) {
             return Err(refused(
@@ -173,18 +190,20 @@ impl FsfsRuntime {
         if self
             .cli_input
             .overrides
-            .rerank
-            .unwrap_or(self.config.search.rerank)
-            || self
-                .cli_input
-                .overrides
-                .ranking_priors
-                .unwrap_or(self.config.search.ranking_priors)
+            .ranking_priors
+            .unwrap_or(self.config.search.ranking_priors)
             || self.config.search.shadow_mode
         {
             return Err(refused(
                 "policy",
-                "native receipt search does not support fsfs reranking, ranking priors, or shadow observations",
+                "native receipt search does not support fsfs ranking priors or shadow observations",
+            ));
+        }
+        let rerank = self.authority_rerank_requested();
+        if rerank && mode == AuthorityMode::Lexical {
+            return Err(refused(
+                "rerank",
+                "native receipt reranking requires fast, quality, full, or partial mode",
             ));
         }
         if self
@@ -199,7 +218,7 @@ impl FsfsRuntime {
                 "select the native mode explicitly with --authority-mode; pressure degradation overrides cannot change a trusted receipt query",
             ));
         }
-        if mode.needs_quality()
+        if (mode.needs_quality() || rerank)
             && (self
                 .cli_input
                 .overrides
@@ -225,7 +244,7 @@ impl FsfsRuntime {
         {
             return Err(refused(
                 "policy",
-                "the selected mode requires quality; choose a profile that permits quality, disable search.fast_only with --no-fast-only, and clear deferred-quality, hard-pause, and quality-circuit policy",
+                "the selected mode or reranking requires quality work; choose a profile that permits quality, disable search.fast_only with --no-fast-only, and clear deferred-quality, hard-pause, and quality-circuit policy",
             ));
         }
         if mode != AuthorityMode::Lexical {
@@ -243,6 +262,87 @@ impl FsfsRuntime {
             ));
         }
         Ok(())
+    }
+
+    async fn prepare_authority_rerank(
+        &self,
+        cx: &Cx,
+        query: &str,
+        limit: usize,
+        available: usize,
+    ) -> SearchResult<Option<AuthorityRerank>> {
+        if !self.authority_rerank_requested()
+            || limit == 0
+            || Self::is_lexical_complement_query(query)
+        {
+            return Ok(None);
+        }
+        let mut runtime = self.clone();
+        runtime.config.search.rerank = true;
+        runtime.config.search.fast_only = self
+            .cli_input
+            .overrides
+            .fast_only
+            .unwrap_or(self.config.search.fast_only);
+        runtime.config.pressure.profile = self
+            .cli_input
+            .overrides
+            .profile
+            .unwrap_or(self.config.pressure.profile);
+        let window = QueryPlanner::from_fsfs(&runtime.config)
+            .budget_for_query(query, Some(Self::resolve_planning_limit(limit)))
+            .rerank_depth
+            .min(available);
+        if window == 0 {
+            return Ok(None);
+        }
+        // Reuse fsfs's verified local model and caller-owned worker pool. An
+        // explicitly requested native stage cannot report an unreranked page
+        // as success because the cross-encoder was absent or failed to load.
+        let model = runtime.prepared_reranker(cx).await?.ok_or_else(|| {
+            SearchError::RerankerUnavailable {
+                model: super::FSFS_RERANKER_MODEL_ID.to_owned(),
+            }
+        })?;
+        Ok(Some(AuthorityRerank { model, window }))
+    }
+
+    async fn with_authority_rerank_deadline<F, T>(&self, cx: &Cx, work: F) -> SearchResult<T>
+    where
+        F: Future<Output = SearchResult<T>>,
+    {
+        let budget_ms = self.config.search.rerank_timeout_ms;
+        let started = Instant::now();
+        let deadline = cx.now() + Duration::from_millis(budget_ms);
+        with_cancellation(cx, "rerank", async {
+            let mut timed = std::pin::pin!(asupersync::time::timeout_at(deadline, work));
+            std::future::poll_fn(|task_cx| {
+                if let Err(error) =
+                    Self::rerank_deadline_checkpoint(cx, deadline, started, budget_ms)
+                {
+                    return Poll::Ready(Err(error));
+                }
+                let result = timed.as_mut().poll(task_cx);
+                // Retained-source loading and synchronous inference can cross
+                // the deadline within one poll. Refuse their late result too.
+                if let Err(error) =
+                    Self::rerank_deadline_checkpoint(cx, deadline, started, budget_ms)
+                {
+                    return Poll::Ready(Err(error));
+                }
+                result.map(|result| {
+                    result.unwrap_or_else(|_| {
+                        Err(SearchError::SearchTimeout {
+                            elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                            budget_ms,
+                        })
+                    })
+                })
+            })
+            .await
+        })
+        .await
     }
 
     /// The injectable loader changes only model acquisition. Receipt/root,
@@ -319,6 +419,7 @@ impl FsfsRuntime {
                     results,
                 } = page;
                 let stage = match (phase, mode) {
+                    ("reranked", _) => "rerank",
                     ("refined", _) | (_, "quality") => "retrieve.quality",
                     (_, "lexical") => "retrieve.lexical",
                     _ => "retrieve.fast",
@@ -450,6 +551,10 @@ impl FsfsRuntime {
         } else {
             requested.min(available)
         };
+        let rerank_requested = self.authority_rerank_requested();
+        let rerank = self
+            .prepare_authority_rerank(cx, &query, limit, available)
+            .await?;
         let fast = if mode.needs_fast() {
             Some(load(EmbedderTierTag::Fast).await?)
         } else {
@@ -474,9 +579,9 @@ impl FsfsRuntime {
         };
         retained_search_checkpoint(cx)?;
 
-        let hydrate = async |phase: &'static str, results, candidates| {
+        let hydrate = async |phase: &'static str, results, candidates, evaluated: usize| {
             retained_search_checkpoint(cx)?;
-            if cx.blocking_pool_handle().is_some() {
+            let mut page = if cx.blocking_pool_handle().is_some() {
                 let selected = receipt.clone();
                 let snapshot = Arc::clone(&snapshot);
                 let context = cx.clone();
@@ -509,9 +614,19 @@ impl FsfsRuntime {
                     max_source_bytes,
                     eligible_documents,
                 )
+            }?;
+            if rerank_requested {
+                page.evidence["rerank_applied"] = (phase == "reranked").into();
+                page.evidence["rerank_window"] =
+                    rerank.as_ref().map_or(0, |plan| plan.window).into();
+                page.evidence["evaluated"] = evaluated.into();
+                if let Some(plan) = &rerank {
+                    page.evidence["reranker"] = plan.model.id().into();
+                }
             }
+            Ok::<_, SearchError>(page)
         };
-        let (phase, results, candidates) = if mode == AuthorityMode::Lexical {
+        let (phase, results, candidates, evaluated) = if mode == AuthorityMode::Lexical {
             (
                 "initial",
                 match &scope {
@@ -519,6 +634,7 @@ impl FsfsRuntime {
                     None => snapshot.search_lexical_text(cx, &query, limit).await?,
                 },
                 None,
+                0,
             )
         } else {
             let pool = self
@@ -577,10 +693,24 @@ impl FsfsRuntime {
                 },
                 self.effective_quality_weight(),
             )?;
+            if let Some(plan) = &rerank {
+                search = search.with_retained_reranker(
+                    plan.model.as_ref(),
+                    plan.window,
+                    max_source_bytes,
+                )?;
+            }
+            let progressive_delivery =
+                self.cli_input.stream && (defer_quality || rerank.is_some());
+            let mut published_phase = false;
             let mut final_page = None;
             let mut quality_started = mode.needs_quality() && !defer_quality;
+            let mut reranking = false;
             loop {
-                let next = if quality_started {
+                let next = if reranking {
+                    self.with_authority_rerank_deadline(cx, search.next_phase())
+                        .await?
+                } else if quality_started {
                     quality_runtime
                         .with_quality_deadline(cx, search.next_phase())
                         .await?
@@ -588,28 +718,41 @@ impl FsfsRuntime {
                     search.next_phase().await?
                 };
                 let Some(next) = next else { break };
-                let complete = matches!(&next, NativeSearchPhase::Refined { .. })
+                let retrieval_complete = matches!(&next, NativeSearchPhase::Refined { .. })
                     || matches!(mode, AuthorityMode::Fast | AuthorityMode::Quality);
                 let page = match next {
                     NativeSearchPhase::Initial {
                         results,
                         candidates,
-                    } => ("initial", results, Some(candidates)),
+                    } => ("initial", results, Some(candidates), 0),
                     NativeSearchPhase::Refined {
                         results,
                         candidates,
-                    } => ("refined", results, Some(candidates)),
+                    } => ("refined", results, Some(candidates), 0),
+                    NativeSearchPhase::Reranked {
+                        results,
+                        candidates,
+                        evaluated,
+                    } => ("reranked", results, Some(candidates), evaluated),
                     NativeSearchPhase::RefinementFailed { error, .. }
                     | NativeSearchPhase::RerankFailed { error, .. } => return Err(error),
-                    NativeSearchPhase::Reranked { .. } => {
-                        return Err(refused("phase", "unrequested reranking phase"));
-                    }
                 };
-                if defer_quality && !quality_started {
-                    let payload = hydrate(page.0, page.1, page.2).await?;
+                if progressive_delivery {
+                    let payload = hydrate(page.0, page.1, page.2, page.3).await?;
                     retained_search_checkpoint(cx)?;
                     publish(payload, &snapshot)?;
                     retained_search_checkpoint(cx)?;
+                    published_phase = true;
+                } else {
+                    final_page = Some(page);
+                }
+                // Empty and exclusion-only queries can finish without the
+                // configured rerank stage. A finished iterator needs no new
+                // timeout just to drain it, and never invents a reranked page.
+                if search.is_finished() {
+                    break;
+                }
+                if defer_quality && !quality_started {
                     quality_runtime.quality_budget_started_at = Some(cx.now());
                     let producer = quality_runtime
                         .with_quality_deadline(cx, load(EmbedderTierTag::Quality))
@@ -617,17 +760,14 @@ impl FsfsRuntime {
                     let producer = deferred_producer.get_or_init(|| producer);
                     search.bind_deferred_quality(producer.as_ref())?;
                     quality_started = true;
-                } else {
-                    final_page = Some(page);
                 }
-                // Reranking is not requested on this route. Do not start a
-                // fresh timeout check just to drain a completed query to None.
-                if complete {
-                    break;
+                if retrieval_complete {
+                    // Quality has completed. Retained source hydration and
+                    // reranking have their own budget after its page is sent.
+                    reranking = true;
                 }
             }
-            if defer_quality && final_page.is_none() && quality_started {
-                // An empty Initial can exhaust the iterator without a Refined page.
+            if progressive_delivery && published_phase {
                 return Ok(());
             }
             final_page.ok_or_else(|| {
@@ -635,7 +775,7 @@ impl FsfsRuntime {
             })?
         };
         retained_search_checkpoint(cx)?;
-        let payload = hydrate(phase, results, candidates).await?;
+        let payload = hydrate(phase, results, candidates, evaluated).await?;
         retained_search_checkpoint(cx)?;
         publish(payload, &snapshot)
     }

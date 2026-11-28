@@ -981,8 +981,10 @@ fn authority_search_retains_its_admitted_generation_across_model_loading() {
         let successor_path = fixture.parent.path().join("successor.json");
         let mut successor_receipt = None;
         let mut output = Vec::new();
-        fixture
-            .runtime(Some("fast"), "semantic-query", 1)
+        let model = Arc::new(RerankProbe::new("fast-leader", RerankBehavior::Succeed));
+        let mut runtime = fixture.runtime(Some("fast"), RERANK_QUERY, 1);
+        enable_authority_rerank(&mut runtime, model.clone());
+        runtime
             .run_authority_search_with_writer_and_loader(&cx, &mut output, |tier| {
                 assert_eq!(tier, EmbedderTierTag::Fast);
                 assert!(successor_receipt.is_none());
@@ -1005,8 +1007,13 @@ fn authority_search_retains_its_admitted_generation_across_model_loading() {
             data["authority"],
             serde_json::json!(fixture.receipt.authority)
         );
+        assert_eq!(data["phase"], "reranked");
         assert_eq!(data["results"][0]["doc_id"], "fast-leader");
         assert_eq!(data["results"][0]["metadata"]["version"], "original");
+        assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+        assert!(model.documents.lock().unwrap()[0].iter().all(|document| {
+            document.doc_id != "successor-only" && !document.text.contains("replacement body")
+        }));
         assert!(
             data["results"][0]["snippet"]
                 .as_str()
@@ -1229,7 +1236,7 @@ fn authority_search_rejects_unsupported_runtime_policy_and_honors_quality_overri
         let fixture = Fixture::new(&cx, Topology::Full).await;
         for policy in [
             "stream",
-            "rerank",
+            "lexical_rerank",
             "priors",
             "explain",
             "shadow",
@@ -1244,7 +1251,10 @@ fn authority_search_rejects_unsupported_runtime_policy_and_honors_quality_overri
             let mut runtime = fixture.runtime(Some("full"), "semantic-query", 1);
             match policy {
                 "stream" => runtime.cli_input.stream = true,
-                "rerank" => runtime.config.search.rerank = true,
+                "lexical_rerank" => {
+                    runtime.config.search.rerank = true;
+                    runtime.cli_input.authority_mode = Some("lexical".to_owned());
+                }
                 "priors" => runtime.config.search.ranking_priors = true,
                 "explain" => runtime.config.search.explain = true,
                 "shadow" => runtime.config.search.shadow_mode = true,
@@ -1520,5 +1530,489 @@ fn authority_search_model_loading_initial_and_refinement_share_one_budget() {
             assert!(timer.is_empty());
             assert!(!cx.is_cancel_requested());
         }
+    });
+}
+
+
+const RERANK_QUERY: &str = "semantic-query how can network failures be recovered";
+
+#[derive(Clone, Copy)]
+enum RerankBehavior {
+    Succeed,
+    Fail,
+    Malformed,
+    Pending,
+    Cancel,
+}
+
+struct RerankProbe {
+    preferred: &'static str,
+    behavior: RerankBehavior,
+    calls: AtomicUsize,
+    documents: std::sync::Mutex<Vec<Vec<frankensearch_core::RerankDocument>>>,
+    flushed: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
+}
+
+impl RerankProbe {
+    fn new(preferred: &'static str, behavior: RerankBehavior) -> Self {
+        Self {
+            preferred,
+            behavior,
+            calls: AtomicUsize::new(0),
+            documents: std::sync::Mutex::new(Vec::new()),
+            flushed: None,
+        }
+    }
+}
+
+impl frankensearch_core::Reranker for RerankProbe {
+    fn id(&self) -> &str {
+        "fsfs-authority-reranker"
+    }
+
+    fn model_name(&self) -> &str {
+        self.id()
+    }
+
+    fn rerank<'a>(
+        &'a self,
+        cx: &'a Cx,
+        _: &'a str,
+        documents: &'a [frankensearch_core::RerankDocument],
+    ) -> SearchFuture<'a, Vec<frankensearch_core::RerankScore>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.documents.lock().unwrap().push(documents.to_vec());
+        if let Some(flushed) = &self.flushed {
+            let frames = authority_frames(&flushed.lock().unwrap());
+            assert_eq!(frames.last().unwrap()["event"], "result");
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame["native_authority"]["phase"] == "initial")
+            );
+            assert!(
+                frames
+                    .iter()
+                    .all(|frame| frame["native_authority"]["phase"] != "reranked")
+            );
+        }
+        Box::pin(async move {
+            match self.behavior {
+                RerankBehavior::Fail => {
+                    return Err(SearchError::RerankFailed {
+                        model: self.id().to_owned(),
+                        source: "fixture rerank failure".into(),
+                    });
+                }
+                RerankBehavior::Pending => std::future::pending::<()>().await,
+                RerankBehavior::Cancel => cx.set_cancel_requested(true),
+                RerankBehavior::Succeed | RerankBehavior::Malformed => {}
+            }
+            let mut scores: Vec<_> = documents
+                .iter()
+                .enumerate()
+                .map(|(original_rank, document)| frankensearch_core::RerankScore {
+                    doc_id: document.doc_id.clone(),
+                    score: if document.doc_id == self.preferred {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    original_rank,
+                    raw_logit: None,
+                })
+                .collect();
+            if matches!(self.behavior, RerankBehavior::Malformed) {
+                scores[0].doc_id = "foreign-document".to_owned();
+            }
+            scores.sort_by(|left, right| right.score.total_cmp(&left.score));
+            Ok(scores)
+        })
+    }
+}
+
+fn enable_authority_rerank(runtime: &mut FsfsRuntime, model: Arc<RerankProbe>) {
+    runtime.config.search.rerank = true;
+    runtime.config.search.rerank_timeout_ms = 60_000;
+    runtime.reranker = Arc::new(std::sync::OnceLock::from(crate::runtime::RerankerSlot(
+        Some(model),
+    )));
+}
+
+fn authority_frames(bytes: &[u8]) -> Vec<serde_json::Value> {
+    std::str::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[derive(Default)]
+struct RerankTransport {
+    pending: Vec<u8>,
+    flushed: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl std::io::Write for RerankTransport {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.pending.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flushed.lock().unwrap().append(&mut self.pending);
+        Ok(())
+    }
+}
+
+#[test]
+fn authority_rerank_promotes_filtered_candidates_and_preserves_retrieval_evidence() {
+    run_test_with_cx(|cx| async move {
+        for (topology, mode) in [
+            (Topology::Fast, "fast"),
+            (Topology::Quality, "quality"),
+            (Topology::Full, "full"),
+            (Topology::Partial, "partial"),
+        ] {
+            let fixture = Fixture::new(&cx, topology).await;
+            let preferred = if matches!(mode, "fast" | "partial") {
+                "quality-leader"
+            } else {
+                "fast-leader"
+            };
+            let mut runtime = fixture.runtime(Some(mode), RERANK_QUERY, 2);
+            runtime.cli_input.filter = Some("path:leader".to_owned());
+            let load = |tier| {
+                let producer: Arc<dyn Embedder> = match tier {
+                    EmbedderTierTag::Fast => fixture.fast.clone(),
+                    EmbedderTierTag::Quality => fixture.quality.clone(),
+                };
+                ready(Ok(producer))
+            };
+            let mut control = Vec::new();
+            runtime
+                .run_authority_search_with_writer_and_loader(&cx, &mut control, load)
+                .await
+                .unwrap();
+            let control = payload(&control);
+            assert_ne!(control["results"][0]["doc_id"], preferred);
+            let previous = control["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|hit| hit["doc_id"] == preferred)
+                .unwrap();
+
+            fixture.fast.reset();
+            fixture.quality.reset();
+            let model = Arc::new(RerankProbe::new(preferred, RerankBehavior::Succeed));
+            enable_authority_rerank(&mut runtime, model.clone());
+            runtime.cli_input.overrides.limit = Some(1);
+            // The direct runtime API must honor the CLI switch as well as the
+            // merged config that the executable normally supplies.
+            runtime.config.search.rerank = false;
+            runtime.cli_input.overrides.rerank = Some(true);
+            let mut output = Vec::new();
+            runtime
+                .run_authority_search_with_writer_and_loader(&cx, &mut output, load)
+                .await
+                .unwrap();
+            let page = payload(&output);
+            assert_eq!(page["phase"], "reranked");
+            assert_eq!(page["rerank_applied"], true);
+            assert_eq!(page["reranker"], "fsfs-authority-reranker");
+            assert_eq!(page["rerank_window"], 2);
+            assert_eq!(page["evaluated"], 2);
+            assert_eq!(page["scope"]["eligible_documents"], 2);
+            assert_eq!(page["total_documents"], 4);
+            assert_eq!(page["returned_hits"], 1);
+            assert_eq!(page["authority"], control["authority"]);
+            assert_eq!(page["candidates"], control["candidates"]);
+            assert_eq!(page["quality_coverage"], control["quality_coverage"]);
+            let winner = &page["results"][0];
+            assert_eq!(winner["doc_id"], preferred);
+            assert_eq!(winner["rerank_score"], 1.0);
+            assert_eq!(winner["metadata"]["version"], "original");
+            for field in [
+                "score",
+                "fast_score",
+                "quality_score",
+                "lexical_score",
+                "metadata",
+                "explanation",
+                "title",
+                "snippet",
+            ] {
+                assert_eq!(winner[field], previous[field], "{mode}: {field}");
+            }
+            assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+            let observed = model.documents.lock().unwrap();
+            assert_eq!(observed[0].len(), 2);
+            assert!(observed[0].iter().all(|document| {
+                document.doc_id.ends_with("leader")
+                    && document.text.contains("retry")
+                    && !document.text.contains("foreign")
+            }));
+            assert_eq!(
+                fixture.fast.calls(),
+                usize::from(mode != "quality"),
+                "{mode}"
+            );
+            assert_eq!(
+                fixture.quality.calls(),
+                usize::from(mode != "fast"),
+                "{mode}"
+            );
+        }
+    });
+}
+
+#[test]
+fn authority_rerank_stream_delivers_retrieval_before_scoring_and_keeps_failures_terminal() {
+    run_test_with_cx(|cx| async move {
+        for (topology, mode) in [
+            (Topology::Fast, "fast"),
+            (Topology::Quality, "quality"),
+            (Topology::Full, "full"),
+            (Topology::Partial, "partial"),
+        ] {
+            let fixture = Fixture::new(&cx, topology).await;
+            for behavior in [
+                RerankBehavior::Succeed,
+                RerankBehavior::Fail,
+                RerankBehavior::Malformed,
+            ] {
+                let mut wire = RerankTransport::default();
+                let mut probe = RerankProbe::new("ordinary", behavior);
+                probe.flushed = Some(Arc::clone(&wire.flushed));
+                let model = Arc::new(probe);
+                let mut runtime = fixture.runtime(Some(mode), RERANK_QUERY, 1);
+                enable_authority_rerank(&mut runtime, model.clone());
+                runtime.cli_input.stream = true;
+                runtime.cli_input.format = OutputFormat::Jsonl;
+                let result = runtime
+                    .run_authority_search_with_writer_and_loader(&cx, &mut wire, |tier| {
+                        let producer: Arc<dyn Embedder> = match tier {
+                            EmbedderTierTag::Fast => fixture.fast.clone(),
+                            EmbedderTierTag::Quality => fixture.quality.clone(),
+                        };
+                        ready(Ok(producer))
+                    })
+                    .await;
+                let frames = authority_frames(&wire.flushed.lock().unwrap());
+                assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    frames.iter().filter(|frame| frame["event"] == "terminal").count(),
+                    1
+                );
+                let pages: Vec<_> = frames
+                    .iter()
+                    .filter(|frame| frame["event"] == "progress")
+                    .collect();
+                let phases: Vec<_> = pages
+                    .iter()
+                    .map(|frame| frame["native_authority"]["phase"].as_str().unwrap())
+                    .collect();
+                let mut expected = vec!["initial"];
+                if matches!(mode, "full" | "partial") {
+                    expected.push("refined");
+                }
+                let succeeded = matches!(behavior, RerankBehavior::Succeed);
+                if succeeded {
+                    result.unwrap();
+                    expected.push("reranked");
+                    assert_eq!(pages.last().unwrap()["payload"]["stage"], "rerank");
+                    assert_eq!(
+                        pages.last().unwrap()["native_authority"]["rerank_applied"],
+                        true
+                    );
+                } else {
+                    assert!(result.is_err());
+                    assert!(pages.iter().all(|page| {
+                        page["native_authority"]["rerank_applied"] == false
+                    }));
+                }
+                assert_eq!(phases, expected);
+                for (seq, frame) in frames.iter().enumerate() {
+                    assert_eq!(frame["seq"], seq);
+                    assert_eq!(frame["stream_id"], frames[0]["stream_id"]);
+                }
+                for page in pages {
+                    assert_eq!(
+                        page["native_authority"]["authority"],
+                        serde_json::json!(fixture.receipt.authority)
+                    );
+                }
+                assert_eq!(
+                    frames.last().unwrap()["payload"]["status"],
+                    if succeeded { "completed" } else { "failed" }
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn authority_rerank_admission_skips_non_rerank_shapes_and_refuses_missing_providers() {
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Fast).await;
+        for case in ["missing", "filter", "receipt", "empty", "complement", "disabled"] {
+            let mut runtime = fixture.runtime(Some("fast"), RERANK_QUERY, 1);
+            runtime.config.search.rerank = true;
+            runtime.reranker = Arc::new(std::sync::OnceLock::from(
+                crate::runtime::RerankerSlot(None),
+            ));
+            match case {
+                "filter" => runtime.cli_input.filter = Some("metadata:lang".to_owned()),
+                "receipt" => {
+                    runtime.cli_input.authority_receipt =
+                        Some(fixture.parent.path().join("absent-receipt.json"));
+                }
+                "empty" => runtime.cli_input.filter = Some("path:no-such-document".to_owned()),
+                "complement" => runtime.cli_input.query = Some("-garden".to_owned()),
+                "disabled" => runtime.cli_input.overrides.rerank = Some(false),
+                "missing" => {}
+                _ => unreachable!(),
+            }
+            let mut output = Vec::new();
+            let mut loads = 0;
+            let result = runtime
+                .run_authority_search_with_writer_and_loader(&cx, &mut output, |_| {
+                    loads += 1;
+                    ready(Ok(fixture.fast.clone() as Arc<dyn Embedder>))
+                })
+                .await;
+            if matches!(case, "empty" | "complement" | "disabled") {
+                result.unwrap();
+                let page = payload(&output);
+                assert_eq!(page["phase"], "initial");
+                assert_ne!(page["rerank_applied"], true);
+                if case != "disabled" {
+                    assert_eq!(page["rerank_window"], 0);
+                    assert_eq!(page["evaluated"], 0);
+                }
+                if case == "empty" {
+                    assert_eq!(page["results"], serde_json::json!([]));
+                }
+            } else {
+                let error = result.unwrap_err();
+                if case == "missing" {
+                    assert!(matches!(error, SearchError::RerankerUnavailable { .. }));
+                } else {
+                    assert!(!matches!(error, SearchError::RerankerUnavailable { .. }));
+                }
+                assert_eq!(loads, 0, "{case}");
+                assert!(output.is_empty(), "{case}");
+            }
+        }
+    });
+}
+
+#[test]
+fn authority_rerank_source_budget_and_provider_errors_never_publish_buffered_success() {
+    run_test_with_cx(|cx| async move {
+        let mut source = documents("original");
+        source[1].content = format!("ordinary-anchor retry {}", "retained ".repeat(1_000));
+        let fixture = Fixture::with_documents(&cx, Topology::Fast, source).await;
+        for (behavior, source_budget) in [
+            (RerankBehavior::Succeed, Some(512)),
+            (RerankBehavior::Fail, None),
+            (RerankBehavior::Malformed, None),
+            (RerankBehavior::Cancel, None),
+        ] {
+            let model = Arc::new(RerankProbe::new("ordinary", behavior));
+            let mut runtime = fixture.runtime(Some("fast"), RERANK_QUERY, 1);
+            enable_authority_rerank(&mut runtime, model.clone());
+            runtime.cli_input.authority_max_source_bytes = source_budget;
+            let mut output = Vec::new();
+            let result = runtime
+                .run_authority_search_with_writer_and_loader(&cx, &mut output, |_| {
+                    ready(Ok(fixture.fast.clone() as Arc<dyn Embedder>))
+                })
+                .await;
+            cx.set_cancel_requested(false);
+            assert!(result.is_err());
+            assert!(output.is_empty());
+            assert_eq!(
+                model.calls.load(Ordering::SeqCst),
+                usize::from(source_budget.is_none())
+            );
+            if matches!(behavior, RerankBehavior::Cancel) {
+                assert!(matches!(result, Err(SearchError::Cancelled { .. })));
+            }
+        }
+        fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+    });
+}
+
+#[test]
+fn authority_rerank_uses_its_own_deadline_after_quality_is_delivered() {
+    run_with_virtual_time(|cx, clock, timer| async move {
+        let fixture = Fixture::new(&cx, Topology::Full).await;
+        let model = Arc::new(RerankProbe::new("ordinary", RerankBehavior::Pending));
+        let mut runtime = fixture.runtime(Some("full"), RERANK_QUERY, 1);
+        enable_authority_rerank(&mut runtime, model.clone());
+        runtime.config.search.quality_timeout_ms = 5;
+        runtime.config.search.rerank_timeout_ms = 20;
+        runtime.cli_input.stream = true;
+        runtime.cli_input.format = OutputFormat::Jsonl;
+        let mut wire = RerankTransport::default();
+        let flushed = Arc::clone(&wire.flushed);
+        let mut query = Box::pin(runtime.run_authority_search_with_writer_and_loader(
+            &cx,
+            &mut wire,
+            |tier| {
+                let producer: Arc<dyn Embedder> = match tier {
+                    EmbedderTierTag::Fast => fixture.fast.clone(),
+                    EmbedderTierTag::Quality => {
+                        clock.advance(4_000_000);
+                        fixture.quality.clone()
+                    }
+                };
+                ready(Ok(producer))
+            },
+        ));
+        assert!(
+            query
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+        let before = authority_frames(&flushed.lock().unwrap());
+        assert_eq!(before[1]["native_authority"]["phase"], "initial");
+        assert_eq!(before[3]["native_authority"]["phase"], "refined");
+        assert_eq!(timer.pending_count(), 1);
+
+        // Crossing the old quality deadline must not end a running rerank.
+        clock.advance(19_000_000);
+        let _ = timer.process_timers();
+        assert!(
+            query
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        clock.advance(1_000_000);
+        let _ = timer.process_timers();
+        assert!(
+            query
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+        drop(query);
+        let frames = authority_frames(&flushed.lock().unwrap());
+        assert_eq!(frames.last().unwrap()["event"], "terminal");
+        assert_eq!(frames.last().unwrap()["payload"]["status"], "failed");
+        assert!(
+            frames
+                .iter()
+                .all(|frame| frame["native_authority"]["phase"] != "reranked")
+        );
+        assert!(timer.is_empty());
+        assert!(!cx.is_cancel_requested());
+        assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (1, 1));
+        fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
     });
 }

@@ -82,8 +82,9 @@ fields fit. Full-document exports still charge the complete body. `--authority-m
 bounds. They require `--authority-receipt`, as does `--authority-mode`.
 
 Buffered full and partial searches admit both producers before Initial.
-`search.quality_timeout_ms` covers quality model loading and every remaining
-required phase, including Initial for buffered queries. The default is 500 ms.
+`search.quality_timeout_ms` covers quality model loading and the remaining
+retrieval phases, including Initial for buffered queries. The default is 500 ms.
+Reranking has its own deadline after retrieval completes.
 
 For progressive results, use `--stream --format jsonl` or `--stream --format toon`.
 Full and partial streams admit the generation and fast producer, flush Initial
@@ -93,6 +94,41 @@ reuses the original candidate pools. Each progress frame carries a
 and any partial coverage. Ranked result frames follow in page order. Loader
 failure, identity disagreement or deadline expiry after Initial preserves those
 delivered results and emits a failed terminal frame.
+
+Add `--rerank` (or enable `search.rerank`) to rerank fast, quality, full or
+partial results with fsfs's registered local cross-encoder:
+
+```sh
+fsfs search "retry failed network requests" \
+  --authority-receipt /absolute/path/to/native-receipts/g1.json \
+  --authority-mode full --rerank --stream --format jsonl
+```
+
+The query planner selects a rerank window independently of the displayed
+`--limit`, bounded by the eligible document count. Candidate retrieval expands
+to cover that window. The cross-encoder reads complete source bodies from the
+same retained generation; it never reopens source paths from the filesystem.
+`--authority-max-source-bytes` bounds the aggregate source material admitted to
+this stage, including complete bodies and stored display fields. This is
+separate from the bounded snippets used to display each result page.
+
+Reranking requires a build with the `rerank` feature, a verified local
+`ms-marco-minilm-l-6-v2` installation, and a profile that permits quality work.
+Provision the model with the existing
+`fsfs download-models ms-marco-minilm-l-6-v2` command. An unavailable provider
+fails a runnable, explicitly requested stage; it does not silently return an
+unreranked success. The final stage uses `search.rerank_timeout_ms`
+(`FRANKENSEARCH_RERANK_TIMEOUT_MS`) independently of the quality retrieval
+deadline.
+
+With streaming enabled, retrieval pages remain visible before the final
+`reranked` page. A rerank failure or timeout emits one failed terminal frame
+and preserves the already delivered pages. Buffered requests return an error
+if this required stage fails. When reranking is requested, payload evidence
+includes `rerank_applied`, `rerank_window`, `evaluated`, and the acquired
+`reranker` identifier. Empty scopes, exclusion-only queries, and planner
+decisions with a zero rerank budget skip model preparation and do not fabricate
+a reranked phase.
 
 Receipt-backed searches also accept the ordinary fsfs filesystem filter. For
 example, this streams results from Rust files whose indexed document IDs contain
@@ -113,7 +149,8 @@ Filtered output includes the eligible document count alongside the corpus total.
 Native publication, updates and recovery remain available through
 `frankensearch-native`. Unsupported ordinary fsfs options are refused before
 model work, including daemon transport, query
-expansion and reranking. JSON, JSONL and TOON return the native result payload
+expansion, lexical-mode reranking, ranking priors and shadow observations.
+JSON, JSONL and TOON return the native result payload
 inside the normal fsfs envelope. The default table shows ranked hits, scores,
 snippets and the selected generation. CSV emits one row per hit, with the
 document ID, title, source path, score provenance and available per-tier scores.
