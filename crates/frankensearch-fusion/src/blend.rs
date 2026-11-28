@@ -35,6 +35,7 @@ const ALIGNED_UNIQUE_BLEND_MIN_HITS: usize = 10_000;
 #[derive(Debug, Clone, Copy)]
 struct NormBounds {
     min: f32,
+    max: f32,
     range: f32,
     saw_finite: bool,
 }
@@ -57,6 +58,7 @@ impl NormBounds {
         let range = max - min;
         Self {
             min,
+            max,
             range,
             saw_finite,
         }
@@ -67,6 +69,11 @@ impl NormBounds {
     fn apply(self, score: f32) -> f32 {
         if !self.saw_finite || !score.is_finite() {
             return NON_FINITE_SCORE_FALLBACK;
+        }
+        if !self.range.is_finite() {
+            // Share the overflow fallback with public normalization while
+            // retaining this blend's ordinary rounding and degenerate=1 rule.
+            return crate::normalize::normalize_wide_range(score, self.min, self.max);
         }
         if self.range > f32::EPSILON {
             (score - self.min) / self.range
@@ -1002,6 +1009,102 @@ mod tests {
                     "{path} flattened distinct scores {scores:?}: {hits:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn finite_extremes_preserve_ranking_across_blend_paths() {
+        let fast = [
+            hit("fast", f32::MAX, 0),
+            hit("middle", 0.0, 1),
+            hit("quality", -f32::MAX, 2),
+            hit("invalid", f32::NAN, 3),
+        ];
+        let quality = [
+            hit("quality", f32::MAX, 2),
+            hit("middle", 0.0, 1),
+            hit("fast", -f32::MAX, 0),
+            hit("invalid", f32::INFINITY, 3),
+        ];
+        let aligned = [
+            Some(-f32::MAX),
+            Some(0.0),
+            Some(f32::MAX),
+            Some(f32::INFINITY),
+        ];
+        let expected = [
+            hit("quality", 0.75, 2),
+            hit("middle", 0.5, 1),
+            hit("fast", 0.25, 0),
+            hit("invalid", 0.0, 3),
+        ];
+        for result in [
+            blend_two_tier(&fast, &quality, 0.75),
+            blend_two_tier_weighted(&fast, &quality, |_| 0.75),
+            blend_two_tier_aligned(&fast, &aligned, 0.75),
+            blend_two_tier_aligned_unique(&fast, &aligned, 0.75),
+            blend_two_tier_aligned_vector_index(&fast, &aligned, 0.75),
+        ] {
+            assert_eq!(result, expected);
+            assert!(result.iter().all(|hit| hit.score.is_finite()));
+        }
+
+        for value in [-f32::MAX, f32::MAX] {
+            let constant = [hit("a", value, 0), hit("b", value, 1)];
+            let result = blend_two_tier(&constant, &[], 0.75);
+            assert_eq!(score_for("a", &result).to_bits(), 1.0_f32.to_bits());
+            assert_eq!(score_for("b", &result).to_bits(), 1.0_f32.to_bits());
+        }
+    }
+
+    #[test]
+    fn extreme_blend_explanations_reconstruct_the_ranked_scores() {
+        use frankensearch_core::explanation::ExplainedSource;
+
+        let fast = [
+            hit("fast", f32::MAX, 0),
+            hit("middle", 0.0, 1),
+            hit("quality", -f32::MAX, 2),
+        ];
+        let quality = [
+            hit("quality", f32::MAX, 2),
+            hit("middle", 0.0, 1),
+            hit("fast", -f32::MAX, 0),
+        ];
+        let ranked = blend_two_tier(&fast, &quality, 0.75);
+        let explanation =
+            super::BlendExplanation::new(&fast, quality.iter().map(|hit| &hit.score), 0.75);
+        for (id, fast_raw, quality_raw, fast_normalized, quality_normalized) in [
+            ("fast", f32::MAX, -f32::MAX, 1.0, 0.0),
+            ("middle", 0.0, 0.0, 0.5, 0.5),
+            ("quality", -f32::MAX, f32::MAX, 0.0, 1.0),
+        ] {
+            let components: Vec<_> = explanation
+                .components(
+                    Some(fast_raw),
+                    Some(quality_raw),
+                    |cosine_sim| ExplainedSource::SemanticFast {
+                        embedder: "fast".to_owned(),
+                        cosine_sim,
+                    },
+                    |cosine_sim| ExplainedSource::SemanticQuality {
+                        embedder: "quality".to_owned(),
+                        cosine_sim,
+                    },
+                )
+                .collect();
+            assert_eq!(components.len(), 2);
+            assert!((components[0].normalized_score - fast_normalized).abs() <= f64::EPSILON);
+            assert!((components[1].normalized_score - quality_normalized).abs() <= f64::EPSILON);
+            let reconstructed: f64 = components
+                .iter()
+                .map(|component| component.normalized_score * component.weight)
+                .sum();
+            assert!(reconstructed.is_finite());
+            assert!(
+                (reconstructed - f64::from(score_for(id, &ranked))).abs() <= f64::EPSILON,
+                "explanation disagrees with the ranked score for {id}"
+            );
         }
     }
 

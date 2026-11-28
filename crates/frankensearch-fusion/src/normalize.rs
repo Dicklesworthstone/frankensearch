@@ -50,6 +50,18 @@ pub fn min_max_normalize(scores: &mut [f32]) {
     }
 
     let range = max - min;
+    if !range.is_finite() {
+        // Finite endpoints can have an unrepresentable f32 span. Widen only
+        // this case, preserving the ordinary path's arithmetic and rounding.
+        for score in scores.iter_mut() {
+            *score = if score.is_finite() {
+                normalize_wide_range(*score, min, max)
+            } else {
+                NON_FINITE_FALLBACK
+            };
+        }
+        return;
+    }
     if range.abs() <= NUMERIC_EPSILON {
         for score in scores.iter_mut() {
             *score = if score.is_finite() {
@@ -68,6 +80,17 @@ pub fn min_max_normalize(scores: &mut [f32]) {
             *score = NON_FINITE_FALLBACK;
         }
     }
+}
+
+/// Normalize a finite score whose finite min-max endpoints overflow an f32 span.
+///
+/// Callers retain their own non-finite and degenerate-score policies. A finite
+/// f32 difference fits in f64, and the clamped result fits in f32.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn normalize_wide_range(score: f32, min: f32, max: f32) -> f32 {
+    let min = f64::from(min);
+    let range = f64::from(max) - min;
+    ((f64::from(score) - min) / range).clamp(0.0, 1.0) as f32
 }
 
 /// Query-commitment signal (NQC): the population coefficient of variation (σ/μ) of a
@@ -546,6 +569,13 @@ pub fn z_score_normalize(scores: &mut [f32]) {
     }
 
     let std_dev = (m2 / count).sqrt();
+    if !mean.is_finite() || !std_dev.is_finite() {
+        // Even same-sign finite scores can overflow the squared deviations.
+        // No scores have been changed yet, so recompute from the original
+        // finite inputs in f64 without affecting ordinary f32 results.
+        z_score_normalize_wide(scores);
+        return;
+    }
     if std_dev <= NUMERIC_EPSILON {
         for score in scores.iter_mut() {
             *score = if score.is_finite() {
@@ -566,6 +596,43 @@ pub fn z_score_normalize(scores: &mut [f32]) {
         } else {
             *score = NON_FINITE_FALLBACK;
         }
+    }
+}
+
+/// Overflow fallback for finite f32 observations. Their squared differences
+/// and the accumulated variance fit in f64 for any addressable score slice.
+#[allow(clippy::cast_possible_truncation)]
+fn z_score_normalize_wide(scores: &mut [f32]) {
+    let mut count = 0.0_f64;
+    let mut mean = 0.0_f64;
+    let mut m2 = 0.0_f64;
+    for &value in scores.iter() {
+        if value.is_finite() {
+            let value = f64::from(value);
+            count += 1.0;
+            let delta = value - mean;
+            mean += delta / count;
+            let delta2 = value - mean;
+            m2 += delta * delta2;
+        }
+    }
+
+    if count <= f64::from(NUMERIC_EPSILON) {
+        scores.fill(NON_FINITE_FALLBACK);
+        return;
+    }
+
+    let std_dev = (m2 / count).sqrt();
+    let clip = f64::from(Z_SCORE_CLIP_SIGMAS);
+    for score in scores.iter_mut() {
+        *score = if !score.is_finite() {
+            NON_FINITE_FALLBACK
+        } else if std_dev <= f64::from(NUMERIC_EPSILON) {
+            DEGENERATE_VALUE
+        } else {
+            let z = (f64::from(*score) - mean) / std_dev;
+            ((z.clamp(-clip, clip) + clip) / (2.0 * clip)) as f32
+        };
     }
 }
 
@@ -631,6 +698,105 @@ mod tests {
         let mut scores = vec![5.0, f32::NAN, f32::INFINITY, 10.0];
         min_max_normalize(&mut scores);
         assert_approx_slice(&scores, &[0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn min_max_normalize_preserves_the_full_finite_range() {
+        let mut scores = [
+            -f32::MAX,
+            -f32::MAX / 2.0,
+            0.0,
+            f32::MAX / 2.0,
+            f32::MAX,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        min_max_normalize(&mut scores);
+        assert_approx_slice(&scores, &[0.0, 0.25, 0.5, 0.75, 1.0, 0.0, 0.0, 0.0]);
+        assert!(scores.iter().all(|score| score.is_finite()));
+    }
+
+    #[test]
+    fn z_score_normalize_preserves_extreme_spread_and_missing_values() {
+        let mut scores = [
+            -f32::MAX,
+            0.0,
+            f32::MAX,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        z_score_normalize(&mut scores);
+        // Three symmetric observations have z-scores -sqrt(3/2), 0, sqrt(3/2).
+        let offset = 1.5_f32.sqrt() / 6.0;
+        assert_approx_slice(
+            &scores,
+            &[0.5 - offset, 0.5, 0.5 + offset, 0.0, 0.0, 0.0],
+        );
+        assert!(scores.iter().all(|score| score.is_finite()));
+
+        // These spans fit in f32; only their squared deviations overflow.
+        for mut pair in [
+            [f32::MAX / 2.0, f32::MAX],
+            [-f32::MAX, -f32::MAX / 2.0],
+        ] {
+            z_score_normalize(&mut pair);
+            assert_approx_slice(&pair, &[1.0 / 3.0, 2.0 / 3.0]);
+        }
+    }
+
+    #[test]
+    fn z_score_normalize_clips_extreme_outliers_after_widening() {
+        for outlier in [f32::MAX, -f32::MAX] {
+            let mut scores = vec![0.0; 31];
+            scores.extend([outlier, f32::NAN, f32::INFINITY]);
+            z_score_normalize(&mut scores);
+
+            // One outlier among 32 finite observations has |z|=sqrt(31)>3.
+            // The other 31 have the opposite sign and |z|=1/sqrt(31).
+            let ordinary = 0.5 - outlier.signum() / (6.0 * 31.0_f32.sqrt());
+            assert_approx_slice(&scores[..31], &[ordinary; 31]);
+            let clipped = if outlier.is_sign_positive() { 1.0 } else { 0.0 };
+            assert_approx_slice(&scores[31..], &[clipped, 0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn extreme_constant_scores_keep_the_degenerate_policy() {
+        for method in [NormalizationMethod::MinMax, NormalizationMethod::ZScore] {
+            for value in [-f32::MAX, f32::MAX] {
+                let normalized = normalize_scores_with_method(&[value, value, f32::NAN], method);
+                assert_approx_slice(&normalized, &[0.5, 0.5, 0.0]);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_normalization_preserves_existing_score_bits() {
+        // Retain the pre-overflow-fix outputs for a nondegenerate mixed-sign
+        // score set. Ordinary queries keep their original f32 arithmetic.
+        let scores = [-3.5, -0.125, 1.25, 8.75];
+        for (method, expected) in [
+            (
+                NormalizationMethod::MinMax,
+                [0x0000_0000, 0x3e8d_0fac, 0x3ec6_87d6, 0x3f80_0000],
+            ),
+            (
+                NormalizationMethod::ZScore,
+                [0x3e9e_f1fe, 0x3edf_4060, 0x3ef9_7347, 0x3f44_2d2d],
+            ),
+        ] {
+            let normalized = normalize_scores_with_method(&scores, method);
+            assert_eq!(
+                normalized
+                    .iter()
+                    .map(|score| score.to_bits())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{method:?} changed ordinary score rounding"
+            );
+        }
     }
 
     #[test]

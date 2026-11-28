@@ -2899,6 +2899,75 @@ mod tests {
     }
 
     #[test]
+    fn weighted_federation_preserves_extreme_score_order_and_source_attribution() {
+        let hit = |doc_id: &str, score: f32| frankensearch_core::ScoredResult {
+            doc_id: doc_id.into(),
+            score,
+            source: ScoreSource::SemanticFast,
+            index: None,
+            fast_score: None,
+            quality_score: None,
+            lexical_score: None,
+            rerank_score: None,
+            explanation: None,
+            metadata: None,
+        };
+        let shards = |scale| {
+            vec![
+                super::ShardResult {
+                    name: "alpha".to_owned(),
+                    weight: 1.0,
+                    hits: vec![
+                        hit("z-best", scale),
+                        hit("middle", 0.0),
+                        hit("a-low", -scale),
+                        hit("invalid", f32::NAN),
+                    ],
+                },
+                super::ShardResult {
+                    name: "beta".to_owned(),
+                    weight: 0.5,
+                    hits: vec![
+                        hit("middle", scale),
+                        hit("z-best", 0.0),
+                        hit("a-low", -scale),
+                        hit("invalid", f32::INFINITY),
+                    ],
+                },
+            ]
+        };
+        let ordinary = shards(1.0);
+        let extreme = shards(f32::MAX);
+        for normalization in [NormalizationMethod::MinMax, NormalizationMethod::ZScore] {
+            for apply_comb_mnz in [false, true] {
+                // Positive rescaling of each shard cannot change normalized
+                // fusion, even when the finite raw scores span the f32 domain.
+                let expected = super::fuse_weighted(&ordinary, normalization, apply_comb_mnz);
+                let actual = super::fuse_weighted(&extreme, normalization, apply_comb_mnz);
+                assert_eq!(
+                    actual
+                        .iter()
+                        .map(|hit| hit.result.doc_id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["z-best", "middle", "a-low", "invalid"]
+                );
+                assert_eq!(actual.len(), expected.len());
+                for (actual, expected) in actual.iter().zip(&expected) {
+                    assert!(actual.result.score.is_finite());
+                    assert!(
+                        (actual.result.score - expected.result.score).abs() <= 1e-6,
+                        "{normalization:?} changed the fused score for {}",
+                        actual.result.doc_id
+                    );
+                    assert_eq!(actual.source_index, expected.source_index);
+                    assert_eq!(actual.source_rank, expected.source_rank);
+                    assert_eq!(actual.appeared_in, ["alpha", "beta"]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn delayed_shard_cannot_change_the_top_one_cutoff() {
         asupersync::test_utils::run_test_with_cx(|cx| async move {
             for delay_heavy in [false, true] {
