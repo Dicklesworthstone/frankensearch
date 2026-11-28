@@ -15863,9 +15863,9 @@ impl RootBoundQuillSearchIndex {
     /// # Errors
     ///
     /// Returns typed cancellation, layout, recovery, schema, or
-    /// snapshot-transition failures. A generation regression within the same
-    /// active engine directory is rejected while this call's starting state
-    /// is still current.
+    /// snapshot-transition failures. Within one active directory, the new
+    /// MANIFEST must satisfy the same catch-up rules as a direct reader.
+    /// Different blue-green children have independent generation histories.
     pub async fn refresh(&self, cx: &Cx) -> Result<bool, QuillIndexError> {
         check_cancel(cx, "root-bound reader refresh")?;
         // Bind the replacement to the state observed before any asynchronous
@@ -15910,9 +15910,15 @@ impl RootBoundQuillSearchIndex {
                     current.active_path.display()
                 )));
             }
-            if replacement.generation == current.generation
-                && replacement.pointer == current.pointer
-            {
+            // Reopening the directory validates the candidate on its own. It
+            // does not prove continuity with the snapshot still serving queries.
+            let previous = current.reader.reader.checked_published_snapshot()?;
+            let next = replacement.reader.reader.checked_published_snapshot()?;
+            let advanced = validate_durable_keeper_catch_up(
+                &previous.keeper_snapshot().loaded_manifest().manifest,
+                &next.keeper_snapshot().loaded_manifest().manifest,
+            )?;
+            if !advanced && replacement.pointer == current.pointer {
                 return Ok(false);
             }
         }
@@ -21675,6 +21681,57 @@ mod tests {
                     .is_empty(),
                 "refresh must switch the root reader rather than reopening the original child"
             );
+        });
+    }
+
+    #[test]
+    fn root_bound_refresh_rejects_a_conflicting_history_in_the_same_directory() {
+        run_with_blocking_cx(|cx| async move {
+            let root = tempfile::tempdir().expect("root-bound conflict fixture");
+            let active =
+                create_root_generation(&cx, root.path(), "quill-v1", "old", "old token").await;
+            publish_current(root.path(), &root_pointer("quill-v1")).unwrap();
+            let reader = RootBoundQuillSearchIndex::open(&cx, root.path(), deterministic_config())
+                .await
+                .unwrap();
+            let original = load_manifest_pair(&active).unwrap().manifest;
+            assert!(original.docid_high_watermark > 0);
+
+            for (generation, watermark) in [
+                (original.generation, original.docid_high_watermark),
+                (original.generation + 1, 0),
+            ] {
+                let replacement = Manifest::empty(generation, original.schema_id, watermark);
+                let bytes = replacement.to_bytes().unwrap();
+                for slot in ["MANIFEST", "MANIFEST.prev"] {
+                    std::fs::write(active.join(slot), &bytes).unwrap();
+                }
+                // This history is independently readable. Only a reader that
+                // retained the previous publication can detect the conflict.
+                let fresh = QuillSearchIndex::open(&cx, &active, deterministic_config())
+                    .await
+                    .unwrap();
+                assert_eq!(fresh.keeper_generation(), generation);
+                assert_eq!(fresh.doc_count().unwrap(), 0);
+
+                let error = reader.refresh(&cx).await.unwrap_err();
+                if generation == original.generation {
+                    assert!(matches!(
+                        error,
+                        QuillIndexError::Snapshot(SnapshotError::KeeperGenerationCollision { .. })
+                    ));
+                } else {
+                    assert!(matches!(
+                        error,
+                        QuillIndexError::Snapshot(SnapshotError::KeeperTransition { detail })
+                            if detail.contains("docid_high_watermark")
+                    ));
+                }
+                assert_eq!(reader.keeper_generation(), original.generation);
+                let hits = LexicalRead::search(&reader, &cx, "old", 10).await.unwrap();
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].doc_id, "old");
+            }
         });
     }
 
