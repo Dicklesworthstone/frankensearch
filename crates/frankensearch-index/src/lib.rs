@@ -2422,7 +2422,7 @@ impl VectorIndex {
             .immutable_revision
             .clone();
         Ok(VectorIndexWriter {
-            path: path.to_path_buf(),
+            path: std::path::absolute(path)?,
             embedder_id,
             embedder_revision,
             dimension: binding.dimension,
@@ -2601,6 +2601,7 @@ impl VectorIndex {
     }
 
     /// Create a writer with explicit embedder revision and quantization.
+    /// Relative output paths are resolved here, before records are buffered.
     ///
     /// # Errors
     ///
@@ -2629,7 +2630,7 @@ impl VectorIndex {
         })?;
 
         Ok(VectorIndexWriter {
-            path: path.to_path_buf(),
+            path: std::path::absolute(path)?,
             embedder_id: embedder_id.to_owned(),
             embedder_revision: embedder_revision.to_owned(),
             dimension,
@@ -6982,6 +6983,54 @@ mod tests {
 
     fn temp_index_path(name: &str) -> test_fixtures::TempFixturePath {
         test_fixtures::TempFixturePath::new(name, "index.fsvi")
+    }
+
+    #[test]
+    fn buffered_index_writers_publish_to_their_original_directory() {
+        use frankensearch_core::TwoTierConfig;
+
+        const CHILD: &str = "FRANKENSEARCH_TEST_BUFFERED_WRITER_CWD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().expect("temporary root");
+            let original = root.path().join("original");
+            let other = root.path().join("other");
+            std::fs::create_dir(&original).unwrap();
+            std::fs::create_dir(&other).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::buffered_index_writers_publish_to_their_original_directory",
+                ])
+                .env(CHILD, &other)
+                .current_dir(&original)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let legacy = VectorIndex::open_read_only(&original.join("legacy.fsvi")).unwrap();
+            assert_eq!(legacy.doc_id_at(0).unwrap(), "legacy-doc");
+            let binding = fsvi_v2_binding("model", 2, Quantization::F16, 1, 1);
+            let admitted = VectorIndex::open_admitted_v2(&original.join("bound.fsvi"), &binding)
+                .expect("identity-bound output remains in the original directory");
+            assert_eq!(admitted.doc_id_at(0).unwrap(), "bound-doc");
+            let tiers = TwoTierIndex::open(&original.join("tiers"), TwoTierConfig::default()).unwrap();
+            assert_eq!(tiers.doc_count(), 1);
+            assert_eq!(tiers.quality_dimension(), Some(2));
+            assert!(std::fs::read_dir(other).unwrap().next().is_none());
+            return;
+        }
+
+        let mut legacy = VectorIndex::create(Path::new("legacy.fsvi"), "model", 2).unwrap();
+        let binding = fsvi_v2_binding("model", 2, Quantization::F16, 1, 1);
+        let mut bound = VectorIndex::create_v2(Path::new("bound.fsvi"), binding).unwrap();
+        let mut tiers = TwoTierIndex::create(Path::new("tiers"), TwoTierConfig::default()).unwrap();
+        std::env::set_current_dir(std::env::var_os(CHILD).unwrap()).unwrap();
+        legacy.write_record("legacy-doc", &[1.0, 0.0]).unwrap();
+        bound.write_record("bound-doc", &[0.0, 1.0]).unwrap();
+        tiers.add_fast_record("both", &[1.0, 0.0]).unwrap();
+        tiers.add_quality_record("both", &[0.0, 1.0]).unwrap();
+        legacy.finish().unwrap();
+        bound.finish().unwrap();
+        tiers.finish().unwrap();
     }
 
     fn sample_vector(base: f32, dim: usize) -> Vec<f32> {

@@ -1007,14 +1007,16 @@ impl TwoTierIndex {
 
     /// Create a builder for a new two-tier index directory.
     ///
-    /// The builder buffers added vectors and writes FSVI files on `finish()`.
+    /// The builder fixes its output directory at creation, buffers added vectors,
+    /// and writes FSVI files on `finish()`.
     ///
     /// # Errors
     ///
     /// Returns `SearchError::Io` if the directory cannot be created.
     pub fn create(dir: &Path, config: TwoTierConfig) -> SearchResult<TwoTierIndexBuilder> {
-        fs::create_dir_all(dir)?;
-        Ok(TwoTierIndexBuilder::new(dir.to_path_buf(), config))
+        let dir = std::path::absolute(dir)?;
+        fs::create_dir_all(&dir)?;
+        Ok(TwoTierIndexBuilder::new(dir, config))
     }
 
     /// Borrow the fast tier's index for read paths.
