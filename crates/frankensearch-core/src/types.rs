@@ -4077,6 +4077,12 @@ pub struct PhaseMetrics {
     /// generation.
     #[serde(default, skip_serializing_if = "usize_is_zero")]
     pub hash_control_candidates: usize,
+    /// Owner-backed retrieval evidence available when this phase was emitted.
+    ///
+    /// A refined phase carries the reconciled tier contributions. A reranked
+    /// phase carries the evidence from the retrieval it reordered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<SearchCoverageV1>,
 }
 
 /// Structured telemetry for a completed search request.
@@ -6420,6 +6426,7 @@ mod tests {
                 fused_count: 10,
                 skip_reason: None,
                 hash_control_candidates: 0,
+                coverage: None,
             },
         };
         if let SearchPhase::Initial { latency, .. } = phase {
@@ -6889,6 +6896,7 @@ mod tests {
             fused_count: 10,
             skip_reason: None,
             hash_control_candidates: 0,
+            coverage: None,
         };
         let json = serde_json::to_string(&metrics).unwrap();
         let decoded: PhaseMetrics = serde_json::from_str(&json).unwrap();
@@ -6913,6 +6921,7 @@ mod tests {
             fused_count: 4,
             skip_reason: Some("non_semantic_fast_embedder_vector_control".into()),
             hash_control_candidates: 4,
+            coverage: None,
         };
         let hash_json = serde_json::to_string(&hash_metrics).unwrap();
         let hash_decoded: PhaseMetrics = serde_json::from_str(&hash_json).unwrap();
@@ -6927,6 +6936,30 @@ mod tests {
         )
         .expect("legacy PhaseMetrics without hash_control_candidates");
         assert_eq!(legacy.hash_control_candidates, 0);
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("coverage")
+                .is_none()
+        );
+
+        let receipt = serde_json::to_value(SearchCoverageV1::new(
+            RetrievalTopology::HashControl,
+            TierQueryCoverageV1::Witnessed {
+                generation_sequence: 17,
+                live_count: 500,
+                contributed_candidates: 4,
+            },
+            TierQueryCoverageV1::NotRequested,
+        ))
+        .unwrap();
+        let mut witnessed_wire = serde_json::to_value(hash_metrics).unwrap();
+        witnessed_wire["coverage"] = receipt.clone();
+        let witnessed: PhaseMetrics = serde_json::from_value(witnessed_wire).unwrap();
+        assert_eq!(
+            serde_json::to_value(witnessed).unwrap()["coverage"],
+            receipt
+        );
     }
 
     #[test]
@@ -6986,6 +7019,7 @@ mod tests {
                 fused_count: 20,
                 skip_reason: None,
                 hash_control_candidates: 0,
+                coverage: None,
             },
             rank_changes: RankChanges {
                 promoted: 4,
@@ -7031,6 +7065,7 @@ mod tests {
                 fused_count: 20,
                 skip_reason: None,
                 hash_control_candidates: 0,
+                coverage: None,
             },
         };
         assert!(matches!(phase, SearchPhase::Reranked { .. }));
@@ -7056,6 +7091,7 @@ mod tests {
                 fused_count: 0,
                 skip_reason: None,
                 hash_control_candidates: 0,
+                coverage: None,
             },
         };
         let dbg = format!("{phase:?}");

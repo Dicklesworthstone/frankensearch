@@ -1276,7 +1276,7 @@ impl SyncTwoTierSearcher {
         metrics.phase1_vectors_searched = phase1_vectors_searched;
         metrics.zero_signal = zero_signal;
         metrics.publish_vector_candidates(fast_hits.len(), hash_control);
-        if !want_phase && zero_signal != Some(ZeroSignalReason::ZeroNormQuery) {
+        if zero_signal != Some(ZeroSignalReason::ZeroNormQuery) {
             metrics.coverage =
                 admitted_tier_coverage(self.index.fast_index(), &fast_hits).map(|fast| {
                     let topology = if hash_control {
@@ -1372,6 +1372,7 @@ impl SyncTwoTierSearcher {
                 fused_count: initial_results.len(),
                 skip_reason: metrics.skip_reason.clone(),
                 hash_control_candidates: metrics.hash_control_candidates,
+                coverage: metrics.coverage.clone(),
             },
         });
         let mut initial = SyncSearchOutcome {
@@ -1507,15 +1508,13 @@ impl SyncTwoTierSearcher {
             // These are Phase-1 vectors because direct quality is the first
             // and only phase. The embedder and quality timing identify its tier.
             metrics.phase1_vectors_searched = index.record_count();
-            if !want_phase {
-                metrics.coverage = admitted_tier_coverage(index, &hits).map(|quality| {
-                    SearchCoverageV1::new(
-                        RetrievalTopology::QualityOnly,
-                        TierQueryCoverageV1::NotRequested,
-                        quality,
-                    )
-                });
-            }
+            metrics.coverage = admitted_tier_coverage(index, &hits).map(|quality| {
+                SearchCoverageV1::new(
+                    RetrievalTopology::QualityOnly,
+                    TierQueryCoverageV1::NotRequested,
+                    quality,
+                )
+            });
         }
         metrics.zero_signal = zero_signal;
         metrics.vector_search_ms = metrics.quality_search_ms;
@@ -1541,6 +1540,7 @@ impl SyncTwoTierSearcher {
                     .zero_signal
                     .map(|reason| reason.reason_code().to_owned()),
                 hash_control_candidates: 0,
+                coverage: metrics.coverage.clone(),
             },
         });
         Ok(SyncPreparedSearch {
@@ -1768,7 +1768,7 @@ impl SyncTwoTierSearcher {
                 let mut hits = classified.hits;
                 // These eligible pools came from ranked retrieval. The exact
                 // scores added below can complete blending evidence for them.
-                if !want_phase && let Some(quality) = admitted_tier_coverage(quality_index, &hits) {
+                if let Some(quality) = admitted_tier_coverage(quality_index, &hits) {
                     let fast = if fast_revoked.is_empty() {
                         metrics
                             .coverage
@@ -2108,6 +2108,7 @@ impl SyncTwoTierSearcher {
                 fused_count: refined_results.len(),
                 skip_reason: None,
                 hash_control_candidates: metrics.hash_control_candidates,
+                coverage: metrics.coverage.clone(),
             },
             rank_changes,
         });
@@ -2335,6 +2336,7 @@ impl SyncTwoTierSearcher {
                 fused_count: candidates.len(),
                 skip_reason: outcome.metrics.skip_reason.clone(),
                 hash_control_candidates: outcome.metrics.hash_control_candidates,
+                coverage: outcome.metrics.coverage.clone(),
             },
         });
         outcome.final_results = candidates;
@@ -5626,6 +5628,44 @@ mod tests {
             quality_only.fast_score, None,
             "the fast tier never saw it, so it has no fast evidence"
         );
+
+        let searcher = searcher.with_mmr_config(MmrConfig {
+            enabled: true,
+            candidate_pool: 3,
+            ..MmrConfig::default()
+        });
+        let phases: Vec<_> = searcher.search_iter(&query, 3).collect();
+        let [
+            SearchPhase::Initial {
+                metrics: initial, ..
+            },
+            SearchPhase::Refined {
+                metrics: refined, ..
+            },
+            SearchPhase::Reranked {
+                metrics: reranked, ..
+            },
+        ] = phases.as_slice()
+        else {
+            panic!("expected Initial, Refined, and Reranked phases: {phases:?}");
+        };
+        let initial_receipt = SearchCoverageV1::new(
+            RetrievalTopology::FastOnly,
+            tier_witness(21, 2, 2),
+            TierQueryCoverageV1::NotRequested,
+        );
+        let initial_wire = serde_json::to_value(initial).unwrap();
+        let refined_wire = serde_json::to_value(refined).unwrap();
+        let reranked_wire = serde_json::to_value(reranked).unwrap();
+        assert_eq!(
+            initial_wire["coverage"],
+            serde_json::to_value(initial_receipt).unwrap()
+        );
+        assert_eq!(
+            refined_wire["coverage"],
+            serde_json::to_value(metrics.coverage.unwrap()).unwrap()
+        );
+        assert_eq!(reranked_wire["coverage"], refined_wire["coverage"]);
     }
 
     /// bd-dbp10 acceptance 3: a legacy tier carries no identity to join
@@ -7516,7 +7556,12 @@ mod tests {
             assert!(results[0].metadata.is_none());
 
             lexical.unknown_reads.store(0, Ordering::Relaxed);
-            let Some(SearchPhase::Refined { results, .. }) = phases.next() else {
+            let Some(SearchPhase::Refined {
+                results,
+                metrics: streamed,
+                ..
+            }) = phases.next()
+            else {
                 panic!("expected Refined after the fast window is revalidated");
             };
             assert_eq!(results.len(), usize::from(include_tail));
@@ -7547,14 +7592,16 @@ mod tests {
                     Some(ZeroSignalReason::FilterEliminatedAll)
                 }
             );
-            assert_eq!(
-                metrics.coverage,
-                Some(SearchCoverageV1::new(
-                    RetrievalTopology::FullProgressive,
-                    tier_witness(1, fast_rows.len() as u64, u64::from(include_tail)),
-                    tier_witness(1, 1, 0),
-                ))
+            let receipt = SearchCoverageV1::new(
+                RetrievalTopology::FullProgressive,
+                tier_witness(1, fast_rows.len() as u64, u64::from(include_tail)),
+                tier_witness(1, 1, 0),
             );
+            assert_eq!(
+                serde_json::to_value(streamed).unwrap()["coverage"],
+                serde_json::to_value(&receipt).unwrap()
+            );
+            assert_eq!(metrics.coverage, Some(receipt));
         }
     }
 
@@ -8692,7 +8739,9 @@ mod tests {
                 ..
             },
             SearchPhase::Refined {
-                results: refined, ..
+                results: refined,
+                metrics: refined_metrics,
+                ..
             },
         ] = phases.as_slice()
         else {
@@ -8700,10 +8749,24 @@ mod tests {
         };
         assert!(initial.is_empty());
         assert_eq!(initial_metrics.vectors_searched, 0);
+        assert!(initial_metrics.coverage.is_none());
+        assert_eq!(refined_metrics.coverage, metrics.coverage);
         assert_eq!(
             serde_json::to_value(refined).unwrap(),
             serde_json::to_value(&results).unwrap()
         );
+
+        let direct = TieredQueryEmbeddings::quality_only(query.quality().unwrap().clone());
+        let mut phases = searcher.search_iter(&direct, 1);
+        let Some(SearchPhase::Initial {
+            metrics: direct_metrics,
+            ..
+        }) = phases.next()
+        else {
+            panic!("direct quality must publish an Initial phase");
+        };
+        assert_eq!(direct_metrics.coverage, metrics.coverage);
+        assert!(phases.next().is_none());
     }
 
     #[test]

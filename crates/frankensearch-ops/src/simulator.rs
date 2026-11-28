@@ -757,6 +757,7 @@ fn synthesize_phases(
             fused_count: result_count,
             skip_reason: None,
             hash_control_candidates: 0,
+            coverage: None,
         },
     };
     phases.push(initial);
@@ -785,6 +786,7 @@ fn synthesize_phases(
             fused_count: result_count.saturating_add(1),
             skip_reason: None,
             hash_control_candidates: 0,
+            coverage: None,
         },
         rank_changes: RankChanges {
             promoted: 1,
@@ -816,6 +818,7 @@ fn synthesize_phases(
                 fused_count: result_count.saturating_add(2),
                 skip_reason: None,
                 hash_control_candidates: 0,
+                coverage: None,
             },
         };
         phases.push(reranked);
@@ -1577,6 +1580,7 @@ mod tests {
                 fused_count: 0,
                 skip_reason: None,
                 hash_control_candidates: 0,
+                coverage: None,
             },
         };
         let refined = SearchPhase::Refined {
@@ -1589,6 +1593,7 @@ mod tests {
                 fused_count: 0,
                 skip_reason: None,
                 hash_control_candidates: 0,
+                coverage: None,
             },
             rank_changes: RankChanges {
                 promoted: 0,
@@ -1624,6 +1629,7 @@ mod tests {
                 fused_count: 0,
                 skip_reason: None,
                 hash_control_candidates: 0,
+                coverage: None,
             },
         };
         assert!(failure_kind_for_phase(&initial).is_none());
@@ -1731,6 +1737,7 @@ mod tests {
                 fused_count: 0,
                 skip_reason: None,
                 hash_control_candidates: 0,
+                coverage: None,
             },
         };
         let (record_phase, latency_us, result_count) = phase_to_record_fields(&phase);

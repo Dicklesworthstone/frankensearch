@@ -2019,6 +2019,7 @@ impl TwoTierSearcher {
                 fused_count: display_hits.len(),
                 skip_reason: metrics.skip_reason.clone(),
                 hash_control_candidates: metrics.hash_control_candidates,
+                coverage: metrics.coverage.clone(),
             },
         });
 
@@ -2313,6 +2314,7 @@ impl TwoTierSearcher {
                                 fused_count: refined_count,
                                 skip_reason: None,
                                 hash_control_candidates: metrics.hash_control_candidates,
+                                coverage: metrics.coverage.clone(),
                             },
                             rank_changes: metrics.rank_changes.clone(),
                         });
@@ -2543,6 +2545,7 @@ impl TwoTierSearcher {
                             fused_count: reranked_count,
                             skip_reason: metrics.skip_reason.clone(),
                             hash_control_candidates: metrics.hash_control_candidates,
+                            coverage: metrics.coverage.clone(),
                         },
                     });
                 }
@@ -9248,6 +9251,7 @@ mod tests {
                     }
                     let mut phases = Vec::new();
                     let mut initial = Vec::new();
+                    let mut phase_coverage = None;
                     let metrics = searcher
                         .search_quality_only(
                             &cx,
@@ -9261,6 +9265,10 @@ mod tests {
                                     phases.push("initial");
                                     assert_eq!(metrics.embedder_id, "quality");
                                     assert_eq!(metrics.vectors_searched, 3);
+                                    phase_coverage = serde_json::to_value(metrics)
+                                        .unwrap()
+                                        .get("coverage")
+                                        .cloned();
                                     initial = results;
                                 }
                                 other => panic!("direct quality has no refinement: {other:?}"),
@@ -9290,6 +9298,13 @@ mod tests {
                     assert_eq!(metrics.phase2_vectors_searched, 0);
                     assert_eq!(metrics.phase2_total_ms, 0.0);
                     assert!(metrics.skip_reason.is_none());
+                    assert_eq!(
+                        phase_coverage,
+                        metrics
+                            .coverage
+                            .as_ref()
+                            .map(|receipt| serde_json::to_value(receipt).unwrap())
+                    );
                     if layout == "stamped-v1" {
                         assert!(metrics.coverage.is_none(), "v1 cannot mint v2 coverage");
                     } else {
@@ -9789,6 +9804,7 @@ mod tests {
                         .with_rrf_weights(100.0, 1.0);
                 }
                 let mut phases = Vec::new();
+                let mut retrieval_coverage = None;
                 searcher
                     .search_quality_only(
                         &cx,
@@ -9796,19 +9812,26 @@ mod tests {
                         2,
                         |_| None,
                         |phase| match phase {
-                            SearchPhase::Initial { results, .. } => {
+                            SearchPhase::Initial {
+                                results, metrics, ..
+                            } => {
                                 phases.push("initial");
+                                retrieval_coverage = metrics.coverage;
+                                assert!(retrieval_coverage.is_some());
                                 if !incomplete_quality {
                                     assert_eq!(results[0].doc_id, "best");
                                     assert_eq!(results[1].doc_id, "similar");
                                 }
                             }
-                            SearchPhase::Reranked { results, .. } => {
+                            SearchPhase::Reranked {
+                                results, metrics, ..
+                            } => {
                                 assert!(
                                     !incomplete_quality,
                                     "missing quality vectors cannot authorize fast-space MMR"
                                 );
                                 phases.push("reranked");
+                                assert_eq!(metrics.coverage, retrieval_coverage);
                                 assert_eq!(results[0].doc_id, "best");
                                 assert_eq!(results[1].doc_id, "diverse");
                                 assert!(results.iter().all(|hit| hit.fast_score.is_none()
@@ -22669,6 +22692,8 @@ mod tests {
 
     #[test]
     fn async_filter_quality_metadata_refills_the_revoked_fast_window() {
+        use frankensearch_core::{RetrievalTopology, TierQueryCoverageV1};
+
         asupersync::test_utils::run_test_with_cx(|cx| async move {
             for layout in ["stamped-v1", "exact-v2", "native-v2"] {
                 for case in ["tail", "exhausted", "eligible", "unfiltered", "cancel"] {
@@ -22729,17 +22754,46 @@ mod tests {
                             .await;
                         assert_eq!(fast.embed_count(), 1, "refill reuses the fast response");
                         assert_eq!(quality.embed_count(), 1);
-                        let Some(SearchPhase::Initial { results, .. }) = phases.first() else {
+                        let Some(SearchPhase::Initial {
+                            results,
+                            metrics: initial,
+                            ..
+                        }) = phases.first()
+                        else {
                             panic!("{layout}/{case}/{parallel}: missing Initial: {phases:?}");
                         };
                         assert_eq!(results[0].doc_id, "initial-a");
+                        let initial_wire = serde_json::to_value(initial).unwrap();
+                        let initial_receipt = (layout != "stamped-v1").then(|| {
+                            SearchCoverageV1::new(
+                                RetrievalTopology::FastOnly,
+                                TierQueryCoverageV1::Witnessed {
+                                    generation_sequence: 79,
+                                    live_count: fast_rows.len() as u64,
+                                    contributed_candidates: 1,
+                                },
+                                TierQueryCoverageV1::NotRequested,
+                            )
+                        });
+                        assert_eq!(
+                            initial_wire.get("coverage").cloned(),
+                            initial_receipt.map(|receipt| serde_json::to_value(receipt).unwrap())
+                        );
                         if case == "cancel" {
                             assert!(matches!(outcome, Err(SearchError::Cancelled { .. })));
                             assert_eq!(phases.len(), 1);
                             continue;
                         }
                         let metrics = outcome.unwrap();
-                        let [_, SearchPhase::Refined { results, .. }] = phases.as_slice() else {
+                        let [
+                            _,
+                            SearchPhase::Refined {
+                                results,
+                                metrics: refined,
+                                ..
+                            },
+                        ] = phases.as_slice()
+                        else {
                             panic!("{layout}/{case}/{parallel}: missing Refined: {phases:?}");
                         };
                         if case == "exhausted" {
@@ -22772,6 +22826,14 @@ mod tests {
                         } else if case == "eligible" {
                             assert_eq!(lexical.lookups.load(Ordering::Relaxed), 2);
                         }
+                        let refined_wire = serde_json::to_value(refined).unwrap();
+                        assert_eq!(
+                            refined_wire.get("coverage").cloned(),
+                            metrics
+                                .coverage
+                                .as_ref()
+                                .map(|receipt| serde_json::to_value(receipt).unwrap())
+                        );
                         if layout == "stamped-v1" {
                             assert!(metrics.coverage.is_none());
                         } else {

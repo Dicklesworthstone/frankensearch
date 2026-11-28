@@ -176,6 +176,18 @@
       "callee": "admitted_tier_coverage(",
       "count": 4,
       "note": "Initial fast, direct quality, progressive quality and any late fast replacement count the ranked pool without another search."
+    },
+    {
+      "file": "crates/frankensearch-fusion/src/searcher.rs",
+      "callee": ".coverage.clone(),",
+      "count": 3,
+      "note": "Initial, Refined and Reranked callbacks carry the owner-backed receipt available at that phase."
+    },
+    {
+      "file": "crates/frankensearch-fusion/src/sync_searcher.rs",
+      "callee": ".coverage.clone(),",
+      "count": 4,
+      "note": "Both Initial routes, Refined and Reranked carry the owner-backed receipt to the iterator caller."
     }
   ]
 }

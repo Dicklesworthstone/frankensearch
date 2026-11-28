@@ -1393,6 +1393,12 @@ returns an error. Diversity ranking uses quality vectors exclusively and skips
 MMR when the complete candidate pool lacks quality coverage. Ordinary
 `search` and `search_collect` retain their progressive fast/quality behavior.
 
+Async search callbacks and `SyncTwoTierSearcher::search_iter` expose admitted
+retrieval receipts in `PhaseMetrics.coverage`. Initial reports the tier it
+retrieved, Refined includes the reconciled contributions, and Reranked carries
+the receipt for the retrieval it reordered. Older phase payloads and searches
+without an admitted retrieval can omit the field.
+
 ### Native ANN on admitted v2 indexes (opt-in)
 
 An index opened through `TwoTierIndex::open_admitted_v2_with_paths` can use
