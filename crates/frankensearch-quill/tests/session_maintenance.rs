@@ -2,7 +2,7 @@
 #![cfg(unix)]
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use asupersync::Cx;
@@ -558,5 +558,187 @@ fn automatic_compaction_precedes_session_maintenance_and_preserves_live_rows() {
         assert_eq!(stored(&held), expected_stored);
         assert_eq!(stored(&index.search_snapshot().unwrap()), expected_stored);
         assert_reopened(&cx, directory.path(), &expected_queries, &expected_stored).await;
+    });
+}
+
+#[test]
+fn visible_upserts_replace_sealed_and_delta_rows_without_changing_retained_readers() {
+    run_test_with_cx(|cx| async move {
+        let directory = tempfile::tempdir().unwrap();
+        let configuration = QuillConfig {
+            delta_budget_bytes: usize::MAX,
+            max_visibility_lag_ms: u64::MAX,
+            ..config()
+        };
+        let index = QuillIndex::create(&cx, directory.path(), configuration.clone())
+            .await
+            .unwrap();
+        index
+            .index_documents(
+                &cx,
+                &[
+                    IndexableDocument::new("replace", "obsolete amber")
+                        .with_metadata("version", "sealed"),
+                    IndexableDocument::new("stable", "stable cobalt"),
+                ],
+            )
+            .await
+            .unwrap();
+        index.commit(&cx).await.unwrap();
+        let durable_before = load_manifest_pair(directory.path()).unwrap().manifest;
+        let sealed_reader = index.pin_search(&cx).unwrap();
+        let original = sealed_reader
+            .search_paginated(&cx, "obsolete", 10, 0, true)
+            .unwrap();
+        let replaced_docid = original.hits[0].global_docid;
+
+        index
+            .index_documents_visible(
+                &cx,
+                &[IndexableDocument::new("delta", "transient amber")
+                    .with_metadata("version", "delta")],
+            )
+            .await
+            .unwrap();
+        let delta_reader = index.pin_search(&cx).unwrap();
+        let transient = delta_reader
+            .search_paginated(&cx, "transient", 10, 0, true)
+            .unwrap();
+        let replaced_delta_docid = transient.hits[0].global_docid;
+
+        index
+            .upsert_documents_visible(
+                &cx,
+                &[
+                    IndexableDocument::new("replace", "revised amber")
+                        .with_metadata("version", "updated"),
+                    IndexableDocument::new("delta", "revised cobalt")
+                        .with_metadata("version", "updated"),
+                    IndexableDocument::new("new", "superseded bronze"),
+                    IndexableDocument::new("new", "revised bronze")
+                        .with_metadata("version", "final"),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(index.doc_count().unwrap(), 4);
+        assert!(index.has_uncommitted_changes());
+        assert_eq!(
+            load_manifest_pair(directory.path()).unwrap().manifest,
+            durable_before,
+            "process-local replacement must preserve the durable predecessor"
+        );
+        let visible = index.pin_search(&cx).unwrap();
+        for removed in ["obsolete", "transient", "superseded"] {
+            let page = visible.search_paginated(&cx, removed, 10, 0, true).unwrap();
+            assert!(page.hits.is_empty(), "{removed}");
+            assert_eq!(page.total_count, Some(0), "{removed}");
+            assert!(visible.collect_docids(&cx, removed).unwrap().is_empty());
+        }
+        let all = visible.search_paginated(&cx, "*", 10, 0, true).unwrap();
+        assert_eq!(all.total_count, Some(4));
+        assert_eq!(all.doc_count, 4);
+        assert_eq!(
+            all.hits
+                .iter()
+                .map(|hit| hit.document_id.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["replace", "stable", "delta", "new"])
+        );
+        assert_eq!(visible.collect_docids(&cx, "*").unwrap().len(), 4);
+        for old_docid in [replaced_docid, replaced_delta_docid] {
+            assert_eq!(visible.materialize_document_id(old_docid), None);
+            assert_eq!(
+                visible
+                    .stored_field_value_bounded(1, old_docid, 1024)
+                    .unwrap(),
+                None
+            );
+        }
+        let expected = visible
+            .search_paginated(&cx, "revised", 10, 0, true)
+            .unwrap();
+        assert_eq!(expected.total_count, Some(3));
+        for hit in expected.hits.iter() {
+            let explanation = visible
+                .explain_document(&cx, "revised", &hit.document_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(explanation.score.to_bits(), hit.score.to_bits());
+        }
+        assert_eq!(
+            visible
+                .explain_document(&cx, "obsolete", "replace")
+                .unwrap(),
+            None
+        );
+        let metadata = visible
+            .metadata_for_documents(&cx, &["replace", "delta", "new"])
+            .unwrap();
+        for (value, version) in metadata.iter().zip(["updated", "updated", "final"]) {
+            assert_eq!(value.as_ref().unwrap()["version"], version);
+        }
+        assert_eq!(
+            sealed_reader
+                .search_paginated(&cx, "obsolete", 10, 0, true)
+                .unwrap(),
+            original
+        );
+        assert_eq!(
+            delta_reader
+                .search_paginated(&cx, "transient", 10, 0, true)
+                .unwrap(),
+            transient
+        );
+
+        let independent = QuillSearchIndex::open(&cx, directory.path(), configuration.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            independent
+                .search_paginated(&cx, "obsolete", 10, 0, true)
+                .unwrap(),
+            original
+        );
+        assert!(
+            independent
+                .search_results(&cx, "revised", 10)
+                .unwrap()
+                .is_empty()
+        );
+        index.commit(&cx).await.unwrap();
+        assert!(!index.has_uncommitted_changes());
+        let reopened = QuillSearchIndex::open(&cx, directory.path(), configuration)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .search_paginated(&cx, "revised", 10, 0, true)
+                .unwrap(),
+            expected,
+            "sealing must preserve the visible result and its exact score"
+        );
+        assert_eq!(
+            reopened.search_paginated(&cx, "*", 10, 0, true).unwrap(),
+            all
+        );
+        assert_eq!(
+            reopened
+                .metadata_for_documents(&cx, &["replace", "delta", "new"])
+                .unwrap(),
+            metadata
+        );
+        assert_eq!(
+            sealed_reader
+                .search_paginated(&cx, "obsolete", 10, 0, true)
+                .unwrap(),
+            original
+        );
+        assert_eq!(
+            delta_reader
+                .search_paginated(&cx, "transient", 10, 0, true)
+                .unwrap(),
+            transient
+        );
     });
 }

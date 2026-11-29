@@ -963,6 +963,9 @@ pub struct QuillSearchSnapshot {
     keeper: Arc<KeeperSnapshot>,
     deltas: Box<[Arc<DeltaSnapshot>]>,
     delta_lease_lookup: Vec<DeltaLeaseLookup>,
+    /// Sealed rows replaced by writer-owned visible Delta rows. Keeper stays
+    /// immutable until both replacements and tombstones seal in one MANIFEST.
+    sealed_tombstones: Arc<BTreeSet<u32>>,
     field_stats: Box<[SnapshotFieldStats]>,
     bm25_doc_count: u64,
     live_doc_count: u64,
@@ -982,6 +985,15 @@ impl QuillSearchSnapshot {
         keeper: Arc<KeeperSnapshot>,
         deltas: Vec<Arc<DeltaSnapshot>>,
     ) -> Result<Self, SnapshotError> {
+        Self::compose_with_tombstones(snapshot_epoch, keeper, deltas, Arc::default())
+    }
+
+    fn compose_with_tombstones(
+        snapshot_epoch: u64,
+        keeper: Arc<KeeperSnapshot>,
+        deltas: Vec<Arc<DeltaSnapshot>>,
+        sealed_tombstones: Arc<BTreeSet<u32>>,
+    ) -> Result<Self, SnapshotError> {
         let schema = keeper.schema();
         let manifest = &keeper.loaded_manifest().manifest;
         validate_delta_table(schema, manifest, &deltas)?;
@@ -994,11 +1006,35 @@ impl QuillSearchSnapshot {
             .ok_or(SnapshotError::CounterOverflow {
                 counter: "BM25 document count",
             })?;
-        let live_doc_count = keeper.doc_count().checked_add(delta_live_doc_count).ok_or(
-            SnapshotError::CounterOverflow {
+        // An exclusion requires both its live sealed source and its live
+        // replacement. Replacing a Delta table cannot silently discard an
+        // already visible upsert while retaining its source tombstone.
+        for &docid in sealed_tombstones.iter() {
+            let replaced = keeper.materialize_document_id(docid).ok_or_else(|| {
+                SnapshotError::KeeperTransition {
+                    detail: format!("visible tombstone {docid} is not a live sealed row"),
+                }
+            })?;
+            if !deltas
+                .iter()
+                .any(|delta| delta.segment().probe_id(replaced.as_ref()).is_some())
+            {
+                return Err(SnapshotError::KeeperTransition {
+                    detail: format!("visible tombstone {docid} has no live Delta replacement"),
+                });
+            }
+        }
+        let replaced_count =
+            u64::try_from(sealed_tombstones.len()).map_err(|_| SnapshotError::CounterOverflow {
+                counter: "visible replacement count",
+            })?;
+        let live_doc_count = keeper
+            .doc_count()
+            .checked_sub(replaced_count)
+            .and_then(|count| count.checked_add(delta_live_doc_count))
+            .ok_or(SnapshotError::CounterOverflow {
                 counter: "live document count",
-            },
-        )?;
+            })?;
 
         let field_stats = composite_field_stats(
             schema,
@@ -1014,6 +1050,7 @@ impl QuillSearchSnapshot {
             keeper,
             deltas: deltas.into_boxed_slice(),
             delta_lease_lookup,
+            sealed_tombstones,
             field_stats,
             bm25_doc_count,
             live_doc_count,
@@ -1056,7 +1093,7 @@ impl QuillSearchSnapshot {
         self.bm25_doc_count
     }
 
-    /// Public live rows across Keeper tombstones and Delta-local tombstones.
+    /// Public live rows after durable, visible replacement, and Delta tombstones.
     #[must_use]
     pub const fn live_doc_count(&self) -> u64 {
         self.live_doc_count
@@ -1104,6 +1141,9 @@ impl QuillSearchSnapshot {
     /// Materialize one live winner from either immutable residency.
     #[must_use]
     pub fn materialize_document_id(&self, global_docid: u32) -> Option<DocId> {
+        if self.sealed_tombstones.contains(&global_docid) {
+            return None;
+        }
         self.keeper
             .materialize_document_id(global_docid)
             .or_else(|| {
@@ -1137,6 +1177,7 @@ impl QuillSearchSnapshot {
         Ok(self
             .keeper
             .resolve_document_id(document_id)?
+            .filter(|resolved| !self.sealed_tombstones.contains(&resolved.global_docid))
             .map(|resolved| QuillDocumentWitness {
                 global_docid: resolved.global_docid,
                 content_hash: resolved.content_hash,
@@ -1152,6 +1193,7 @@ impl QuillSearchSnapshot {
         Ok(self
             .keeper
             .resolve_document_id(document_id)?
+            .filter(|resolved| !self.sealed_tombstones.contains(&resolved.global_docid))
             .map(|resolved| resolved.global_docid))
     }
 
@@ -1279,6 +1321,9 @@ impl QuillSearchSnapshot {
         field_ord: u16,
         global_docid: u32,
     ) -> Result<Option<&[u8]>, QuillIndexError> {
+        if self.sealed_tombstones.contains(&global_docid) {
+            return Ok(None);
+        }
         if self
             .keeper
             .schema()
@@ -1309,6 +1354,16 @@ impl QuillSearchSnapshot {
     #[must_use]
     pub fn keeper_snapshot_arc(&self) -> Arc<KeeperSnapshot> {
         Arc::clone(&self.keeper)
+    }
+
+    fn sealed_live_docs<'a>(
+        &'a self,
+        segment: &'a RecoveredSegment,
+    ) -> impl crate::argus::LiveDocs + 'a {
+        move |docid| {
+            !self.sealed_tombstones.contains(&docid)
+                && crate::argus::LiveDocs::is_live(segment, docid)
+        }
     }
 
     fn delta_for_docid(&self, global_docid: u32) -> Option<&DeltaSnapshot> {
@@ -1670,6 +1725,18 @@ impl SnapshotPublisher {
     ) -> Result<PreparedSealedPublication, SnapshotError> {
         let current = self.current.load_full();
         validate_complete_keeper_transition(&current.keeper.loaded_manifest().manifest, proposed)?;
+        // A normal seal keeps the old segment bindings and must carry every
+        // already visible replacement tombstone into the durable proposal.
+        for &docid in current.sealed_tombstones.iter() {
+            if proposed.segments.iter().any(|segment| {
+                (segment.docid_lo..segment.docid_hi).contains(&u64::from(docid))
+                    && !segment.tombstones.contains(docid)
+            }) {
+                return Err(SnapshotError::KeeperTransition {
+                    detail: format!("sealed proposal resurrects visible tombstone {docid}"),
+                });
+            }
+        }
         validate_delta_table(schema, proposed, &deltas)?;
         let delta_lease_lookup = build_delta_lease_lookup(&deltas)?;
         let snapshot_epoch = current
@@ -1714,7 +1781,7 @@ impl SnapshotPublisher {
         &self,
     ) -> Result<PreparedSealedPublication, SnapshotError> {
         let current = self.current.load_full();
-        if !current.deltas.is_empty() {
+        if !current.deltas.is_empty() || !current.sealed_tombstones.is_empty() {
             return Err(SnapshotError::KeeperTransition {
                 detail: "concat merge cannot discard active Delta epochs".to_owned(),
             });
@@ -1866,6 +1933,7 @@ impl SnapshotPublisher {
             keeper,
             deltas: prepared.deltas,
             delta_lease_lookup: prepared.delta_lease_lookup,
+            sealed_tombstones: Arc::default(),
             field_stats: prepared.field_stats,
             bm25_doc_count: prepared.bm25_doc_count,
             live_doc_count: prepared.live_doc_count,
@@ -1899,7 +1967,27 @@ impl SnapshotPublisher {
                 .snapshot_epoch()
                 .checked_add(1)
                 .ok_or(SnapshotError::EpochExhausted)?;
-            let next = Arc::new(QuillSearchSnapshot::compose(epoch, keeper, deltas)?);
+            let sealed_tombstones =
+                if current.keeper_generation() == keeper.loaded_manifest().manifest.generation {
+                    Arc::clone(&current.sealed_tombstones)
+                } else {
+                    if current
+                        .sealed_tombstones
+                        .iter()
+                        .any(|&docid| keeper.is_live(docid))
+                    {
+                        return Err(SnapshotError::KeeperTransition {
+                            detail: "Keeper successor resurrects a visible replacement".to_owned(),
+                        });
+                    }
+                    Arc::default()
+                };
+            let next = Arc::new(QuillSearchSnapshot::compose_with_tombstones(
+                epoch,
+                keeper,
+                deltas,
+                sealed_tombstones,
+            )?);
             let previous = self.current.compare_and_swap(&current, Arc::clone(&next));
             if Arc::ptr_eq(&current, &previous) {
                 return Ok(next);
@@ -1923,7 +2011,7 @@ impl SnapshotPublisher {
     ) -> Result<Option<Arc<QuillSearchSnapshot>>, SnapshotError> {
         loop {
             let current = self.current.load_full();
-            if !current.deltas.is_empty() {
+            if !current.deltas.is_empty() || !current.sealed_tombstones.is_empty() {
                 return Err(SnapshotError::KeeperTransition {
                     detail: "durable read-only catch-up cannot discard active Delta epochs"
                         .to_owned(),
@@ -1978,10 +2066,11 @@ impl SnapshotPublisher {
                 .ok_or(SnapshotError::EpochExhausted)?;
             let mut deltas = clone_delta_arcs(&current.deltas)?;
             deltas[shard] = delta;
-            let next = Arc::new(QuillSearchSnapshot::compose(
+            let next = Arc::new(QuillSearchSnapshot::compose_with_tombstones(
                 epoch,
                 Arc::clone(&current.keeper),
                 deltas,
+                Arc::clone(&current.sealed_tombstones),
             )?);
             let previous = self.current.compare_and_swap(&current, Arc::clone(&next));
             if Arc::ptr_eq(&current, &previous) {
@@ -1989,6 +2078,39 @@ impl SnapshotPublisher {
             }
             delta = Arc::clone(&next.deltas[shard]);
         }
+    }
+
+    /// Publish a privately analyzed writer batch against its exact source
+    /// epoch. A stale source refuses the batch rather than replaying its
+    /// mutations against a different set of live document identities.
+    fn publish_visible(
+        &self,
+        current: &Arc<QuillSearchSnapshot>,
+        deltas: Vec<Arc<DeltaSnapshot>>,
+        sealed_tombstones: Arc<BTreeSet<u32>>,
+    ) -> Result<Arc<QuillSearchSnapshot>, SnapshotError> {
+        if !current.sealed_tombstones.is_subset(&sealed_tombstones) {
+            return Err(SnapshotError::KeeperTransition {
+                detail: "visible batch cannot resurrect an earlier sealed replacement".to_owned(),
+            });
+        }
+        let epoch = current
+            .snapshot_epoch()
+            .checked_add(1)
+            .ok_or(SnapshotError::EpochExhausted)?;
+        let next = Arc::new(QuillSearchSnapshot::compose_with_tombstones(
+            epoch,
+            current.keeper_snapshot_arc(),
+            deltas,
+            sealed_tombstones,
+        )?);
+        let previous = self.current.compare_and_swap(current, Arc::clone(&next));
+        if !Arc::ptr_eq(current, &previous) {
+            return Err(SnapshotError::KeeperTransition {
+                detail: "visible batch source epoch changed during private analysis".to_owned(),
+            });
+        }
+        Ok(next)
     }
 }
 
@@ -5475,6 +5597,7 @@ struct PendingDeltaSeal {
 /// exists; it is private writer state, never a second publication authority.
 struct PendingVisibleBatch {
     deltas: Vec<Arc<DeltaSnapshot>>,
+    sealed_tombstones: Arc<BTreeSet<u32>>,
     successor_watermark: u64,
 }
 
@@ -5708,7 +5831,7 @@ pub struct PinnedSearchBundle {
     /// Domain-separated SHA-256 over the pinned publication's physical
     /// identity: epoch, Keeper generation, every sealed segment's manifest
     /// identity (id, seal sequence, length, xxh3, docid range, doc count),
-    /// and the Delta segment count.
+    /// the Delta segment count, and visible sealed replacement tombstones.
     pub snapshot_sha256: [u8; 32],
     /// Publication epoch the bundle was taken on.
     pub snapshot_epoch: u64,
@@ -5749,6 +5872,12 @@ fn pinned_snapshot_sha256(snapshot: &QuillSearchSnapshot) -> [u8; 32] {
             .unwrap_or(u64::MAX)
             .to_be_bytes(),
     );
+    if !snapshot.sealed_tombstones.is_empty() {
+        hasher.update(b"sealed-visible-tombstones/v1\0");
+        for docid in snapshot.sealed_tombstones.iter() {
+            hasher.update(docid.to_be_bytes());
+        }
+    }
     hasher.finalize().into()
 }
 
@@ -7783,6 +7912,19 @@ impl QuillWriterState {
             for delta in &pending.deltas {
                 conformance_hash_bytes(&mut hasher, &delta.conformance_content_sha256()?);
             }
+            if !pending.sealed_tombstones.is_empty() {
+                hasher.update(b"sealed-visible-tombstones/v1\0");
+                hasher.update(
+                    conformance_usize_to_u64(
+                        pending.sealed_tombstones.len(),
+                        "pending visible sealed tombstone count",
+                    )?
+                    .to_be_bytes(),
+                );
+                for docid in pending.sealed_tombstones.iter() {
+                    hasher.update(docid.to_be_bytes());
+                }
+            }
         } else {
             hasher.update([0]);
         }
@@ -8027,12 +8169,13 @@ impl QuillWriterState {
         }))
     }
 
-    /// Build a complete add-only batch privately, then publish its Delta table
-    /// or durably seal the table when the batch crosses the Delta budget.
+    /// Build a complete batch privately, then publish its Delta table and
+    /// replacement tombstones together, or seal both at the Delta budget.
     async fn index_visible_batch(
         &mut self,
         cx: &Cx,
         documents: IngestBatch<'_>,
+        replace_existing: bool,
     ) -> Result<(), QuillIndexError> {
         check_cancel(cx, "visible index")?;
         if self.has_scalar_changes() || self.ingest_retry_required {
@@ -8047,8 +8190,12 @@ impl QuillWriterState {
         }
         let current = self.reader.checked_published_snapshot()?;
         self.authority_snapshot()?;
-        let no_replacements = BTreeSet::new();
-        self.admit_batch(cx, documents, &no_replacements, |document_id| {
+        let replacement_ids = if replace_existing {
+            documents.iter().map(IngestDoc::id).collect()
+        } else {
+            BTreeSet::new()
+        };
+        self.admit_batch(cx, documents, &replacement_ids, |document_id| {
             Ok(current.resolve_document_id(document_id)?.is_some())
         })?;
         if documents.is_empty() {
@@ -8067,6 +8214,35 @@ impl QuillWriterState {
         let allocator = DocIdAllocator::open(successor_watermark, self.shard_router.shard_count())
             .map_err(|error| invalid_state(error.to_string()))?;
         let mut deltas = current.delta_snapshots().to_vec();
+        let mut sealed_tombstones = Arc::clone(&current.sealed_tombstones);
+        if replace_existing {
+            // Fork each touched Delta once. Prior readers retain its old
+            // rows even when a replacement crosses a lease boundary or
+            // replaces an earlier process-local replacement.
+            let mut replaced_deltas = BTreeMap::new();
+            for document in documents {
+                check_cancel(cx, "visible replacement analysis")?;
+                if let Some(delta_index) = current
+                    .deltas
+                    .iter()
+                    .rposition(|delta| delta.segment().probe_id(document.id()).is_some())
+                {
+                    let delta = replaced_deltas
+                        .entry(delta_index)
+                        .or_insert_with(|| current.deltas[delta_index].fork_segment());
+                    if delta.delete_delta_id(document.id()).is_none() {
+                        return Err(invalid_state(
+                            "visible Delta replacement lost its source row",
+                        ));
+                    }
+                } else if let Some(resolved) = current.keeper.resolve_document_id(document.id())? {
+                    Arc::make_mut(&mut sealed_tombstones).insert(resolved.global_docid);
+                }
+            }
+            for (delta_index, delta) in replaced_deltas {
+                deltas[delta_index] = Arc::new(delta.into_snapshot(current.keeper_generation()));
+            }
+        }
         let lease_width = u64::from(DOC_ORDS_PER_LEASE);
         let lease_base = self.next_lease_base / lease_width * lease_width;
         let mut delta = if deltas
@@ -8123,11 +8299,11 @@ impl QuillWriterState {
             // The batch has not been exposed. One exact proposal contains both
             // earlier visible rows and this whole batch; a failed install keeps
             // the previous epoch readable and commit can retry the proposal.
-            self.seal_visible_deltas(cx, deltas, successor_watermark)
+            self.seal_visible_deltas(cx, deltas, sealed_tombstones, successor_watermark)
                 .await?;
         } else {
             self.reader
-                .publish_complete(current.keeper_snapshot_arc(), deltas)?;
+                .publish_visible(&current, deltas, sealed_tombstones)?;
             // No await or fallible work between the ArcSwap and ownership/id
             // bookkeeping. Ordinary writes cannot enter while this lock is held.
             self.next_lease_base = successor_watermark;
@@ -8144,10 +8320,12 @@ impl QuillWriterState {
         &mut self,
         cx: &Cx,
         deltas: Vec<Arc<DeltaSnapshot>>,
+        sealed_tombstones: Arc<BTreeSet<u32>>,
         successor_watermark: u64,
     ) -> Result<Arc<QuillSearchSnapshot>, QuillIndexError> {
         self.pending_visible_batch = Some(PendingVisibleBatch {
             deltas,
+            sealed_tombstones,
             successor_watermark,
         });
         self.visible_ingest = true;
@@ -8164,9 +8342,25 @@ impl QuillWriterState {
             .as_ref()
             .expect("visible seal encoding requires its retained source table");
         let deltas = pending.deltas.clone();
+        let sealed_tombstones = Arc::clone(&pending.sealed_tombstones);
         let successor_watermark = pending.successor_watermark;
         let mut manifest = self.authority_snapshot()?.next_manifest()?;
         Self::preflight_successor_generation(manifest.generation)?;
+        // Stage old-row tombstones before adding new segment bindings. The
+        // complete source table and cumulative overlay remain retained if
+        // encoding or publication is cancelled; durable authority stays put.
+        for &docid in sealed_tombstones.iter() {
+            check_cancel(cx, "visible replacement seal")?;
+            let authority = self.authority_snapshot()?;
+            let document_id = authority.materialize_document_id(docid).ok_or_else(|| {
+                invalid_state("visible replacement source is no longer a live sealed row")
+            })?;
+            if !authority.delete_document(&mut manifest, document_id.as_ref())? {
+                return Err(invalid_state(
+                    "visible replacement source was not tombstoned",
+                ));
+            }
+        }
         manifest.last_publish_unix_s = 0;
         manifest.docid_high_watermark = manifest.docid_high_watermark.max(successor_watermark);
         let created_unix_s = self.created_unix_s()?;
@@ -9721,8 +9915,10 @@ impl QuillWriterState {
             } else if self.pending_visible_batch.is_some() {
                 self.finish_visible_delta_build(cx).await?;
             } else {
-                let deltas = self.published_snapshot.load().delta_snapshots().to_vec();
-                self.seal_visible_deltas(cx, deltas, self.next_lease_base)
+                let current = self.published_snapshot.load();
+                let deltas = current.delta_snapshots().to_vec();
+                let sealed_tombstones = Arc::clone(&current.sealed_tombstones);
+                self.seal_visible_deltas(cx, deltas, sealed_tombstones, self.next_lease_base)
                     .await?;
             }
         }
@@ -11726,6 +11922,21 @@ impl QuillReader {
         Ok(installed)
     }
 
+    fn publish_visible(
+        &self,
+        current: &Arc<QuillSearchSnapshot>,
+        deltas: Vec<Arc<DeltaSnapshot>>,
+        sealed_tombstones: Arc<BTreeSet<u32>>,
+    ) -> Result<Arc<QuillSearchSnapshot>, QuillIndexError> {
+        PublicationReadState::validate_generation(current.keeper_generation())?;
+        let installed =
+            self.published_snapshot
+                .publish_visible(current, deltas, sealed_tombstones)?;
+        self.publication_read_state
+            .stabilize(installed.keeper_generation())?;
+        Ok(installed)
+    }
+
     #[cfg(not(feature = "conformance-internals"))]
     #[inline]
     #[allow(
@@ -12865,7 +13076,7 @@ impl QuillReader {
                         rank_pruning,
                         topdocs_root,
                     )?;
-                    local.collect(&mut scorer, segment)?;
+                    local.collect(&mut scorer, &snapshot.sealed_live_docs(segment))?;
                     record_pruning_telemetry(&score_span, scorer.pruning_telemetry());
                     #[cfg(feature = "pruning-conformance")]
                     if let Some(trace) = pruning_trace {
@@ -12924,7 +13135,7 @@ impl QuillReader {
                     rank_pruning,
                     topdocs_root,
                 )?;
-                collector.collect(&mut scorer, segment)?;
+                collector.collect(&mut scorer, &snapshot.sealed_live_docs(segment))?;
                 record_pruning_telemetry(&score_span, scorer.pruning_telemetry());
                 #[cfg(feature = "pruning-conformance")]
                 if let Some(trace) = pruning_trace {
@@ -12997,7 +13208,7 @@ impl QuillReader {
                         schema,
                         glob_expansion_limit,
                     )?;
-                    local.collect(&mut scorer, segment)?;
+                    local.collect(&mut scorer, &snapshot.sealed_live_docs(segment))?;
                     Ok(local)
                 })
                 .collect::<Result<Vec<_>, QuillIndexError>>()?;
@@ -13035,7 +13246,7 @@ impl QuillReader {
                     self.schema,
                     self.config.glob_expansion_limit,
                 )?;
-                collector.collect(&mut scorer, segment)?;
+                collector.collect(&mut scorer, &snapshot.sealed_live_docs(segment))?;
             }
         }
         Ok(())
@@ -14971,7 +15182,7 @@ impl QuillIndex {
     ) -> Result<(), QuillIndexError> {
         let mut writer = self.lock_writer(cx, "visible index writer lock").await?;
         writer
-            .index_visible_batch(cx, IngestBatch::Default(documents))
+            .index_visible_batch(cx, IngestBatch::Default(documents), false)
             .await
     }
 
@@ -14991,8 +15202,88 @@ impl QuillIndex {
             .lock_writer(cx, "visible schema index writer lock")
             .await?;
         writer
-            .index_visible_batch(cx, IngestBatch::Schema(documents))
+            .index_visible_batch(cx, IngestBatch::Schema(documents), false)
             .await
+    }
+
+    /// Insert or replace a batch at one process-local visibility boundary.
+    ///
+    /// The last occurrence of each ID in the batch wins, as with
+    /// [`Self::upsert_documents`]. Existing sealed or visible rows disappear
+    /// from new queries in the same atomic publication that exposes their
+    /// replacements. Pinned readers retain their previous versions. Every
+    /// retained new version receives a fresh global document ID.
+    ///
+    /// The durability, budget and retry contract is the same as
+    /// [`Self::index_documents_visible`]. `commit` seals the new rows and their
+    /// sealed-source tombstones in one MANIFEST; an independent reader sees
+    /// the previous durable versions until that publication. Visible appends
+    /// and upserts can share a transaction. Commit before using staged writes
+    /// or caller-managed Delta publication.
+    ///
+    /// # Errors
+    ///
+    /// Validation or cancellation during private analysis leaves all existing
+    /// versions visible and consumes no IDs. A failed budget-triggered seal
+    /// retains the complete replacement transaction for `commit` to retry.
+    pub async fn upsert_documents_visible(
+        &self,
+        cx: &Cx,
+        documents: &[IndexableDocument],
+    ) -> Result<(), QuillIndexError> {
+        self.upsert_visible_batch(cx, IngestBatch::Default(documents))
+            .await
+    }
+
+    /// Insert or replace schema-projected documents at one process-local
+    /// visibility boundary, preserving stored and numeric column projection.
+    ///
+    /// # Errors
+    ///
+    /// Has the same last-write-wins, atomicity and retry contract as
+    /// [`Self::upsert_documents_visible`].
+    pub async fn upsert_schema_documents_visible(
+        &self,
+        cx: &Cx,
+        documents: &[SchemaDocument],
+    ) -> Result<(), QuillIndexError> {
+        self.upsert_visible_batch(cx, IngestBatch::Schema(documents))
+            .await
+    }
+
+    async fn upsert_visible_batch(
+        &self,
+        cx: &Cx,
+        documents: IngestBatch<'_>,
+    ) -> Result<(), QuillIndexError> {
+        check_cancel(cx, "visible upsert")?;
+        let mut final_positions = HashMap::new();
+        final_positions
+            .try_reserve(documents.len())
+            .map_err(|_| invalid_state("could not reserve visible upsert identity map"))?;
+        for (position, document) in documents.iter().enumerate() {
+            check_cancel(cx, "visible upsert")?;
+            final_positions.insert(document.id(), position);
+        }
+        let canonical = if final_positions.len() == documents.len() {
+            None
+        } else {
+            let mut canonical =
+                OwnedIngestBatch::with_capacity_like(documents, final_positions.len())?;
+            for (position, document) in documents.iter().enumerate() {
+                check_cancel(cx, "visible upsert")?;
+                if final_positions.get(document.id()) == Some(&position) {
+                    canonical.push(document)?;
+                }
+            }
+            Some(canonical)
+        };
+        drop(final_positions);
+        let documents = canonical
+            .as_ref()
+            .map_or(documents, OwnedIngestBatch::as_batch);
+        let mut writer = self.lock_writer(cx, "visible upsert writer lock").await?;
+        writer.index_visible_batch(cx, documents, true).await
     }
 
     /// Accumulate one bounded batch into the scalar writer and return the
@@ -30931,6 +31222,462 @@ mod tests {
                 }
             );
             assert!(Arc::ptr_eq(&accepted, &snapshot_source.load()));
+        });
+    }
+
+    #[test]
+    fn visible_upsert_replaces_sealed_and_delta_rows_across_leases() {
+        run_with_cx(|cx| async move {
+            let mut index = QuillIndex::in_memory(QuillConfig {
+                delta_budget_bytes: usize::MAX,
+                max_visibility_lag_ms: u64::MAX,
+                compaction_tombstone_density: 1.0,
+                tier_fanout: 32,
+                ..deterministic_config()
+            })
+            .unwrap();
+            index
+                .index_documents(
+                    &cx,
+                    &[
+                        IndexableDocument::new("replace", "original shared"),
+                        IndexableDocument::new("keep", "survivor shared"),
+                    ],
+                )
+                .await
+                .unwrap();
+            index.commit(&cx).await.unwrap();
+            let sealed = index.search_snapshot().unwrap();
+            let manifest = sealed.keeper_snapshot().loaded_manifest().manifest.clone();
+            // Exercise a real lease cut without allocating a 65K-row corpus.
+            let frontier = u64::from(DOC_ORDS_PER_LEASE) - 1;
+            index.writer_mut().next_lease_base = frontier;
+            index.writer_mut().docid_allocator = DocIdAllocator::open(frontier, 1).unwrap();
+            index
+                .upsert_documents_visible(
+                    &cx,
+                    &[IndexableDocument::new("replace", "intermediate shared")],
+                )
+                .await
+                .unwrap();
+            let intermediate = index.search_snapshot().unwrap();
+            assert_eq!(intermediate.sealed_tombstones.len(), 1);
+            assert_eq!(intermediate.live_doc_count(), 2);
+            assert_eq!(
+                index
+                    .document_witness("replace")
+                    .unwrap()
+                    .unwrap()
+                    .global_docid,
+                u32::try_from(frontier).unwrap()
+            );
+            let mut final_document = IndexableDocument::new("replace", "final shared");
+            final_document
+                .metadata
+                .insert("revision".into(), "final".into());
+            index
+                .upsert_documents_visible(
+                    &cx,
+                    &[
+                        IndexableDocument::new("replace", "discarded shared"),
+                        IndexableDocument::new("added", "added shared"),
+                        final_document.clone(),
+                    ],
+                )
+                .await
+                .unwrap();
+            let visible = index.search_snapshot().unwrap();
+            assert_eq!(visible.live_doc_count(), 3);
+            assert_eq!(visible.bm25_doc_count(), 4);
+            assert_eq!(visible.delta_count(), 2);
+            assert_eq!(visible.sealed_tombstones.len(), 1);
+            assert_eq!(
+                visible.keeper_snapshot().loaded_manifest().manifest,
+                manifest
+            );
+            assert!(visible.materialize_document_id(0).is_none());
+            assert!(
+                visible
+                    .stored_field_value(METADATA_FIELD, 0)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                visible
+                    .materialize_document_id(u32::try_from(frontier).unwrap())
+                    .is_none()
+            );
+            let final_id = index
+                .document_witness("replace")
+                .unwrap()
+                .unwrap()
+                .global_docid;
+            assert_eq!(u64::from(final_id), frontier + 2);
+            assert_eq!(
+                visible
+                    .stored_field_value(METADATA_FIELD, final_id)
+                    .unwrap(),
+                Some(canonical_metadata(&final_document.metadata).unwrap())
+            );
+            for obsolete in ["original", "intermediate", "discarded"] {
+                assert!(
+                    index
+                        .search_paginated(&cx, obsolete, 10, 0, true)
+                        .unwrap()
+                        .hits
+                        .is_empty()
+                );
+                assert!(index.collect_docids(&cx, obsolete).unwrap().is_empty());
+            }
+            for fan_out in [false, true] {
+                let page = collect_sealed_page(&index, &cx, "shared", 10, 0, true, fan_out);
+                assert_eq!(page.total_count, Some(1));
+                assert_eq!(page.hits[0].global_docid, 1);
+                assert_eq!(collect_docid_set(&index, &cx, "shared", fan_out), vec![1]);
+                assert!(collect_docid_set(&index, &cx, "original", fan_out).is_empty());
+            }
+            assert_eq!(
+                index
+                    .reader
+                    .search_paginated_on(&cx, "original", 10, 0, true, &sealed)
+                    .unwrap()
+                    .total_count,
+                Some(1)
+            );
+            assert_eq!(
+                index
+                    .reader
+                    .search_paginated_on(&cx, "intermediate", 10, 0, true, &intermediate)
+                    .unwrap()
+                    .total_count,
+                Some(1)
+            );
+            assert!(
+                index
+                    .reader
+                    .explain_document_on(&cx, "original", "replace", &visible)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                index
+                    .reader
+                    .explain_document_on(&cx, "final", "replace", &visible)
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(index.segment_stats().unwrap().live_docs, 3);
+
+            // Public low-level publication cannot drop a visible replacement
+            // or carry its old sealed version into an untombstoned successor.
+            let publisher = &index.reader.published_snapshot;
+            assert!(matches!(
+                publisher.publish_complete(visible.keeper_snapshot_arc(), Vec::new()),
+                Err(SnapshotError::KeeperTransition { .. })
+            ));
+            let untombstoned = visible.keeper_snapshot().next_manifest().unwrap();
+            assert!(matches!(
+                publisher.prepare_sealed_manifest(DEFAULT_SCHEMA, &untombstoned),
+                Err(SnapshotError::KeeperTransition { .. })
+            ));
+            assert!(matches!(
+                publisher.publish_visible(&visible, visible.deltas.to_vec(), Arc::default()),
+                Err(SnapshotError::KeeperTransition { .. })
+            ));
+            assert!(matches!(
+                publisher.publish_visible(
+                    &intermediate,
+                    intermediate.deltas.to_vec(),
+                    Arc::clone(&intermediate.sealed_tombstones),
+                ),
+                Err(SnapshotError::KeeperTransition { .. })
+            ));
+            assert!(Arc::ptr_eq(&visible, &index.search_snapshot().unwrap()));
+            // Append-only callers retain their existing duplicate contract.
+            assert!(
+                index
+                    .index_documents_visible(&cx, &[final_document])
+                    .await
+                    .is_err()
+            );
+            assert!(Arc::ptr_eq(&visible, &index.search_snapshot().unwrap()));
+            let before_seal = index.search_paginated(&cx, "shared", 10, 0, true).unwrap();
+            index.commit(&cx).await.unwrap();
+            assert_eq!(
+                index.search_paginated(&cx, "shared", 10, 0, true).unwrap(),
+                before_seal
+            );
+            assert_eq!(index.search_snapshot().unwrap().delta_count(), 0);
+            assert!(
+                index
+                    .search_snapshot()
+                    .unwrap()
+                    .sealed_tombstones
+                    .is_empty()
+            );
+            assert_eq!(index.snapshot().unwrap().tombstone_count(), 1);
+            assert_eq!(intermediate.live_doc_count(), 2);
+            assert_eq!(visible.live_doc_count(), 3);
+        });
+    }
+
+    #[test]
+    fn visible_upsert_rejected_schema_and_cancelled_batch_preserve_all_versions() {
+        run_with_cx(|cx| async move {
+            let mut index = QuillIndex::from_backend(
+                IndexBackend::Memory(KeeperSnapshot::in_memory(DELTA_PARITY_SCHEMA).unwrap()),
+                DELTA_PARITY_SCHEMA,
+                QuillConfig {
+                    delta_budget_bytes: usize::MAX,
+                    max_visibility_lag_ms: u64::MAX,
+                    compaction_tombstone_density: 1.0,
+                    ..deterministic_config()
+                },
+            )
+            .unwrap();
+            let document = |id: &str, text: &str, rank| SchemaDocument {
+                id: id.into(),
+                indexed: vec![(0, id.into()), (1, text.into())],
+                numeric: vec![(2, NumericValue::U64(rank))],
+                stored: vec![(3, text.as_bytes().to_vec())],
+            };
+            index
+                .index_schema_documents(&cx, &[document("sealed", "oldsealed", 1)])
+                .await
+                .unwrap();
+            index.commit(&cx).await.unwrap();
+            index
+                .index_schema_documents_visible(&cx, &[document("delta", "olddelta", 2)])
+                .await
+                .unwrap();
+            let before = index.search_snapshot().unwrap();
+            let next_id = index.writer_mut().next_lease_base;
+            let revised = document("sealed", "newsealed", 3);
+            let mut malformed = document("delta", "newdelta", 4);
+            malformed.numeric[0].1 = NumericValue::I64(-1);
+            assert!(matches!(
+                index
+                    .upsert_schema_documents_visible(&cx, &[revised.clone(), malformed])
+                    .await,
+                Err(QuillIndexError::Accumulator(_))
+            ));
+            assert!(Arc::ptr_eq(&before, &index.search_snapshot().unwrap()));
+            assert_eq!(index.writer_mut().next_lease_base, next_id);
+            let batch = [revised, document("delta", "newdelta", 4)];
+            index
+                .writer_mut()
+                .ingest_test_controls
+                .cancel_ingest_after_documents = Some(1);
+            assert!(matches!(
+                index
+                    .upsert_schema_documents_visible(&Cx::for_testing(), &batch)
+                    .await,
+                Err(QuillIndexError::Cancelled { .. })
+            ));
+            index
+                .writer_mut()
+                .ingest_test_controls
+                .cancel_ingest_after_documents = None;
+            assert!(Arc::ptr_eq(&before, &index.search_snapshot().unwrap()));
+            assert_eq!(index.writer_mut().next_lease_base, next_id);
+            assert!(index.writer_mut().pending_visible_batch.is_none());
+            assert!(index.writer_mut().pending_delta_seal.is_none());
+            assert_eq!(
+                index
+                    .search_paginated(&cx, "oldsealed OR olddelta", 10, 0, true)
+                    .unwrap()
+                    .total_count,
+                Some(2)
+            );
+            index
+                .upsert_schema_documents_visible(&cx, &batch)
+                .await
+                .unwrap();
+            assert_eq!(index.doc_count().unwrap(), 2);
+            assert_eq!(
+                index
+                    .search_paginated(&cx, "oldsealed OR olddelta", 10, 0, true)
+                    .unwrap()
+                    .total_count,
+                Some(0)
+            );
+            assert_eq!(
+                index
+                    .search_paginated(&cx, "rank:[3 TO 4]", 10, 0, true)
+                    .unwrap()
+                    .total_count,
+                Some(2)
+            );
+            let sealed_id = index
+                .document_witness("sealed")
+                .unwrap()
+                .unwrap()
+                .global_docid;
+            assert_eq!(u64::from(sealed_id), next_id);
+            assert_eq!(
+                index
+                    .search_snapshot()
+                    .unwrap()
+                    .stored_field_value(3, sealed_id)
+                    .unwrap(),
+                Some(b"newsealed".to_vec())
+            );
+            index.commit(&cx).await.unwrap();
+            assert_eq!(index.doc_count().unwrap(), 2);
+        });
+    }
+
+    #[test]
+    fn visible_upsert_budget_seal_retains_replacements_through_cancel_and_retry() {
+        run_with_cx(|cx| async move {
+            let directory = tempfile::tempdir().unwrap();
+            let config = QuillConfig {
+                delta_budget_bytes: usize::MAX,
+                max_visibility_lag_ms: u64::MAX,
+                compaction_tombstone_density: 1.0,
+                tier_fanout: 32,
+                ..deterministic_config()
+            };
+            let mut index = QuillIndex::create(&cx, directory.path(), config.clone())
+                .await
+                .unwrap();
+            index
+                .index_documents(&cx, &[IndexableDocument::new("replace", "original")])
+                .await
+                .unwrap();
+            index.commit(&cx).await.unwrap();
+            index
+                .upsert_documents_visible(&cx, &[IndexableDocument::new("replace", "intermediate")])
+                .await
+                .unwrap();
+            let before = index.search_snapshot().unwrap();
+            let generation = before.keeper_generation();
+            index.writer_mut().reader.config.delta_budget_bytes = 1;
+            index
+                .writer_mut()
+                .ingest_test_controls
+                .cancel_visible_seal_after_build = true;
+            let batch = [
+                IndexableDocument::new("replace", "final shared"),
+                IndexableDocument::new("added", "added shared"),
+            ];
+            assert!(matches!(
+                index
+                    .upsert_documents_visible(&Cx::for_testing(), &batch)
+                    .await,
+                Err(QuillIndexError::Cancelled {
+                    phase: "visible Delta install"
+                })
+            ));
+            index
+                .writer_mut()
+                .ingest_test_controls
+                .cancel_visible_seal_after_build = false;
+            assert!(Arc::ptr_eq(&before, &index.search_snapshot().unwrap()));
+            assert_eq!(
+                index
+                    .writer_mut()
+                    .pending_visible_batch
+                    .as_ref()
+                    .unwrap()
+                    .sealed_tombstones
+                    .len(),
+                1
+            );
+            assert!(index.writer_mut().pending_delta_seal.is_none());
+            assert!(index.upsert_documents_visible(&cx, &batch).await.is_err());
+            let collision = directory
+                .path()
+                .join(format!(".tmp-manifest-{}", generation + 1));
+            std::fs::write(&collision, b"preserved replacement conflict").unwrap();
+            assert!(matches!(
+                index.commit(&cx).await,
+                Err(QuillIndexError::Keeper(KeeperError::TempConflict { .. }))
+            ));
+            assert!(Arc::ptr_eq(&before, &index.search_snapshot().unwrap()));
+            assert!(index.writer_mut().pending_visible_batch.is_none());
+            let retained_segments = index
+                .writer_mut()
+                .pending_delta_seal
+                .as_ref()
+                .unwrap()
+                .encoded
+                .iter()
+                .map(|segment| segment.header().segment_id)
+                .collect::<Vec<_>>();
+            let cold = QuillSearchIndex::open(&cx, directory.path(), config.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                cold.search_paginated(&cx, "original", 10, 0, true)
+                    .unwrap()
+                    .total_count,
+                Some(1)
+            );
+            assert_eq!(cold.doc_count().unwrap(), 1);
+            std::fs::rename(
+                &collision,
+                directory.path().join("preserved-replacement-conflict"),
+            )
+            .unwrap();
+            index.commit(&cx).await.unwrap();
+            assert_eq!(
+                index.search_snapshot().unwrap().keeper_generation(),
+                generation + 1
+            );
+            let committed = index.snapshot().unwrap();
+            assert!(retained_segments.iter().all(|segment_id| {
+                committed
+                    .segments()
+                    .iter()
+                    .any(|segment| segment.manifest().segment_id == *segment_id)
+            }));
+            assert_eq!(index.doc_count().unwrap(), 2);
+            assert_eq!(
+                index
+                    .document_witness("replace")
+                    .unwrap()
+                    .unwrap()
+                    .global_docid,
+                2
+            );
+            assert_eq!(
+                index
+                    .document_witness("added")
+                    .unwrap()
+                    .unwrap()
+                    .global_docid,
+                3
+            );
+            assert!(
+                index
+                    .search_paginated(&cx, "original OR intermediate", 10, 0, true)
+                    .unwrap()
+                    .hits
+                    .is_empty()
+            );
+            assert!(cold.refresh(&cx).await.unwrap());
+            assert_eq!(cold.doc_count().unwrap(), 2);
+            let expected = index.search_paginated(&cx, "shared", 10, 0, true).unwrap();
+            assert_eq!(
+                cold.search_paginated(&cx, "shared", 10, 0, true).unwrap(),
+                expected
+            );
+            drop(index);
+            let reopened = QuillSearchIndex::open(&cx, directory.path(), config)
+                .await
+                .unwrap();
+            assert_eq!(
+                reopened
+                    .search_paginated(&cx, "shared", 10, 0, true)
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(before.live_doc_count(), 1);
+            assert_eq!(
+                before.materialize_document_id(1).as_deref(),
+                Some("replace")
+            );
         });
     }
 

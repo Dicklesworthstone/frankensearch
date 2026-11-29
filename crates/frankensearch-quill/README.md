@@ -56,6 +56,41 @@ The facade crate is the preferred entry point for hybrid applications. Use this
 crate directly when you need lexical-only lifecycle, schema, or storage
 control.
 
+## Search while updating
+
+Use `index_documents_visible` to append documents and
+`upsert_documents_visible` to insert or replace them in the writer's search
+view before an explicit commit. A successful batch becomes visible atomically:
+new queries see every replacement, while sessions returned by `pin_search`
+retain their previous versions. Upserts replace both durable documents and
+earlier visible rows; the last occurrence of an ID within the batch wins.
+
+```rust,ignore
+use frankensearch_core::IndexableDocument;
+
+let previous = index.pin_search(&cx)?;
+index
+    .upsert_documents_visible(
+        &cx,
+        &[IndexableDocument::new("guide", "Updated installation guide")],
+    )
+    .await?;
+let updated = index.pin_search(&cx)?;
+index.commit(&cx).await?;
+```
+
+Visible appends and upserts may share a transaction. `commit` persists new
+versions and replacement tombstones in one manifest publication. Readers
+opened independently see the previous durable version until that publication;
+the Delta memory or age budget can also trigger a seal. If a budget-triggered
+seal fails, retry `commit` to finish the retained transaction. Validation or
+cancellation during private batch analysis leaves the prior view and document
+ID allocation intact.
+
+The schema-aware equivalents are `index_schema_documents_visible` and
+`upsert_schema_documents_visible`. Commit visible work before switching to
+the staged ingestion APIs or caller-managed Delta publication.
+
 ## Features
 
 | Feature | Purpose |
