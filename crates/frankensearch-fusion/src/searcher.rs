@@ -4604,23 +4604,26 @@ impl TwoTierSearcher {
                     })?;
                 cancellation_checkpoint(cx, "quality_identity_to_search")?;
                 let retrieve = |limit| {
-                    let classified = if let Some(filter) = candidate_filter.as_ref() {
-                        self.index
-                            .search_quality_classified_with_producer_and_filter(
+                    let classified = candidate_filter.as_ref().map_or_else(
+                        || {
+                            self.index.search_quality_classified_with_producer(
                                 cx,
                                 bound,
                                 limit,
-                                filter,
                                 self.search_params,
                             )
-                    } else {
-                        self.index.search_quality_classified_with_producer(
-                            cx,
-                            bound,
-                            limit,
-                            self.search_params,
-                        )
-                    };
+                        },
+                        |filter| {
+                            self.index
+                                .search_quality_classified_with_producer_and_filter(
+                                    cx,
+                                    bound,
+                                    limit,
+                                    filter,
+                                    self.search_params,
+                                )
+                        },
+                    );
                     classified.map(|classified| classified.hits)
                 };
                 let hits = retrieve(quality_budget)?;

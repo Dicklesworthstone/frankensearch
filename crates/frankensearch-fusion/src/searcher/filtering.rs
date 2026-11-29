@@ -31,7 +31,7 @@ pub struct RequestFilter<'a> {
 /// membership semantics. Both can safely narrow vector retrieval before pinned
 /// metadata is available. The original predicate still decides membership after
 /// hydration; an arbitrary predicate is never evaluated with fabricated `None`.
-pub(crate) struct MetadataCandidateFilter<'a>(pub(crate) &'a dyn SearchFilter);
+pub struct MetadataCandidateFilter<'a>(pub &'a dyn SearchFilter);
 
 impl SearchFilter for MetadataCandidateFilter<'_> {
     fn matches(&self, doc_id: &str, _metadata: Option<&serde_json::Value>) -> bool {
@@ -816,7 +816,7 @@ mod tests {
     fn metadata_candidate_ids_preserve_superset_without_hash_hints() {
         let filter = DualCandidateBounds {
             ids: ["allowed".to_owned(), "superset-only".to_owned()].into(),
-            hashes: [fnv1a_hash(b"allowed")].into_iter().collect(),
+            hashes: std::iter::once(fnv1a_hash(b"allowed")).collect(),
         };
         let request = RequestFilter::new(Some(&filter));
         let candidates = request.candidate_filter().unwrap();
