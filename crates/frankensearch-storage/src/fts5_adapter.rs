@@ -120,7 +120,7 @@ impl Default for Fts5AdapterConfig {
 // ─── Row ID mapping ─────────────────────────────────────────────────────────
 
 /// Maps between string `doc_ids` and i64 rowids required by `Fts5Table`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct RowIdMap {
     doc_to_row: HashMap<String, i64>,
     row_to_doc: HashMap<i64, String>,
@@ -170,11 +170,24 @@ impl RowIdMap {
 /// FTS5-backed implementation of the split lexical capabilities.
 ///
 /// Uses `FrankenSQLite`'s `Fts5Table` directly for full-text indexing
-/// and BM25-ranked search. Thread-safe via internal `Mutex`.
+/// and BM25-ranked search. The table and document-ID map are published together.
+/// Retained readers share an immutable publication; a subsequent write copies
+/// that publication only while a reader still owns it.
 pub struct Fts5LexicalSearch {
-    table: Mutex<Fts5Table>,
-    rowid_map: Mutex<RowIdMap>,
+    state: Mutex<Arc<Fts5State>>,
     config: Fts5AdapterConfig,
+}
+
+#[derive(Debug, Clone)]
+struct Fts5State {
+    table: Fts5Table,
+    rowid_map: RowIdMap,
+}
+
+/// A request-owned lexical publication with no mutation capability.
+#[derive(Debug, Clone)]
+struct PinnedFts5LexicalReader {
+    state: Arc<Fts5State>,
 }
 
 #[allow(clippy::missing_fields_in_debug)]
@@ -200,8 +213,10 @@ impl Fts5LexicalSearch {
         let table = Fts5Table::with_columns(columns);
 
         Self {
-            table: Mutex::new(table),
-            rowid_map: Mutex::new(RowIdMap::new()),
+            state: Mutex::new(Arc::new(Fts5State {
+                table,
+                rowid_map: RowIdMap::new(),
+            })),
             config,
         }
     }
@@ -216,6 +231,10 @@ impl Fts5LexicalSearch {
     #[must_use]
     pub fn config(&self) -> &Fts5AdapterConfig {
         &self.config
+    }
+
+    fn snapshot(&self) -> SearchResult<Arc<Fts5State>> {
+        Ok(Arc::clone(&self.state.lock().map_err(lock_error)?))
     }
 
     /// Truncate overly long queries to prevent pathological parsing.
@@ -259,8 +278,9 @@ impl Fts5LexicalSearch {
             return Ok(Vec::new());
         }
 
-        let table = self.table.lock().map_err(lock_error)?;
-        let rowid_map = self.rowid_map.lock().map_err(lock_error)?;
+        let state = self.snapshot()?;
+        let table = &state.table;
+        let rowid_map = &state.rowid_map;
 
         let search_results = table
             .search(query)
@@ -276,7 +296,10 @@ impl Fts5LexicalSearch {
 
         let mut hits = Vec::with_capacity(search_results.len().min(limit));
         for (rank, (rowid, score)) in search_results.into_iter().take(limit).enumerate() {
-            let doc_id = rowid_map.get_doc_id(rowid).unwrap_or("").to_owned();
+            let doc_id = rowid_map
+                .get_doc_id(rowid)
+                .ok_or_else(|| fts5_state_error("matching document has no document-ID mapping"))?
+                .to_owned();
 
             // FTS5 scores are negative (lower = better). Negate for positive.
             #[allow(clippy::cast_possible_truncation)]
@@ -297,11 +320,9 @@ impl Fts5LexicalSearch {
                     )
                 });
 
-            let metadata = table
-                .get_document(rowid)
-                .and_then(|cols| cols.get(COL_METADATA))
-                .filter(|s| !s.is_empty())
-                .and_then(|s| serde_json::from_str(s).ok());
+            let metadata = state
+                .metadata_for_row(rowid)?
+                .map(|metadata| (*metadata).clone());
 
             hits.push(Fts5Hit {
                 doc_id,
@@ -320,33 +341,33 @@ impl Fts5LexicalSearch {
     ///
     /// Returns `true` if the document existed and was removed.
     pub fn delete_document(&self, doc_id: &str) -> SearchResult<bool> {
-        let mut table = self.table.lock().map_err(lock_error)?;
-        let mut rowid_map = self.rowid_map.lock().map_err(lock_error)?;
+        let mut publication = self.state.lock().map_err(lock_error)?;
+        if publication.rowid_map.get_rowid(doc_id).is_none() {
+            return Ok(false);
+        }
+        let state = Arc::make_mut(&mut publication);
 
-        let Some(rowid) = rowid_map.remove(doc_id) else {
+        let Some(rowid) = state.rowid_map.remove(doc_id) else {
             return Ok(false);
         };
-        table.delete_document(rowid);
-        // Keep the table and ID map locked until both mutations are complete.
-        drop(rowid_map);
-        drop(table);
+        state.table.delete_document(rowid);
+        drop(publication);
         Ok(true)
     }
 
     /// Delete all indexed documents.
     pub fn clear(&self) -> SearchResult<()> {
-        let mut table = self.table.lock().map_err(lock_error)?;
-        let mut rowid_map = self.rowid_map.lock().map_err(lock_error)?;
+        let mut publication = self.state.lock().map_err(lock_error)?;
+        let state = Arc::make_mut(&mut publication);
 
         // Collect all rowids to delete.
-        let rowids: Vec<i64> = rowid_map.row_to_doc.keys().copied().collect();
+        let rowids: Vec<i64> = state.rowid_map.row_to_doc.keys().copied().collect();
         for rowid in rowids {
-            table.delete_document(rowid);
+            state.table.delete_document(rowid);
         }
-        rowid_map.doc_to_row.clear();
-        rowid_map.row_to_doc.clear();
-        drop(rowid_map);
-        drop(table);
+        state.rowid_map.doc_to_row.clear();
+        state.rowid_map.row_to_doc.clear();
+        drop(publication);
 
         debug!("fts5: cleared all documents");
         Ok(())
@@ -1344,8 +1365,121 @@ fn persisted_fts5_result_error(reason: &str) -> SearchError {
 
 // ─── Split lexical trait implementations ────────────────────────────────────
 
-#[allow(clippy::significant_drop_tightening)]
+impl Fts5State {
+    fn metadata_for_row(&self, rowid: i64) -> SearchResult<Option<Arc<serde_json::Value>>> {
+        let columns = self.table.get_document(rowid).ok_or_else(|| {
+            fts5_state_error("document-ID map refers to an absent stored document")
+        })?;
+        let metadata = columns
+            .get(COL_METADATA)
+            .ok_or_else(|| fts5_state_error("stored document has no metadata column"))?;
+        if metadata.is_empty() {
+            return Ok(None);
+        }
+        let value: serde_json::Value = serde_json::from_str(metadata)
+            .map_err(|_| fts5_state_error("stored document metadata is not valid JSON"))?;
+        if !value.is_object() {
+            return Err(fts5_state_error(
+                "stored document metadata is not an object",
+            ));
+        }
+        Ok(Some(Arc::new(value)))
+    }
+
+    fn metadata_for_documents(
+        &self,
+        cx: &Cx,
+        document_ids: &[&str],
+    ) -> SearchResult<Vec<Option<Arc<serde_json::Value>>>> {
+        fts5_checkpoint(cx, "fts5.metadata_for_documents")?;
+        let mut metadata = Vec::with_capacity(document_ids.len());
+        for id in document_ids {
+            fts5_checkpoint(cx, "fts5.metadata_for_documents")?;
+            metadata.push(match self.rowid_map.get_rowid(id) {
+                Some(rowid) => self.metadata_for_row(rowid)?,
+                None => None,
+            });
+        }
+        fts5_checkpoint(cx, "fts5.metadata_for_documents")?;
+        Ok(metadata)
+    }
+
+    fn search(&self, cx: &Cx, query: &str, limit: usize) -> SearchResult<Vec<ScoredResult>> {
+        fts5_checkpoint(cx, "fts5.search")?;
+        let query = Fts5LexicalSearch::truncate_query(query);
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let search_results =
+            self.table
+                .search(query)
+                .map_err(|error| SearchError::QueryParseError {
+                    query: query.to_owned(),
+                    detail: error.to_string(),
+                })?;
+        fts5_checkpoint(cx, "fts5.search")?;
+        debug!(hits = search_results.len(), "fts5 BM25 search completed");
+
+        let mut results = Vec::with_capacity(search_results.len().min(limit));
+        for (rowid, score) in search_results.into_iter().take(limit) {
+            fts5_checkpoint(cx, "fts5.search")?;
+            let doc_id = self
+                .rowid_map
+                .get_doc_id(rowid)
+                .ok_or_else(|| fts5_state_error("matching document has no document-ID mapping"))?;
+            // FTS5 BM25 scores are negative (lower = better).
+            #[allow(clippy::cast_possible_truncation)]
+            let bm25_score = (-score) as f32;
+            results.push(ScoredResult {
+                doc_id: doc_id.into(),
+                score: bm25_score,
+                source: ScoreSource::Lexical,
+                index: None,
+                fast_score: None,
+                quality_score: None,
+                lexical_score: Some(bm25_score),
+                rerank_score: None,
+                explanation: None,
+                metadata: self.metadata_for_row(rowid)?,
+            });
+        }
+        fts5_checkpoint(cx, "fts5.search")?;
+        Ok(results)
+    }
+}
+
+fn fts5_state_error(reason: &'static str) -> SearchError {
+    SearchError::SubsystemError {
+        subsystem: "fts5",
+        source: reason.into(),
+    }
+}
+
 impl frankensearch_core::LexicalRead for Fts5LexicalSearch {
+    fn pin_search<'a>(
+        &'a self,
+        cx: &'a Cx,
+    ) -> SearchFuture<'a, Option<Arc<dyn frankensearch_core::LexicalRead>>> {
+        Box::pin(async move {
+            fts5_checkpoint(cx, "fts5.pin_search")?;
+            let state = self.snapshot()?;
+            fts5_checkpoint(cx, "fts5.pin_search")?;
+            Ok(Some(Arc::new(PinnedFts5LexicalReader { state })
+                as Arc<dyn frankensearch_core::LexicalRead>))
+        })
+    }
+
+    fn metadata_for_documents<'a>(
+        &'a self,
+        cx: &'a Cx,
+        document_ids: &'a [&str],
+    ) -> SearchFuture<'a, Vec<Option<Arc<serde_json::Value>>>> {
+        Box::pin(async move {
+            fts5_checkpoint(cx, "fts5.metadata_for_documents")?;
+            self.snapshot()?.metadata_for_documents(cx, document_ids)
+        })
+    }
+
     #[instrument(skip_all, fields(query = %query, limit = limit))]
     fn search<'a>(
         &'a self,
@@ -1355,62 +1489,47 @@ impl frankensearch_core::LexicalRead for Fts5LexicalSearch {
     ) -> SearchFuture<'a, Vec<ScoredResult>> {
         Box::pin(async move {
             fts5_checkpoint(cx, "fts5.search")?;
-            let query = Self::truncate_query(query);
-
-            if query.trim().is_empty() {
-                return Ok(Vec::new());
-            }
-
-            let table = self.table.lock().map_err(lock_error)?;
-            let rowid_map = self.rowid_map.lock().map_err(lock_error)?;
-
-            let search_results = table
-                .search(query)
-                .map_err(|e| SearchError::QueryParseError {
-                    query: query.to_owned(),
-                    detail: e.to_string(),
-                })?;
-
-            debug!(hits = search_results.len(), "fts5 BM25 search completed");
-
-            let mut results = Vec::with_capacity(search_results.len().min(limit));
-            for (rowid, score) in search_results.into_iter().take(limit) {
-                let doc_id = rowid_map.get_doc_id(rowid).unwrap_or("").to_owned();
-
-                // FTS5 BM25 scores are negative (lower = better).
-                // Negate to produce positive scores (higher = better).
-                #[allow(clippy::cast_possible_truncation)]
-                let bm25_score = (-score) as f32;
-
-                let metadata = table
-                    .get_document(rowid)
-                    .and_then(|cols| cols.get(COL_METADATA))
-                    .filter(|s| !s.is_empty())
-                    .and_then(|s| serde_json::from_str(s).ok());
-
-                results.push(ScoredResult {
-                    doc_id: doc_id.into(),
-                    score: bm25_score,
-                    source: ScoreSource::Lexical,
-                    index: None,
-                    fast_score: None,
-                    quality_score: None,
-                    lexical_score: Some(bm25_score),
-                    rerank_score: None,
-                    explanation: None,
-                    metadata,
-                });
-            }
-
-            Ok(results)
+            self.snapshot()?.search(cx, query, limit)
         })
     }
 
-    /// FTS5 attaches full metadata during `search`, so the inherited eager
-    /// `search_candidates` and its no-op hydration are exact for this backend:
-    /// there is no deferred path to lose and no snapshot to pin.
     fn doc_count(&self) -> SearchResult<usize> {
-        Ok(self.rowid_map.lock().map_err(lock_error)?.doc_to_row.len())
+        Ok(self.snapshot()?.rowid_map.doc_to_row.len())
+    }
+}
+
+impl frankensearch_core::LexicalRead for PinnedFts5LexicalReader {
+    fn pin_search<'a>(
+        &'a self,
+        cx: &'a Cx,
+    ) -> SearchFuture<'a, Option<Arc<dyn frankensearch_core::LexicalRead>>> {
+        Box::pin(async move {
+            fts5_checkpoint(cx, "fts5.pin_search")?;
+            Ok(Some(
+                Arc::new(self.clone()) as Arc<dyn frankensearch_core::LexicalRead>
+            ))
+        })
+    }
+
+    fn metadata_for_documents<'a>(
+        &'a self,
+        cx: &'a Cx,
+        document_ids: &'a [&str],
+    ) -> SearchFuture<'a, Vec<Option<Arc<serde_json::Value>>>> {
+        Box::pin(async move { self.state.metadata_for_documents(cx, document_ids) })
+    }
+
+    fn search<'a>(
+        &'a self,
+        cx: &'a Cx,
+        query: &'a str,
+        limit: usize,
+    ) -> SearchFuture<'a, Vec<ScoredResult>> {
+        Box::pin(async move { self.state.search(cx, query, limit) })
+    }
+
+    fn doc_count(&self) -> SearchResult<usize> {
+        Ok(self.state.rowid_map.doc_to_row.len())
     }
 }
 
@@ -1422,19 +1541,19 @@ impl frankensearch_core::LexicalWrite for Fts5LexicalSearch {
     ) -> SearchFuture<'a, ()> {
         Box::pin(async move {
             fts5_checkpoint(cx, "fts5.index_document")?;
-            let mut table = self.table.lock().map_err(lock_error)?;
-            let mut rowid_map = self.rowid_map.lock().map_err(lock_error)?;
+            let mut publication = self.state.lock().map_err(lock_error)?;
+            let state = Arc::make_mut(&mut publication);
+            fts5_checkpoint(cx, "fts5.index_document")?;
 
             // Upsert: delete existing document with same ID first.
-            if let Some(old_rowid) = rowid_map.get_rowid(&doc.id) {
-                table.delete_document(old_rowid);
+            if let Some(old_rowid) = state.rowid_map.get_rowid(&doc.id) {
+                state.table.delete_document(old_rowid);
             }
 
-            let rowid = rowid_map.get_or_assign(&doc.id);
+            let rowid = state.rowid_map.get_or_assign(&doc.id);
             let columns = Self::doc_to_columns(doc);
-            table.insert_document(rowid, &columns);
-            drop(rowid_map);
-            drop(table);
+            state.table.insert_document(rowid, &columns);
+            drop(publication);
 
             Ok(())
         })
@@ -1447,21 +1566,20 @@ impl frankensearch_core::LexicalWrite for Fts5LexicalSearch {
     ) -> SearchFuture<'a, ()> {
         Box::pin(async move {
             fts5_checkpoint(cx, "fts5.index_documents")?;
-            let mut table = self.table.lock().map_err(lock_error)?;
-            let mut rowid_map = self.rowid_map.lock().map_err(lock_error)?;
+            let mut publication = self.state.lock().map_err(lock_error)?;
+            let state = Arc::make_mut(&mut publication);
 
             for doc in docs {
                 fts5_checkpoint(cx, "fts5.index_documents")?;
-                if let Some(old_rowid) = rowid_map.get_rowid(&doc.id) {
-                    table.delete_document(old_rowid);
+                if let Some(old_rowid) = state.rowid_map.get_rowid(&doc.id) {
+                    state.table.delete_document(old_rowid);
                 }
 
-                let rowid = rowid_map.get_or_assign(&doc.id);
+                let rowid = state.rowid_map.get_or_assign(&doc.id);
                 let columns = Self::doc_to_columns(doc);
-                table.insert_document(rowid, &columns);
+                state.table.insert_document(rowid, &columns);
             }
-            drop(rowid_map);
-            drop(table);
+            drop(publication);
 
             debug!(count = docs.len(), "fts5: batch indexed documents");
             Ok(())
@@ -1550,7 +1668,7 @@ mod tests {
         let search = Arc::new(Fts5LexicalSearch::with_defaults());
         let poisoner = Arc::clone(&search);
         std::thread::spawn(move || {
-            let _guard = poisoner.rowid_map.lock().expect("lock row authority");
+            let _guard = poisoner.state.lock().expect("lock row authority");
             panic!("poison row authority for document-count regression");
         })
         .join()
@@ -1891,6 +2009,222 @@ mod tests {
     }
 
     #[test]
+    fn pinned_fts5_reader_retains_rank_metadata_and_count_across_writes() {
+        run_with_cx(|cx| async move {
+            let search = Fts5LexicalSearch::with_defaults();
+            search
+                .index_documents(
+                    &cx,
+                    &[
+                        make_doc_with_metadata("lexical", "needle needle", "doc_type", "active"),
+                        make_doc_with_metadata("semantic", "unrelated text", "doc_type", "active"),
+                        make_doc_with_metadata("deleted", "needle", "doc_type", "active"),
+                    ],
+                )
+                .await
+                .unwrap();
+            let pinned = search.pin_search(&cx).await.unwrap().unwrap();
+            let before = pinned.search(&cx, "needle", 10).await.unwrap();
+            assert_eq!(before.len(), 2);
+            assert_eq!(pinned.doc_count().unwrap(), 3);
+
+            search
+                .index_document(
+                    &cx,
+                    &make_doc_with_metadata("lexical", "replacement", "doc_type", "inactive"),
+                )
+                .await
+                .unwrap();
+            search.delete_document("deleted").unwrap();
+            search
+                .index_document(&cx, &make_doc("added", "needle"))
+                .await
+                .unwrap();
+            let successor = search.pin_search(&cx).await.unwrap().unwrap();
+            let current = successor.search(&cx, "needle", 10).await.unwrap();
+            assert_eq!(current.len(), 1);
+            assert_eq!(current[0].doc_id, "added");
+            let current_metadata = successor
+                .metadata_for_documents(&cx, &["lexical", "deleted"])
+                .await
+                .unwrap();
+            assert_eq!(
+                current_metadata[0].as_ref().unwrap()["doc_type"],
+                "inactive"
+            );
+            assert!(current_metadata[1].is_none());
+
+            search.clear().unwrap();
+            assert_eq!(search.doc_count().unwrap(), 0);
+            assert_eq!(successor.doc_count().unwrap(), 3);
+            drop(search);
+
+            let after = pinned.search(&cx, "needle", 10).await.unwrap();
+            assert_eq!(after.len(), before.len());
+            for (before, after) in before.iter().zip(&after) {
+                assert_eq!(before.doc_id, after.doc_id);
+                assert_eq!(before.score.to_bits(), after.score.to_bits());
+                assert_eq!(before.metadata, after.metadata);
+            }
+            let metadata = pinned
+                .metadata_for_documents(&cx, &["semantic", "deleted", "lexical", "added"])
+                .await
+                .unwrap();
+            assert!(metadata[..3].iter().all(|value| {
+                value
+                    .as_ref()
+                    .is_some_and(|value| value["doc_type"] == "active")
+            }));
+            assert!(metadata[3].is_none());
+            assert_eq!(pinned.doc_count().unwrap(), 3);
+            let repinned = pinned.pin_search(&cx).await.unwrap().unwrap();
+            assert_eq!(repinned.doc_count().unwrap(), 3);
+            assert_eq!(repinned.search(&cx, "needle", 10).await.unwrap().len(), 2);
+        });
+    }
+
+    #[test]
+    fn fts5_metadata_lookup_serves_semantic_only_ids_in_caller_order() {
+        use frankensearch_core::filter::{DocTypeFilter, SearchFilter as _};
+
+        run_with_cx(|cx| async move {
+            let search = Fts5LexicalSearch::with_defaults();
+            search
+                .index_documents(
+                    &cx,
+                    &[
+                        make_doc("lexical", "needle"),
+                        make_doc_with_metadata("semantic", "unrelated", "doc_type", "active"),
+                        make_doc("no-metadata", "unrelated"),
+                    ],
+                )
+                .await
+                .unwrap();
+            let pinned = search.pin_search(&cx).await.unwrap().unwrap();
+            let strict = DocTypeFilter::new_strict(["active"]);
+            for reader in [
+                &search as &dyn frankensearch_core::LexicalRead,
+                pinned.as_ref(),
+            ] {
+                let lexical = reader.search(&cx, "needle", 10).await.unwrap();
+                assert_eq!(lexical.len(), 1);
+                assert_eq!(lexical[0].doc_id, "lexical");
+                let ids = ["semantic", "absent", "no-metadata", "semantic", "lexical"];
+                let metadata = reader.metadata_for_documents(&cx, &ids).await.unwrap();
+                assert_eq!(metadata.len(), ids.len());
+                assert_eq!(metadata[0], metadata[3]);
+                assert!(strict.matches("semantic", metadata[0].as_deref()));
+                assert!(metadata[1].is_none());
+                assert!(metadata[2].is_none());
+                assert!(metadata[4].is_none());
+                assert!(!strict.matches("no-metadata", metadata[2].as_deref()));
+                assert!(
+                    reader
+                        .metadata_for_documents(&cx, &[])
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+
+                cx.set_cancel_requested(true);
+                assert!(matches!(
+                    reader.metadata_for_documents(&cx, &ids).await,
+                    Err(SearchError::Cancelled { .. })
+                ));
+                assert!(matches!(
+                    reader.metadata_for_documents(&cx, &[]).await,
+                    Err(SearchError::Cancelled { .. })
+                ));
+                assert!(matches!(
+                    reader.pin_search(&cx).await,
+                    Err(SearchError::Cancelled { .. })
+                ));
+                assert!(matches!(
+                    reader.search(&cx, "needle", 1).await,
+                    Err(SearchError::Cancelled { .. })
+                ));
+                cx.set_cancel_requested(false);
+            }
+        });
+    }
+
+    #[test]
+    fn fts5_corrupt_metadata_never_becomes_unknown_or_changes_a_retained_reader() {
+        run_with_cx(|cx| async move {
+            let search = Fts5LexicalSearch::with_defaults();
+            let doc = make_doc_with_metadata("doc", "needle", "doc_type", "active");
+            search.index_document(&cx, &doc).await.unwrap();
+            let retained = search.pin_search(&cx).await.unwrap().unwrap();
+            {
+                let mut publication = search.state.lock().unwrap();
+                let state = Arc::make_mut(&mut publication);
+                let rowid = state.rowid_map.get_rowid("doc").unwrap();
+                let mut columns = Fts5LexicalSearch::doc_to_columns(&doc);
+                columns[COL_METADATA] = "malformed-private-metadata".to_owned();
+                state.table.insert_document(rowid, &columns);
+            }
+            let broken = search.pin_search(&cx).await.unwrap().unwrap();
+            for reader in [
+                &search as &dyn frankensearch_core::LexicalRead,
+                broken.as_ref(),
+            ] {
+                let error = reader
+                    .metadata_for_documents(&cx, &["doc"])
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    error,
+                    SearchError::SubsystemError {
+                        subsystem: "fts5",
+                        ..
+                    }
+                ));
+                assert!(!error.to_string().contains("malformed-private-metadata"));
+                assert!(reader.search(&cx, "needle", 1).await.is_err());
+                assert!(
+                    reader
+                        .metadata_for_documents(&cx, &["absent"])
+                        .await
+                        .unwrap()[0]
+                        .is_none()
+                );
+            }
+            assert!(search.search_with_snippets("needle", 1).is_err());
+            assert_eq!(
+                retained
+                    .metadata_for_documents(&cx, &["doc"])
+                    .await
+                    .unwrap()[0]
+                    .as_ref()
+                    .unwrap()["doc_type"],
+                "active"
+            );
+            assert_eq!(retained.search(&cx, "needle", 1).await.unwrap().len(), 1);
+
+            for invalid_shape in ["null", "[]", "42", "\"private-metadata\""] {
+                {
+                    let mut publication = search.state.lock().unwrap();
+                    let state = Arc::make_mut(&mut publication);
+                    let rowid = state.rowid_map.get_rowid("doc").unwrap();
+                    let mut columns = Fts5LexicalSearch::doc_to_columns(&doc);
+                    columns[COL_METADATA] = invalid_shape.to_owned();
+                    state.table.insert_document(rowid, &columns);
+                }
+                assert!(search.metadata_for_documents(&cx, &["doc"]).await.is_err());
+                assert!(search.search_with_snippets("needle", 1).is_err());
+            }
+
+            {
+                let mut publication = search.state.lock().unwrap();
+                let state = Arc::make_mut(&mut publication);
+                let rowid = state.rowid_map.get_rowid("doc").unwrap();
+                state.table.delete_document(rowid);
+            }
+            assert!(search.metadata_for_documents(&cx, &["doc"]).await.is_err());
+        });
+    }
+
+    #[test]
     fn search_with_title_and_content() {
         let search = Fts5LexicalSearch::with_defaults();
         run_with_cx(|cx| async move {
@@ -1916,13 +2250,13 @@ mod tests {
         let search = Fts5LexicalSearch::with_defaults();
 
         {
-            let mut table = search.table.lock().unwrap();
-            let mut rowid_map = search.rowid_map.lock().unwrap();
+            let mut publication = search.state.lock().unwrap();
+            let state = Arc::make_mut(&mut publication);
 
             let doc = make_doc("doc1", "The quick brown fox jumps over the lazy dog");
-            let rowid = rowid_map.get_or_assign(&doc.id);
+            let rowid = state.rowid_map.get_or_assign(&doc.id);
             let columns = Fts5LexicalSearch::doc_to_columns(&doc);
-            table.insert_document(rowid, &columns);
+            state.table.insert_document(rowid, &columns);
         }
 
         let hits = search.search_with_snippets("fox", 10).unwrap();
