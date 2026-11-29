@@ -372,6 +372,7 @@ struct DriftingCachedQueryProvider {
     changed: EmbeddingIdentityBundleV1,
     drift: std::sync::atomic::AtomicBool,
     unavailable: std::sync::atomic::AtomicBool,
+    cancelled: std::sync::atomic::AtomicBool,
     identity_calls: AtomicUsize,
 }
 
@@ -388,6 +389,7 @@ impl DriftingCachedQueryProvider {
             changed,
             drift: std::sync::atomic::AtomicBool::new(false),
             unavailable: std::sync::atomic::AtomicBool::new(false),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
             identity_calls: AtomicUsize::new(0),
         })
     }
@@ -403,6 +405,12 @@ impl DriftingCachedQueryProvider {
 impl Embedder for DriftingCachedQueryProvider {
     fn identity(&self) -> SearchResult<&EmbeddingIdentityBundleV1> {
         self.identity_calls.fetch_add(1, Ordering::Relaxed);
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(SearchError::Cancelled {
+                phase: "provider.identity".to_owned(),
+                reason: "provider cancelled identity lookup".to_owned(),
+            });
+        }
         if self.unavailable.load(Ordering::Relaxed) {
             return Err(SearchError::EmbedderUnavailable {
                 model: self.id().to_owned(),
@@ -584,6 +592,48 @@ fn authority_query_mode_admits_requested_producers_before_cache_hits_and_empty_s
                     assert!(selected.calls().0 > before_selected.0);
                     assert_eq!(unused.calls(), before_unused);
                 }
+            }
+        }
+    });
+}
+
+#[test]
+fn authority_query_identity_cancellation_stops_the_serving_stream() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let fixture =
+            QualityActivationFixture::new(&cx, "query-admission-cancellation", false, true).await;
+        for cached in [false, true] {
+            let (mut session, fast, quality) = full_drifting_session(&cx, &fixture, cached);
+            for (mode, selected) in [("fast", &fast), ("quality", &quality), ("full", &quality)] {
+                let request =
+                    serde_json::json!({"query": CACHED_QUERY, "mode": mode, "stream": true});
+                session
+                    .query(
+                        &cx,
+                        &serde_json::from_value(request.clone()).unwrap(),
+                        1,
+                        &mut Vec::new(),
+                    )
+                    .await
+                    .unwrap();
+                selected.cancelled.store(true, Ordering::Relaxed);
+                let before = (fast.calls().1, quality.calls().1);
+                let input = format!("{request}\n{request}\n");
+                let mut output = Vec::new();
+                let error = serve_session(&cx, &mut session, &mut Cursor::new(input), &mut output)
+                    .await
+                    .expect_err("provider cancellation must terminate serving");
+                assert!(
+                    matches!(error.downcast_ref::<SearchError>(), Some(SearchError::Cancelled { phase, reason })
+                        if phase == "provider.identity" && reason == "provider cancelled identity lookup"),
+                    "{cached}/{mode}: {error}"
+                );
+                assert!(!cx.is_cancel_requested());
+                assert_eq!((fast.calls().1, quality.calls().1), before);
+                let frames = frames(&output);
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0]["event"], "ready");
+                selected.cancelled.store(false, Ordering::Relaxed);
             }
         }
     });

@@ -3919,9 +3919,11 @@ fn admit_serving_model(
     expected: &FrozenEmbeddingIdentityBundleV1,
     model: &dyn Embedder,
 ) -> Result<()> {
-    let identity = model
-        .identity()
-        .map_err(|_| serve_refused("producer_identity_unavailable"))?;
+    let identity = match model.identity() {
+        Ok(identity) => identity,
+        Err(error @ SearchError::Cancelled { .. }) => return Err(Box::new(error)),
+        Err(_) => return Err(serve_refused("producer_identity_unavailable")),
+    };
     identity
         .validate()
         .map_err(|_| serve_refused("producer_identity_invalid"))?;
