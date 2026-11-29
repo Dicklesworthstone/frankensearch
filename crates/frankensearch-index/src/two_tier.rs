@@ -1873,6 +1873,42 @@ impl TwoTierIndex {
         self.search_fast_classified_controlled(query_vec, k, params, cx)
     }
 
+    /// Exact fast-tier retrieval with a filter applied before the top-k cutoff.
+    ///
+    /// This explicit filtered lane bypasses ANN, int8 candidate selection and
+    /// dimension truncation, so a selective allow-list cannot be starved by
+    /// unrelated approximate candidates. The filter receives document IDs
+    /// without metadata; hybrid callers must supply a safe candidate bound and
+    /// check the full predicate after hydrating metadata.
+    ///
+    /// # Errors
+    ///
+    /// Refuses admitted v2 owners before invoking the filter, including for
+    /// zero-limit requests. Use the activated owner's filtered lane for v2.
+    /// Propagates dimension, decode and cancellation errors without a partial
+    /// result page.
+    pub fn search_fast_classified_filtered_cancellable(
+        &self,
+        cx: &Cx,
+        query_vec: &[f32],
+        k: usize,
+        filter: &dyn SearchFilter,
+        params: Option<SearchParams>,
+    ) -> SearchResult<ClassifiedHits> {
+        tier_checkpoint(cx, "search_activation.fast")?;
+        self.fast_source.require_legacy_raw_query("fast")?;
+        let classified = self.fast_tier().search_top_k_classified_cancellable(
+            cx,
+            query_vec,
+            k,
+            Some(filter),
+            params.unwrap_or_default(),
+        )?;
+        tier_checkpoint(cx, "search_activation.fast")?;
+        self.note_zero_signal(classified.zero_signal);
+        Ok(classified)
+    }
+
     fn search_fast_classified_controlled(
         &self,
         query_vec: &[f32],
@@ -2156,13 +2192,49 @@ impl TwoTierIndex {
             return activate_tier(cx, Some(pair), query, "quality", None)?
                 .search_exact_classified(k, params);
         }
-        self.search_quality_classified_with_producer_controlled(query, k, params, cx)
+        self.search_quality_classified_with_producer_controlled(query, k, None, params, cx)
+    }
+
+    /// Exact quality retrieval with producer admission and a pre-scoring filter.
+    ///
+    /// Retains the complete query identity checks of
+    /// [`Self::search_quality_classified_with_producer`]. The filter receives
+    /// document IDs without metadata and runs during selection, before the
+    /// top-k cutoff. Native graph candidates do not limit this explicit lane.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same identity, dimension, decode and cancellation errors as
+    /// [`Self::search_quality_classified_with_producer`]. Identity admission
+    /// precedes filter invocation, including for empty candidate sets and k=0.
+    pub fn search_quality_classified_with_producer_and_filter(
+        &self,
+        cx: &Cx,
+        query: &BoundQueryEmbedding,
+        k: usize,
+        filter: &dyn SearchFilter,
+        params: Option<SearchParams>,
+    ) -> SearchResult<ClassifiedHits> {
+        tier_checkpoint(cx, "search_activation.quality")?;
+        if let Some(pair) = self
+            .quality_source
+            .as_ref()
+            .and_then(TierSource::admitted_pair)
+        {
+            return activate_tier(cx, Some(pair), query, "quality", None)?.search_top_k_filtered(
+                k,
+                filter,
+                params.unwrap_or_default(),
+            );
+        }
+        self.search_quality_classified_with_producer_controlled(query, k, Some(filter), params, cx)
     }
 
     fn search_quality_classified_with_producer_controlled(
         &self,
         query: &BoundQueryEmbedding,
         k: usize,
+        filter: Option<&dyn SearchFilter>,
         params: Option<SearchParams>,
         cancel: impl ScanCancellation,
     ) -> SearchResult<ClassifiedHits> {
@@ -2186,7 +2258,7 @@ impl TwoTierIndex {
             cancel,
             query.vector(),
             k,
-            None,
+            filter,
             params.unwrap_or_default(),
         )
     }
@@ -3760,6 +3832,37 @@ impl<'index, 'query> ActivatedTierSearch<'index, 'query> {
         Ok((classified, window))
     }
 
+    /// Retrieve an exact filtered tier and capture the candidates it served.
+    ///
+    /// The filter is applied before selection, so an allow-listed document
+    /// remains reachable outside a native graph's candidate pool. The returned
+    /// window attributes coverage to this filtered retrieval without replaying
+    /// an unfiltered or approximate search. Filters receive IDs without metadata.
+    /// Unfiltered calls retain their configured backend through
+    /// [`Self::search_with_candidate_window`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unbound tier, invalid vector, failed decode, or
+    /// cancellation. No partial result or coverage window is returned.
+    pub fn search_filtered_with_candidate_window(
+        &self,
+        role: EmbedderTierTag,
+        k: usize,
+        filter: &dyn SearchFilter,
+        params: Option<SearchParams>,
+    ) -> SearchResult<(ClassifiedHits, RankedCandidateWindow)> {
+        self.checkpoint()?;
+        let tier = self.requested_tier(role)?;
+        let classified = tier.search_top_k_filtered(k, filter, params.unwrap_or_default())?;
+        if role == EmbedderTierTag::Fast {
+            self.index.note_zero_signal(classified.zero_signal);
+        }
+        let window = RankedCandidateWindow::capture(role, tier, &classified.hits)?;
+        self.checkpoint()?;
+        Ok((classified, window))
+    }
+
     /// Capture the candidates served by the bound owner's configured fast
     /// backend. Explicit parameters select exact retrieval. Otherwise a
     /// retained native graph takes priority over the regular fast backend.
@@ -5081,6 +5184,7 @@ mod tests {
                             index.search_quality_classified_with_producer_controlled(
                                 &query,
                                 23,
+                                None,
                                 params,
                                 CancelDuringRows {
                                     cx: &cx,
@@ -5163,7 +5267,7 @@ mod tests {
         for limit in [0, 1] {
             assert!(matches!(
                 index.search_quality_classified_with_producer_controlled(
-                    &wrong, limit, None, NoRowWork,
+                    &wrong, limit, None, None, NoRowWork,
                 ),
                 Err(SearchError::InvalidConfig { field, .. })
                     if field == "search_activation.quality.producer_revision"
@@ -10672,6 +10776,154 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
+    fn filtered_tier_queries_admit_before_predicates_and_preserve_exact_scan_policy() {
+        struct MustNotRun;
+        impl SearchFilter for MustNotRun {
+            fn matches(&self, _id: &str, _metadata: Option<&serde_json::Value>) -> bool {
+                panic!("identity and cancellation checks must precede filtering");
+            }
+            fn name(&self) -> &'static str {
+                "must_not_run"
+            }
+        }
+
+        for admitted in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let (fast, fast_identity) = fsvi_v2_binding("filtered-fast-query", 2, 1);
+            let (quality, quality_identity) = fsvi_v2_binding("filtered-quality-query", 2, 1);
+            let index = if admitted {
+                let fast_path = directory.path().join("fast.fsvi");
+                let quality_path = directory.path().join("quality.fsvi");
+                let rows: &[(&str, &[f32])] =
+                    &[("winner", &[1.0, 0.0]), ("eligible", &[-1.0, 0.0])];
+                write_v2_tier(&fast_path, &fast, rows);
+                write_v2_tier(&quality_path, &quality, rows);
+                TwoTierIndex::open_admitted_v2_with_paths(
+                    &TwoTierIndexPaths::new(fast_path).with_quality_index(quality_path),
+                    TwoTierConfig::default(),
+                    &fast,
+                    Some(&quality),
+                )
+                .unwrap()
+            } else {
+                let mut builder =
+                    TwoTierIndex::create(directory.path(), TwoTierConfig::default()).unwrap();
+                builder.set_fast_identity(&fast_identity).unwrap();
+                builder.set_quality_identity(&quality_identity).unwrap();
+                builder
+                    .add_record("winner", &[1.0, 0.0], Some(&[1.0, 0.0]))
+                    .unwrap();
+                builder
+                    .add_record("eligible", &[-1.0, 0.0], Some(&[-1.0, 0.0]))
+                    .unwrap();
+                builder.finish().unwrap()
+            };
+            let cx = Cx::for_testing();
+            let query = bound_query(&quality_identity, &[1.0, 0.0]);
+            let eligible = IncludeDocIdsFilter::new(["eligible"]);
+            let strict = frankensearch_core::filter::DocTypeFilter::new_strict(["active"]);
+            let parallel = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap();
+            for params in [
+                None,
+                Some(SearchParams {
+                    parallel_enabled: false,
+                    ..SearchParams::default()
+                }),
+                Some(SearchParams {
+                    parallel_enabled: true,
+                    parallel_threshold: 1,
+                    parallel_chunk_size: 1,
+                }),
+            ] {
+                let classified = parallel
+                    .install(|| {
+                        index.search_quality_classified_with_producer_and_filter(
+                            &cx, &query, 1, &eligible, params,
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(classified.hits.len(), 1);
+                assert_eq!(classified.hits[0].doc_id, "eligible");
+                assert_eq!(classified.hits[0].score.to_bits(), (-1.0_f32).to_bits());
+                assert_eq!(classified.zero_signal, None);
+                let unavailable = index
+                    .search_quality_classified_with_producer_and_filter(
+                        &cx, &query, 1, &strict, params,
+                    )
+                    .unwrap();
+                assert!(unavailable.hits.is_empty());
+                assert_eq!(
+                    unavailable.zero_signal,
+                    Some(ZeroSignalReason::FilterEliminatedAll)
+                );
+                if !admitted {
+                    let fast = parallel
+                        .install(|| {
+                            index.search_fast_classified_filtered_cancellable(
+                                &cx,
+                                &[1.0, 0.0],
+                                1,
+                                &eligible,
+                                params,
+                            )
+                        })
+                        .unwrap();
+                    assert_eq!(fast.hits.len(), 1);
+                    assert_eq!(fast.hits[0].doc_id, "eligible");
+                    assert_eq!(fast.hits[0].score.to_bits(), (-1.0_f32).to_bits());
+                }
+            }
+
+            let wrong = bound_query(&fast_identity, &[0.0, 0.0]);
+            for limit in [0, 1] {
+                assert!(matches!(
+                    index.search_quality_classified_with_producer_and_filter(
+                        &cx, &wrong, limit, &MustNotRun, None,
+                    ),
+                    Err(SearchError::InvalidConfig { field, .. })
+                        if field == if admitted { "query_embedding.quality.space_identity" }
+                            else { "search_activation.quality.producer_revision" }
+                ));
+                if admitted {
+                    assert!(matches!(
+                        index.search_fast_classified_filtered_cancellable(
+                            &cx, &[1.0, 0.0], limit, &MustNotRun, None,
+                        ),
+                        Err(SearchError::InvalidConfig { field, .. })
+                            if field == "search_activation.fast.query_identity"
+                    ));
+                }
+                cx.set_cancel_requested(true);
+                assert!(matches!(
+                    index.search_fast_classified_filtered_cancellable(
+                        &cx,
+                        &[1.0, 0.0],
+                        limit,
+                        &MustNotRun,
+                        None,
+                    ),
+                    Err(SearchError::Cancelled { .. })
+                ));
+                assert!(matches!(
+                    index.search_quality_classified_with_producer_and_filter(
+                        &cx,
+                        &query,
+                        limit,
+                        &MustNotRun,
+                        None,
+                    ),
+                    Err(SearchError::Cancelled { .. })
+                ));
+                cx.set_cancel_requested(false);
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn activated_filtered_exact_reaches_eligible_rows_outside_both_candidate_pools() {
         let directory = tempfile::tempdir().unwrap();
         let fast_path = directory.path().join("fast.fsvi");
@@ -10737,6 +10989,28 @@ mod tests {
             live_count: 2,
             contributed_candidates: count,
         };
+        for (role, expected) in [
+            (EmbedderTierTag::Fast, "fast-only"),
+            (EmbedderTierTag::Quality, "quality-only"),
+        ] {
+            for scan in [None, Some(params)] {
+                let (classified, window) = activation
+                    .search_filtered_with_candidate_window(role, 1, &eligible, scan)
+                    .unwrap();
+                assert_eq!(classified.hits[0].doc_id.as_str(), expected);
+                let coverage = window.into_coverage(&classified.hits);
+                match role {
+                    EmbedderTierTag::Fast => {
+                        assert_eq!(coverage.fast, witnessed(1));
+                        assert_eq!(coverage.quality, TierQueryCoverageV1::NotRequested);
+                    }
+                    EmbedderTierTag::Quality => {
+                        assert_eq!(coverage.fast, TierQueryCoverageV1::NotRequested);
+                        assert_eq!(coverage.quality, witnessed(1));
+                    }
+                }
+            }
+        }
         let (union, coverage) = activation
             .search_union_filtered(1, &eligible, params)
             .unwrap();
@@ -10766,6 +11040,15 @@ mod tests {
         assert_eq!(coverage.quality, witnessed(1));
 
         cx.set_cancel_requested(true);
+        assert!(matches!(
+            activation.search_filtered_with_candidate_window(
+                EmbedderTierTag::Fast,
+                0,
+                &eligible,
+                None,
+            ),
+            Err(SearchError::Cancelled { .. })
+        ));
         assert!(matches!(
             activation.search_union_filtered(0, &eligible, params),
             Err(SearchError::Cancelled { .. })

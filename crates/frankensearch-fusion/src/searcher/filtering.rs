@@ -6,7 +6,7 @@
 
 use ahash::{AHashMap, AHashSet};
 use frankensearch_core::DocId;
-use frankensearch_core::filter::SearchFilter;
+use frankensearch_core::filter::{DocIdHashSet, SearchFilter, fnv1a_hash};
 
 use super::{
     Arc, Cx, LexicalCandidateBatch, LexicalRead, NormalizedExclusions, ScoredResult, SearchError,
@@ -23,6 +23,61 @@ pub struct RequestFilter<'a> {
     // A failed or suspended filter read belongs to this request, even if the
     // phase deadline drops its future before the provider returns an error.
     filter_work_incomplete: bool,
+}
+
+/// An enumerable identity bound, never the metadata-dependent final predicate.
+///
+/// Exact ID bounds may be supersets, while hash allow-sets have exact hash
+/// membership semantics. Both can safely narrow vector retrieval before pinned
+/// metadata is available. The original predicate still decides membership after
+/// hydration; an arbitrary predicate is never evaluated with fabricated `None`.
+pub(crate) struct MetadataCandidateFilter<'a>(pub(crate) &'a dyn SearchFilter);
+
+impl SearchFilter for MetadataCandidateFilter<'_> {
+    fn matches(&self, doc_id: &str, _metadata: Option<&serde_json::Value>) -> bool {
+        self.0.candidate_doc_ids().map_or_else(
+            || {
+                self.0
+                    .candidate_hashes()
+                    .is_none_or(|hashes| hashes.contains(&fnv1a_hash(doc_id.as_bytes())))
+            },
+            |ids| ids.contains(doc_id),
+        )
+    }
+
+    fn matches_doc_id_hash(
+        &self,
+        doc_id_hash: u64,
+        _metadata: Option<&serde_json::Value>,
+    ) -> Option<bool> {
+        if self.0.candidate_doc_ids().is_some() {
+            None
+        } else {
+            Some(
+                self.0
+                    .candidate_hashes()
+                    .is_none_or(|hashes| hashes.contains(&doc_id_hash)),
+            )
+        }
+    }
+
+    fn candidate_doc_ids(&self) -> Option<&std::collections::HashSet<String>> {
+        self.0.candidate_doc_ids()
+    }
+
+    fn candidate_hashes(&self) -> Option<&DocIdHashSet> {
+        // Exact IDs take precedence in `matches`, so a narrower hash set from
+        // the original predicate would not describe this adapter's membership.
+        if self.0.candidate_doc_ids().is_some() {
+            None
+        } else {
+            self.0.candidate_hashes()
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "metadata_candidates"
+    }
 }
 
 /// The lexical pool and scoring snapshot that must remain eligible while a
@@ -46,6 +101,16 @@ impl<'a> RequestFilter<'a> {
 
     pub(super) const fn is_active(&self) -> bool {
         self.predicate.is_some()
+    }
+
+    /// Borrow the caller's immutable bound independently of mutable metadata
+    /// observations, so the same bound survives refills and reconciliation.
+    pub(super) fn candidate_filter(&self) -> Option<MetadataCandidateFilter<'a>> {
+        self.predicate
+            .filter(|predicate| {
+                predicate.candidate_doc_ids().is_some() || predicate.candidate_hashes().is_some()
+            })
+            .map(MetadataCandidateFilter)
     }
 
     pub(super) const fn filter_work_incomplete(&self) -> bool {
@@ -709,5 +774,66 @@ impl<'a> RequestFilter<'a> {
         self.hydrate(cx, lexical, &ids).await?;
         self.retain_scored(cx, &mut results)?;
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DualCandidateBounds {
+        ids: std::collections::HashSet<String>,
+        hashes: DocIdHashSet,
+    }
+
+    impl SearchFilter for DualCandidateBounds {
+        fn matches(&self, doc_id: &str, _metadata: Option<&serde_json::Value>) -> bool {
+            self.hashes.contains(&fnv1a_hash(doc_id.as_bytes()))
+        }
+
+        fn matches_doc_id_hash(
+            &self,
+            doc_id_hash: u64,
+            _metadata: Option<&serde_json::Value>,
+        ) -> Option<bool> {
+            Some(self.hashes.contains(&doc_id_hash))
+        }
+
+        fn candidate_doc_ids(&self) -> Option<&std::collections::HashSet<String>> {
+            Some(&self.ids)
+        }
+
+        fn candidate_hashes(&self) -> Option<&DocIdHashSet> {
+            Some(&self.hashes)
+        }
+
+        fn name(&self) -> &'static str {
+            "dual_candidate_bounds"
+        }
+    }
+
+    #[test]
+    fn metadata_candidate_ids_preserve_superset_without_hash_hints() {
+        let filter = DualCandidateBounds {
+            ids: ["allowed".to_owned(), "superset-only".to_owned()].into(),
+            hashes: [fnv1a_hash(b"allowed")].into_iter().collect(),
+        };
+        let request = RequestFilter::new(Some(&filter));
+        let candidates = request.candidate_filter().unwrap();
+        assert_eq!(candidates.candidate_doc_ids(), Some(&filter.ids));
+        assert!(candidates.candidate_hashes().is_none());
+        assert!(candidates.immutable_candidate_hashes().is_none());
+        for id in ["allowed", "superset-only"] {
+            assert!(candidates.matches(id, None));
+            assert_eq!(
+                candidates.matches_doc_id_hash(fnv1a_hash(id.as_bytes()), None),
+                None
+            );
+        }
+        assert!(!candidates.matches("outside", None));
+
+        let cx = Cx::for_testing();
+        assert!(request.includes(&cx, "allowed").unwrap());
+        assert!(!request.includes(&cx, "superset-only").unwrap());
     }
 }

@@ -1409,6 +1409,57 @@ successful Refined results from either searcher. The synchronous iterator
 exports each retrieval when advanced. Synchronous exports omit the query
 class because these searches take precomputed, bound embeddings.
 
+### Request-scoped document filters
+
+Both searchers support borrowed filters for one request. Combine an exact ID
+allow-list with a strict metadata predicate when a search must stay within a
+selected set of documents:
+
+```rust,no_run
+# async fn filtered_search(
+#     cx: &frankensearch::Cx,
+#     searcher: &frankensearch::TwoTierSearcher,
+# ) -> frankensearch::SearchResult<()> {
+use frankensearch::{DocTypeFilter, FilterChain, FilterMode, IncludeDocIdsFilter};
+
+let filter = FilterChain::new(FilterMode::All)
+    .with(Box::new(IncludeDocIdsFilter::new(["doc-1", "doc-2"])))
+    .with(Box::new(DocTypeFilter::new_strict(["active"])));
+let (results, metrics) = searcher
+    .search_collect_with_filter(cx, "ownership rules", 10, Some(&filter))
+    .await?;
+# let _ = (results, metrics);
+# Ok(())
+# }
+```
+
+The async searcher applies enumerable ID bounds or hash allow-sets during
+exact vector retrieval in both tiers, including direct quality queries and
+candidate refills. It then hydrates metadata from the retained lexical reader
+and checks the complete predicate. Strict metadata filters reject unavailable
+metadata; a lexical metadata source is therefore required to admit those rows.
+An ID bound can contain documents that the metadata predicate later rejects,
+and the search refills until it finds enough eligible results or exhausts the
+source. Requests without an enumerable bound keep their configured retrieval
+backend. Coverage describes the candidates actually served by each tier.
+
+### Following immutable index generations
+
+`frankensearch_fusion::IndexCache::relocate_admitted_v2_if_current` lets a warm
+cache adopt a caller-selected successor in a new immutable generation directory.
+Capture the predecessor with `current()`, then provide the successor's vector
+paths, trusted per-tier identity bindings and, for native retrieval, its graph
+recipe. Adoption validates every selected artifact and atomically installs the
+retained owners together with their future reload paths. Existing readers keep
+their predecessor; subsequent `reload()` calls use the successor's recipe.
+
+Changed paths require a higher generation sequence. Producer, input and storage
+contracts, required tier presence, and native graph parameters and seeds must
+remain compatible. Missing artifacts, cancellation and a lost predecessor race
+preserve the current cache. The caller still owns durable generation selection;
+cache adoption does not publish, discover, rebuild or remove generations.
+Ordinary reload and prebuilt replacement retain their fixed-path checks.
+
 ### Native ANN on admitted v2 indexes (opt-in)
 
 An index opened through `TwoTierIndex::open_admitted_v2_with_paths` can use

@@ -80,7 +80,7 @@ use crate::rrf::{
 
 mod filtering;
 use filtering::LexicalRevalidation;
-pub(crate) use filtering::RequestFilter;
+pub(crate) use filtering::{MetadataCandidateFilter, RequestFilter};
 
 static TELEMETRY_EVENT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -1553,6 +1553,10 @@ impl TwoTierSearcher {
     /// to exclude unknown documents. A metadata source is needed for those
     /// filters to admit semantic-only candidates; eligible candidates below an
     /// initially rejected window are retrieved before the result is truncated.
+    /// Enumerable document-ID bounds and hash allow-sets select exact filtered
+    /// vector retrieval in both tiers before metadata lookup. Their final
+    /// predicate still runs against pinned metadata, and unbounded filters keep
+    /// the configured retrieval policy with eligible-candidate refill.
     ///
     /// # Errors
     ///
@@ -3063,16 +3067,35 @@ impl TwoTierSearcher {
 
         let search_start = Instant::now();
         let mut quality_window = None;
+        let candidate_filter = request_filter.candidate_filter();
         let mut retrieve = |limit| {
             cancellation_checkpoint(cx, "quality_initial_to_search")?;
             let classified = if let Some(activated) = activated.as_ref() {
-                let (classified, window) = activated.search_with_candidate_window(
-                    EmbedderTierTag::Quality,
-                    limit,
-                    self.search_params,
-                )?;
+                let (classified, window) = if let Some(filter) = candidate_filter.as_ref() {
+                    activated.search_filtered_with_candidate_window(
+                        EmbedderTierTag::Quality,
+                        limit,
+                        filter,
+                        self.search_params,
+                    )?
+                } else {
+                    activated.search_with_candidate_window(
+                        EmbedderTierTag::Quality,
+                        limit,
+                        self.search_params,
+                    )?
+                };
                 quality_window = Some(window);
                 classified
+            } else if let Some(filter) = candidate_filter.as_ref() {
+                self.index
+                    .search_quality_classified_with_producer_and_filter(
+                        cx,
+                        bound,
+                        limit,
+                        filter,
+                        self.search_params,
+                    )?
             } else {
                 self.index.search_quality_classified_with_producer(
                     cx,
@@ -3133,6 +3156,9 @@ impl TwoTierSearcher {
             metrics.coverage = Some(window.into_coverage(&hits));
         }
         metrics.semantic_candidates = hits.len();
+        // Preserve the metric's physical-corpus estimate. Selective gathering,
+        // native traversal and refills need scan counters to report actual dot
+        // products; neither the ID-bound size nor published hits measures them.
         metrics.phase1_vectors_searched = if bound.vector().iter().all(|value| *value == 0.0) {
             0
         } else {
@@ -3562,15 +3588,32 @@ impl TwoTierSearcher {
                 let search_start = Instant::now();
                 let zero_fast_query = query_vec.iter().all(|&value| value == 0.0);
                 let mut fast_window = None;
+                let candidate_filter = request_filter.candidate_filter();
                 let mut retrieve_fast = |limit| -> SearchResult<_> {
                     let classified = if let Some(activated) = owner_activation.as_ref() {
-                        let (classified, window) = activated
-                            .search_configured_fast_with_candidate_window(
+                        let (classified, window) = if let Some(filter) = candidate_filter.as_ref() {
+                            activated.search_filtered_with_candidate_window(
+                                EmbedderTierTag::Fast,
+                                limit,
+                                filter,
+                                self.search_params,
+                            )?
+                        } else {
+                            activated.search_configured_fast_with_candidate_window(
                                 limit,
                                 self.search_params,
-                            )?;
+                            )?
+                        };
                         fast_window = Some(window);
                         classified
+                    } else if let Some(filter) = candidate_filter.as_ref() {
+                        self.index.search_fast_classified_filtered_cancellable(
+                            cx,
+                            &query_vec,
+                            limit,
+                            filter,
+                            self.search_params,
+                        )?
                     } else {
                         self.index.search_fast_classified_cancellable(
                             cx,
@@ -3755,6 +3798,8 @@ impl TwoTierSearcher {
                     metrics.vector_search_ms += coverage_start.elapsed().as_secs_f64() * 1000.0;
                 }
                 metrics.publish_vector_candidates(fast_hits.len(), hash_control);
+                // This remains a physical-corpus estimate, not a count of
+                // vectors evaluated by selective gathering or native traversal.
                 metrics.phase1_vectors_searched = if zero_fast_query {
                     0
                 } else {
@@ -4101,6 +4146,7 @@ impl TwoTierSearcher {
             return Ok(previous != fast_hits.len());
         };
         let mut fast_window = None;
+        let candidate_filter = request_filter.candidate_filter();
         let replaced = request_filter
             .reconcile_vectors_with_history(
                 cx,
@@ -4120,13 +4166,29 @@ impl TwoTierSearcher {
                     {
                         let embeddings = TieredQueryEmbeddings::fast_only(evidence.query.clone());
                         let activated = self.index.activate_owner_backed_search(cx, &embeddings)?;
-                        let (classified, window) = activated
-                            .search_configured_fast_with_candidate_window(
+                        let (classified, window) = if let Some(filter) = candidate_filter.as_ref() {
+                            activated.search_filtered_with_candidate_window(
+                                EmbedderTierTag::Fast,
+                                limit,
+                                filter,
+                                self.search_params,
+                            )?
+                        } else {
+                            activated.search_configured_fast_with_candidate_window(
                                 limit,
                                 self.search_params,
-                            )?;
+                            )?
+                        };
                         fast_window = Some(window);
                         classified
+                    } else if let Some(filter) = candidate_filter.as_ref() {
+                        self.index.search_fast_classified_filtered_cancellable(
+                            cx,
+                            &pools.fast_query,
+                            limit,
+                            filter,
+                            self.search_params,
+                        )?
                     } else {
                         self.index.search_fast_classified_cancellable(
                             cx,
@@ -4435,6 +4497,7 @@ impl TwoTierSearcher {
         let mut graph_candidates = graph_candidates;
         let mut quality_coverage = None;
         let mut replacement_fast_evidence = None;
+        let candidate_filter = request_filter.candidate_filter();
         let mut quality_pool = match admission {
             SemanticAdmission::OwnerBacked { quality: true } => {
                 // The PRF-expanded vector stays inside this space by
@@ -4453,11 +4516,20 @@ impl TwoTierSearcher {
                 cancellation_checkpoint(cx, "quality_activation_to_search")?;
                 let mut quality_window = None;
                 let mut retrieve = |limit| {
-                    let (classified, window) = activated.search_with_candidate_window(
-                        EmbedderTierTag::Quality,
-                        limit,
-                        self.search_params,
-                    )?;
+                    let (classified, window) = if let Some(filter) = candidate_filter.as_ref() {
+                        activated.search_filtered_with_candidate_window(
+                            EmbedderTierTag::Quality,
+                            limit,
+                            filter,
+                            self.search_params,
+                        )?
+                    } else {
+                        activated.search_with_candidate_window(
+                            EmbedderTierTag::Quality,
+                            limit,
+                            self.search_params,
+                        )?
+                    };
                     quality_window = Some(window);
                     Ok(classified.hits)
                 };
@@ -4525,14 +4597,24 @@ impl TwoTierSearcher {
                     })?;
                 cancellation_checkpoint(cx, "quality_identity_to_search")?;
                 let retrieve = |limit| {
-                    self.index
-                        .search_quality_classified_with_producer(
+                    let classified = if let Some(filter) = candidate_filter.as_ref() {
+                        self.index
+                            .search_quality_classified_with_producer_and_filter(
+                                cx,
+                                bound,
+                                limit,
+                                filter,
+                                self.search_params,
+                            )
+                    } else {
+                        self.index.search_quality_classified_with_producer(
                             cx,
                             bound,
                             limit,
                             self.search_params,
                         )
-                        .map(|classified| classified.hits)
+                    };
+                    classified.map(|classified| classified.hits)
                 };
                 let hits = retrieve(quality_budget)?;
                 let (mut hits, mut retrieval_limit) = request_filter
@@ -21951,6 +22033,61 @@ mod tests {
         }
     }
 
+    struct BoundedCandidateMetadataLexical {
+        permitted: std::collections::HashSet<String>,
+        lookups: Mutex<Vec<Vec<String>>>,
+        defer_initial: bool,
+    }
+
+    impl LexicalRead for BoundedCandidateMetadataLexical {
+        fn search<'a>(
+            &'a self,
+            _cx: &'a Cx,
+            _query: &'a str,
+            _limit: usize,
+        ) -> SearchFuture<'a, Vec<ScoredResult>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn metadata_for_documents<'a>(
+            &'a self,
+            _cx: &'a Cx,
+            ids: &'a [&str],
+        ) -> SearchFuture<'a, Vec<Option<Arc<serde_json::Value>>>> {
+            Box::pin(async move {
+                if let Some(id) = ids.iter().find(|id| !self.permitted.contains(**id)) {
+                    return Err(SearchError::InvalidConfig {
+                        field: "fixture.metadata".to_owned(),
+                        value: (*id).to_owned(),
+                        reason: "metadata was requested outside the enumerable candidate bound"
+                            .to_owned(),
+                    });
+                }
+                let first = {
+                    let mut lookups = self.lookups.lock().unwrap();
+                    let first = lookups.is_empty();
+                    lookups.push(ids.iter().map(|id| (*id).to_owned()).collect());
+                    first
+                };
+                Ok(ids
+                    .iter()
+                    .map(|id| {
+                        if first && self.defer_initial {
+                            return None;
+                        }
+                        Some(Arc::new(serde_json::json!({
+                            "doc_type": if id.contains("allowed") { "active" } else { "archived" }
+                        })))
+                    })
+                    .collect())
+            })
+        }
+
+        fn doc_count(&self) -> SearchResult<usize> {
+            Ok(self.permitted.len())
+        }
+    }
+
     struct RefillMetadataLexical {
         first: Vec<ScoredResult>,
         replacement: Vec<ScoredResult>,
@@ -22626,6 +22763,321 @@ mod tests {
                 assert!(
                     unfiltered.iter().any(|hit| hit.doc_id.contains("blocked")),
                     "the previous request's filter must not leak into the searcher"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn async_enumerable_metadata_bounds_reach_each_tier_before_lookup_and_refill() {
+        use frankensearch_core::filter::{
+            DocTypeFilter, FilterChain, FilterMode, IncludeDocIdsFilter, MissingMetadataPolicy,
+        };
+
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let rows = |tier: &str| {
+                (0..38)
+                    .map(|rank| {
+                        let state = if rank < 32 {
+                            "outside"
+                        } else if rank < 36 {
+                            "rejected"
+                        } else {
+                            "allowed"
+                        };
+                        let id = format!("{tier}-{state}-{rank:02}");
+                        let score = 1.0 - rank as f32 * 0.01;
+                        let vector = if tier == "fast" {
+                            vec![score, 1.0 - score, 0.0, 0.0]
+                        } else {
+                            vec![1.0 - score, score, 0.0, 0.0, 0.0, 0.0]
+                        };
+                        (id, vector)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let fast_rows = rows("fast");
+            let quality_rows = rows("quality");
+            let fast_refs: Vec<_> = fast_rows
+                .iter()
+                .map(|(id, vector)| (id.as_str(), vector.as_slice()))
+                .collect();
+            let quality_refs: Vec<_> = quality_rows
+                .iter()
+                .map(|(id, vector)| (id.as_str(), vector.as_slice()))
+                .collect();
+            let permitted: std::collections::HashSet<_> = fast_rows
+                .iter()
+                .chain(&quality_rows)
+                .filter(|(id, _)| !id.contains("outside"))
+                .map(|(id, _)| id.clone())
+                .collect();
+            let filter = FilterChain::new(FilterMode::All)
+                .with(Box::new(IncludeDocIdsFilter::new(&permitted)))
+                .with(Box::new(
+                    DocTypeFilter::new(["active"])
+                        .on_missing_metadata(MissingMetadataPolicy::Reject),
+                ));
+
+            for layout in ["stamped-v1", "exact-v2", "native-v2"] {
+                let (_dir, index) =
+                    query_admission_index_with_rows(layout, &fast_refs, &quality_refs);
+                for parallel in [false, true] {
+                    let lexical = Arc::new(BoundedCandidateMetadataLexical {
+                        permitted: permitted.clone(),
+                        lookups: Mutex::new(Vec::new()),
+                        defer_initial: false,
+                    });
+                    let mut searcher = TwoTierSearcher::new(
+                        Arc::clone(&index),
+                        Arc::new(query_admission_embedder("fast")),
+                        TwoTierConfig {
+                            candidate_multiplier: 1,
+                            ..TwoTierConfig::default()
+                        },
+                    )
+                    .with_quality_embedder(Arc::new(query_admission_embedder("quality")))
+                    .with_lexical(lexical.clone());
+                    if parallel {
+                        searcher = searcher.with_search_params(SearchParams {
+                            parallel_enabled: true,
+                            parallel_threshold: 1,
+                            parallel_chunk_size: 1,
+                        });
+                    }
+                    let mut phases = Vec::new();
+                    searcher
+                        .search_with_filter(
+                            &cx,
+                            "query",
+                            4,
+                            Some(&filter),
+                            |_| None,
+                            |phase| phases.push(phase),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(phases.len(), 2, "{layout}/{parallel}: {phases:?}");
+                    for (refined, phase) in [false, true].into_iter().zip(&phases) {
+                        let results = match phase {
+                            SearchPhase::Initial { results, .. }
+                            | SearchPhase::Refined { results, .. } => results,
+                            other => panic!("{layout}/{parallel}: unexpected phase {other:?}"),
+                        };
+                        assert_eq!(results.len(), if refined { 4 } else { 2 });
+                        assert!(results.iter().all(|hit| hit.doc_id.contains("allowed")));
+                        assert!(results.iter().all(|hit| {
+                            hit.metadata
+                                .as_ref()
+                                .is_some_and(|meta| meta["doc_type"] == "active")
+                        }));
+                        assert_eq!(
+                            results
+                                .iter()
+                                .filter(|hit| hit.doc_id.starts_with("quality-"))
+                                .count(),
+                            if refined { 2 } else { 0 },
+                            "quality retrieval must contribute its independent eligible candidates",
+                        );
+                    }
+                    let (quality, _) = searcher
+                        .search_quality_only_collect_with_filter(&cx, "query", 4, Some(&filter))
+                        .await
+                        .unwrap();
+                    assert_eq!(quality.len(), 2, "{layout}/{parallel}");
+                    assert!(
+                        quality
+                            .iter()
+                            .all(|hit| hit.doc_id.starts_with("quality-allowed"))
+                    );
+                    let lookups = lexical.lookups.lock().unwrap();
+                    for tier in ["fast", "quality"] {
+                        assert!(
+                            lookups
+                                .iter()
+                                .flatten()
+                                .any(|id| id.starts_with(&format!("{tier}-rejected")))
+                        );
+                        assert!(
+                            lookups
+                                .iter()
+                                .flatten()
+                                .any(|id| id.starts_with(&format!("{tier}-allowed")))
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn async_hash_and_empty_candidate_bounds_avoid_unrelated_metadata() {
+        use frankensearch_core::filter::{BitsetFilter, IncludeDocIdsFilter};
+
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let fast_rows: &[(&str, &[f32])] = &[
+                ("fast-outside", &[1.0, 0.0, 0.0, 0.0]),
+                ("fast-allowed", &[0.6, 0.8, 0.0, 0.0]),
+            ];
+            let quality_rows: &[(&str, &[f32])] = &[
+                ("quality-outside", &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+                ("quality-allowed", &[0.8, 0.6, 0.0, 0.0, 0.0, 0.0]),
+            ];
+            for layout in ["stamped-v1", "exact-v2", "native-v2"] {
+                let (_dir, index) =
+                    query_admission_index_with_rows(layout, fast_rows, quality_rows);
+                for kind in ["hashes", "empty-hashes", "empty-ids"] {
+                    let permitted: std::collections::HashSet<String> = if kind == "hashes" {
+                        ["fast-allowed".to_owned(), "quality-allowed".to_owned()].into()
+                    } else {
+                        std::collections::HashSet::new()
+                    };
+                    let filter: Box<dyn SearchFilter> = if kind == "empty-ids" {
+                        Box::new(IncludeDocIdsFilter::new(&permitted))
+                    } else {
+                        Box::new(BitsetFilter::from_doc_ids(&permitted))
+                    };
+                    let lexical = Arc::new(BoundedCandidateMetadataLexical {
+                        permitted,
+                        lookups: Mutex::new(Vec::new()),
+                        defer_initial: false,
+                    });
+                    let searcher = TwoTierSearcher::new(
+                        Arc::clone(&index),
+                        Arc::new(query_admission_embedder("fast")),
+                        TwoTierConfig {
+                            candidate_multiplier: 1,
+                            ..TwoTierConfig::default()
+                        },
+                    )
+                    .with_quality_embedder(Arc::new(query_admission_embedder("quality")))
+                    .with_lexical(lexical.clone());
+                    let (progressive, metrics) = searcher
+                        .search_collect_with_filter(&cx, "query", 2, Some(filter.as_ref()))
+                        .await
+                        .unwrap();
+                    let (quality, quality_metrics) = searcher
+                        .search_quality_only_collect_with_filter(
+                            &cx,
+                            "query",
+                            2,
+                            Some(filter.as_ref()),
+                        )
+                        .await
+                        .unwrap();
+                    if kind == "hashes" {
+                        assert_eq!(progressive.len(), 2, "{layout}/{kind}");
+                        assert_eq!(quality.len(), 1, "{layout}/{kind}");
+                        assert_eq!(quality[0].doc_id, "quality-allowed");
+                        assert!(
+                            progressive
+                                .iter()
+                                .all(|hit| hit.doc_id.ends_with("allowed"))
+                        );
+                    } else {
+                        assert!(progressive.is_empty(), "{layout}/{kind}");
+                        assert!(quality.is_empty(), "{layout}/{kind}");
+                        assert!(lexical.lookups.lock().unwrap().is_empty());
+                        assert_eq!(
+                            metrics.zero_signal,
+                            Some(ZeroSignalReason::FilterEliminatedAll)
+                        );
+                        assert_eq!(
+                            quality_metrics.zero_signal,
+                            Some(ZeroSignalReason::FilterEliminatedAll)
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn async_enumerable_bound_survives_fast_replay_after_quality_metadata_revocation() {
+        use frankensearch_core::filter::{
+            DocTypeFilter, FilterChain, FilterMode, IncludeDocIdsFilter,
+        };
+
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let fast_rows: &[(&str, &[f32])] = &[
+                ("fast-outside", &[1.0, 0.0, 0.0, 0.0]),
+                ("initial", &[0.9, 0.4, 0.0, 0.0]),
+                ("fast-allowed-tail", &[0.6, 0.8, 0.0, 0.0]),
+            ];
+            let quality_rows: &[(&str, &[f32])] = &[
+                ("quality-outside", &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+                ("initial", &[0.4, 0.9, 0.0, 0.0, 0.0, 0.0]),
+            ];
+            let permitted: std::collections::HashSet<String> =
+                ["initial".to_owned(), "fast-allowed-tail".to_owned()].into();
+            let filter = FilterChain::new(FilterMode::All)
+                .with(Box::new(IncludeDocIdsFilter::new(&permitted)))
+                .with(Box::new(DocTypeFilter::new(["active"])));
+
+            for layout in ["stamped-v1", "exact-v2", "native-v2"] {
+                let (_dir, index) =
+                    query_admission_index_with_rows(layout, fast_rows, quality_rows);
+                let lexical = Arc::new(BoundedCandidateMetadataLexical {
+                    permitted: permitted.clone(),
+                    lookups: Mutex::new(Vec::new()),
+                    defer_initial: true,
+                });
+                let fast = Arc::new(query_admission_embedder("fast"));
+                let quality = Arc::new(query_admission_embedder("quality"));
+                let searcher = TwoTierSearcher::new(
+                    index,
+                    fast.clone(),
+                    TwoTierConfig {
+                        candidate_multiplier: 1,
+                        ..TwoTierConfig::default()
+                    },
+                )
+                .with_quality_embedder(quality.clone())
+                .with_lexical(lexical.clone());
+                let mut phases = Vec::new();
+                searcher
+                    .search_with_filter(
+                        &cx,
+                        "query",
+                        1,
+                        Some(&filter),
+                        |_| None,
+                        |phase| phases.push(phase),
+                    )
+                    .await
+                    .unwrap();
+                let [
+                    SearchPhase::Initial {
+                        results: initial, ..
+                    },
+                    SearchPhase::Refined {
+                        results: refined, ..
+                    },
+                ] = phases.as_slice()
+                else {
+                    panic!("{layout}: expected both phases, got {phases:?}");
+                };
+                assert_eq!(initial.len(), 1);
+                assert_eq!(initial[0].doc_id, "initial");
+                assert!(initial[0].metadata.is_none());
+                assert_eq!(refined.len(), 1);
+                assert_eq!(refined[0].doc_id, "fast-allowed-tail");
+                assert_eq!(refined[0].quality_score, None);
+                assert_eq!(refined[0].metadata.as_ref().unwrap()["doc_type"], "active");
+                assert_eq!(
+                    fast.embed_count(),
+                    1,
+                    "fast replay reuses the admitted response"
+                );
+                assert_eq!(quality.embed_count(), 1);
+                assert!(
+                    lexical
+                        .lookups
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .flatten()
+                        .any(|id| id == "fast-allowed-tail")
                 );
             }
         });

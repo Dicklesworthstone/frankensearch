@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use frankensearch_core::explanation::{
     ExplainedSource, ExplanationPhase, HitExplanation, RankMovement, ScoreComponent,
 };
-use frankensearch_core::filter::{DocIdHashSet, IncludeDocIdsFilter, SearchFilter, fnv1a_hash};
+use frankensearch_core::filter::{IncludeDocIdsFilter, SearchFilter};
 use frankensearch_core::generation::EmbeddingSpaceKindV1;
 use frankensearch_core::types::{
     BoundQueryEmbedding, SearchMetrics, SearchMode, TieredQueryEmbeddings,
@@ -42,7 +42,7 @@ use crate::rrf::{
     FusionExplanation, RrfConfig, RrfTiebreak, candidate_count, fuse_by_strategy,
     fuse_by_strategy_for_vector_lane,
 };
-use crate::searcher::{promoted_quality_source, search_metrics_payload};
+use crate::searcher::{MetadataCandidateFilter, promoted_quality_source, search_metrics_payload};
 
 #[cfg(feature = "rerank")]
 use frankensearch_core::traits::SyncRerank;
@@ -3012,53 +3012,6 @@ fn search_lexical_candidates(
         // Replace the whole batch so scores and metadata always come from one
         // search; never append candidates from different reader generations.
         limit = next_limit;
-    }
-}
-
-/// Only enumerable identity bounds may reject a row before metadata is read.
-/// Calling an arbitrary predicate with None here can reject rows that it would
-/// accept with real metadata, or admit rows it would reject. Final membership
-/// is always checked below against the retained observation.
-struct MetadataCandidateFilter<'a>(&'a dyn SearchFilter);
-
-impl SearchFilter for MetadataCandidateFilter<'_> {
-    fn matches(&self, doc_id: &str, _metadata: Option<&serde_json::Value>) -> bool {
-        self.0.candidate_doc_ids().map_or_else(
-            || {
-                self.0
-                    .candidate_hashes()
-                    .is_none_or(|hashes| hashes.contains(&fnv1a_hash(doc_id.as_bytes())))
-            },
-            |ids| ids.contains(doc_id),
-        )
-    }
-
-    fn matches_doc_id_hash(
-        &self,
-        doc_id_hash: u64,
-        _metadata: Option<&serde_json::Value>,
-    ) -> Option<bool> {
-        if self.0.candidate_doc_ids().is_some() {
-            None
-        } else {
-            Some(
-                self.0
-                    .candidate_hashes()
-                    .is_none_or(|hashes| hashes.contains(&doc_id_hash)),
-            )
-        }
-    }
-
-    fn candidate_doc_ids(&self) -> Option<&std::collections::HashSet<String>> {
-        self.0.candidate_doc_ids()
-    }
-
-    fn candidate_hashes(&self) -> Option<&DocIdHashSet> {
-        self.0.candidate_hashes()
-    }
-
-    fn name(&self) -> &'static str {
-        "sync_metadata_candidates"
     }
 }
 
@@ -6785,7 +6738,9 @@ mod tests {
                 .search_collect_with_filter(&query, 2, Some(&filter))
                 .unwrap();
             assert_eq!(
-                hits.iter().map(|hit| hit.doc_id.as_str()).collect::<Vec<_>>(),
+                hits.iter()
+                    .map(|hit| hit.doc_id.as_str())
+                    .collect::<Vec<_>>(),
                 ["repeat", expected_tail]
             );
             assert_eq!(hits[0].quality_score.or(hits[0].fast_score), Some(1.0));
@@ -6795,8 +6750,14 @@ mod tests {
             .search_iter_with_filter(&progressive, 2, Some(&filter))
             .collect();
         let [
-            SearchPhase::Initial { results: initial, .. },
-            SearchPhase::Refined { results: refined, metrics, .. },
+            SearchPhase::Initial {
+                results: initial, ..
+            },
+            SearchPhase::Refined {
+                results: refined,
+                metrics,
+                ..
+            },
         ] = phases.as_slice()
         else {
             panic!("expected both filtered semantic phases");
