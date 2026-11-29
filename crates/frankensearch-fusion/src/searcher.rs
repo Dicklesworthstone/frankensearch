@@ -12197,7 +12197,13 @@ mod tests {
                     .with_lexical(Arc::new(StubLexical));
                     let mut phases = Vec::new();
                     let error = searcher
-                        .search(&cx, "query", 3, |_| None, |phase| phases.push(phase))
+                        .search(
+                            &cx,
+                            "find the quality document beyond the fast pool",
+                            3,
+                            |_| None,
+                            |phase| phases.push(phase),
+                        )
                         .await
                         .expect_err("provider cancellation must stop the search");
                     let (expected_phase, expected_reason, expected_calls) = if cancelled_inference {

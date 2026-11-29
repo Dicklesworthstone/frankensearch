@@ -8889,7 +8889,7 @@ mod tests {
     };
 
     /// Identity binding for `model_id` with canonical FSVI v2 storage, plus
-    /// the in-memory-storage sibling bundle a producing embedder would hold.
+    /// the artifact's persisted-storage identity bundle.
     fn fsvi_v2_binding(
         model_id: &str,
         dimension: u32,
@@ -10791,6 +10791,8 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let (fast, fast_identity) = fsvi_v2_binding("filtered-fast-query", 2, 1);
             let (quality, quality_identity) = fsvi_v2_binding("filtered-quality-query", 2, 1);
+            let fast_query = bound_query(&fast_identity, &[0.0, 0.0]);
+            let query = bound_query(&quality_identity, &[1.0, 0.0]);
             let index = if admitted {
                 let fast_path = directory.path().join("fast.fsvi");
                 let quality_path = directory.path().join("quality.fsvi");
@@ -10808,8 +10810,9 @@ mod tests {
             } else {
                 let mut builder =
                     TwoTierIndex::create(directory.path(), TwoTierConfig::default()).unwrap();
-                builder.set_fast_identity(&fast_identity).unwrap();
-                builder.set_quality_identity(&quality_identity).unwrap();
+                // A legacy revision header records the producer's identity.
+                builder.set_fast_identity(fast_query.identity()).unwrap();
+                builder.set_quality_identity(query.identity()).unwrap();
                 builder
                     .add_record("winner", &[1.0, 0.0], Some(&[1.0, 0.0]))
                     .unwrap();
@@ -10819,7 +10822,6 @@ mod tests {
                 builder.finish().unwrap()
             };
             let cx = Cx::for_testing();
-            let query = bound_query(&quality_identity, &[1.0, 0.0]);
             let eligible = IncludeDocIdsFilter::new(["eligible"]);
             let strict = frankensearch_core::filter::DocTypeFilter::new_strict(["active"]);
             let parallel = rayon::ThreadPoolBuilder::new()
@@ -10877,11 +10879,10 @@ mod tests {
                 }
             }
 
-            let wrong = bound_query(&fast_identity, &[0.0, 0.0]);
             for limit in [0, 1] {
                 assert!(matches!(
                     index.search_quality_classified_with_producer_and_filter(
-                        &cx, &wrong, limit, &MustNotRun, None,
+                        &cx, &fast_query, limit, &MustNotRun, None,
                     ),
                     Err(SearchError::InvalidConfig { field, .. })
                         if field == if admitted { "query_embedding.quality.space_identity" }
