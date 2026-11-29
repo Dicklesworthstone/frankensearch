@@ -262,6 +262,7 @@ fn validate_query_producer(
             actual == expected
                 && usize::try_from(expected.space.dimension).ok() == Some(embedder.dimension())
         }
+        (_, Err(error @ SearchError::Cancelled { .. })) => return Err(error),
         (None, Err(error)) => missing_query_identity(&error),
         _ => false,
     };
@@ -335,6 +336,9 @@ async fn embed_admitted_query(
     .await;
     // Cancellation wins over a late response, provider error or identity drift.
     cancellation_checkpoint(cx, after_phase)?;
+    if matches!(&response, Err(SearchError::Cancelled { .. })) {
+        return response;
+    }
     let producer = validate_query_producer(embedder, expected, tier);
     cancellation_checkpoint(cx, after_phase)?;
     producer?;
@@ -666,6 +670,7 @@ enum QualityPool {
 enum Phase2Outcome {
     Refined {
         results: Vec<ScoredResult>,
+        lexical_candidates: usize,
         semantic_candidates: usize,
     },
     SkippedZeroSignal,
@@ -2271,6 +2276,7 @@ impl TwoTierSearcher {
                     }
                     Ok(Phase2Outcome::Refined {
                         results: refined_results,
+                        lexical_candidates,
                         semantic_candidates,
                     }) => {
                         if let Err(cancellation) = cancellation_checkpoint(cx, "phase2_to_refined")
@@ -2295,6 +2301,7 @@ impl TwoTierSearcher {
                         let refined_display: Vec<_> =
                             refined_results.iter().take(k).cloned().collect();
                         let refined_count = refined_display.len();
+                        metrics.lexical_candidates = lexical_candidates;
                         metrics.phase2_total_ms = phase2_latency.as_secs_f64() * 1000.0;
                         self.maybe_record_phase_gate_observation(
                             &initial_hits,
@@ -5139,6 +5146,7 @@ impl TwoTierSearcher {
             request_filter.attach_metadata(&mut results);
             return Ok(Phase2Outcome::Refined {
                 results,
+                lexical_candidates: lexical_pool.len(),
                 semantic_candidates: blended.len(),
             });
         }
@@ -5194,6 +5202,7 @@ impl TwoTierSearcher {
         request_filter.attach_metadata(&mut results);
         Ok(Phase2Outcome::Refined {
             results,
+            lexical_candidates: 0,
             semantic_candidates: blended.len(),
         })
     }
@@ -7832,6 +7841,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum BoundResponseAction {
         Fail,
+        ReturnCancelled,
         Cancel,
         CancelAndFail,
         CancelAndReturnTypedError,
@@ -7858,6 +7868,7 @@ mod tests {
         expected_ambient: Option<Cx>,
         identity_calls: Arc<AtomicU64>,
         cancel_on_identity_call: Option<(Cx, u64)>,
+        return_cancelled_on_identity_call: Option<u64>,
         replacement_identity: Option<EmbeddingIdentityBundleV1>,
         identity_changed: std::sync::atomic::AtomicBool,
         reported_dimension: Option<usize>,
@@ -7881,6 +7892,7 @@ mod tests {
                 expected_ambient: None,
                 identity_calls: Arc::new(AtomicU64::new(0)),
                 cancel_on_identity_call: None,
+                return_cancelled_on_identity_call: None,
                 replacement_identity: None,
                 identity_changed: std::sync::atomic::AtomicBool::new(false),
                 reported_dimension: None,
@@ -7953,6 +7965,12 @@ mod tests {
                     assert_current_ambient(expected);
                 }
                 if let Some(action) = self.bound_action {
+                    if matches!(action, BoundResponseAction::ReturnCancelled) {
+                        return Err(SearchError::Cancelled {
+                            phase: "provider.embed".to_owned(),
+                            reason: "provider cancelled inference".to_owned(),
+                        });
+                    }
                     if !matches!(action, BoundResponseAction::Fail) {
                         cx.cancel_with(
                             asupersync::CancelKind::User,
@@ -7989,6 +8007,12 @@ mod tests {
 
         fn identity(&self) -> SearchResult<&EmbeddingIdentityBundleV1> {
             let call = self.identity_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.return_cancelled_on_identity_call == Some(call) {
+                return Err(SearchError::Cancelled {
+                    phase: "provider.identity".to_owned(),
+                    reason: "provider cancelled identity lookup".to_owned(),
+                });
+            }
             if let Some((cx, cancellation_call)) = &self.cancel_on_identity_call
                 && call == *cancellation_call
             {
@@ -12136,6 +12160,71 @@ mod tests {
             assert_eq!(phases, ["initial", "refinement_failed"]);
             assert_eq!(quality.bound_embeds.load(Ordering::Relaxed), 0);
             assert_eq!(quality.embed_count(), 0);
+        });
+    }
+
+    #[test]
+    fn provider_cancellation_stays_terminal_during_query_producer_revalidation() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let (_dir, index) = query_admission_index("exact-v2");
+            for tier in ["fast", "quality"] {
+                for (identity_call, cancelled_inference) in [(2, false), (3, false), (3, true)] {
+                    let mut provider = query_admission_embedder(tier);
+                    provider.bound_response_identity = Some(provider.identity.clone());
+                    provider.return_cancelled_on_identity_call = Some(identity_call);
+                    if cancelled_inference {
+                        provider.bound_action = Some(BoundResponseAction::ReturnCancelled);
+                    }
+                    let provider = Arc::new(provider);
+                    let (fast, quality) = if tier == "fast" {
+                        (
+                            provider.clone(),
+                            Arc::new(query_admission_embedder("quality")),
+                        )
+                    } else {
+                        (Arc::new(query_admission_embedder("fast")), provider.clone())
+                    };
+                    let exporter = Arc::new(RecordingExporter::default());
+                    let searcher = TwoTierSearcher::new(
+                        Arc::clone(&index),
+                        fast,
+                        TwoTierConfig::default().with_metrics_exporter(exporter.clone()),
+                    )
+                    .with_quality_embedder(quality)
+                    .with_lexical(Arc::new(StubLexical));
+                    let mut phases = Vec::new();
+                    let error = searcher
+                        .search(&cx, "query", 3, |_| None, |phase| phases.push(phase))
+                        .await
+                        .expect_err("provider cancellation must stop the search");
+                    let (expected_phase, expected_reason, expected_calls) = if cancelled_inference {
+                        ("provider.embed", "provider cancelled inference", 2)
+                    } else {
+                        (
+                            "provider.identity",
+                            "provider cancelled identity lookup",
+                            identity_call,
+                        )
+                    };
+                    assert!(
+                        matches!(error, SearchError::Cancelled { ref phase, ref reason }
+                            if phase == expected_phase && reason == expected_reason),
+                        "{tier}/{identity_call}/{cancelled_inference}: {error}"
+                    );
+                    assert!(!cx.is_cancel_requested());
+                    assert_eq!(provider.identity_count(), expected_calls);
+                    assert_eq!(
+                        provider.bound_embeds.load(Ordering::Relaxed),
+                        u64::from(identity_call == 3)
+                    );
+                    if tier == "fast" {
+                        assert!(phases.is_empty(), "{phases:?}");
+                    } else {
+                        assert!(matches!(phases.as_slice(), [SearchPhase::Initial { .. }]));
+                    }
+                    assert_eq!(exporter.search.lock().unwrap().len(), phases.len());
+                }
+            }
         });
     }
 
@@ -22258,6 +22347,7 @@ mod tests {
                             cancel_on_tail,
                             ..Default::default()
                         });
+                        let exporter = Arc::new(RecordingExporter::default());
                         let mut searcher = TwoTierSearcher::new(
                             index,
                             fast.clone(),
@@ -22268,7 +22358,8 @@ mod tests {
                                 // query fills its initial lexical budget.
                                 graph_ranking_enabled: true,
                                 ..TwoTierConfig::default()
-                            },
+                            }
+                            .with_metrics_exporter(exporter.clone()),
                         )
                         .with_quality_embedder(quality.clone())
                         .with_lexical(lexical.clone());
@@ -22318,20 +22409,45 @@ mod tests {
                             "refill must retain the admitted quality query",
                         );
                         assert_eq!(*lexical.limits.lock().unwrap(), [2, 2, 4]);
+                        let exports = exporter.search.lock().unwrap();
                         if cancel_on_tail {
                             assert!(
                                 matches!(response, Err(SearchError::Cancelled { .. })),
                                 "{layout}/{mode}: cancellation cannot publish an underfilled answer",
                             );
                             assert_eq!(phases.len(), usize::from(mode == "progressive"));
+                            assert_eq!(exports.len(), phases.len());
                             return;
                         }
                         let metrics = response.unwrap();
-                        let results = match phases.last().unwrap() {
-                            SearchPhase::Initial { results, .. }
-                            | SearchPhase::Refined { results, .. } => results,
-                            other => panic!("unexpected final phase: {other:?}"),
+                        let (results, terminal) = match phases.as_slice() {
+                            [
+                                SearchPhase::Initial {
+                                    metrics: initial, ..
+                                },
+                                SearchPhase::Refined {
+                                    results, metrics, ..
+                                },
+                            ] if mode == "progressive" => {
+                                assert_eq!(initial.lexical_candidates, 2, "{layout}/{mode}");
+                                assert_eq!(exports[0].lexical_candidates, 2, "{layout}/{mode}");
+                                (results, metrics)
+                            }
+                            [
+                                SearchPhase::Initial {
+                                    results, metrics, ..
+                                },
+                            ] if mode != "progressive" => (results, metrics),
+                            other => panic!("unexpected search phases: {other:?}"),
                         };
+                        assert_eq!(terminal.lexical_candidates, 1, "{layout}/{mode}");
+                        assert_eq!(metrics.lexical_candidates, 1, "{layout}/{mode}");
+                        assert_eq!(exports.len(), phases.len());
+                        assert_eq!(
+                            exports.last().unwrap().lexical_candidates,
+                            1,
+                            "{layout}/{mode}"
+                        );
                         assert_eq!(results.len(), 2, "{layout}/{mode}");
                         assert!(
                             results.iter().any(|hit| hit.doc_id.starts_with("tail-")),
