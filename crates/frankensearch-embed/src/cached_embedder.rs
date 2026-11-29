@@ -429,7 +429,10 @@ impl CachedEmbedder {
         let identity = self
             .inner
             .identity()
-            .map_err(|_| Self::bound_identity_error())?
+            .map_err(|error| match error {
+                error @ SearchError::Cancelled { .. } => error,
+                _ => Self::bound_identity_error(),
+            })?
             .clone();
         if !Self::native_identity_matches_dimension(&identity, self.inner.dimension()) {
             return Err(Self::bound_identity_error());
@@ -510,10 +513,12 @@ impl CachedEmbedder {
     }
 
     fn validate_bound_producer(&self, expected: &EmbeddingIdentityBundleV1) -> SearchResult<()> {
-        if self
-            .inner
-            .identity()
-            .is_ok_and(|identity| identity == expected)
+        let identity_matches = match self.inner.identity() {
+            Ok(identity) => identity == expected,
+            Err(error @ SearchError::Cancelled { .. }) => return Err(error),
+            Err(_) => false,
+        };
+        if identity_matches
             && usize::try_from(expected.space.dimension).ok() == Some(self.inner.dimension())
         {
             Ok(())
@@ -1816,6 +1821,7 @@ mod tests {
         selected: AtomicUsize,
         dimension: AtomicUsize,
         unavailable: AtomicBool,
+        identity_cancelled: AtomicBool,
         raw_calls: AtomicUsize,
         raw_values: Mutex<Vec<f32>>,
         raw_action: AtomicUsize,
@@ -1857,6 +1863,7 @@ mod tests {
                 selected: AtomicUsize::new(0),
                 dimension: AtomicUsize::new(2),
                 unavailable: AtomicBool::new(false),
+                identity_cancelled: AtomicBool::new(false),
                 raw_calls: AtomicUsize::new(0),
                 raw_values: Mutex::new(vec![99.0, 0.0]),
                 raw_action: AtomicUsize::new(0),
@@ -1977,6 +1984,12 @@ mod tests {
             };
             if let Some((_, hook)) = hook {
                 hook();
+            }
+            if self.identity_cancelled.load(Ordering::Relaxed) {
+                return Err(SearchError::Cancelled {
+                    phase: "synthetic.identity.cancelled".to_owned(),
+                    reason: "provider identity lookup cancelled independently".to_owned(),
+                });
             }
             if self.unavailable.load(Ordering::Relaxed) {
                 return Err(SearchError::InvalidConfig {
@@ -2674,6 +2687,175 @@ mod tests {
                         usize::from(boundary != 1)
                     );
                     cx.set_cancel_requested(false);
+                }
+            }
+        });
+    }
+
+    fn assert_identity_lookup_cancelled<T: std::fmt::Debug>(outcome: SearchResult<T>) {
+        match outcome {
+            Err(SearchError::Cancelled { phase, reason }) => {
+                assert_eq!(phase, "synthetic.identity.cancelled");
+                assert_eq!(reason, "provider identity lookup cancelled independently");
+            }
+            other => panic!("expected provider identity cancellation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bound_identity_provider_cancellation_prevents_single_and_batch_admission() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            for operation in ["single", "batch", "empty-batch"] {
+                let inner = Arc::new(BoundCacheProvider::new());
+                let cached = CachedEmbedder::new(inner.clone(), 4);
+                let retained = cached.embed_bound(&cx, "retained").await.unwrap();
+                let before = cached.cache_stats();
+                let raw_calls = inner.raw_calls.load(Ordering::Relaxed);
+                let bound_calls = inner.bound_calls.load(Ordering::Relaxed);
+                inner.identity_cancelled.store(true, Ordering::Relaxed);
+
+                let texts = if operation == "empty-batch" {
+                    &[][..]
+                } else {
+                    &["retained", "new"][..]
+                };
+                if operation == "single" {
+                    assert_identity_lookup_cancelled(cached.embed_bound(&cx, "retained").await);
+                } else {
+                    assert_identity_lookup_cancelled(cached.embed_batch_bound(&cx, texts).await);
+                }
+                assert!(!cx.is_cancel_requested());
+                assert_eq!(cached.cache_stats(), before);
+                assert_eq!(inner.raw_calls.load(Ordering::Relaxed), raw_calls);
+                assert_eq!(inner.bound_calls.load(Ordering::Relaxed), bound_calls);
+
+                // A cancelled observation cannot remove or replace a usable
+                // entry, and the caller's context remains available for retry.
+                inner.identity_cancelled.store(false, Ordering::Relaxed);
+                assert_eq!(cached.embed_bound(&cx, "retained").await.unwrap(), retained);
+                assert_eq!(inner.bound_calls.load(Ordering::Relaxed), bound_calls);
+            }
+        });
+    }
+
+    #[test]
+    fn bound_identity_revalidation_preserves_provider_cancellation_without_cache_mutation() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            for operation in ["miss", "hit", "batch", "empty-batch"] {
+                for provider_failure in [false, true] {
+                    for cancelled in [false, true] {
+                        let inner = Arc::new(BoundCacheProvider::new());
+                        let cached = CachedEmbedder::new(inner.clone(), 4);
+                        let retained = cached.embed_bound(&cx, "retained").await.unwrap();
+                        let before = cached.cache_stats();
+                        let batch = matches!(operation, "batch" | "empty-batch");
+                        let read = inner.identity_calls.load(Ordering::Relaxed)
+                            + if batch { 4 } else { 2 };
+                        let provider = Arc::downgrade(&inner);
+                        inner.at_identity_read(read, move || {
+                            let provider = provider.upgrade().unwrap();
+                            if cancelled {
+                                provider.identity_cancelled.store(true, Ordering::Relaxed);
+                            } else {
+                                provider.unavailable.store(true, Ordering::Relaxed);
+                            }
+                        });
+                        // Batch uses the trait's real bound-batch operation,
+                        // whose own identity checks must finish before this
+                        // cache's final producer revalidation is cancelled.
+                        inner
+                            .action
+                            .store(usize::from(provider_failure), Ordering::Relaxed);
+                        inner
+                            .raw_action
+                            .store(usize::from(provider_failure), Ordering::Relaxed);
+                        let outcome = if batch {
+                            let texts = if operation == "empty-batch" {
+                                &[][..]
+                            } else {
+                                &["new", "new"][..]
+                            };
+                            cached.embed_batch_bound(&cx, texts).await.map(|_| ())
+                        } else {
+                            let text = if operation == "hit" {
+                                "retained"
+                            } else {
+                                "new"
+                            };
+                            cached.embed_bound(&cx, text).await.map(|_| ())
+                        };
+                        if cancelled {
+                            assert_identity_lookup_cancelled(outcome);
+                        } else {
+                            let error = outcome.unwrap_err();
+                            assert!(matches!(error, SearchError::UnverifiableRemoteSpace { .. }));
+                            assert!(!error.to_string().contains("private-canary"));
+                        }
+                        assert!(!cx.is_cancel_requested());
+                        let after = cached.cache_stats();
+                        assert_eq!(after.entries, before.entries);
+                        assert_eq!(after.hits, before.hits);
+                        assert_eq!(after.misses, before.misses + u64::from(operation == "miss"));
+                        assert_eq!(
+                            inner.bound_calls.load(Ordering::Relaxed),
+                            1 + usize::from(operation == "miss")
+                        );
+                        assert_eq!(inner.raw_calls.load(Ordering::Relaxed), usize::from(batch));
+                        assert!(inner.identity_hook.lock().unwrap().is_none());
+
+                        inner.identity_cancelled.store(false, Ordering::Relaxed);
+                        inner.unavailable.store(false, Ordering::Relaxed);
+                        assert_eq!(cached.embed_bound(&cx, "retained").await.unwrap(), retained);
+                        assert_eq!(cached.cache_stats().entries, 1);
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn bound_batch_preserves_inner_identity_cancellation_before_cache_revalidation() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            for empty in [false, true] {
+                for provider_failure in [false, true] {
+                    let inner = Arc::new(BoundCacheProvider::new());
+                    let cached = CachedEmbedder::new(inner.clone(), 4);
+                    let retained = cached.embed_bound(&cx, "retained").await.unwrap();
+                    let before = cached.cache_stats();
+                    let before_reads = inner.identity_calls.load(Ordering::Relaxed);
+                    let weak = Arc::downgrade(&inner);
+                    inner.at_identity_read(before_reads + 3, move || {
+                        let provider = weak.upgrade().unwrap();
+                        provider.identity_cancelled.store(true, Ordering::Relaxed);
+                        let weak = Arc::downgrade(&provider);
+                        provider.at_identity_read(before_reads + 4, move || {
+                            weak.upgrade()
+                                .unwrap()
+                                .identity_cancelled
+                                .store(false, Ordering::Relaxed);
+                        });
+                    });
+                    inner
+                        .raw_action
+                        .store(usize::from(provider_failure), Ordering::Relaxed);
+                    let inputs = ["new", "new"];
+                    let texts = if empty { &inputs[..0] } else { &inputs[..] };
+                    assert_identity_lookup_cancelled(cached.embed_batch_bound(&cx, texts).await);
+                    assert!(!cx.is_cancel_requested());
+                    assert_eq!(
+                        inner.identity_calls.load(Ordering::Relaxed),
+                        before_reads + 3
+                    );
+                    assert_eq!(cached.cache_stats(), before);
+                    assert_eq!(inner.raw_calls.load(Ordering::Relaxed), 1);
+                    assert_eq!(inner.bound_calls.load(Ordering::Relaxed), 1);
+
+                    // The next read clears the one-shot cancellation. If the
+                    // inner adapter had swallowed it, cache revalidation would
+                    // have cleared it before returning the wrong error.
+                    assert_eq!(cached.embed_bound(&cx, "retained").await.unwrap(), retained);
+                    assert_eq!(inner.bound_calls.load(Ordering::Relaxed), 1);
+                    assert!(inner.identity_hook.lock().unwrap().is_none());
                 }
             }
         });
