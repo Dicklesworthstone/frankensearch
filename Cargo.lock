@@ -2072,6 +2072,7 @@ dependencies = [
  "frankensearch-core",
  "fsqlite",
  "fsqlite-ext-fts5",
+ "fsqlite-func",
  "fsqlite-types",
  "serde",
  "serde_json",

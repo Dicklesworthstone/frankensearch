@@ -28,7 +28,8 @@ use frankensearch_core::error::{SearchError, SearchResult};
 use frankensearch_core::traits::SearchFuture;
 use frankensearch_core::types::{IndexableDocument, ScoreSource, ScoredResult};
 use fsqlite::{AsyncConnection, Row};
-use fsqlite_ext_fts5::{Fts5Table, snippet as fts5_snippet};
+use fsqlite_ext_fts5::{ContentMode, Fts5Table, snippet as fts5_snippet};
+use fsqlite_func::vtab::VirtualTable;
 use fsqlite_types::cx::Cx as FsqliteCx;
 use fsqlite_types::value::SqliteValue;
 use serde::{Deserialize, Serialize};
@@ -71,7 +72,8 @@ pub enum Fts5ContentMode {
     /// FTS5 stores its own copy of the content (supports snippets).
     #[default]
     Stored,
-    /// FTS5 indexes a separately governed content table.
+    /// FTS5 indexes a separately governed content table. This mode requires
+    /// [`PersistedFts5LexicalSearch`]; the in-memory constructor rejects it.
     External,
     /// Index-only mode — no content retrieval or snippet support.
     Contentless,
@@ -98,7 +100,8 @@ pub struct Fts5AdapterConfig {
     /// Tokenizer to use.
     #[serde(default)]
     pub tokenizer: Fts5TokenizerChoice,
-    /// BM25 boost for title field matches.
+    /// BM25 boost for title field matches in the in-memory adapter.
+    /// Must be finite, nonnegative, and no greater than `f32::MAX`.
     #[serde(default = "default_title_boost")]
     pub title_boost: f64,
 }
@@ -182,6 +185,7 @@ pub struct Fts5LexicalSearch {
 struct Fts5State {
     table: Fts5Table,
     rowid_map: RowIdMap,
+    weights: [f64; 4],
 }
 
 /// A request-owned lexical publication with no mutation capability.
@@ -200,30 +204,29 @@ impl std::fmt::Debug for Fts5LexicalSearch {
 }
 
 impl Fts5LexicalSearch {
-    /// Create a new FTS5 lexical search instance.
-    #[must_use]
-    pub fn new(config: Fts5AdapterConfig) -> Self {
-        let columns = vec![
-            "doc_id".to_owned(),
-            "title".to_owned(),
-            "content".to_owned(),
-            "metadata_json".to_owned(),
-        ];
-
-        let table = Fts5Table::with_columns(columns);
-
-        Self {
-            state: Mutex::new(Arc::new(Fts5State {
-                table,
-                rowid_map: RowIdMap::new(),
-            })),
+    /// Create an in-memory FTS5 index with the selected tokenizer and scoring.
+    ///
+    /// Only title and content participate in full-text matching. IDs and JSON
+    /// metadata remain stored fields. Contentless mode retains postings and the
+    /// document-ID map, but no source text, snippets, or metadata.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid title weights and external-content configuration, which
+    /// requires a governed persisted content source.
+    pub fn new(config: Fts5AdapterConfig) -> SearchResult<Self> {
+        let state = Fts5State::empty(&config)?;
+        Ok(Self {
+            state: Mutex::new(Arc::new(state)),
             config,
-        }
+        })
     }
 
     /// Create a new FTS5 lexical search instance with default configuration.
-    #[must_use]
-    pub fn with_defaults() -> Self {
+    ///
+    /// This constructor returns a result, like [`Self::new`], so callers handle
+    /// virtual-table construction errors explicitly.
+    pub fn with_defaults() -> SearchResult<Self> {
         Self::new(Fts5AdapterConfig::default())
     }
 
@@ -283,7 +286,7 @@ impl Fts5LexicalSearch {
         let rowid_map = &state.rowid_map;
 
         let search_results = table
-            .search(query)
+            .search_queries_with_weights(&[query], &state.weights)
             .map_err(|e| SearchError::QueryParseError {
                 query: query.to_owned(),
                 detail: e.to_string(),
@@ -305,20 +308,24 @@ impl Fts5LexicalSearch {
             #[allow(clippy::cast_possible_truncation)]
             let bm25_score = (-score) as f32;
 
-            // Generate snippet from content column if available.
-            let snippet = table
-                .get_document(rowid)
-                .and_then(|cols| cols.get(COL_CONTENT))
-                .map(|content| {
-                    fts5_snippet(
-                        content,
-                        &query_terms,
-                        "<b>",
-                        "</b>",
-                        "...",
-                        DEFAULT_SNIPPET_TOKENS,
-                    )
-                });
+            // Contentless tables retain postings, not source text for snippets.
+            let snippet = if table.config().content_mode() == ContentMode::Contentless {
+                None
+            } else {
+                table
+                    .get_document(rowid)
+                    .and_then(|cols| cols.get(COL_CONTENT))
+                    .map(|content| {
+                        fts5_snippet(
+                            content,
+                            &query_terms,
+                            "<b>",
+                            "</b>",
+                            "...",
+                            DEFAULT_SNIPPET_TOKENS,
+                        )
+                    })
+            };
 
             let metadata = state
                 .metadata_for_row(rowid)?
@@ -357,17 +364,14 @@ impl Fts5LexicalSearch {
 
     /// Delete all indexed documents.
     pub fn clear(&self) -> SearchResult<()> {
+        let mut empty = Fts5State::empty(&self.config)?;
         let mut publication = self.state.lock().map_err(lock_error)?;
-        let state = Arc::make_mut(&mut publication);
-
-        // Collect all rowids to delete.
-        let rowids: Vec<i64> = state.rowid_map.row_to_doc.keys().copied().collect();
-        for rowid in rowids {
-            state.table.delete_document(rowid);
-        }
-        state.rowid_map.doc_to_row.clear();
-        state.rowid_map.row_to_doc.clear();
+        // Retain the monotone row-ID policy without copying a pinned index
+        // merely to delete all of its documents.
+        empty.rowid_map.next_rowid = publication.rowid_map.next_rowid;
+        let retired = std::mem::replace(&mut *publication, Arc::new(empty));
         drop(publication);
+        drop(retired);
 
         debug!("fts5: cleared all documents");
         Ok(())
@@ -1366,6 +1370,54 @@ fn persisted_fts5_result_error(reason: &str) -> SearchError {
 // ─── Split lexical trait implementations ────────────────────────────────────
 
 impl Fts5State {
+    fn empty(config: &Fts5AdapterConfig) -> SearchResult<Self> {
+        if !config.title_boost.is_finite()
+            || config.title_boost < 0.0
+            || config.title_boost > f64::from(f32::MAX)
+        {
+            return Err(SearchError::InvalidConfig {
+                field: "fts5.title_boost".to_owned(),
+                value: config.title_boost.to_string(),
+                reason: "must be finite and between zero and f32::MAX".to_owned(),
+            });
+        }
+        if config.content_mode == Fts5ContentMode::External {
+            return Err(SearchError::InvalidConfig {
+                field: "fts5.content_mode".to_owned(),
+                value: "external".to_owned(),
+                reason: "external content requires a governed source through PersistedFts5LexicalSearch"
+                    .to_owned(),
+            });
+        }
+        let tokenizer = match config.tokenizer {
+            Fts5TokenizerChoice::Unicode61 => "tokenize='unicode61'",
+            Fts5TokenizerChoice::Porter => "tokenize='porter unicode61'",
+            Fts5TokenizerChoice::Trigram => "tokenize='trigram'",
+        };
+        let mut arguments = vec![
+            "fts5",
+            "main",
+            "frankensearch_documents",
+            "doc_id UNINDEXED",
+            "title",
+            "content",
+            "metadata_json UNINDEXED",
+            tokenizer,
+        ];
+        if config.content_mode == Fts5ContentMode::Contentless {
+            arguments.extend(["content=''", "contentless_delete=1"]);
+        }
+        // The in-memory virtual-table constructor only parses these fixed
+        // arguments. It does not open a database, perform I/O, or start a task.
+        let table = Fts5Table::connect(&FsqliteCx::new(), &arguments)
+            .map_err(|error| map_storage_error_at("configure in-memory FTS5 table", error))?;
+        Ok(Self {
+            table,
+            rowid_map: RowIdMap::new(),
+            weights: [0.0, config.title_boost, 1.0, 0.0],
+        })
+    }
+
     fn metadata_for_row(&self, rowid: i64) -> SearchResult<Option<Arc<serde_json::Value>>> {
         let columns = self.table.get_document(rowid).ok_or_else(|| {
             fts5_state_error("document-ID map refers to an absent stored document")
@@ -1373,6 +1425,14 @@ impl Fts5State {
         let metadata = columns
             .get(COL_METADATA)
             .ok_or_else(|| fts5_state_error("stored document has no metadata column"))?;
+        if self.table.config().content_mode() == ContentMode::Contentless {
+            if columns.iter().any(|value| !value.is_empty()) {
+                return Err(fts5_state_error(
+                    "contentless document unexpectedly retains stored fields",
+                ));
+            }
+            return Ok(None);
+        }
         if metadata.is_empty() {
             return Ok(None);
         }
@@ -1412,7 +1472,7 @@ impl Fts5State {
         }
         let search_results =
             self.table
-                .search(query)
+                .search_queries_with_weights(&[query], &self.weights)
                 .map_err(|error| SearchError::QueryParseError {
                     query: query.to_owned(),
                     detail: error.to_string(),
@@ -1566,6 +1626,9 @@ impl frankensearch_core::LexicalWrite for Fts5LexicalSearch {
     ) -> SearchFuture<'a, ()> {
         Box::pin(async move {
             fts5_checkpoint(cx, "fts5.index_documents")?;
+            if docs.is_empty() {
+                return Ok(());
+            }
             let mut publication = self.state.lock().map_err(lock_error)?;
             let state = Arc::make_mut(&mut publication);
 
@@ -1659,13 +1722,13 @@ mod tests {
 
     #[test]
     fn new_instance_is_empty() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         assert_eq!(search.doc_count().expect("document count"), 0);
     }
 
     #[test]
     fn document_count_fails_closed_when_row_authority_is_poisoned() {
-        let search = Arc::new(Fts5LexicalSearch::with_defaults());
+        let search = Arc::new(Fts5LexicalSearch::with_defaults().unwrap());
         let poisoner = Arc::clone(&search);
         std::thread::spawn(move || {
             let _guard = poisoner.state.lock().expect("lock row authority");
@@ -1689,6 +1752,243 @@ mod tests {
         assert_eq!(config.content_mode, Fts5ContentMode::Stored);
         assert_eq!(config.tokenizer, Fts5TokenizerChoice::Unicode61);
         assert!((config.title_boost - TITLE_BOOST).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn fts5_configured_tokenizers_change_matching_for_live_and_pinned_readers() {
+        run_with_cx(|cx| async move {
+            for (tokenizer, stem_matches, substring_matches) in [
+                (Fts5TokenizerChoice::Unicode61, false, false),
+                (Fts5TokenizerChoice::Porter, true, false),
+                (Fts5TokenizerChoice::Trigram, true, true),
+            ] {
+                let search = Fts5LexicalSearch::new(Fts5AdapterConfig {
+                    tokenizer,
+                    ..Fts5AdapterConfig::default()
+                })
+                .unwrap();
+                search
+                    .index_documents(
+                        &cx,
+                        &[
+                            make_doc("stem", "running"),
+                            make_doc("substring", "alphabetical"),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                let pinned = search.pin_search(&cx).await.unwrap().unwrap();
+
+                for reader in [
+                    &search as &dyn frankensearch_core::LexicalRead,
+                    pinned.as_ref(),
+                ] {
+                    let hits = reader.search(&cx, "run", 10).await.unwrap();
+                    assert_eq!(!hits.is_empty(), stem_matches, "{tokenizer:?}");
+                    if stem_matches {
+                        assert_eq!(hits.len(), 1);
+                        assert_eq!(hits[0].doc_id, "stem");
+                    }
+
+                    let hits = reader.search(&cx, "pha", 10).await.unwrap();
+                    assert_eq!(!hits.is_empty(), substring_matches, "{tokenizer:?}");
+                    if substring_matches {
+                        assert_eq!(hits.len(), 1);
+                        assert_eq!(hits[0].doc_id, "substring");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn fts5_configured_title_weight_changes_ranking_and_survives_clear() {
+        run_with_cx(|cx| async move {
+            let documents = [
+                make_doc_with_title("body", "unrelated", "needle"),
+                make_doc_with_title("title", "needle", "unrelated"),
+            ];
+            for (title_boost, winner) in [(0.25, "body"), (4.0, "title")] {
+                let search = Fts5LexicalSearch::new(Fts5AdapterConfig {
+                    title_boost,
+                    ..Fts5AdapterConfig::default()
+                })
+                .unwrap();
+                search.index_documents(&cx, &documents).await.unwrap();
+                let pinned = search.pin_search(&cx).await.unwrap().unwrap();
+                let before = search.search(&cx, "needle", 2).await.unwrap();
+                assert_eq!(before.len(), 2);
+                assert_eq!(before[0].doc_id, winner);
+                assert!(before[0].score > before[1].score);
+
+                let snippets = search.search_with_snippets("needle", 2).unwrap();
+                assert_eq!(snippets[0].doc_id, winner);
+                assert_eq!(snippets[0].bm25_score.to_bits(), before[0].score.to_bits());
+
+                search.clear().unwrap();
+                search.index_documents(&cx, &documents).await.unwrap();
+                let after = search.search(&cx, "needle", 2).await.unwrap();
+                assert_eq!(after.len(), before.len());
+                for (expected, actual) in before.iter().zip(&after) {
+                    assert_eq!(actual.doc_id, expected.doc_id);
+                    assert_eq!(actual.score.to_bits(), expected.score.to_bits());
+                }
+                let retained = pinned.search(&cx, "needle", 2).await.unwrap();
+                assert_eq!(retained.len(), 2);
+                assert_eq!(retained[0].doc_id, winner);
+                assert_eq!(retained[0].score.to_bits(), before[0].score.to_bits());
+            }
+        });
+    }
+
+    #[test]
+    fn fts5_identity_and_metadata_are_stored_without_full_text_matching() {
+        run_with_cx(|cx| async move {
+            let search = Fts5LexicalSearch::with_defaults().unwrap();
+            search
+                .index_document(
+                    &cx,
+                    &make_doc_with_metadata(
+                        "privateidentitytoken",
+                        "visible searchable content",
+                        "privatekeytoken",
+                        "privatemetadatatoken",
+                    )
+                    .with_title("publictitle"),
+                )
+                .await
+                .unwrap();
+            let pinned = search.pin_search(&cx).await.unwrap().unwrap();
+
+            for reader in [
+                &search as &dyn frankensearch_core::LexicalRead,
+                pinned.as_ref(),
+            ] {
+                for query in [
+                    "privateidentitytoken",
+                    "privatekeytoken",
+                    "privatemetadatatoken",
+                    "metadata_json:privatemetadatatoken",
+                ] {
+                    assert!(reader.search(&cx, query, 10).await.unwrap().is_empty());
+                }
+                for query in ["searchable", "publictitle"] {
+                    let hits = reader.search(&cx, query, 10).await.unwrap();
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(hits[0].doc_id, "privateidentitytoken");
+                    assert_eq!(
+                        hits[0].metadata.as_ref().unwrap()["privatekeytoken"],
+                        "privatemetadatatoken"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn fts5_contentless_keeps_matching_and_identity_without_source_or_metadata() {
+        run_with_cx(|cx| async move {
+            let search = Fts5LexicalSearch::new(Fts5AdapterConfig {
+                content_mode: Fts5ContentMode::Contentless,
+                tokenizer: Fts5TokenizerChoice::Porter,
+                ..Fts5AdapterConfig::default()
+            })
+            .unwrap();
+            search
+                .index_document(
+                    &cx,
+                    &make_doc_with_metadata("doc", "running needle", "secret", "privatevalue")
+                        .with_title("heading"),
+                )
+                .await
+                .unwrap();
+            let pinned = search.pin_search(&cx).await.unwrap().unwrap();
+
+            for reader in [
+                &search as &dyn frankensearch_core::LexicalRead,
+                pinned.as_ref(),
+            ] {
+                let hits = reader.search(&cx, "run", 10).await.unwrap();
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].doc_id, "doc");
+                assert!(hits[0].metadata.is_none());
+                let metadata = reader.metadata_for_documents(&cx, &["doc"]).await.unwrap();
+                assert_eq!(metadata.len(), 1);
+                assert!(metadata[0].is_none());
+                assert!(
+                    reader
+                        .search(&cx, "privatevalue", 10)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+
+            let snippets = search.search_with_snippets("needle", 10).unwrap();
+            assert_eq!(snippets.len(), 1);
+            assert!(snippets[0].snippet.is_none());
+            assert!(snippets[0].metadata.is_none());
+            let state = search.snapshot().unwrap();
+            let rowid = state.rowid_map.get_rowid("doc").unwrap();
+            assert!(
+                state
+                    .table
+                    .get_document(rowid)
+                    .unwrap()
+                    .iter()
+                    .all(String::is_empty)
+            );
+            drop(state);
+
+            search
+                .index_document(&cx, &make_doc("doc", "replacement"))
+                .await
+                .unwrap();
+            assert!(search.search(&cx, "run", 10).await.unwrap().is_empty());
+            assert_eq!(pinned.search(&cx, "run", 10).await.unwrap().len(), 1);
+            assert!(search.delete_document("doc").unwrap());
+            assert_eq!(search.doc_count().unwrap(), 0);
+
+            search.clear().unwrap();
+            search
+                .index_document(&cx, &make_doc("new", "running"))
+                .await
+                .unwrap();
+            let hits = search.search(&cx, "run", 10).await.unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].doc_id, "new");
+            let snippets = search.search_with_snippets("run", 10).unwrap();
+            assert_eq!(snippets.len(), 1);
+            assert!(snippets[0].snippet.is_none());
+            assert!(snippets[0].metadata.is_none());
+        });
+    }
+
+    #[test]
+    fn fts5_configuration_refuses_invalid_weights_and_unowned_external_content() {
+        for title_boost in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, f64::MAX] {
+            assert!(matches!(
+                Fts5LexicalSearch::new(Fts5AdapterConfig {
+                    title_boost,
+                    ..Fts5AdapterConfig::default()
+                }),
+                Err(SearchError::InvalidConfig { field, .. }) if field == "fts5.title_boost"
+            ));
+        }
+        assert!(
+            Fts5LexicalSearch::new(Fts5AdapterConfig {
+                title_boost: 0.0,
+                ..Fts5AdapterConfig::default()
+            })
+            .is_ok()
+        );
+        assert!(matches!(
+            Fts5LexicalSearch::new(Fts5AdapterConfig {
+                content_mode: Fts5ContentMode::External,
+                ..Fts5AdapterConfig::default()
+            }),
+            Err(SearchError::InvalidConfig { field, .. }) if field == "fts5.content_mode"
+        ));
     }
 
     #[test]
@@ -1851,7 +2151,7 @@ mod tests {
 
     #[test]
     fn index_single_document() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             let doc = make_doc("doc1", "hello world of search");
             search.index_document(&cx, &doc).await.unwrap();
@@ -1861,7 +2161,7 @@ mod tests {
 
     #[test]
     fn index_batch_documents() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             let docs = vec![
                 make_doc("a", "first document"),
@@ -1875,7 +2175,7 @@ mod tests {
 
     #[test]
     fn upsert_replaces_existing_document() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             let doc_v1 = make_doc("doc1", "original content");
             search.index_document(&cx, &doc_v1).await.unwrap();
@@ -1900,7 +2200,7 @@ mod tests {
 
     #[test]
     fn search_finds_matching_document() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             search
                 .index_document(&cx, &make_doc("doc1", "rust programming language"))
@@ -1922,7 +2222,7 @@ mod tests {
 
     #[test]
     fn search_returns_results_sorted_by_relevance() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             // doc1 mentions "search" more times -> higher BM25.
             search
@@ -1946,7 +2246,7 @@ mod tests {
 
     #[test]
     fn search_empty_query_returns_empty() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             search
                 .index_document(&cx, &make_doc("doc1", "hello world"))
@@ -1963,7 +2263,7 @@ mod tests {
 
     #[test]
     fn search_no_match_returns_empty() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             search
                 .index_document(&cx, &make_doc("doc1", "hello world"))
@@ -1977,7 +2277,7 @@ mod tests {
 
     #[test]
     fn search_respects_limit() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             for i in 0..10 {
                 search
@@ -1996,7 +2296,7 @@ mod tests {
 
     #[test]
     fn search_preserves_metadata() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             let doc = make_doc_with_metadata("doc1", "searchable content", "category", "test");
             search.index_document(&cx, &doc).await.unwrap();
@@ -2011,7 +2311,7 @@ mod tests {
     #[test]
     fn pinned_fts5_reader_retains_rank_metadata_and_count_across_writes() {
         run_with_cx(|cx| async move {
-            let search = Fts5LexicalSearch::with_defaults();
+            let search = Fts5LexicalSearch::with_defaults().unwrap();
             search
                 .index_documents(
                     &cx,
@@ -2088,7 +2388,7 @@ mod tests {
         use frankensearch_core::filter::{DocTypeFilter, SearchFilter as _};
 
         run_with_cx(|cx| async move {
-            let search = Fts5LexicalSearch::with_defaults();
+            let search = Fts5LexicalSearch::with_defaults().unwrap();
             search
                 .index_documents(
                     &cx,
@@ -2151,7 +2451,7 @@ mod tests {
     #[test]
     fn fts5_corrupt_metadata_never_becomes_unknown_or_changes_a_retained_reader() {
         run_with_cx(|cx| async move {
-            let search = Fts5LexicalSearch::with_defaults();
+            let search = Fts5LexicalSearch::with_defaults().unwrap();
             let doc = make_doc_with_metadata("doc", "needle", "doc_type", "active");
             search.index_document(&cx, &doc).await.unwrap();
             let retained = search.pin_search(&cx).await.unwrap().unwrap();
@@ -2226,7 +2526,7 @@ mod tests {
 
     #[test]
     fn search_with_title_and_content() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             let doc = make_doc_with_title("doc1", "Important Title", "body text here");
             search.index_document(&cx, &doc).await.unwrap();
@@ -2247,7 +2547,7 @@ mod tests {
     #[test]
     #[allow(clippy::significant_drop_tightening)]
     fn search_with_snippets_returns_highlighted_text() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
 
         {
             let mut publication = search.state.lock().unwrap();
@@ -2274,7 +2574,7 @@ mod tests {
 
     #[test]
     fn delete_document_removes_it() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             search
                 .index_document(&cx, &make_doc("doc1", "findable content"))
@@ -2293,7 +2593,7 @@ mod tests {
 
     #[test]
     fn delete_nonexistent_returns_false() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         let removed = search.delete_document("nonexistent").unwrap();
         assert!(!removed);
     }
@@ -2302,7 +2602,7 @@ mod tests {
 
     #[test]
     fn clear_removes_all_documents() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             search
                 .index_document(&cx, &make_doc("doc1", "hello"))
@@ -2326,7 +2626,7 @@ mod tests {
 
     #[test]
     fn commit_succeeds_without_error() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             search.commit(&cx).await.unwrap();
         });
@@ -2336,7 +2636,7 @@ mod tests {
 
     #[test]
     fn document_with_empty_content() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             let doc = make_doc("doc1", "");
             search.index_document(&cx, &doc).await.unwrap();
@@ -2349,7 +2649,7 @@ mod tests {
 
     #[test]
     fn document_with_special_characters() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             let doc = make_doc(
                 "doc1",
@@ -2364,7 +2664,7 @@ mod tests {
 
     #[test]
     fn batch_upsert_mixed_new_and_existing() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         run_with_cx(|cx| async move {
             search
                 .index_document(&cx, &make_doc("doc1", "original"))
@@ -2454,7 +2754,7 @@ mod tests {
 
     #[test]
     fn debug_format_never_waits_for_row_authority() {
-        let search = Fts5LexicalSearch::with_defaults();
+        let search = Fts5LexicalSearch::with_defaults().unwrap();
         let debug = format!("{search:?}");
         assert!(debug.contains("Fts5LexicalSearch"));
         assert!(debug.contains("config"));
@@ -2574,7 +2874,7 @@ mod tests {
                     })
                     .collect();
 
-                let search = Fts5LexicalSearch::with_defaults();
+                let search = Fts5LexicalSearch::with_defaults().unwrap();
 
                 // Index-build / finalize phase — the wedge phase in cass#301.
                 let build_started = Instant::now();

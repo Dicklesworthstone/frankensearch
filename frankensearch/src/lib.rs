@@ -989,7 +989,8 @@ mod feature_matrix_smoke {
     #[test]
     fn full_fts5_lane_behavior() {
         asupersync::test_utils::run_test_with_cx(|cx| async move {
-            let adapter = Fts5LexicalSearch::new(Fts5Config::default());
+            let adapter = Fts5LexicalSearch::new(Fts5Config::default())
+                .expect("construct configured FTS5 adapter");
             let document =
                 IndexableDocument::new("doc-fts5", "fts5 feature matrix integration fixture");
             LexicalWrite::index_document(&adapter, &cx, &document)
