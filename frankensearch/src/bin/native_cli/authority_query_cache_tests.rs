@@ -599,6 +599,22 @@ fn authority_query_mode_admits_requested_producers_before_cache_hits_and_empty_s
 
 #[test]
 fn authority_query_identity_cancellation_stops_the_serving_stream() {
+    struct CancelAfterReady<'a> {
+        bytes: Vec<u8>,
+        provider: &'a DriftingCachedQueryProvider,
+    }
+
+    impl Write for CancelAfterReady<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.provider.cancelled.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         let fixture =
             QualityActivationFixture::new(&cx, "query-admission-cancellation", false, true).await;
@@ -616,11 +632,14 @@ fn authority_query_identity_cancellation_stops_the_serving_stream() {
                     )
                     .await
                     .unwrap();
-                selected.cancelled.store(true, Ordering::Relaxed);
                 let before = (fast.calls().1, quality.calls().1);
-                let input = format!("{request}\n{request}\n");
-                let mut output = Vec::new();
-                let error = serve_session(&cx, &mut session, &mut Cursor::new(input), &mut output)
+                let request_line = format!("{request}\n");
+                let mut input = Cursor::new(request_line.repeat(2));
+                let mut output = CancelAfterReady {
+                    bytes: Vec::new(),
+                    provider: selected,
+                };
+                let error = serve_session(&cx, &mut session, &mut input, &mut output)
                     .await
                     .expect_err("provider cancellation must terminate serving");
                 assert!(
@@ -630,7 +649,8 @@ fn authority_query_identity_cancellation_stops_the_serving_stream() {
                 );
                 assert!(!cx.is_cancel_requested());
                 assert_eq!((fast.calls().1, quality.calls().1), before);
-                let frames = frames(&output);
+                assert_eq!(input.position(), u64::try_from(request_line.len()).unwrap());
+                let frames = frames(&output.bytes);
                 assert_eq!(frames.len(), 1);
                 assert_eq!(frames[0]["event"], "ready");
                 selected.cancelled.store(false, Ordering::Relaxed);
