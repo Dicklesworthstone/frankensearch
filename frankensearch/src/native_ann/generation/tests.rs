@@ -3618,6 +3618,472 @@ mod qualified_rollback {
         .unwrap()
     }
 
+    mod fast_completion {
+        use super::*;
+
+        struct CompletionFixture {
+            parent: PathBuf,
+            root: QualifiedGenerationRoot,
+            snapshot: NativeGenerationSnapshot,
+            fast: Arc<ProgressiveProvider>,
+            quality: Arc<ProgressiveProvider>,
+        }
+
+        async fn fixture(
+            cx: &Cx,
+            precision: NativeBuildPrecision,
+            ann: bool,
+            empty: bool,
+        ) -> CompletionFixture {
+            let parent = update_parent("fast-completion");
+            let root = create_root(&parent.join("root"));
+            let fast = Arc::new(ProgressiveProvider::new(false));
+            let quality = Arc::new(ProgressiveProvider::new(true));
+            let built = NativeIndexBuilder::new(
+                parent.join("source"),
+                ArtifactGenerationIdentityV1::new(7, [0xc1; 16]).unwrap(),
+                quality.clone(),
+            )
+            .unwrap()
+            .with_fast_storage(precision, progressive_policy(ann, true))
+            .add_documents(
+                [
+                    ("a", "alpha cohort document"),
+                    ("b", "quality-special"),
+                    ("c", "fast-quality-ordinary cohort"),
+                ]
+                .into_iter()
+                .take(if empty { 0 } else { 3 })
+                .map(|(id, content)| {
+                    IndexableDocument::new(id, content)
+                        .with_title(format!("Retained {id}"))
+                        .with_metadata("version", "original")
+                }),
+            )
+            .build_exact_generation(
+                cx,
+                EmbedderTierTag::Quality,
+                CommitRange { low: 1, high: 3 },
+                BUDGET,
+            )
+            .await
+            .unwrap();
+            let candidate = built
+                .candidate(
+                    [0xc2; 16],
+                    None,
+                    GenerationAuthorityActionV1::Activate,
+                    [0xc3; 32],
+                )
+                .unwrap();
+            stage(&root, &built, &candidate);
+            let snapshot = publish(
+                cx,
+                &root,
+                &candidate,
+                built.binding(),
+                ExpectedAuthorityPairV1::default(),
+                [0xc4; 16],
+            );
+            assert_eq!(snapshot.topology(), NativeGenerationTopology::QualityOnly);
+            quality.calls.store(0, Ordering::SeqCst);
+            CompletionFixture {
+                parent,
+                root,
+                snapshot,
+                fast,
+                quality,
+            }
+        }
+
+        fn vector_bits(index: &NativeAnnIndex) -> BTreeMap<String, Vec<u32>> {
+            let owner = &index.owner;
+            (0..owner.record_count())
+                .filter_map(|physical| {
+                    let row = owner.row(physical).unwrap();
+                    if !row.flags().is_live() {
+                        return None;
+                    }
+                    Some((
+                        row.doc_id().to_owned(),
+                        owner
+                            .vector_at_f32(physical)
+                            .unwrap()
+                            .into_iter()
+                            .map(f32::to_bits)
+                            .collect(),
+                    ))
+                })
+                .collect()
+        }
+
+        #[test]
+        fn fast_completion_preserves_quality_and_reopens_full_progressive_authority() {
+            asupersync::test_utils::run_test_with_cx(|cx| async move {
+                for precision in [NativeBuildPrecision::F16, NativeBuildPrecision::F32] {
+                    for ann in [false, true] {
+                        for empty in [false, true] {
+                            let fixture = fixture(&cx, precision, ann, empty).await;
+                            let retained = &fixture.snapshot;
+                            let old_quality = vector_bits(&retained.readers.vector);
+                            let old_source = serde_json::to_value(
+                                retained.source_documents(&cx, BUDGET).unwrap(),
+                            )
+                            .unwrap();
+                            let authority_before =
+                                fs::read(fixture.parent.join("root/AUTHORITY")).unwrap();
+                            let lock_before = fs::read(fixture.parent.join("root/LOCK")).unwrap();
+                            let built = retained
+                                .begin_fast_completion(
+                                    &cx,
+                                    fixture.parent.join("completed"),
+                                    ArtifactGenerationIdentityV1::new(8, [0xc5; 16]).unwrap(),
+                                    fixture.fast.clone(),
+                                    fixture.quality.clone(),
+                                    BUDGET,
+                                )
+                                .unwrap()
+                                .with_batch_size(1)
+                                .unwrap()
+                                .with_max_batch_input_bytes(128)
+                                .unwrap()
+                                .with_fast_storage(
+                                    NativeBuildPrecision::F32,
+                                    progressive_policy(!ann, false),
+                                )
+                                .build(&cx, BUDGET)
+                                .await
+                                .unwrap();
+                            assert_eq!(
+                                fixture.fast.calls.load(Ordering::SeqCst),
+                                old_quality.len()
+                            );
+                            assert_eq!(fixture.quality.calls.load(Ordering::SeqCst), 0);
+                            assert_eq!(built.coverage(), VectorCohortCoverage::Complete);
+                            assert_eq!(
+                                built.metadata().commit_range,
+                                retained.metadata().commit_range
+                            );
+                            assert_eq!(
+                                built.quality_binding().unwrap().frozen_identity(),
+                                &retained.metadata().embedders["quality"]
+                            );
+                            assert_eq!(
+                                built.quality_retrieval_configuration(),
+                                Some(retained.retrieval_configuration())
+                            );
+                            assert_eq!(
+                                built.component_bytes(GenerationComponentRole::Lexical),
+                                retained
+                                    .retained_snapshot()
+                                    .closure()
+                                    .bytes(GenerationComponentRole::Lexical)
+                            );
+                            assert_eq!(
+                                fs::read(fixture.parent.join("root/AUTHORITY")).unwrap(),
+                                authority_before
+                            );
+                            assert_eq!(
+                                fs::read(fixture.parent.join("root/LOCK")).unwrap(),
+                                lock_before
+                            );
+                            let candidate = built
+                                .candidate(
+                                    [0xc6; 16],
+                                    Some(retained.authority()),
+                                    GenerationAuthorityActionV1::Activate,
+                                    [0xc7; 32],
+                                )
+                                .unwrap();
+                            let preview = built.preview_candidate(&cx, &candidate).unwrap();
+                            assert_eq!(
+                                preview.topology(),
+                                NativeGenerationTopology::FullProgressive
+                            );
+                            assert_eq!(
+                                vector_bits(preview.readers.quality.as_ref().unwrap()),
+                                old_quality
+                            );
+                            if ann {
+                                let old_graph = retained
+                                    .readers
+                                    .vector
+                                    .save(&cx, &fixture.parent.join("retained-quality.fshnsw"))
+                                    .unwrap();
+                                let next_graph = preview
+                                    .readers
+                                    .quality
+                                    .as_ref()
+                                    .unwrap()
+                                    .save(&cx, &fixture.parent.join("completed-quality.fshnsw"))
+                                    .unwrap();
+                                assert_eq!(old_graph.graph_sha256, next_graph.graph_sha256);
+                            }
+                            stage(&fixture.root, &built, &candidate);
+                            let current = publish_progressive(
+                                &cx,
+                                &fixture.root,
+                                &candidate,
+                                (built.binding(), built.quality_binding().unwrap()),
+                                retained.retained_snapshot().authority_pair(),
+                                [0xc8; 16],
+                            );
+                            let SnapshotOpenOutcomeV1::Opened(opened) = fixture
+                                .root
+                                .open_expected_generation_snapshot_with_budget(
+                                    ROOT_ID,
+                                    PROFILE,
+                                    None,
+                                    current.authority(),
+                                    BUDGET as u64,
+                                )
+                                .unwrap()
+                            else {
+                                // ubs:ignore[rust.ownership.panic-macro] -- This cfg(test)-only completed fixture must reopen the just-published authority.
+                                panic!("completed generation must reopen from the authority");
+                            };
+                            let reopened = NativeGenerationSnapshot::admit_progressive(
+                                &cx,
+                                opened,
+                                built.binding(),
+                                built.quality_binding().unwrap(),
+                                DEFAULT_SCHEMA,
+                                config(),
+                                BUDGET,
+                            )
+                            .unwrap();
+                            assert_eq!(
+                                vector_bits(reopened.readers.quality.as_ref().unwrap()),
+                                old_quality
+                            );
+                            assert_eq!(
+                                serde_json::to_value(
+                                    reopened.source_documents(&cx, BUDGET).unwrap()
+                                )
+                                .unwrap(),
+                                old_source
+                            );
+                            assert_eq!(retained.topology(), NativeGenerationTopology::QualityOnly);
+                            assert_eq!(vector_bits(&retained.readers.vector), old_quality);
+                            let result = reopened
+                                .search_progressive_with_quality(
+                                    &cx,
+                                    fixture.fast.as_ref(),
+                                    fixture.quality.as_ref(),
+                                    "unmatched",
+                                    4,
+                                )
+                                .unwrap()
+                                .collect()
+                                .await
+                                .unwrap();
+                            assert_eq!(result.len(), old_quality.len());
+                            if !empty {
+                                assert!(result.iter().all(|hit| hit.quality_score.is_some()));
+                                assert_eq!(
+                                    retained
+                                        .search_quality_text(
+                                            &cx,
+                                            fixture.quality.as_ref(),
+                                            "unmatched",
+                                            1,
+                                        )
+                                        .await
+                                        .unwrap()
+                                        .len(),
+                                    1
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn fast_completion_refuses_incompatible_sources_and_stopped_builds_before_work() {
+            asupersync::test_utils::run_test_with_cx(|cx| async move {
+                let fixture = fixture(&cx, NativeBuildPrecision::F16, true, false).await;
+                let retained = &fixture.snapshot;
+                let root_path = fixture.parent.join("root");
+                let authority = fs::read(root_path.join("AUTHORITY")).unwrap();
+                let lock = fs::read(root_path.join("LOCK")).unwrap();
+                let original = vector_bits(&retained.readers.vector);
+                for case in ["generation", "quality", "input", "kind", "source", "cancel"] {
+                    let work = fixture.parent.join(case);
+                    let mut fast = ProgressiveProvider::new(false);
+                    let mut quality = ProgressiveProvider::new(true);
+                    if case == "quality" {
+                        quality.identity.producer.backend.push_str("-changed");
+                    }
+                    if case == "input" {
+                        fast.identity.input.canonicalization.push_str("-changed");
+                        fast.identity.space.input_contract_fingerprint =
+                            fast.identity.input.fingerprint();
+                        fast.identity.producer.space_fingerprint =
+                            fast.identity.space.fingerprint();
+                    }
+                    if case == "kind" {
+                        fast.identity = EmbeddingIdentityBundleV1::explicit_test_model(
+                            "nonsemantic-fast",
+                            2,
+                        );
+                    }
+                    fast.identity.validate().unwrap();
+                    quality.identity.validate().unwrap();
+                    let fast = Arc::new(fast);
+                    let quality = Arc::new(quality);
+                    if case == "cancel" {
+                        cx.set_cancel_requested(true);
+                    }
+                    let result = retained.begin_fast_completion(
+                        &cx,
+                        &work,
+                        ArtifactGenerationIdentityV1::new(
+                            if case == "generation" { 7 } else { 8 },
+                            [0xd1; 16],
+                        )
+                        .unwrap(),
+                        fast.clone(),
+                        quality.clone(),
+                        if case == "source" { 0 } else { BUDGET },
+                    );
+                    cx.set_cancel_requested(false);
+                    assert!(result.is_err(), "{case}");
+                    assert!(!work.exists(), "{case}");
+                    assert_eq!(fast.calls.load(Ordering::SeqCst), 0);
+                    assert_eq!(quality.calls.load(Ordering::SeqCst), 0);
+                }
+                for case in ["image", "cancel-build", "abandon"] {
+                    let work = fixture.parent.join(case);
+                    let plan = retained
+                        .begin_fast_completion(
+                            &cx,
+                            &work,
+                            ArtifactGenerationIdentityV1::new(8, [0xd2; 16]).unwrap(),
+                            fixture.fast.clone(),
+                            fixture.quality.clone(),
+                            BUDGET,
+                        )
+                        .unwrap();
+                    if case == "abandon" {
+                        drop(plan);
+                    } else {
+                        if case == "cancel-build" {
+                            cx.set_cancel_requested(true);
+                        }
+                        let result = plan
+                            .build(&cx, if case == "image" { 0 } else { BUDGET })
+                            .await;
+                        cx.set_cancel_requested(false);
+                        assert!(result.is_err());
+                    }
+                    assert!(!work.exists(), "{case}");
+                    assert_eq!(fixture.fast.calls.load(Ordering::SeqCst), 0);
+                    assert_eq!(fixture.quality.calls.load(Ordering::SeqCst), 0);
+                }
+                assert_eq!(vector_bits(&retained.readers.vector), original);
+                assert_eq!(fs::read(root_path.join("AUTHORITY")).unwrap(), authority);
+                assert_eq!(fs::read(root_path.join("LOCK")).unwrap(), lock);
+            });
+        }
+
+        struct FailingFast {
+            inner: Arc<ProgressiveProvider>,
+            cancel: bool,
+        }
+
+        impl Embedder for FailingFast {
+            fn identity(&self) -> SearchResult<&EmbeddingIdentityBundleV1> {
+                self.inner.identity()
+            }
+
+            fn embed<'a>(&'a self, cx: &'a Cx, text: &'a str) -> SearchFuture<'a, Vec<f32>> {
+                Box::pin(async move {
+                    let _ = self.inner.embed(cx, text).await?;
+                    if self.cancel {
+                        cx.set_cancel_requested(true);
+                        Err(SearchError::Cancelled {
+                            phase: "fast-completion-provider".to_owned(),
+                            reason: "stop new fast inference".to_owned(),
+                        })
+                    } else {
+                        Err(refused("fast-completion-test", "provider-failed"))
+                    }
+                })
+            }
+
+            fn dimension(&self) -> usize {
+                self.inner.dimension()
+            }
+
+            fn id(&self) -> &str {
+                self.inner.id()
+            }
+
+            fn model_name(&self) -> &str {
+                self.inner.model_name()
+            }
+
+            fn is_semantic(&self) -> bool {
+                true
+            }
+
+            fn category(&self) -> ModelCategory {
+                self.inner.category()
+            }
+        }
+
+        #[test]
+        fn fast_completion_inference_failure_keeps_quality_only_authority_and_vectors() {
+            asupersync::test_utils::run_test_with_cx(|cx| async move {
+                for cancel in [false, true] {
+                    let fixture = fixture(&cx, NativeBuildPrecision::F16, true, false).await;
+                    let retained = &fixture.snapshot;
+                    let root_path = fixture.parent.join("root");
+                    let authority = fs::read(root_path.join("AUTHORITY")).unwrap();
+                    let lock = fs::read(root_path.join("LOCK")).unwrap();
+                    let original = vector_bits(&retained.readers.vector);
+                    let result = retained
+                        .begin_fast_completion(
+                            &cx,
+                            fixture.parent.join("failed-fast"),
+                            ArtifactGenerationIdentityV1::new(8, [0xd3; 16]).unwrap(),
+                            Arc::new(FailingFast {
+                                inner: fixture.fast.clone(),
+                                cancel,
+                            }),
+                            fixture.quality.clone(),
+                            BUDGET,
+                        )
+                        .unwrap()
+                        .with_batch_size(1)
+                        .unwrap()
+                        .build(&cx, BUDGET)
+                        .await;
+                    cx.set_cancel_requested(false);
+                    assert!(result.is_err());
+                    if cancel {
+                        assert!(matches!(result, Err(SearchError::Cancelled { .. })));
+                    }
+                    assert_eq!(fixture.fast.calls.load(Ordering::SeqCst), 1);
+                    assert_eq!(fixture.quality.calls.load(Ordering::SeqCst), 0);
+                    assert_eq!(vector_bits(&retained.readers.vector), original);
+                    assert_eq!(fs::read(root_path.join("AUTHORITY")).unwrap(), authority);
+                    assert_eq!(fs::read(root_path.join("LOCK")).unwrap(), lock);
+                    assert_eq!(
+                        retained
+                            .search_quality_text(&cx, fixture.quality.as_ref(), "unmatched", 3)
+                            .await
+                            .unwrap()
+                            .len(),
+                        3
+                    );
+                }
+            });
+        }
+    }
+
     mod partial_quality_completion {
         use super::*;
 

@@ -521,6 +521,53 @@ queries skip a warm server's reranker; a lexical-only startup rejects its model
 options. Ordinary and sharded receipt-based `search`/`serve` commands also support
 selected-tier reranking, with the retained source policy described below.
 
+### Add the fast tier to an existing quality-only generation
+
+`authority-complete-fast` upgrades the selected quality-only generation to full
+progressive search. It reads the authenticated retained source and generates
+only the missing fast vectors. The existing quality vectors, their storage
+precision and retrieval configuration, the exact lexical image, and the source
+checkpoint are retained. The original JSONL and work directory are unnecessary.
+
+```sh
+./target/release/frankensearch-native authority-complete-fast \
+  --from-receipt "$HOME/frankensearch-authority/quality.json" \
+  --work-dir "$HOME/frankensearch-authority/add-fast-work" \
+  --receipt "$HOME/frankensearch-authority/full.json" \
+  --model-dir /absolute/path/to/installed/models \
+  --quality-backend native-int8 \
+  --quality-model-dir /absolute/path/to/verified/native-quality-model \
+  --retrieval hnsw --batch-size 16
+```
+
+The quality backend and model directory must identify the retained quality
+producer exactly. That provider is admitted but performs no document inference.
+The new fast provider must use the same prepared-input contract and embedding
+space kind as the retained quality provider; its model identity and dimensions
+can differ. The new fast tier uses F32 storage and defaults to exact retrieval.
+`--retrieval hnsw` selects HNSW for that new tier; it leaves the retained quality
+graph and precision intact. `--quality-retrieval` is not accepted.
+
+The command accepts `--batch-size`, `--max-source-bytes` and
+`--max-image-bytes`. It checks the retained source budget before loading models.
+These limits bound the named inputs and images, not total process memory.
+Replacement source input, source-cut overrides, partial-quality membership and
+model-migration flags are rejected. Completion requires the current quality-only
+receipt; an old receipt or another topology cannot select a successor.
+
+Publication requires complete coverage in both tiers, an unchanged document set
+and source checkpoint, the retained quality identity and retrieval policy, and
+the identical lexical image. Cancellation or failed inference publishes no
+successor. A competing publication refuses the original expected-authority pair
+instead of rebasing. Work files remain available after failure. Search the new
+receipt with `--mode full`, `--mode fast` or `--mode quality` after successful
+publication. Existing retained readers remain usable throughout the build.
+
+Library callers use `NativeGenerationSnapshot::begin_fast_completion`, configure
+the returned `NativeFastCompletion` plan, and call `build(&cx, max_image_bytes)`.
+The plan returns a complete progressive candidate; publication remains the
+caller's responsibility.
+
 ### Complete or extend quality for an existing fast-only or partial generation
 
 `authority-complete-quality` extends the independently bound quality tier of the

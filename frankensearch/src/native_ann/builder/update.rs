@@ -220,6 +220,183 @@ impl NativeIndexQualityCompletion {
     }
 }
 
+/// Add a fast tier to an authority-selected quality-only generation.
+///
+/// This retains the original source, quality vector owner and authority pin.
+/// Only the fast provider receives document inference; quality precision,
+/// producer identity and retrieval policy stay fixed. The complete successor
+/// keeps the exact source checkpoint and Quill image. This plan cannot edit
+/// source records, replace the quality model or publish a live selection.
+#[cfg(feature = "quill")]
+pub struct NativeFastCompletion {
+    update: NativeIndexUpdate,
+    source: CommitRange,
+}
+
+#[cfg(feature = "quill")]
+impl NativeFastCompletion {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::native_ann) fn from_authority(
+        cx: &Cx,
+        directory: impl AsRef<Path>,
+        generation: ArtifactGenerationIdentityV1,
+        fast_provider: Arc<dyn crate::Embedder>,
+        quality_provider: Arc<dyn crate::Embedder>,
+        snapshot: &NativeGenerationSnapshot,
+        max_source_bytes: usize,
+        quality_index: Arc<NativeAnnIndex>,
+    ) -> SearchResult<Self> {
+        checkpoint(cx, "native_ann.fast_completion.prepare")?;
+        if snapshot.topology() != crate::native_ann::NativeGenerationTopology::QualityOnly {
+            return Err(invalid(
+                "fast_completion.topology",
+                "quality-only-required",
+                "fast completion requires a complete retained quality-only generation",
+            ));
+        }
+        let fast = TierPlan::new(fast_provider)?;
+        let expected = snapshot
+            .metadata()
+            .embedders
+            .get("quality")
+            .ok_or_else(|| {
+                invalid(
+                    "fast_completion.identity",
+                    "missing",
+                    "the selected quality tier must retain its authenticated identity",
+                )
+            })?;
+        if fast.identity.input != expected.identity.input
+            || fast.identity.space.kind != expected.identity.space.kind
+        {
+            return Err(invalid(
+                "fast_completion.input",
+                "changed",
+                "fast completion must preserve the retained prepared-input contract",
+            ));
+        }
+        fast.binding(&generation)?;
+        // A single-tier builder calls its primary plan `fast`, even when the
+        // selected authority labels that owner Quality. Admit the original
+        // quality provider and source through the retained-owner path before
+        // moving that plan into the successor's actual quality slot.
+        let mut update = NativeIndexUpdate::from_authority_with_intent(
+            cx,
+            directory,
+            generation,
+            quality_provider,
+            snapshot,
+            max_source_bytes,
+            quality_index,
+            None,
+            AuthorityUpdateIntent::CompleteFast,
+        )?;
+        let quality = std::mem::replace(&mut update.builder.fast, fast);
+        update.builder.quality = Some(quality);
+        let source = update
+            .builder
+            .reuse
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .filter(|source| {
+                source.authority.as_ref().is_some_and(|authority| {
+                    authority.tier == EmbedderTierTag::Quality
+                        && !authority.progressive
+                        && matches!(authority.intent, AuthorityUpdateIntent::CompleteFast)
+                }) && !source.completing_quality
+                    && source.partitions.iter().all(|part| part.quality.is_none())
+            })
+            .ok_or_else(|| {
+                invalid(
+                    "fast_completion.source",
+                    "unavailable",
+                    "fast completion requires its newly retained quality-only authority source",
+                )
+            })?;
+        source.completing_fast = true;
+        checkpoint(cx, "native_ann.fast_completion.prepared")?;
+        Ok(Self {
+            update,
+            source: snapshot.metadata().commit_range.clone(),
+        })
+    }
+
+    /// Bound the new fast model's document inference batch size.
+    ///
+    /// # Errors
+    /// Refuses a zero batch size.
+    pub fn with_batch_size(mut self, batch_size: usize) -> SearchResult<Self> {
+        self.update = self.update.with_batch_size(batch_size)?;
+        Ok(self)
+    }
+
+    /// Bound prepared content bytes submitted in each fast inference batch.
+    ///
+    /// # Errors
+    /// Refuses a zero byte limit.
+    pub fn with_max_batch_input_bytes(mut self, max_bytes: usize) -> SearchResult<Self> {
+        self.update = self.update.with_max_batch_input_bytes(max_bytes)?;
+        Ok(self)
+    }
+
+    /// Select the new fast tier's precision and exact/native graph policy.
+    /// The retained quality tier's policy cannot be changed through this plan.
+    #[must_use]
+    pub fn with_fast_storage(
+        mut self,
+        precision: NativeBuildPrecision,
+        retrieval: NativeBuildRetrieval,
+    ) -> Self {
+        self.update = self.update.with_fast_storage(precision, retrieval);
+        self
+    }
+
+    /// Finalize successor vectors and graphs on the caller's existing pool.
+    #[must_use]
+    pub fn with_blocking_pool(
+        mut self,
+        pool: asupersync::runtime::blocking_pool::BlockingPoolHandle,
+    ) -> Self {
+        self.update = self.update.with_blocking_pool(pool);
+        self
+    }
+
+    /// Build a full progressive successor at the unchanged retained source cut.
+    ///
+    /// Both providers are admitted before creating work files, and their bound
+    /// identities remain checked during construction. Every quality row reuses
+    /// its exact stored value, including F16 rounding. The original authority
+    /// remains pinned through complete component admission. Publication is a
+    /// separate expected-predecessor operation on the returned candidate.
+    ///
+    /// # Errors
+    /// Refuses producer drift, invalid bound fast output, invalid storage/graph
+    /// policy, source/image limits, I/O failures and cancellation. A failed or
+    /// abandoned build does not change the selected quality-only generation.
+    pub async fn build(
+        self,
+        cx: &Cx,
+        max_image_bytes: usize,
+    ) -> SearchResult<NativeBuiltExactGeneration> {
+        checkpoint(cx, "native_ann.fast_completion.build")?;
+        let authority_pin = self
+            .update
+            .builder
+            .reuse
+            .as_ref()
+            .and_then(|reuse| reuse.authority.as_ref())
+            .map(|authority| Arc::clone(&authority.snapshot));
+        let result = Box::pin(self.update.prepare(cx)?.build_progressive_generation(
+            cx,
+            self.source,
+            max_image_bytes,
+        ))
+        .await;
+        drop(authority_pin);
+        result
+    }
+}
+
 /// Expand an authority generation's absent or partial quality tier.
 ///
 /// This owns the selected source and independent vector pins. It cannot edit
@@ -891,6 +1068,7 @@ impl NativePartialQualityUpdate {
 enum AuthorityUpdateIntent {
     RetainProducers,
     MigrateModels,
+    CompleteFast,
     CompleteQuality,
     PreservePartialQuality,
     MigratePartialModels,
@@ -1076,6 +1254,7 @@ impl NativeIndexUpdate {
         builder.reuse = Some(Arc::new(ReuseSource {
             partitions: retained,
             completing_quality: false,
+            completing_fast: false,
             #[cfg(feature = "quill")]
             authority: None,
         }));
@@ -1301,6 +1480,7 @@ impl NativeIndexUpdate {
                 quality,
             }],
             completing_quality: false,
+            completing_fast: false,
             authority: Some(AuthorityReuse {
                 snapshot: Arc::clone(snapshot.retained_snapshot()),
                 tier,
@@ -1765,6 +1945,10 @@ pub(super) struct ReuseSource {
     // owner and sparse row map instead. Subset-preserving updates retain the
     // same sparse join but may never infer a missing quality row.
     completing_quality: bool,
+    // A quality-only authority stores its primary owner in `partition.fast`.
+    // Explicit fast completion reuses that owner ONLY for successor Quality;
+    // the new Fast arm receives no retained vector or graph reuse capability.
+    completing_fast: bool,
     #[cfg(feature = "quill")]
     authority: Option<AuthorityReuse>,
 }
@@ -1794,11 +1978,22 @@ pub(super) enum ReuseRole {
 }
 
 impl ReuseSource {
+    pub(super) fn fast_reuse(&self) -> Option<(&Self, ReuseRole)> {
+        (!self.completing_fast).then_some((self, ReuseRole::Fast))
+    }
+
     pub(super) fn quality_reuse(&self) -> Option<(&Self, ReuseRole)> {
         if self.completing_quality {
             return None;
         }
-        Some((self, ReuseRole::Quality))
+        Some((
+            self,
+            if self.completing_fast {
+                ReuseRole::Fast
+            } else {
+                ReuseRole::Quality
+            },
+        ))
     }
 
     #[cfg(feature = "quill")]
@@ -2009,6 +2204,7 @@ impl ReuseSource {
         Ok(Some(Self {
             partitions,
             completing_quality: false,
+            completing_fast: false,
             authority: Some(authority.clone()),
         }))
     }
@@ -4128,6 +4324,7 @@ mod tests {
                     quality: Some(reuse_tier(builder.quality.as_ref().unwrap(), old_quality)?),
                 }],
                 completing_quality: false,
+                completing_fast: false,
                 authority: None,
             }));
             Ok(NativeIndexUpdate {

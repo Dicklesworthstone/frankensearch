@@ -76,7 +76,8 @@ const MAX_DOCUMENTS: usize = 100_000;
 const MAX_RECEIPT_BYTES: usize = 64 * 1024;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const HELP: &str = "frankensearch-native: native HNSW + FSVI v2 + Quill\n\n\
-  authority-index / authority-complete-quality / authority-rebuild / authority-update /\n\
+  authority-index / authority-complete-quality / authority-complete-fast /\n\
+  authority-rebuild / authority-update /\n\
   authority-repair / authority-search / authority-export / authority-fetch / authority-serve /\n\
   authority-recover / authority-rollback:\n\
          fixed AUTHORITY generations, retained source, repair and warm stdio serving\n\

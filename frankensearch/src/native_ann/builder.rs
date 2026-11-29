@@ -47,9 +47,9 @@ pub use snapshot::NativeReopenLimits;
 pub mod sharded;
 
 mod update;
-pub use update::{NativeIndexQualityCompletion, NativeIndexUpdate};
 #[cfg(feature = "quill")]
-pub use update::{NativePartialQualityUpdate, NativeQualityCompletion};
+pub use update::{NativeFastCompletion, NativePartialQualityUpdate, NativeQualityCompletion};
+pub use update::{NativeIndexQualityCompletion, NativeIndexUpdate};
 use update::{ReuseRole, ReuseSource};
 
 #[cfg(feature = "quill")]
@@ -471,9 +471,7 @@ impl NativeIndexBuilder {
                     cx,
                     &mut fast_writer,
                     batch,
-                    self.reuse
-                        .as_deref()
-                        .map(|source| (source, ReuseRole::Fast)),
+                    self.reuse.as_deref().and_then(ReuseSource::fast_reuse),
                 )
                 .await?;
             if let (Some(tier), Some(writer)) = (&self.quality, &mut quality_writer) {
@@ -550,7 +548,7 @@ impl PendingBuild {
             self.builder
                 .reuse
                 .as_deref()
-                .map(|source| (source, ReuseRole::Fast)),
+                .and_then(ReuseSource::fast_reuse),
         )?;
         let quality = match (self.builder.quality, self.quality_binding) {
             (Some(tier), Some(binding)) => Some(finish_tier(

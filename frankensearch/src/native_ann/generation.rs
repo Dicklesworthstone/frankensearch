@@ -38,7 +38,8 @@ use frankensearch_quill::{
 use sha2::Digest as _;
 
 use super::builder::{
-    NativeBuildRetrieval, NativeIndexUpdate, NativePartialQualityUpdate, NativeQualityCompletion,
+    NativeBuildRetrieval, NativeFastCompletion, NativeIndexUpdate, NativePartialQualityUpdate,
+    NativeQualityCompletion,
 };
 use super::{
     NativeAnnIndex, NativeBackend, NativeProgressiveSearch, NativeRetrievalMode, checkpoint,
@@ -1085,6 +1086,45 @@ impl NativeGenerationSnapshot {
             max_source_bytes,
             Arc::clone(&self.readers.vector),
             self.readers.quality.as_ref().map(Arc::clone),
+        )
+    }
+
+    /// Add a fast tier to this selected quality-only generation.
+    ///
+    /// The quality provider must match its complete retained identity. Its
+    /// vectors, precision and retrieval policy are preserved without quality
+    /// document inference. Only the new fast provider embeds the authenticated
+    /// retained source, so original input files are unnecessary. The new fast
+    /// producer must share that source's prepared-input contract and space kind.
+    ///
+    /// The returned plan cannot edit source records or change quality storage.
+    /// Its complete progressive successor keeps the exact source checkpoint and
+    /// Quill image. Publish it against this snapshot's original authority pair;
+    /// another publisher winning that comparison never changes the build's base.
+    ///
+    /// # Errors
+    /// Refuses non-quality-only or historical selection, non-newer generation,
+    /// producer/input drift, inconsistent source, source-budget exhaustion and
+    /// cancellation before staging any successor files or document inference.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_fast_completion(
+        &self,
+        cx: &Cx,
+        directory: impl AsRef<Path>,
+        generation: ArtifactGenerationIdentityV1,
+        fast_provider: Arc<dyn Embedder>,
+        quality_provider: Arc<dyn Embedder>,
+        max_source_bytes: usize,
+    ) -> SearchResult<NativeFastCompletion> {
+        NativeFastCompletion::from_authority(
+            cx,
+            directory,
+            generation,
+            fast_provider,
+            quality_provider,
+            self,
+            max_source_bytes,
+            Arc::clone(&self.readers.vector),
         )
     }
 

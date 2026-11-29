@@ -69,6 +69,9 @@ mod reindex;
 #[path = "authority_quality_completion.rs"]
 mod quality_completion;
 
+#[path = "authority_fast_completion.rs"]
+mod fast_completion;
+
 #[path = "authority_repair.rs"]
 mod repair;
 
@@ -94,6 +97,10 @@ const HELP: &str = "Fixed AUTHORITY search (explicit fast, quality, full, or par
   authority-complete-quality --from-receipt INCOMPLETE_JSON --work-dir NEW_DIR --receipt NEW_JSON\n\
       [--quality-ids '[\"document-a\",\"document-b\"]' (complete successor subset)]\n\
       [--max-new-quality-documents N (automatic next batch; excludes --quality-ids)]\n\
+      [--model-dir DIR] [--quality-backend BACKEND] [--quality-model-dir DIR]\n\
+      [--retrieval exact|hnsw] [--batch-size N] [--max-source-bytes N]\n\
+      [--max-image-bytes N]\n\n\
+  authority-complete-fast --from-receipt QUALITY_JSON --work-dir NEW_DIR --receipt NEW_JSON\n\
       [--model-dir DIR] [--quality-backend BACKEND] [--quality-model-dir DIR]\n\
       [--retrieval exact|hnsw] [--batch-size N] [--max-source-bytes N]\n\
       [--max-image-bytes N]\n\n\
@@ -170,6 +177,11 @@ For index, rebuild and repair, --retrieval sets the shared policy. In full or\n\
 partial generations, --quality-retrieval overrides it for the quality tier.\n\
 Rebuild with only --quality-retrieval retains the prior primary configuration.\n\
 New tiers default to exact. Sharded authority cohorts remain unsupported.\n\
+authority-complete-fast upgrades a quality-only generation to full progressive\n\
+search using its retained source. Only the new fast tier is embedded. Existing\n\
+quality vectors, producer identity, precision and retrieval policy are preserved.\n\
+The source checkpoint and document set stay unchanged. --retrieval selects only\n\
+the new fast tier; quality policy overrides and source edits are refused.\n\
 --tier partial requires --quality-ids with a nonempty proper subset of source IDs.\n\
 Fast vectors and stored source cover every document; quality vectors cover exactly\n\
 the selected IDs. Failed inference aborts the build without dropping requested IDs.\n\
@@ -437,6 +449,7 @@ Work files remain available after completion or failure. Stdout is JSON.\n";
 enum Command {
     Index,
     CompleteQuality,
+    CompleteFast,
     Rebuild,
     Update,
     Repair,
@@ -535,6 +548,7 @@ pub fn is_command(command: &str) -> bool {
         command,
         "authority-index"
             | "authority-complete-quality"
+            | "authority-complete-fast"
             | "authority-rebuild"
             | "authority-update"
             | "authority-repair"
@@ -553,6 +567,7 @@ impl Options {
         let command = match args.next().as_deref() {
             Some("authority-index") => Command::Index,
             Some("authority-complete-quality") => Command::CompleteQuality,
+            Some("authority-complete-fast") => Command::CompleteFast,
             Some("authority-rebuild") => Command::Rebuild,
             Some("authority-update") => Command::Update,
             Some("authority-repair") => Command::Repair,
@@ -638,6 +653,7 @@ impl Options {
                         command,
                         Command::Rebuild
                             | Command::CompleteQuality
+                            | Command::CompleteFast
                             | Command::Update
                             | Command::Repair
                             | Command::Rollback
@@ -674,6 +690,7 @@ impl Options {
                         command,
                         Command::Rebuild
                             | Command::CompleteQuality
+                            | Command::CompleteFast
                             | Command::Update
                             | Command::Repair
                             | Command::Search
@@ -738,6 +755,7 @@ impl Options {
                         command,
                         Command::Index
                             | Command::CompleteQuality
+                            | Command::CompleteFast
                             | Command::Rebuild
                             | Command::Update
                             | Command::Repair
@@ -809,6 +827,7 @@ impl Options {
                         command,
                         Command::Index
                             | Command::CompleteQuality
+                            | Command::CompleteFast
                             | Command::Rebuild
                             | Command::Update
                             | Command::Repair
@@ -819,7 +838,10 @@ impl Options {
                 }
                 "--retrieval" | "--quality-retrieval"
                     if matches!(command, Command::Index | Command::Rebuild | Command::Repair)
-                        || (command == Command::CompleteQuality && flag == "--retrieval") =>
+                        || (matches!(
+                            command,
+                            Command::CompleteQuality | Command::CompleteFast
+                        ) && flag == "--retrieval") =>
                 {
                     let policy = match value(&mut args)?.as_str() {
                         "exact" => NativeBuildRetrieval::Exact,
@@ -1003,6 +1025,14 @@ impl Options {
                 if options.quality_ids.is_some() && options.max_new_quality_documents.is_some() {
                     return Err(bad(
                         "--quality-ids and --max-new-quality-documents cannot be combined",
+                    ));
+                }
+                options.quality.validate_usage(true)?;
+            }
+            Command::CompleteFast => {
+                if options.from_receipt.is_none() || options.work.is_none() {
+                    return Err(bad(
+                        "authority-complete-fast requires --from-receipt and --work-dir",
                     ));
                 }
                 options.quality.validate_usage(true)?;
@@ -1516,6 +1546,7 @@ fn prepare_publication(
 enum PublicationIntent {
     PreserveTopology,
     CompleteQuality,
+    CompleteFast,
     BackfillQuality,
     RebuildPartialQuality,
     UpdatePartialQualityCoverage,
@@ -1529,7 +1560,7 @@ fn prepare_publication_with_intent(
 ) -> Result<PreparedPublication> {
     if intent != PublicationIntent::PreserveTopology && predecessor.is_none() {
         return Err(bad(
-            "explicit quality maintenance requires its selected predecessor",
+            "explicit tier maintenance requires its selected predecessor",
         ));
     }
     let (root_id, expected, previous) = match predecessor {
@@ -1587,6 +1618,25 @@ fn prepare_publication_with_intent(
                         && built.metadata().commit_range == snapshot.metadata().commit_range
                         && built.metadata().total_documents == snapshot.metadata().total_documents
                 }
+                PublicationIntent::CompleteFast => {
+                    snapshot.topology() == NativeGenerationTopology::QualityOnly
+                        && built.coverage() == VectorCohortCoverage::Complete
+                        && built.quality_binding().is_some_and(|binding| {
+                            snapshot.metadata().embedders.get("quality").is_some_and(
+                                |previous| {
+                                    previous == binding.frozen_identity()
+                                        && previous.identity.input
+                                            == built.binding().frozen_identity().identity.input
+                                        && previous.identity.space.kind
+                                            == built.binding().frozen_identity().identity.space.kind
+                                },
+                            )
+                        })
+                        && built.quality_retrieval_configuration()
+                            == Some(snapshot.retrieval_configuration())
+                        && built.metadata().commit_range == snapshot.metadata().commit_range
+                        && built.metadata().total_documents == snapshot.metadata().total_documents
+                }
                 PublicationIntent::RebuildPartialQuality => {
                     matches!(
                         snapshot.topology(),
@@ -1625,13 +1675,18 @@ fn prepare_publication_with_intent(
                         })
                 }
             };
+            let primary_tier = if intent == PublicationIntent::CompleteFast {
+                EmbedderTierTag::Fast
+            } else {
+                snapshot.tier()
+            };
             if built.binding().generation().sequence
                 <= snapshot
                     .retained_snapshot()
                     .manifest()
                     .generation()
                     .sequence
-                || built.metadata().vector_artifacts[0].embedder_tier != snapshot.tier()
+                || built.metadata().vector_artifacts[0].embedder_tier != primary_tier
                 || !topology_matches
             {
                 return Err(bad(
@@ -1666,18 +1721,19 @@ fn prepare_publication_with_intent(
     if matches!(
         intent,
         PublicationIntent::CompleteQuality
+            | PublicationIntent::CompleteFast
             | PublicationIntent::BackfillQuality
             | PublicationIntent::RebuildPartialQuality
     ) {
         let previous = predecessor
-            .ok_or_else(|| bad("quality maintenance requires its selected predecessor"))?
+            .ok_or_else(|| bad("tier maintenance requires its selected predecessor"))?
             .retained_snapshot()
             .manifest();
         if candidate.manifest().document_set_sha256() != previous.document_set_sha256()
             || candidate.manifest().components().lexical != previous.components().lexical
         {
             return Err(bad(
-                "quality maintenance must preserve the exact source cohort and lexical image",
+                "tier maintenance must preserve the exact source cohort and lexical image",
             ));
         }
     }
@@ -5090,6 +5146,9 @@ pub fn run(args: Vec<String>) -> Result<()> {
             Command::Index => Box::pin(index(&cx, &options, &mut output, pool)).await,
             Command::CompleteQuality => {
                 Box::pin(quality_completion::run(&cx, &options, &mut output, pool)).await
+            }
+            Command::CompleteFast => {
+                Box::pin(fast_completion::run(&cx, &options, &mut output, pool)).await
             }
             Command::Rebuild => Box::pin(rebuild(&cx, &options, &mut output, pool)).await,
             Command::Update => Box::pin(update_generation(&cx, &options, &mut output, pool)).await,
