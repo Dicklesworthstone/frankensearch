@@ -79,8 +79,15 @@ let updated = index.pin_search(&cx)?;
 index.commit(&cx).await?;
 ```
 
-Visible appends and upserts may share a transaction. `commit` persists new
-versions and replacement tombstones in one manifest publication. Readers
+Use `delete_documents_visible` to remove a batch of currently visible IDs.
+It returns the number of distinct live documents removed; unknown IDs,
+already-deleted IDs and duplicate requests add nothing to that count.
+`delete_document_visible` provides the single-document equivalent. Deleted
+IDs can be appended or upserted again before commit, with a fresh global ID.
+Pinned readers retain the versions they originally observed.
+
+Visible appends, upserts and deletions may share a transaction. `commit`
+persists new versions and tombstones in one manifest publication. Readers
 opened independently see the previous durable version until that publication;
 the Delta memory or age budget can also trigger a seal. If a budget-triggered
 seal fails, retry `commit` to finish the retained transaction. Validation or

@@ -17,6 +17,206 @@ use frankensearch_quill::{
 const QUERIES: [&str; 3] = ["shared", "\"amber rust\"", "amber OR cobalt"];
 type StoredRows = Vec<Vec<Option<Vec<u8>>>>;
 
+#[test]
+fn visible_deletions_preserve_pins_and_commit_one_complete_removal_batch() {
+    run_test_with_cx(|cx| async move {
+        let directory = tempfile::tempdir().unwrap();
+        let configuration = QuillConfig {
+            delta_budget_bytes: usize::MAX,
+            max_visibility_lag_ms: u64::MAX,
+            ..config()
+        };
+        let index = QuillIndex::create(&cx, directory.path(), configuration.clone())
+            .await
+            .unwrap();
+        index
+            .index_documents(
+                &cx,
+                &[
+                    IndexableDocument::new("keep", "shared survivor"),
+                    IndexableDocument::new("remove", "shared sealed")
+                        .with_metadata("version", "sealed"),
+                    IndexableDocument::new("replace", "shared previous")
+                        .with_metadata("version", "previous"),
+                ],
+            )
+            .await
+            .unwrap();
+        index.commit(&cx).await.unwrap();
+        let sealed = index.pin_search(&cx).unwrap();
+        let original = sealed.search_paginated(&cx, "shared", 10, 0, true).unwrap();
+        let durable_before = load_manifest_pair(directory.path()).unwrap().manifest;
+        let mut removed_docids: Vec<_> = original
+            .hits
+            .iter()
+            .filter(|hit| hit.document_id != "keep")
+            .map(|hit| hit.global_docid)
+            .collect();
+        index
+            .upsert_documents_visible(
+                &cx,
+                &[
+                    IndexableDocument::new("replace", "shared revised")
+                        .with_metadata("version", "revised"),
+                    IndexableDocument::new("delta", "shared temporary")
+                        .with_metadata("version", "temporary"),
+                ],
+            )
+            .await
+            .unwrap();
+        let before_delete = index.pin_search(&cx).unwrap();
+        let previous = before_delete
+            .search_paginated(&cx, "shared", 10, 0, true)
+            .unwrap();
+        assert_eq!(previous.total_count, Some(4));
+        let next_docid = previous
+            .hits
+            .iter()
+            .map(|hit| hit.global_docid)
+            .max()
+            .unwrap()
+            + 1;
+        removed_docids.extend(
+            previous
+                .hits
+                .iter()
+                .filter(|hit| matches!(hit.document_id.as_str(), "replace" | "delta"))
+                .map(|hit| hit.global_docid),
+        );
+        assert_eq!(
+            index
+                .delete_documents_visible(&cx, &["remove", "replace", "delta", "remove", "missing"])
+                .await
+                .unwrap(),
+            3
+        );
+        assert!(index.has_uncommitted_changes());
+        assert_eq!(index.doc_count().unwrap(), 1);
+        assert_eq!(
+            load_manifest_pair(directory.path()).unwrap().manifest,
+            durable_before
+        );
+        let deleted = index.pin_search(&cx).unwrap();
+        let survivors = deleted
+            .search_paginated(&cx, "shared", 10, 0, true)
+            .unwrap();
+        assert_eq!(survivors.total_count, Some(1));
+        assert_eq!(survivors.doc_count, 1);
+        assert_eq!(survivors.hits[0].document_id, "keep");
+        assert_eq!(deleted.collect_docids(&cx, "*").unwrap().len(), 1);
+        for docid in removed_docids {
+            assert_eq!(deleted.materialize_document_id(docid), None);
+            assert_eq!(
+                deleted.stored_field_value_bounded(1, docid, 1024).unwrap(),
+                None
+            );
+        }
+        assert!(
+            deleted
+                .metadata_for_documents(&cx, &["remove", "replace", "delta"])
+                .unwrap()
+                .iter()
+                .all(Option::is_none)
+        );
+        assert_eq!(
+            deleted.explain_document(&cx, "shared", "replace").unwrap(),
+            None
+        );
+
+        let epoch = index.search_snapshot().unwrap().snapshot_epoch();
+        assert_eq!(
+            index
+                .delete_documents_visible(&cx, &["missing", "remove", "remove"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(index.delete_documents_visible(&cx, &[]).await.unwrap(), 0);
+        assert_eq!(index.search_snapshot().unwrap().snapshot_epoch(), epoch);
+        let cancelled = Cx::for_testing();
+        cancelled.set_cancel_requested(true);
+        assert!(matches!(
+            index.delete_documents_visible(&cancelled, &["keep"]).await,
+            Err(frankensearch_quill::QuillIndexError::Cancelled { .. })
+        ));
+        assert_eq!(index.search_snapshot().unwrap().snapshot_epoch(), epoch);
+
+        // Deletion consumes no IDs, including rows born and deleted in Delta.
+        index
+            .index_documents_visible(&cx, &[IndexableDocument::new("after", "shared after")])
+            .await
+            .unwrap();
+        assert_eq!(
+            index
+                .document_witness("after")
+                .unwrap()
+                .unwrap()
+                .global_docid,
+            next_docid
+        );
+        let expected = index.search_paginated(&cx, "shared", 10, 0, true).unwrap();
+        assert_eq!(expected.total_count, Some(2));
+        assert_eq!(
+            before_delete
+                .search_paginated(&cx, "shared", 10, 0, true)
+                .unwrap(),
+            previous
+        );
+        assert_eq!(
+            sealed.search_paginated(&cx, "shared", 10, 0, true).unwrap(),
+            original
+        );
+        let independent = QuillSearchIndex::open(&cx, directory.path(), configuration.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            independent
+                .search_paginated(&cx, "shared", 10, 0, true)
+                .unwrap(),
+            original
+        );
+
+        // This transaction deliberately shrinks the durable live set from 3
+        // to 2; only its retained explicit-delete intent permits the commit.
+        index.commit(&cx).await.unwrap();
+        assert!(!index.has_uncommitted_changes());
+        assert_eq!(index.doc_count().unwrap(), 2);
+        assert!(independent.refresh(&cx).await.unwrap());
+        assert_eq!(
+            independent
+                .search_paginated(&cx, "shared", 10, 0, true)
+                .unwrap(),
+            expected
+        );
+        let reopened = QuillSearchIndex::open(&cx, directory.path(), configuration)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .search_paginated(&cx, "shared", 10, 0, true)
+                .unwrap(),
+            expected
+        );
+        assert!(
+            reopened
+                .metadata_for_documents(&cx, &["remove", "replace", "delta"])
+                .unwrap()
+                .iter()
+                .all(Option::is_none)
+        );
+        assert_eq!(
+            before_delete
+                .search_paginated(&cx, "shared", 10, 0, true)
+                .unwrap(),
+            previous
+        );
+        assert_eq!(
+            sealed.search_paginated(&cx, "shared", 10, 0, true).unwrap(),
+            original
+        );
+    });
+}
+
 fn config() -> QuillConfig {
     QuillConfig {
         deterministic_ingest: true,
