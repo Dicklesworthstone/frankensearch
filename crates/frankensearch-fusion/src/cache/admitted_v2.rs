@@ -8,7 +8,7 @@ use asupersync::Cx;
 use frankensearch_core::{SearchError, SearchResult, TwoTierConfig};
 use frankensearch_index::{FsviV2IdentityBinding, TwoTierIndex, TwoTierIndexPaths};
 
-use super::{IndexCache, IndexOpenSpec, StalenessDetector, absolute_from};
+use super::{CachedIndex, IndexCache, IndexOpenSpec, StalenessDetector, absolute_from};
 
 mod native;
 pub use native::{NativeCachePolicy, NativeCacheTier};
@@ -270,19 +270,21 @@ impl IndexCache {
         checkpoint(cx)?;
         let index = result?;
         Ok(Self {
-            inner: RwLock::new(Arc::new(index)),
+            inner: RwLock::new(CachedIndex {
+                index: Arc::new(index),
+                open_spec: IndexOpenSpec::Explicit(paths),
+                native_reload: None,
+            }),
             detector,
-            open_spec: IndexOpenSpec::Explicit(paths),
             state_dir,
             config,
-            native_reload: None,
         })
     }
 
-    pub(super) fn open_for_reload(&self, current: &TwoTierIndex) -> SearchResult<TwoTierIndex> {
-        let mut index = match current.fast_admitted_binding() {
+    pub(super) fn open_for_reload(&self, snapshot: &CachedIndex) -> SearchResult<TwoTierIndex> {
+        let mut index = match snapshot.index.fast_admitted_binding() {
             Some(fast) => {
-                let paths = self.index_paths().ok_or_else(|| {
+                let paths = snapshot.open_spec.explicit_paths().ok_or_else(|| {
                     rejected(
                         "reload",
                         "v2 reload requires a retained explicit path specification",
@@ -292,13 +294,13 @@ impl IndexCache {
                     paths,
                     self.config.clone(),
                     fast,
-                    current.quality_admitted_binding(),
+                    snapshot.index.quality_admitted_binding(),
                 )
             }
-            None => self.open_spec.open(self.config.clone()),
+            None => snapshot.open_spec.open(self.config.clone()),
         }?;
-        if let Some(native) = &self.native_reload {
-            let paths = self.index_paths().ok_or_else(|| {
+        if let Some(native) = &snapshot.native_reload {
+            let paths = snapshot.open_spec.explicit_paths().ok_or_else(|| {
                 rejected("reload", "native reload requires explicit vector paths")
             })?;
             native.load(None, paths, &mut index)?;
@@ -333,15 +335,21 @@ impl IndexCache {
         fast_binding: &FsviV2IdentityBinding,
         quality_binding: Option<&FsviV2IdentityBinding>,
     ) -> SearchResult<bool> {
-        self.reload_admitted_v2_with(cx, expected, fast_binding, quality_binding, |paths| {
-            let result = open_exact(paths, self.config.clone(), fast_binding, quality_binding);
-            checkpoint(cx)?;
-            let mut index = result?;
-            if let Some(native) = &self.native_reload {
-                native.load(Some(cx), paths, &mut index)?;
-            }
-            Ok(index)
-        })
+        self.reload_admitted_v2_with(
+            cx,
+            expected,
+            fast_binding,
+            quality_binding,
+            |paths, native| {
+                let result = open_exact(paths, self.config.clone(), fast_binding, quality_binding);
+                checkpoint(cx)?;
+                let mut index = result?;
+                if let Some(native) = native {
+                    native.load(Some(cx), paths, &mut index)?;
+                }
+                Ok(index)
+            },
+        )
     }
 
     fn reload_admitted_v2_with(
@@ -350,21 +358,21 @@ impl IndexCache {
         expected: &Arc<TwoTierIndex>,
         fast_binding: &FsviV2IdentityBinding,
         quality_binding: Option<&FsviV2IdentityBinding>,
-        load: impl FnOnce(&TwoTierIndexPaths) -> SearchResult<TwoTierIndex>,
+        load: impl FnOnce(&TwoTierIndexPaths, Option<&NativeCachePolicy>) -> SearchResult<TwoTierIndex>,
     ) -> SearchResult<bool> {
         checkpoint(cx)?;
-        if !Arc::ptr_eq(&self.current(), expected) {
+        let Some(snapshot) = self.snapshot_if_current(expected) else {
             return Ok(false);
-        }
-        let paths = self.index_paths().ok_or_else(|| {
+        };
+        let paths = snapshot.open_spec.explicit_paths().ok_or_else(|| {
             rejected("reload", "selected v2 reload requires explicit cache paths")
         })?;
         validate_bindings(paths, fast_binding, quality_binding)?;
         validate_successor_bindings(expected, fast_binding, quality_binding)?;
-        let result = load(paths);
+        let result = load(paths, snapshot.native_reload.as_ref());
         checkpoint(cx)?;
         let candidate = result?;
-        if self.native_reload.is_some() {
+        if snapshot.native_reload.is_some() {
             self.install_loaded_native(Some(cx), expected, candidate)
         } else {
             self.replace_admitted_v2_if_current(cx, expected, candidate)
@@ -392,11 +400,11 @@ impl IndexCache {
         candidate: TwoTierIndex,
     ) -> SearchResult<bool> {
         checkpoint(cx)?;
-        if !Arc::ptr_eq(&self.current(), expected) {
+        let Some(snapshot) = self.snapshot_if_current(expected) else {
             return Ok(false);
-        }
+        };
         // Resolve filesystem context outside the lock, matching legacy replace.
-        if self.native_reload.is_some() {
+        if snapshot.native_reload.is_some() {
             return Err(rejected(
                 "replace",
                 "native caches require cache-owned reload to admit every configured graph",
@@ -407,17 +415,166 @@ impl IndexCache {
         let retired = {
             let mut current = self.write_index();
             checkpoint(cx)?;
-            if !Arc::ptr_eq(&current, expected) {
+            if !Arc::ptr_eq(&current.index, expected) {
                 return Ok(false);
             }
-            validate_admitted(&current)?;
-            Self::validate_replacement(&current, &candidate, &base)?;
+            validate_admitted(&current.index)?;
+            Self::validate_replacement(&current.index, &candidate, &base)?;
             checkpoint(cx)?;
-            std::mem::replace(&mut *current, candidate)
+            std::mem::replace(&mut current.index, candidate)
         };
         tracing::debug!(
             target: "frankensearch.cache",
             "installed caller-admitted v2 cache successor"
+        );
+        drop(retired);
+        Ok(true)
+    }
+
+    /// Admit a successor in new immutable paths and atomically retain its recipe.
+    ///
+    /// Obtain `expected` before selecting the successor from trusted publication.
+    /// The supplied bindings must preserve the complete per-tier producer, input,
+    /// storage and topology contract. A changed vector or graph path additionally
+    /// requires a strictly newer generation sequence; copying a same-generation
+    /// artifact to another directory cannot retarget this cache. Ordinary reload
+    /// and prebuilt replacement retain their fixed-path contracts.
+    ///
+    /// `native` must preserve the installed exact/native choice independently for
+    /// each tier, including each graph's parameters and seed. Its paths may change
+    /// with the generation. Every required graph and receipt is admitted against
+    /// the new retained vector owners before installation; missing graphs never
+    /// rebuild themselves or degrade to exact retrieval.
+    ///
+    /// File and graph admission run outside the cache lock on the caller's
+    /// blocking lane. The final predecessor comparison swaps the complete index
+    /// and reopen recipe under one lock. Subsequent reloads use that recipe;
+    /// in-flight readers retain the original owners. Cancellation, a failed
+    /// candidate or a concurrent winner leaves both the installed owners and
+    /// recipe unchanged. A stale token returns false before candidate file access.
+    /// No checkpoint follows a successful swap.
+    ///
+    /// This is in-process adoption of caller-selected artifacts, not durable
+    /// publication, authority discovery or garbage collection. The configured
+    /// staleness directory and search configuration remain unchanged. No artifact,
+    /// graph, receipt, sentinel or predecessor is written or deleted.
+    ///
+    /// # Errors
+    /// Returns cancellation, identity, generation, topology, graph or file errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn relocate_admitted_v2_if_current(
+        &self,
+        cx: &Cx,
+        expected: &Arc<TwoTierIndex>,
+        paths: TwoTierIndexPaths,
+        fast_binding: &FsviV2IdentityBinding,
+        quality_binding: Option<&FsviV2IdentityBinding>,
+        native: Option<NativeCachePolicy>,
+    ) -> SearchResult<bool> {
+        self.relocate_admitted_v2_with(
+            cx,
+            expected,
+            paths,
+            fast_binding,
+            quality_binding,
+            native,
+            |paths, native| {
+                if let Some(native) = native {
+                    native.validate_paths(paths)?;
+                }
+                checkpoint(cx)?;
+                let result = open_exact(paths, self.config.clone(), fast_binding, quality_binding);
+                checkpoint(cx)?;
+                let mut index = result?;
+                if let Some(native) = native {
+                    native.load(Some(cx), paths, &mut index)?;
+                }
+                Ok(index)
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn relocate_admitted_v2_with(
+        &self,
+        cx: &Cx,
+        expected: &Arc<TwoTierIndex>,
+        paths: TwoTierIndexPaths,
+        fast_binding: &FsviV2IdentityBinding,
+        quality_binding: Option<&FsviV2IdentityBinding>,
+        native: Option<NativeCachePolicy>,
+        load: impl FnOnce(&TwoTierIndexPaths, Option<&NativeCachePolicy>) -> SearchResult<TwoTierIndex>,
+    ) -> SearchResult<bool> {
+        checkpoint(cx)?;
+        let Some(previous) = self.snapshot_if_current(expected) else {
+            return Ok(false);
+        };
+        validate_bindings(&paths, fast_binding, quality_binding)?;
+        validate_successor_bindings(expected, fast_binding, quality_binding)?;
+        let base = std::env::current_dir()?;
+        let paths = paths.into_absolute_from(&base)?;
+        let native = native
+            .map(|policy| policy.into_absolute(&base))
+            .transpose()?;
+        match (&previous.native_reload, &native) {
+            (None, None) => {}
+            (Some(before), Some(after)) => before.validate_successor_policy(after)?,
+            _ => {
+                return Err(rejected(
+                    "relocate",
+                    "generation relocation cannot change the retained exact/native retrieval policy",
+                ));
+            }
+        }
+        let recipe_changed =
+            previous.open_spec.explicit_paths() != Some(&paths) || previous.native_reload != native;
+        if recipe_changed
+            && expected.fast_admitted_binding().is_none_or(|binding| {
+                fast_binding.generation().sequence <= binding.generation().sequence
+            })
+        {
+            return Err(rejected(
+                "relocate",
+                "new artifact paths require a strictly newer admitted generation",
+            ));
+        }
+        checkpoint(cx)?;
+        let result = load(&paths, native.as_ref());
+        checkpoint(cx)?;
+        let candidate = result?;
+        if candidate.fast_index_path() != paths.fast_index()
+            || candidate.quality_index_path() != paths.quality_index()
+            || candidate.fast_admitted_binding() != Some(fast_binding)
+            || candidate.quality_admitted_binding() != quality_binding
+        {
+            return Err(rejected(
+                "relocate",
+                "loaded candidate differs from its selected artifact recipe or bindings",
+            ));
+        }
+        if let Some(policy) = &native {
+            policy.validate_presence(&candidate)?;
+        } else {
+            validate_admitted(&candidate)?;
+        }
+        let successor = CachedIndex {
+            index: Arc::new(candidate),
+            open_spec: IndexOpenSpec::Explicit(paths),
+            native_reload: native,
+        };
+        let retired = {
+            let mut current = self.write_index();
+            checkpoint(cx)?;
+            if !Arc::ptr_eq(&current.index, expected) {
+                return Ok(false);
+            }
+            validate_retained_replacement(&current.index, &successor.index)?;
+            checkpoint(cx)?;
+            std::mem::replace(&mut *current, successor)
+        };
+        tracing::debug!(
+            target: "frankensearch.cache",
+            "installed relocated v2 cache generation and reload recipe"
         );
         drop(retired);
         Ok(true)

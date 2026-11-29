@@ -62,7 +62,7 @@ fn open(
     quality: Option<&FsviV2IdentityBinding>,
 ) -> TwoTierIndex {
     open_exact(
-        cache.index_paths().unwrap(),
+        &cache.index_paths().unwrap(),
         cache.config.clone(),
         fast,
         quality,
@@ -398,6 +398,18 @@ fn every_replace_entry_rejects_same_generation_content_or_coverage_changes() {
                     .reload_admitted_v2_if_current(&cx, &retained, &fast, Some(&quality))
                     .is_err()
             );
+            assert!(
+                cache
+                    .relocate_admitted_v2_if_current(
+                        &cx,
+                        &retained,
+                        cache.index_paths().unwrap(),
+                        &fast,
+                        Some(&quality),
+                        None,
+                    )
+                    .is_err()
+            );
             assert!(Arc::ptr_eq(&retained, &cache.current()));
             assert_eq!(fs::read(dir.path().join("fast.fsvi")).unwrap(), bytes);
         }
@@ -524,7 +536,7 @@ fn a_v2_cache_cannot_be_downgraded_to_legacy_or_foreign_paths() {
         writer.finish().unwrap();
         fs::rename(staged, &path).unwrap();
         let legacy =
-            TwoTierIndex::open_with_paths(cache.index_paths().unwrap(), TwoTierConfig::default())
+            TwoTierIndex::open_with_paths(&cache.index_paths().unwrap(), TwoTierConfig::default())
                 .unwrap();
         assert!(cache.replace(legacy).is_err());
         assert!(cache.reload().is_err());
@@ -544,5 +556,277 @@ fn a_v2_cache_cannot_be_downgraded_to_legacy_or_foreign_paths() {
                 .is_err()
         );
         assert!(Arc::ptr_eq(&retained, &cache.current()));
+    });
+}
+
+#[test]
+fn generation_relocation_keeps_immutable_predecessors_and_reloads_new_paths() {
+    run_test_with_cx(|cx| async move {
+        for quality_ids in [None, Some(&["new"][..]), Some(&["quality-only"][..])] {
+            let old_dir = tempfile::tempdir().unwrap();
+            let new_dir = tempfile::tempdir().unwrap();
+            let first = binding("fast", 2, 5, 7);
+            let old_quality = quality_ids.map(|_| binding("quality", 3, 5, 7));
+            write(&old_dir.path().join("fast.fsvi"), &first, &["old"], 0);
+            if let Some(quality) = &old_quality {
+                write(&old_dir.path().join("quality.fsvi"), quality, &["old"], 1);
+            }
+            let cache = cache(&cx, old_dir.path(), &first, old_quality.as_ref());
+            let retained = cache.current();
+            let old_paths = cache.index_paths().unwrap();
+            let before = fs::read(old_paths.fast_index()).unwrap();
+            let next = binding("fast", 2, 6, 8);
+            let next_quality = quality_ids.map(|_| binding("quality", 3, 6, 8));
+            let mut paths = TwoTierIndexPaths::new(new_dir.path().join("fast.fsvi"));
+            write(paths.fast_index(), &next, &["new", "tail"], 1);
+            if let (Some(ids), Some(quality)) = (quality_ids, &next_quality) {
+                paths = paths.with_quality_index(new_dir.path().join("quality.fsvi"));
+                write(paths.quality_index().unwrap(), quality, ids, 0);
+            }
+            let candidate =
+                open_exact(&paths, cache.config.clone(), &next, next_quality.as_ref()).unwrap();
+            assert!(
+                cache
+                    .replace_admitted_v2_if_current(&cx, &retained, candidate)
+                    .is_err(),
+                "the existing fixed-path API must retain its refusal"
+            );
+            assert_eq!(cache.index_paths(), Some(old_paths));
+            assert!(
+                cache
+                    .relocate_admitted_v2_if_current(
+                        &cx,
+                        &retained,
+                        paths.clone(),
+                        &next,
+                        next_quality.as_ref(),
+                        None,
+                    )
+                    .unwrap()
+            );
+            assert_eq!(cache.index_paths(), Some(paths.clone()));
+            assert_eq!(
+                cache.dir(),
+                old_dir.path(),
+                "sentinel directory stays fixed"
+            );
+            cache
+                .reload()
+                .expect("reload must follow the successor recipe");
+            let current = cache.current();
+            assert_eq!(current.fast_index_path(), paths.fast_index());
+            assert_eq!(current.fast_admitted_binding(), Some(&next));
+            assert_eq!(current.quality_admitted_binding(), next_quality.as_ref());
+            assert_eq!(
+                current.fast_vector_for_doc_id("new").unwrap(),
+                Some(vec![0.0, 1.0])
+            );
+            if let Some(ids) = quality_ids {
+                let owner = current.quality_admitted_owner().unwrap();
+                assert_eq!(owner.live_count(), ids.len());
+                assert_eq!(owner.doc_id_at(0).unwrap(), ids[0]);
+            }
+            assert_eq!(
+                retained.fast_vector_for_doc_id("old").unwrap(),
+                Some(vec![1.0, 0.0])
+            );
+            assert_eq!(fs::read(old_dir.path().join("fast.fsvi")).unwrap(), before);
+            assert!(
+                !new_dir
+                    .path()
+                    .join(super::super::SENTINEL_FILENAME)
+                    .exists()
+            );
+        }
+    });
+}
+
+#[test]
+fn generation_relocation_refuses_identity_topology_and_same_generation_path_drift_before_io() {
+    run_test_with_cx(|cx| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let original = binding("fast", 2, 5, 7);
+        write(&dir.path().join("fast.fsvi"), &original, &["old"], 0);
+        let cache = cache(&cx, dir.path(), &original, None);
+        let retained = cache.current();
+        let original_paths = cache.index_paths();
+        for field in [
+            "space",
+            "producer",
+            "input",
+            "storage",
+            "same-generation",
+            "older",
+            "topology",
+        ] {
+            let mut identity = original.frozen_identity().identity.clone();
+            match field {
+                "space" => {
+                    identity.space.logical_model_id.push_str("-other");
+                    identity.producer.space_fingerprint = identity.space.fingerprint();
+                }
+                "producer" => identity.producer.implementation_revision.push_str("-other"),
+                "input" => {
+                    identity.input.doc_id_semantics.push_str("-other");
+                    identity.space.input_contract_fingerprint = identity.input.fingerprint();
+                    identity.producer.space_fingerprint = identity.space.fingerprint();
+                }
+                "storage" => identity.storage.quantization = QuantizationFormat::F16,
+                _ => {}
+            }
+            let generation = match field {
+                "same-generation" => original.generation(),
+                "older" => ArtifactGenerationIdentityV1::new(4, [8; 16]).unwrap(),
+                _ => ArtifactGenerationIdentityV1::new(6, [8; 16]).unwrap(),
+            };
+            let next = FsviV2IdentityBinding::new(generation, identity.freeze().unwrap()).unwrap();
+            let mut paths = TwoTierIndexPaths::new(dir.path().join("absent-fast.fsvi"));
+            let quality = (field == "topology").then(|| binding("quality", 3, 6, 8));
+            if quality.is_some() {
+                paths = paths.with_quality_index(dir.path().join("absent-quality.fsvi"));
+            }
+            let error = cache
+                .relocate_admitted_v2_if_current(
+                    &cx,
+                    &retained,
+                    paths,
+                    &next,
+                    quality.as_ref(),
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(error, SearchError::InvalidConfig { .. }),
+                "{field}: {error:?}"
+            );
+            assert!(Arc::ptr_eq(&retained, &cache.current()));
+            assert_eq!(cache.index_paths(), original_paths);
+        }
+        cache.reload().unwrap();
+    });
+}
+
+#[test]
+fn failed_or_cancelled_generation_relocation_preserves_the_previous_reload_recipe() {
+    run_test_with_cx(|cx| async move {
+        let old_dir = tempfile::tempdir().unwrap();
+        let new_dir = tempfile::tempdir().unwrap();
+        let first = binding("fast", 2, 5, 7);
+        let quality = binding("quality", 3, 5, 7);
+        write(&old_dir.path().join("fast.fsvi"), &first, &["old"], 0);
+        write(&old_dir.path().join("quality.fsvi"), &quality, &["old"], 1);
+        let cache = cache(&cx, old_dir.path(), &first, Some(&quality));
+        let retained = cache.current();
+        let old_paths = cache.index_paths();
+        let next = binding("fast", 2, 6, 8);
+        let next_quality = binding("quality", 3, 6, 8);
+        let paths = TwoTierIndexPaths::new(new_dir.path().join("fast.fsvi"))
+            .with_quality_index(new_dir.path().join("quality.fsvi"));
+        write(paths.fast_index(), &next, &["new"], 1);
+        assert!(
+            cache
+                .relocate_admitted_v2_if_current(
+                    &cx,
+                    &retained,
+                    paths.clone(),
+                    &next,
+                    Some(&next_quality),
+                    None,
+                )
+                .is_err(),
+            "missing required quality cannot install half a recipe"
+        );
+        assert!(Arc::ptr_eq(&retained, &cache.current()));
+        assert_eq!(cache.index_paths(), old_paths);
+        write(paths.quality_index().unwrap(), &next_quality, &["new"], 0);
+        let error = cache
+            .relocate_admitted_v2_with(
+                &cx,
+                &retained,
+                paths,
+                &next,
+                Some(&next_quality),
+                None,
+                |paths, _| {
+                    let candidate =
+                        open_exact(paths, cache.config.clone(), &next, Some(&next_quality))?;
+                    cx.set_cancel_requested(true);
+                    Ok(candidate)
+                },
+            )
+            .unwrap_err();
+        cx.set_cancel_requested(false);
+        assert!(matches!(error, SearchError::Cancelled { .. }));
+        assert!(Arc::ptr_eq(&retained, &cache.current()));
+        assert_eq!(cache.index_paths(), old_paths);
+        cache.reload().unwrap();
+        assert_eq!(cache.current().fast_admitted_binding(), Some(&first));
+    });
+}
+
+#[test]
+fn a_losing_generation_relocation_cannot_restore_its_obsolete_recipe() {
+    run_test_with_cx(|cx| async move {
+        let old_dir = tempfile::tempdir().unwrap();
+        let slow_dir = tempfile::tempdir().unwrap();
+        let winner_dir = tempfile::tempdir().unwrap();
+        let first = binding("fast", 2, 5, 7);
+        let slow = binding("fast", 2, 6, 8);
+        let winner = binding("fast", 2, 7, 9);
+        write(&old_dir.path().join("fast.fsvi"), &first, &["old"], 0);
+        let slow_paths = TwoTierIndexPaths::new(slow_dir.path().join("fast.fsvi"));
+        let winner_paths = TwoTierIndexPaths::new(winner_dir.path().join("fast.fsvi"));
+        write(slow_paths.fast_index(), &slow, &["slow"], 1);
+        write(winner_paths.fast_index(), &winner, &["winner"], 1);
+        let cache = cache(&cx, old_dir.path(), &first, None);
+        let retained = cache.current();
+        let installed = cache
+            .relocate_admitted_v2_with(&cx, &retained, slow_paths, &slow, None, None, |paths, _| {
+                let candidate = open_exact(paths, cache.config.clone(), &slow, None)?;
+                assert!(cache.relocate_admitted_v2_if_current(
+                    &cx,
+                    &retained,
+                    winner_paths.clone(),
+                    &winner,
+                    None,
+                    None,
+                )?);
+                Ok(candidate)
+            })
+            .unwrap();
+        assert!(!installed);
+        assert_eq!(cache.index_paths(), Some(winner_paths));
+        assert!(
+            !cache
+                .relocate_admitted_v2_if_current(
+                    &cx,
+                    &retained,
+                    TwoTierIndexPaths::new("absent-stale-candidate.fsvi"),
+                    &slow,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            "stale token refuses before opening a nonexistent file"
+        );
+        cache.reload().unwrap();
+        assert_eq!(cache.current().fast_admitted_binding(), Some(&winner));
+        assert_eq!(
+            cache
+                .current()
+                .fast_admitted_owner()
+                .unwrap()
+                .doc_id_at(0)
+                .unwrap(),
+            "winner"
+        );
+        assert_eq!(
+            retained
+                .fast_admitted_owner()
+                .unwrap()
+                .doc_id_at(0)
+                .unwrap(),
+            "old"
+        );
     });
 }

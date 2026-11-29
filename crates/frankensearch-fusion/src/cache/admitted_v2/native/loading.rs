@@ -158,10 +158,10 @@ impl IndexCache {
         F: FnOnce(&Cx, ReloadInput) -> SearchResult<TwoTierIndex> + Send + 'static,
     {
         checkpoint(cx)?;
-        if !Arc::ptr_eq(&self.current(), expected) {
+        let Some(snapshot) = self.snapshot_if_current(expected) else {
             return Ok(false);
-        }
-        let paths = self.index_paths().ok_or_else(|| {
+        };
+        let paths = snapshot.open_spec.explicit_paths().ok_or_else(|| {
             super::super::rejected("reload", "selected v2 reload requires explicit cache paths")
         })?;
         super::super::validate_bindings(paths, fast_binding, quality_binding)?;
@@ -171,12 +171,12 @@ impl IndexCache {
             config: self.config.clone(),
             fast: fast_binding.clone(),
             quality: quality_binding.cloned(),
-            native: self.native_reload.clone(),
+            native: snapshot.native_reload.clone(),
         };
         let candidate = on_pool(cx, pool, move |request| load(request, input)).await?;
         // Installation stays outside the worker. Existing install gates recheck
         // the token, cancellation, all identities and content under the lock.
-        if self.native_reload.is_some() {
+        if snapshot.native_reload.is_some() {
             self.install_loaded_native(Some(cx), expected, candidate)
         } else {
             self.replace_admitted_v2_if_current(cx, expected, candidate)
@@ -473,7 +473,7 @@ mod tests {
                 assert_eq!(index.quality_admitted_binding(), Some(&fixture.quality));
                 assert_eq!(ids(&cx, &index, false), ["fast", "shared"]);
                 assert_eq!(ids(&cx, &index, true), ["quality-only", "shared"]);
-                assert_eq!(cache.native_cache_policy(), fixture.native().as_ref());
+                assert_eq!(cache.native_cache_policy(), fixture.native());
                 assert_eq!(image(fixture.directory.path()), before);
             }
         });

@@ -13,7 +13,7 @@ use frankensearch_core::{SearchResult, TwoTierConfig};
 use frankensearch_index::native_hnsw::{HnswParams, native_hnsw_generation_receipt_path};
 use frankensearch_index::{FsviV2IdentityBinding, TwoTierIndex, TwoTierIndexPaths};
 
-use super::super::{IndexCache, IndexOpenSpec, StalenessDetector, absolute_from};
+use super::super::{CachedIndex, IndexCache, IndexOpenSpec, StalenessDetector, absolute_from};
 use super::{checkpoint, open_exact, rejected, validate_retained_replacement};
 
 mod loading;
@@ -33,12 +33,13 @@ pub struct NativeCacheTier {
     pub seed: u64,
 }
 
-/// Immutable per-tier native retrieval policy for an identity-bound cache.
+/// Per-tier native retrieval policy for an identity-bound cache.
 ///
 /// A missing entry explicitly keeps that tier exact. At least one graph must
 /// be supplied; a quality graph requires a selected quality vector tier. Paths
-/// are frozen with the vector paths at construction and never rebound by reload.
-/// Use a new cache to change the graph paths, parameters, seed or tier policy.
+/// are frozen with the vector paths at construction and never rebound by ordinary
+/// reload. Explicit generation relocation may advance the graph paths together
+/// with the vector paths; parameters, seed and tier policy remain unchanged.
 ///
 /// This is read-only graph/source admission in trusted stable directories, not
 /// a composite publication authority or an externally pinned graph digest. The
@@ -59,7 +60,7 @@ fn checked(cx: Option<&Cx>) -> SearchResult<()> {
 }
 
 impl NativeCachePolicy {
-    fn into_absolute(mut self, base: &Path) -> SearchResult<Self> {
+    pub(super) fn into_absolute(mut self, base: &Path) -> SearchResult<Self> {
         if self.fast.is_none() && self.quality.is_none() {
             return Err(rejected(
                 "native_policy",
@@ -76,7 +77,7 @@ impl NativeCachePolicy {
     /// All vector, graph and receipt roles must be existing distinct files.
     /// These checks precede vector decoding or native graph admission. Paths
     /// remain a trusted-directory protocol, not hostile-filesystem capabilities.
-    fn validate_paths(&self, paths: &TwoTierIndexPaths) -> SearchResult<()> {
+    pub(super) fn validate_paths(&self, paths: &TwoTierIndexPaths) -> SearchResult<()> {
         if self.quality.is_some() && paths.quality_index().is_none() {
             return Err(rejected(
                 "native_policy",
@@ -142,7 +143,7 @@ impl NativeCachePolicy {
         self.validate_presence(index)
     }
 
-    fn validate_presence(&self, index: &TwoTierIndex) -> SearchResult<()> {
+    pub(super) fn validate_presence(&self, index: &TwoTierIndex) -> SearchResult<()> {
         if index.has_native_fast_hnsw() != self.fast.is_some()
             || index.has_native_quality_hnsw() != self.quality.is_some()
         {
@@ -150,6 +151,26 @@ impl NativeCachePolicy {
                 "native_policy",
                 "loaded retrieval differs from the retained native policy",
             ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_successor_policy(&self, successor: &Self) -> SearchResult<()> {
+        for (before, after) in [
+            (&self.fast, &successor.fast),
+            (&self.quality, &successor.quality),
+        ] {
+            match (before, after) {
+                (None, None) => {}
+                (Some(before), Some(after))
+                    if before.params == after.params && before.seed == after.seed => {}
+                _ => {
+                    return Err(rejected(
+                        "native_policy",
+                        "generation relocation must preserve native tier presence, parameters and seed",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -204,19 +225,22 @@ impl IndexCache {
         native.load(Some(cx), &paths, &mut index)?;
         checkpoint(cx)?;
         Ok(Self {
-            inner: RwLock::new(Arc::new(index)),
+            inner: RwLock::new(CachedIndex {
+                index: Arc::new(index),
+                open_spec: IndexOpenSpec::Explicit(paths),
+                native_reload: Some(native),
+            }),
             detector,
-            open_spec: IndexOpenSpec::Explicit(paths),
             state_dir,
             config,
-            native_reload: Some(native),
         })
     }
 
-    /// Native graph paths and policy retained for every reload, if opted in.
+    /// Snapshot of the native graph paths and policy retained for reloads.
+    /// An explicit generation relocation may publish newer paths afterwards.
     #[must_use]
-    pub const fn native_cache_policy(&self) -> Option<&NativeCachePolicy> {
-        self.native_reload.as_ref()
+    pub fn native_cache_policy(&self) -> Option<NativeCachePolicy> {
+        self.read_index().native_reload.clone()
     }
 
     // Only cache-owned loaders may enter here: public prebuilt replacement
@@ -228,28 +252,28 @@ impl IndexCache {
         candidate: TwoTierIndex,
     ) -> SearchResult<bool> {
         checked(cx)?;
-        let policy = self.native_reload.as_ref().ok_or_else(|| {
-            rejected(
-                "native_policy",
-                "native installation requires an opted-in cache",
-            )
-        })?;
-        let paths = self.index_paths().ok_or_else(|| {
-            rejected(
-                "native_paths",
-                "native installation requires explicit vector paths",
-            )
-        })?;
         let candidate = Arc::new(candidate);
         let retired = {
             let mut current = self.write_index();
             checked(cx)?;
-            if !Arc::ptr_eq(&current, expected) {
+            if !Arc::ptr_eq(&current.index, expected) {
                 return Ok(false);
             }
-            if current.fast_index_path() != paths.fast_index()
+            let policy = current.native_reload.as_ref().ok_or_else(|| {
+                rejected(
+                    "native_policy",
+                    "native installation requires an opted-in cache",
+                )
+            })?;
+            let paths = current.open_spec.explicit_paths().ok_or_else(|| {
+                rejected(
+                    "native_paths",
+                    "native installation requires explicit vector paths",
+                )
+            })?;
+            if current.index.fast_index_path() != paths.fast_index()
                 || candidate.fast_index_path() != paths.fast_index()
-                || current.quality_index_path() != paths.quality_index()
+                || current.index.quality_index_path() != paths.quality_index()
                 || candidate.quality_index_path() != paths.quality_index()
             {
                 return Err(rejected(
@@ -257,11 +281,11 @@ impl IndexCache {
                     "replacement differs from retained vector paths",
                 ));
             }
-            policy.validate_presence(&current)?;
+            policy.validate_presence(&current.index)?;
             policy.validate_presence(&candidate)?;
-            validate_retained_replacement(&current, &candidate)?;
+            validate_retained_replacement(&current.index, &candidate)?;
             checked(cx)?;
-            std::mem::replace(&mut *current, candidate)
+            std::mem::replace(&mut current.index, candidate)
         };
         // No cancellation point follows visible installation. Drop large old
         // graphs after unlocking; a slow destructor cannot block snapshot reads.

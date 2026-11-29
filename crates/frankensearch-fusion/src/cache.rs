@@ -364,6 +364,16 @@ impl IndexOpenSpec {
     }
 }
 
+/// One publication unit: retained bytes and the recipe that can reopen them.
+/// Keeping these under one lock prevents a reload from combining a predecessor
+/// token with a successor's immutable artifact paths.
+#[derive(Clone, Debug)]
+struct CachedIndex {
+    index: Arc<TwoTierIndex>,
+    open_spec: IndexOpenSpec,
+    native_reload: Option<NativeCachePolicy>,
+}
+
 /// Identity observations from the retained object, never a second path open.
 /// Legacy labels can reject an obvious mismatch but cannot attest a space.
 #[derive(Debug, Clone, Copy)]
@@ -511,18 +521,14 @@ impl<'a> TierCacheIdentity<'a> {
 /// ```
 #[derive(Debug)]
 pub struct IndexCache {
-    /// Current index behind an atomic swap.
-    inner: RwLock<Arc<TwoTierIndex>>,
+    /// Current index and its reopen recipe behind one atomic swap.
+    inner: RwLock<CachedIndex>,
     /// Staleness detection strategy.
     detector: Box<dyn StalenessDetector>,
-    /// How the index must be reopened after an on-disk update.
-    open_spec: IndexOpenSpec,
     /// Directory containing the cache sentinel and other staleness state.
     state_dir: PathBuf,
     /// Configuration for opening replacement indices.
     config: TwoTierConfig,
-    /// Immutable read-only native graph recipe; never changed by replacement.
-    native_reload: Option<NativeCachePolicy>,
 }
 
 impl IndexCache {
@@ -550,12 +556,14 @@ impl IndexCache {
             "index cache opened"
         );
         Ok(Self {
-            inner: RwLock::new(Arc::new(index)),
+            inner: RwLock::new(CachedIndex {
+                index: Arc::new(index),
+                open_spec,
+                native_reload: None,
+            }),
             detector,
-            open_spec,
             state_dir,
             config,
-            native_reload: None,
         })
     }
 
@@ -592,27 +600,34 @@ impl IndexCache {
             "index cache opened from explicit paths"
         );
         Ok(Self {
-            inner: RwLock::new(Arc::new(index)),
+            inner: RwLock::new(CachedIndex {
+                index: Arc::new(index),
+                open_spec,
+                native_reload: None,
+            }),
             detector,
-            open_spec,
             state_dir,
             config,
-            native_reload: None,
         })
     }
 
-    fn read_index(&self) -> RwLockReadGuard<'_, Arc<TwoTierIndex>> {
+    fn read_index(&self) -> RwLockReadGuard<'_, CachedIndex> {
         self.inner.read().unwrap_or_else(|poisoned| {
             warn!("index cache rwlock poisoned on read; using recovered state");
             poisoned.into_inner()
         })
     }
 
-    fn write_index(&self) -> RwLockWriteGuard<'_, Arc<TwoTierIndex>> {
+    fn write_index(&self) -> RwLockWriteGuard<'_, CachedIndex> {
         self.inner.write().unwrap_or_else(|poisoned| {
             warn!("index cache rwlock poisoned on write; using recovered state");
             poisoned.into_inner()
         })
+    }
+
+    fn snapshot_if_current(&self, expected: &Arc<TwoTierIndex>) -> Option<CachedIndex> {
+        let current = self.read_index();
+        Arc::ptr_eq(&current.index, expected).then(|| current.clone())
     }
 
     /// Get a snapshot of the current index.
@@ -623,7 +638,7 @@ impl IndexCache {
     /// optimistic replacement token for [`Self::replace_if_current`].
     #[must_use]
     pub fn current(&self) -> Arc<TwoTierIndex> {
-        self.read_index().clone()
+        Arc::clone(&self.read_index().index)
     }
 
     /// Atomically replace the cached index with a new one.
@@ -688,18 +703,18 @@ impl IndexCache {
         let candidate = Arc::new(new_index);
         let retired = {
             let mut guard = self.write_index();
-            if expected.is_some_and(|snapshot| !Arc::ptr_eq(&guard, snapshot)) {
+            if expected.is_some_and(|snapshot| !Arc::ptr_eq(&guard.index, snapshot)) {
                 return Ok(false);
             }
-            if self.native_reload.is_some() {
+            if guard.native_reload.is_some() {
                 return Err(SearchError::InvalidConfig {
                     field: "index_cache.replace".to_owned(),
                     value: "native-policy".to_owned(),
                     reason: "native caches require reload or reload_admitted_v2_if_current; prebuilt replacement cannot attest the retained graph recipe".to_owned(),
                 });
             }
-            Self::validate_replacement(&guard, &candidate, &current_dir)?;
-            std::mem::replace(&mut *guard, candidate)
+            Self::validate_replacement(&guard.index, &candidate, &current_dir)?;
+            std::mem::replace(&mut guard.index, candidate)
         };
         debug!(
             target: "frankensearch.cache",
@@ -776,14 +791,14 @@ impl IndexCache {
 
     fn reload_with(
         &self,
-        load: impl FnOnce(&TwoTierIndex) -> SearchResult<TwoTierIndex>,
+        load: impl FnOnce(&CachedIndex) -> SearchResult<TwoTierIndex>,
     ) -> SearchResult<()> {
-        let expected = self.current();
-        let candidate = load(&expected)?;
-        let installed = if self.native_reload.is_some() {
-            self.install_loaded_native(None, &expected, candidate)?
+        let snapshot = self.read_index().clone();
+        let candidate = load(&snapshot)?;
+        let installed = if snapshot.native_reload.is_some() {
+            self.install_loaded_native(None, &snapshot.index, candidate)?
         } else {
-            self.replace_if_current(&expected, candidate)?
+            self.replace_if_current(&snapshot.index, candidate)?
         };
         if !installed {
             return Err(SearchError::InvalidConfig {
@@ -822,10 +837,11 @@ impl IndexCache {
         &self.state_dir
     }
 
-    /// Explicit artifact paths retained for reloads, when configured.
+    /// Snapshot of the explicit artifact paths retained for reloads, if configured.
+    /// A concurrent explicit relocation may publish a newer recipe afterwards.
     #[must_use]
-    pub const fn index_paths(&self) -> Option<&TwoTierIndexPaths> {
-        self.open_spec.explicit_paths()
+    pub fn index_paths(&self) -> Option<TwoTierIndexPaths> {
+        self.read_index().open_spec.explicit_paths().cloned()
     }
 
     /// Reference to the current configuration.
@@ -1410,7 +1426,7 @@ mod tests {
 
         assert_eq!(old.doc_count(), 3);
         assert_eq!(old.fast_index_path(), fast_path);
-        assert_eq!(cache.index_paths(), Some(&paths));
+        assert_eq!(cache.index_paths(), Some(paths));
         assert!(!state_dir.join(VECTOR_INDEX_FAST_FILENAME).exists());
 
         write_index(
@@ -2064,7 +2080,7 @@ mod tests {
         // Deterministic interleaving at the real loader boundary; no sleeps.
         let error = cache
             .reload_with(|observed| {
-                assert!(std::ptr::eq(observed, original.as_ref()));
+                assert!(Arc::ptr_eq(&observed.index, &original));
                 cache.replace(newer).expect("concurrent publication");
                 Ok(stale)
             })

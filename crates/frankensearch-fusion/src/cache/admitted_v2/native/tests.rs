@@ -220,7 +220,7 @@ fn persisted_native_cache_reopens_every_tier_policy_without_writes() {
                 if quality_vectors {
                     assert_eq!(quality_ids(&cx, &current), ["old"]);
                 }
-                assert_eq!(cache.native_cache_policy(), Some(&fixture.policy));
+                assert_eq!(cache.native_cache_policy(), Some(fixture.policy.clone()));
             }
             drop(cache);
             let restarted = fixture.open(&cx);
@@ -455,11 +455,18 @@ fn native_cancelled_and_competing_selected_reloads_keep_one_complete_snapshot() 
         let cache = fixture.open(&cx);
         let old = cache.current();
         let error = cache
-            .reload_admitted_v2_with(&cx, &old, &fixture.fast, fixture.quality.as_ref(), |_| {
-                let candidate = cache.open_for_reload(&old)?;
-                cx.set_cancel_requested(true);
-                Ok(candidate)
-            })
+            .reload_admitted_v2_with(
+                &cx,
+                &old,
+                &fixture.fast,
+                fixture.quality.as_ref(),
+                |_, _| {
+                    let candidate =
+                        cache.open_for_reload(&cache.snapshot_if_current(&old).unwrap())?;
+                    cx.set_cancel_requested(true);
+                    Ok(candidate)
+                },
+            )
             .unwrap_err();
         cx.set_cancel_requested(false);
         assert!(matches!(error, SearchError::Cancelled { .. }));
@@ -490,6 +497,124 @@ fn native_cancelled_and_competing_selected_reloads_keep_one_complete_snapshot() 
         assert!(current.has_native_fast_hnsw() && current.has_native_quality_hnsw());
         assert_eq!(fast_ids(&cx, &current), fast_ids(&cx, &old));
         assert_eq!(quality_ids(&cx, &current), quality_ids(&cx, &old));
+    });
+}
+
+#[test]
+fn native_generation_relocation_moves_the_complete_vector_and_graph_recipe() {
+    run_test_with_cx(|cx| async move {
+        for (fast_graph, quality_graph) in [(true, false), (false, true), (true, true)] {
+            let previous = Fixture::new(fast_graph, quality_graph, true);
+            let successor = Fixture::new(fast_graph, quality_graph, true);
+            let cache = previous.open(&cx);
+            let retained = cache.current();
+            let before = image(previous.directory.path());
+            let (fast, quality) = successor.stage_vectors(6, 8);
+            let mut index = open_exact(
+                &successor.paths,
+                cache.config.clone(),
+                &fast,
+                Some(&quality),
+            )
+            .unwrap();
+            persist(&cx, &mut index, &successor.policy, true);
+            persist(&cx, &mut index, &successor.policy, false);
+            let after = image(successor.directory.path());
+            assert!(
+                cache
+                    .relocate_admitted_v2_if_current(
+                        &cx,
+                        &retained,
+                        successor.paths.clone(),
+                        &fast,
+                        Some(&quality),
+                        Some(successor.policy.clone()),
+                    )
+                    .unwrap()
+            );
+            assert_eq!(cache.index_paths(), Some(successor.paths.clone()));
+            assert_eq!(cache.native_cache_policy(), Some(successor.policy.clone()));
+            for _ in 0..2 {
+                cache
+                    .reload()
+                    .expect("reload every relocated graph and receipt");
+                let current = cache.current();
+                assert_eq!(current.has_native_fast_hnsw(), fast_graph);
+                assert_eq!(current.has_native_quality_hnsw(), quality_graph);
+                assert_eq!(fast_ids(&cx, &current), ["new", "second"]);
+                assert_eq!(quality_ids(&cx, &current), ["new", "second"]);
+                assert_eq!(current.fast_admitted_binding(), Some(&fast));
+                assert_eq!(current.quality_admitted_binding(), Some(&quality));
+            }
+            assert_eq!(fast_ids(&cx, &retained), ["old"]);
+            assert_eq!(quality_ids(&cx, &retained), ["old"]);
+            assert_eq!(image(previous.directory.path()), before);
+            assert_eq!(image(successor.directory.path()), after);
+        }
+    });
+}
+
+#[test]
+fn native_generation_relocation_refuses_policy_drift_and_incomplete_graphs() {
+    run_test_with_cx(|cx| async move {
+        let previous = Fixture::new(true, true, true);
+        let successor = Fixture::new(true, true, true);
+        let cache = previous.open(&cx);
+        let retained = cache.current();
+        let (fast, quality) = successor.stage_vectors(6, 8);
+        let mut index = open_exact(
+            &successor.paths,
+            cache.config.clone(),
+            &fast,
+            Some(&quality),
+        )
+        .unwrap();
+        persist(&cx, &mut index, &successor.policy, true);
+        // The required quality graph still binds generation 5. Loading a valid
+        // fast graph must not publish a partially advanced recipe.
+        assert!(
+            cache
+                .relocate_admitted_v2_if_current(
+                    &cx,
+                    &retained,
+                    successor.paths.clone(),
+                    &fast,
+                    Some(&quality),
+                    Some(successor.policy.clone()),
+                )
+                .is_err()
+        );
+        persist(&cx, &mut index, &successor.policy, false);
+        for case in ["exact", "fast-only", "seed", "parameters"] {
+            let mut policy = successor.policy.clone();
+            match case {
+                "fast-only" => policy.quality = None,
+                "seed" => policy.quality.as_mut().unwrap().seed += 1,
+                "parameters" => policy.fast.as_mut().unwrap().params.ef_search += 1,
+                _ => {}
+            }
+            let policy = (case != "exact").then_some(policy);
+            let error = cache
+                .relocate_admitted_v2_if_current(
+                    &cx,
+                    &retained,
+                    successor.paths.clone(),
+                    &fast,
+                    Some(&quality),
+                    policy,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(error, SearchError::InvalidConfig { .. }),
+                "{case}: {error:?}"
+            );
+            assert!(Arc::ptr_eq(&retained, &cache.current()));
+            assert_eq!(cache.index_paths(), Some(previous.paths.clone()));
+            assert_eq!(cache.native_cache_policy(), Some(previous.policy.clone()));
+        }
+        cache.reload().unwrap();
+        assert_eq!(fast_ids(&cx, &cache.current()), ["old"]);
+        assert_eq!(quality_ids(&cx, &cache.current()), ["old"]);
     });
 }
 
