@@ -153,9 +153,12 @@ fn validate_embedding_producer(
     actual: SearchResult<&EmbeddingIdentityBundleV1>,
     dimension: usize,
 ) -> SearchResult<()> {
-    if actual.is_ok_and(|identity| identity == expected)
-        && usize::try_from(expected.space.dimension).ok() == Some(dimension)
-    {
+    let identity_matches = match actual {
+        Ok(identity) => identity == expected,
+        Err(error @ SearchError::Cancelled { .. }) => return Err(error),
+        Err(_) => false,
+    };
+    if identity_matches && usize::try_from(expected.space.dimension).ok() == Some(dimension) {
         Ok(())
     } else {
         Err(embedding_identity_changed())
@@ -856,6 +859,7 @@ mod bound_completion_contract_tests {
         Identity,
         Dimension,
         MissingIdentity,
+        IdentityCancelled,
     }
 
     #[derive(Clone, Copy)]
@@ -916,6 +920,12 @@ mod bound_completion_contract_tests {
                 match self.drift {
                     Drift::Identity => return Ok(&self.foreign),
                     Drift::MissingIdentity => return Err(embedding_identity_changed()),
+                    Drift::IdentityCancelled => {
+                        return Err(SearchError::Cancelled {
+                            phase: "provider.identity.cancelled".to_owned(),
+                            reason: "original identity cancellation".to_owned(),
+                        });
+                    }
                     Drift::None | Drift::Dimension => {}
                 }
             }
@@ -1211,6 +1221,96 @@ mod bound_completion_contract_tests {
                 for state in [&synchronous, &asynchronous.0, &adapter.0.state] {
                     assert_eq!(state.identity_reads.load(Ordering::SeqCst), 1);
                     assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn identity_lookup_cancellation_remains_terminal_across_bound_entry_points() {
+        run_test_with_cx(|cx| async move {
+            for at_admission in [false, true] {
+                for completion in [Completion::Success, Completion::Failure] {
+                    for operation in ["single", "batch", "empty-batch"] {
+                        let synchronous = State::new(Drift::IdentityCancelled, completion);
+                        let asynchronous =
+                            RawAsync(State::new(Drift::IdentityCancelled, completion));
+                        let default_adapter =
+                            SyncEmbedderAdapter(State::new(Drift::IdentityCancelled, completion));
+                        let custom = custom_adapter(Drift::IdentityCancelled, completion);
+                        let states = [
+                            &synchronous,
+                            &asynchronous.0,
+                            &default_adapter.0,
+                            &custom.0.state,
+                        ];
+                        for state in states {
+                            state.changed.store(at_admission, Ordering::SeqCst);
+                        }
+                        let texts = if operation == "empty-batch" {
+                            &[][..]
+                        } else {
+                            &["a", "b"][..]
+                        };
+                        let errors = if operation == "single" {
+                            [
+                                synchronous.embed_bound_sync("a").unwrap_err(),
+                                asynchronous.embed_bound(&cx, "a").await.unwrap_err(),
+                                default_adapter.embed_bound(&cx, "a").await.unwrap_err(),
+                                custom.embed_bound(&cx, "a").await.unwrap_err(),
+                            ]
+                        } else {
+                            [
+                                synchronous.embed_batch_bound_sync(texts).unwrap_err(),
+                                asynchronous
+                                    .embed_batch_bound(&cx, texts)
+                                    .await
+                                    .unwrap_err(),
+                                default_adapter
+                                    .embed_batch_bound(&cx, texts)
+                                    .await
+                                    .unwrap_err(),
+                                custom.embed_batch_bound(&cx, texts).await.unwrap_err(),
+                            ]
+                        };
+                        for error in errors {
+                            match error {
+                                SearchError::Cancelled { phase, reason } => {
+                                    assert_eq!(phase, "provider.identity.cancelled");
+                                    assert_eq!(reason, "original identity cancellation");
+                                }
+                                other => panic!("identity cancellation was replaced: {other}"),
+                            }
+                        }
+                        assert!(!cx.is_cancel_requested());
+                        for (state, post_inference_reads) in states.into_iter().zip([2, 2, 3, 2]) {
+                            assert_eq!(
+                                state.calls.load(Ordering::SeqCst),
+                                usize::from(!at_admission)
+                            );
+                            assert_eq!(
+                                state.identity_reads.load(Ordering::SeqCst),
+                                if at_admission {
+                                    1
+                                } else {
+                                    post_inference_reads
+                                }
+                            );
+                            let widths = state.widths.lock().unwrap();
+                            if at_admission {
+                                assert!(widths.is_empty());
+                            } else {
+                                assert_eq!(
+                                    *widths,
+                                    vec![if operation == "single" {
+                                        1
+                                    } else {
+                                        texts.len()
+                                    }]
+                                );
+                            }
+                        }
+                    }
                 }
             }
         });
