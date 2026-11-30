@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 #[cfg(feature = "ann")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
@@ -534,6 +534,8 @@ impl NativeTierHnsw {
 /// Dual-index container used by progressive search orchestration.
 #[derive(Debug)]
 pub struct TwoTierIndex {
+    /// Distinct live IDs in this retained fast tier (including its resident WAL).
+    live_doc_count: OnceLock<usize>,
     fast_source: TierSource,
     quality_source: Option<TierSource>,
     native_fast_hnsw: Option<NativeTierHnsw>,
@@ -1000,6 +1002,7 @@ impl TwoTierIndex {
             .map(|identity| crate::fingerprint_hex(&identity.space_fingerprint));
 
         Ok(Self {
+            live_doc_count: OnceLock::new(),
             fast_source,
             quality_source,
             native_fast_hnsw: None,
@@ -1048,6 +1051,7 @@ impl TwoTierIndex {
     /// exposed, in tests or otherwise.
     #[cfg(test)]
     fn fast_tier_mut_for_test(&mut self) -> Option<&mut VectorIndex> {
+        self.live_doc_count.take();
         match &mut self.fast_source {
             TierSource::PathOpened(index) => Some(index),
             TierSource::AdmittedV2 { .. } => None,
@@ -2519,10 +2523,55 @@ impl TwoTierIndex {
         self.ann_fallback_count.load(AtomicOrdering::Relaxed)
     }
 
-    /// Number of documents in the fast tier (canonical document count).
+    /// Number of physical main-file rows in the fast tier, including tombstones.
+    /// This bounds main-file row ordinals. For source membership use [`Self::live_doc_count`].
     #[must_use]
     pub fn doc_count(&self) -> usize {
         self.fast_tier().record_count()
+    }
+
+    /// Number of distinct live fast-tier document IDs, including resident WAL
+    /// inserts and replacements. Unusable vectors still belong to the source
+    /// population. Uses the sealed witness for admitted v2. For a legacy index,
+    /// the first successful census streams the sorted main file using temporary
+    /// memory proportional to the resident WAL, then caches just the count.
+    /// Older files with noncanonical row order use a full membership scan.
+    ///
+    /// # Errors
+    ///
+    /// Propagates malformed main-file records or undecodable document IDs.
+    pub fn live_doc_count(&self) -> SearchResult<usize> {
+        if let Some(owner) = self.fast_admitted_owner() {
+            return Ok(owner.live_count());
+        }
+        if let Some(count) = self.live_doc_count.get() {
+            return Ok(*count);
+        }
+        let index = self.fast_tier();
+        let wal_ids: std::collections::HashSet<&str> =
+            index.wal_records().map(|(id, _)| id).collect();
+        let mut count = wal_ids.len();
+        let mut previous = None;
+        for physical in 0..index.record_count() {
+            let row = index.record_at(physical)?;
+            if crate::is_tombstoned_flags(row.flags) {
+                continue;
+            }
+            let id = index.doc_id_at(physical)?;
+            // The legacy reader admits the layout without certifying stored hashes.
+            let key = (crate::fnv1a_hash(id.as_bytes()), id);
+            if previous.is_some_and(|prior| key < prior) {
+                // An older writer may order colliding hashes differently.
+                // The full-ID inventory does not depend on physical order.
+                count = index.live_doc_ids()?.len();
+                break;
+            }
+            if previous != Some(key) && !wal_ids.contains(id) {
+                count += 1;
+            }
+            previous = Some(key);
+        }
+        Ok(*self.live_doc_count.get_or_init(|| count))
     }
 
     /// Upper bound on physical fast-tier candidates in this retained index.

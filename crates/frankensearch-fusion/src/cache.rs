@@ -38,7 +38,8 @@ pub const SENTINEL_VERSION: u32 = 1;
 pub struct IndexStaleness {
     /// Whether the index is considered stale.
     pub is_stale: bool,
-    /// Number of records in the current index.
+    /// Number of documents observed in the current index. The sentinel detector
+    /// counts distinct live fast-tier IDs across the main file and resident WAL.
     pub index_record_count: usize,
     /// Expected number of source documents, if known.
     pub estimated_source_count: Option<usize>,
@@ -248,6 +249,7 @@ impl Default for SentinelFileDetector {
 
 impl StalenessDetector for SentinelFileDetector {
     fn check(&self, index_dir: &Path, index: &TwoTierIndex) -> SearchResult<IndexStaleness> {
+        let live_docs = index.live_doc_count()?;
         let Some(sentinel) = IndexSentinel::read_from(index_dir)? else {
             debug!(
                 target: "frankensearch.cache",
@@ -255,7 +257,7 @@ impl StalenessDetector for SentinelFileDetector {
                 "sentinel file missing, index is stale"
             );
             return Ok(IndexStaleness::stale(
-                index.doc_count(),
+                live_docs,
                 "sentinel file missing (first run or deleted)",
             ));
         };
@@ -263,34 +265,32 @@ impl StalenessDetector for SentinelFileDetector {
         // Unknown schemas cannot establish freshness from familiar-looking fields.
         if sentinel.version != SENTINEL_VERSION {
             return Ok(IndexStaleness::stale(
-                index.doc_count(),
+                live_docs,
                 format!("unsupported sentinel version: {}", sentinel.version),
             ));
         }
 
         // Check document count mismatch between sentinel and index
-        if sentinel.source_count != index.doc_count() {
+        if sentinel.source_count != live_docs {
             return Ok(IndexStaleness::stale(
-                index.doc_count(),
+                live_docs,
                 format!(
-                    "document count mismatch: sentinel has {}, index has {}",
-                    sentinel.source_count,
-                    index.doc_count()
+                    "document count mismatch: sentinel has {}, index has {live_docs}",
+                    sentinel.source_count
                 ),
             ));
         }
 
         // Check expected source count from caller
         if let Some(expected) = self.expected_source_count
-            && expected != index.doc_count()
+            && expected != live_docs
         {
             return Ok(IndexStaleness {
                 is_stale: true,
-                index_record_count: index.doc_count(),
+                index_record_count: live_docs,
                 estimated_source_count: Some(expected),
                 reason: Some(format!(
-                    "source count mismatch: expected {expected}, index has {}",
-                    index.doc_count()
+                    "source count mismatch: expected {expected}, index has {live_docs}"
                 )),
             });
         }
@@ -304,7 +304,7 @@ impl StalenessDetector for SentinelFileDetector {
                 Some(_) => None,
             };
             if let Some(reason) = reason {
-                return Ok(IndexStaleness::stale(index.doc_count(), reason));
+                return Ok(IndexStaleness::stale(live_docs, reason));
             }
         }
 
@@ -312,7 +312,7 @@ impl StalenessDetector for SentinelFileDetector {
             || sentinel.fast_dimension != index.fast_dimension()
         {
             return Ok(IndexStaleness::stale(
-                index.doc_count(),
+                live_docs,
                 "fast tier differs from sentinel",
             ));
         }
@@ -320,12 +320,12 @@ impl StalenessDetector for SentinelFileDetector {
             || sentinel.quality_dimension != index.quality_dimension()
         {
             return Ok(IndexStaleness::stale(
-                index.doc_count(),
+                live_docs,
                 "quality tier differs from sentinel",
             ));
         }
 
-        Ok(IndexStaleness::fresh(index.doc_count()))
+        Ok(IndexStaleness::fresh(live_docs))
     }
 }
 
@@ -1612,6 +1612,55 @@ mod tests {
             Some("source hash missing from sentinel")
         );
         assert!(detector.is_stale(&dir, &index).expect("is_stale"));
+    }
+
+    #[test]
+    fn sentinel_detector_live_membership_survives_wal_replay_and_tombstones() {
+        let dir = temp_dir("sentinel-live-membership");
+        let path = dir.join(VECTOR_INDEX_FAST_FILENAME);
+        write_index(
+            &path,
+            &[
+                ("keep", vec![1.0; 4]),
+                ("keep", vec![0.5; 4]),
+                ("deleted", vec![1.0; 4]),
+            ],
+        );
+        {
+            let initial = TwoTierIndex::open(&dir, TwoTierConfig::default()).unwrap();
+            assert_eq!(initial.doc_count(), 3);
+            assert_eq!(initial.live_doc_count().unwrap(), 2);
+        }
+        {
+            let mut writer = VectorIndex::open(&path).unwrap();
+            assert!(writer.soft_delete("deleted").unwrap());
+            writer.append("keep", &[0.2; 4]).unwrap();
+            writer.append("wal-only", &[0.3; 4]).unwrap();
+        }
+        sample_sentinel(3).write_to(&dir).unwrap();
+        let cache = IndexCache::open(
+            &dir,
+            TwoTierConfig::default(),
+            Box::new(SentinelFileDetector::new()),
+        )
+        .unwrap();
+        let retained = cache.current();
+        assert_eq!(retained.doc_count(), 3);
+        assert_eq!(retained.fast_candidate_upper_bound(), 5);
+        let report = cache.check_staleness().unwrap();
+        assert!(report.is_stale);
+        assert_eq!(report.index_record_count, 2);
+        assert!(report.reason.unwrap().contains("document count mismatch"));
+        sample_sentinel(2).write_to(&dir).unwrap();
+        assert!(!cache.is_stale().unwrap());
+
+        let report = SentinelFileDetector::new()
+            .with_expected_count(3)
+            .check(&dir, &retained)
+            .unwrap();
+        assert!(report.is_stale);
+        assert_eq!(report.estimated_source_count, Some(3));
+        assert_eq!(report.index_record_count, 2);
     }
 
     #[test]
