@@ -175,6 +175,54 @@ impl SnippetGenerator {
             return None;
         }
 
+        let (best, fallback_stop) = self.best_fragment(source);
+        let max_chars = self.config.max_chars;
+        if let Some(fragment) = best {
+            return Some(render_fragment(source, &fragment, &self.config));
+        }
+        if missing_match == MissingMatch::None {
+            return None;
+        }
+
+        let stop = if source.len() <= max_chars {
+            source.len()
+        } else if fallback_stop == 0 {
+            prefix_char_boundary(source, max_chars)
+        } else {
+            fallback_stop
+        };
+        if stop == 0 {
+            return None;
+        }
+        let mut escaped = String::new();
+        push_escaped_html(&mut escaped, &source[..stop]);
+        Some(escaped)
+    }
+
+    /// Select a plain source slice for consumers that handle their own escaping.
+    /// Keep short bodies intact and use the original prefix if no body term matches.
+    pub(crate) fn plain_excerpt<'s>(&mut self, source: &'s str, char_limit: usize) -> &'s str {
+        let fits = source.len() <= char_limit
+            || (source.len() <= char_limit.saturating_mul(4) && source.chars().count() <= char_limit);
+        let selected = if fits || char_limit == 0 || self.term_weights.is_empty() {
+            source
+        } else {
+            // Cap one uninterrupted analyzer pass on stored source. The
+            // caller's per-document query checkpoint runs before the next body.
+            const SCAN_BYTES: usize = 64 * 1024;
+            let trimmed = source[..prefix_char_boundary(source, SCAN_BYTES)].trim();
+            self.best_fragment(trimmed).0.map_or(source, |fragment| {
+                &trimmed[fragment.start_offset..fragment.stop_offset]
+            })
+        };
+        let end = selected
+            .char_indices()
+            .nth(char_limit)
+            .map_or(selected.len(), |(offset, _)| offset);
+        &selected[..end]
+    }
+
+    fn best_fragment(&mut self, source: &str) -> (Option<FragmentCandidate>, usize) {
         let mut current = FragmentCandidate::new(0);
         let mut best = None;
         let mut fallback_stop = 0;
@@ -197,27 +245,7 @@ impl SnippetGenerator {
             current.add_token(token, term_weights, token.text.len() <= MAX_TERM_BYTES);
         });
         retain_better_candidate(&mut best, current);
-
-        if let Some(fragment) = best {
-            return Some(render_fragment(source, &fragment, &self.config));
-        }
-        if missing_match == MissingMatch::None {
-            return None;
-        }
-
-        let stop = if source.len() <= max_chars {
-            source.len()
-        } else if fallback_stop == 0 {
-            prefix_char_boundary(source, max_chars)
-        } else {
-            fallback_stop
-        };
-        if stop == 0 {
-            return None;
-        }
-        let mut escaped = String::new();
-        push_escaped_html(&mut escaped, &source[..stop]);
-        Some(escaped)
+        (best, fallback_stop)
     }
 }
 
@@ -388,6 +416,20 @@ mod tests {
     fn unicode_window_uses_valid_token_byte_offsets() {
         let mut generator = generator(Analyzer::FrankensearchDefault, &[("éé", 1)], 6);
         assert_eq!(generator.snippet("éé alpha").as_deref(), Some("<b>éé</b>"));
+    }
+
+    #[test]
+    fn plain_excerpts_preserve_source_and_bound_uninterrupted_analysis() {
+        let mut generator = generator(Analyzer::FrankensearchDefault, &[("needle", 1)], 32);
+        let prefix = "🦀".repeat(40);
+        let source = format!("{prefix} code <needle> & text, end");
+        assert_eq!(generator.plain_excerpt(&source, 32), "code <needle> & text, end");
+        assert_eq!(generator.plain_excerpt(&prefix, 3), "🦀🦀🦀");
+        assert_eq!(generator.plain_excerpt(&source, 0), "");
+        let short = "🦀🦀🦀🦀🦀 <needle>.";
+        assert_eq!(generator.plain_excerpt(short, short.chars().count()), short);
+        let distant = format!("{}needle", "pad ".repeat(17_000));
+        assert_eq!(generator.plain_excerpt(&distant, 12), "pad pad pad ");
     }
 
     #[test]

@@ -520,7 +520,7 @@ fn authority_search_lexical_reads_retained_source_without_loading_models() {
 fn authority_display_hydrates_unicode_snippets_under_a_page_budget() {
     run_test_with_cx(|cx| async move {
         let prefix = "🦀".repeat(SNIPPET_CHARS);
-        let content = format!("{prefix} {}", "afterpreview ".repeat(1024));
+        let content = format!("{prefix} retained <afterpreview> & context {}", "filler ".repeat(1024));
         let fixture = Fixture::with_documents(
             &cx,
             Topology::Fast,
@@ -559,7 +559,38 @@ fn authority_display_hydrates_unicode_snippets_under_a_page_budget() {
         let data = payload(&output);
         assert_eq!(data["returned_hits"], 1);
         assert_eq!(data["results"][0]["title"], "document");
-        assert_eq!(data["results"][0]["snippet"], prefix);
+        let excerpt = data["results"][0]["snippet"].as_str().unwrap();
+        assert!(excerpt.contains("retained <afterpreview> & context"));
+        assert!(excerpt.chars().count() <= SNIPPET_CHARS);
+        let exact = "a".len() + excerpt.len() + "document".len() + "{}".len();
+        let mut winners = snapshot.search_lexical_text(&cx, "afterpreview", 1).await.unwrap();
+        let winner = winners.pop().unwrap();
+        let mut missing = winner.clone();
+        missing.doc_id = "missing".into();
+        let mut semantic_only = winner.clone();
+        semantic_only.lexical_score = None;
+        let mixed = [semantic_only.clone(), winner.clone(), missing, winner.clone()];
+        let combined_budget = budget + exact * 2;
+        let rows = snapshot
+            .source_snippets_for_hits(&cx, "afterpreview", &mixed, SNIPPET_CHARS, combined_budget)
+            .unwrap();
+        assert_eq!(rows[0].as_ref().unwrap().snippet, prefix);
+        assert_eq!(rows[1].as_ref().unwrap().snippet, excerpt);
+        assert_eq!(rows[1], rows[3]);
+        assert!(rows[2].is_none());
+        assert!(snapshot
+            .source_snippets_for_hits(&cx, "afterpreview", &mixed, SNIPPET_CHARS, combined_budget - 1)
+            .is_err());
+        let semantic_page = snapshot
+            .source_snippets_for_hits(&cx, "afterpreview", &[semantic_only], SNIPPET_CHARS, budget)
+            .unwrap();
+        assert_eq!(semantic_page[0].as_ref().unwrap().snippet, prefix);
+        // No body terms match this title query. Preserve the original prefix,
+        // including non-token characters, with the same byte accounting.
+        let title_only = snapshot
+            .source_snippets_for_hits(&cx, "title:document", &[winner], SNIPPET_CHARS, budget)
+            .unwrap();
+        assert_eq!(title_only[0].as_ref().unwrap().snippet, prefix);
     });
 }
 

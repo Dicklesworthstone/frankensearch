@@ -6362,6 +6362,62 @@ impl QuillSnapshotIndex {
         )
     }
 
+    /// Select plain, query-relevant content windows from this immutable image.
+    ///
+    /// Results preserve input order and duplicate IDs. Missing rows produce
+    /// `None`. A body without a matching term contributes its original prefix.
+    /// Each window is capped at `char_limit` Unicode scalar values; the shared
+    /// byte allowance is checked before allocating or copying the selected text.
+    /// The analyzer examines at most the first 64 KiB of each body.
+    ///
+    /// # Errors
+    /// Propagates query, UTF-8, cancellation, fuel, allocation and budget errors.
+    pub fn plain_excerpts_for_documents(
+        &self,
+        cx: &Cx,
+        query: &str,
+        document_ids: &[&str],
+        char_limit: usize,
+        mut remaining_bytes: usize,
+    ) -> Result<Vec<Option<String>>, QuillIndexError> {
+        let snapshot = self.reader.checked_published_snapshot()?;
+        let config = SnippetConfig {
+            max_chars: char_limit,
+            ..SnippetConfig::default()
+        };
+        let query = if classify_query(query) == QueryExplanation::Empty {
+            "*"
+        } else {
+            query
+        };
+        self.reader.render_document_snippets(
+            cx,
+            query,
+            document_ids,
+            &config,
+            &snapshot,
+            |field_ord, generator, content| {
+                let excerpt = generator.plain_excerpt(content, char_limit);
+                remaining_bytes = remaining_bytes.checked_sub(excerpt.len()).ok_or(
+                    QuillIndexError::StoredFieldBudgetExceeded {
+                        field_ord,
+                        required: excerpt.len(),
+                        limit: remaining_bytes,
+                    },
+                )?;
+                let mut output = String::new();
+                output.try_reserve_exact(excerpt.len()).map_err(|_| {
+                    StoredMetaCodecError::Allocation {
+                        resource: "stored text excerpt",
+                        bytes: excerpt.len(),
+                    }
+                })?;
+                output.push_str(excerpt);
+                Ok(Some(output))
+            },
+        )
+    }
+
     /// Explain a document's lexical score entirely within this retained image.
     ///
     /// Returns `None` when the document is absent or does not match the query.
@@ -13779,6 +13835,31 @@ impl QuillReader {
         max_source_bytes: usize,
         snapshot: &QuillSearchSnapshot,
     ) -> Result<Vec<Option<String>>, QuillIndexError> {
+        self.render_document_snippets(
+            cx,
+            query,
+            document_ids,
+            snippet_config,
+            snapshot,
+            |_, generator, content| {
+                let mut end = content.len().min(max_source_bytes);
+                while !content.is_char_boundary(end) {
+                    end -= 1;
+                }
+                Ok(generator.snippet_or_prefix(&content[..end]))
+            },
+        )
+    }
+
+    fn render_document_snippets(
+        &self,
+        cx: &Cx,
+        query: &str,
+        document_ids: &[&str],
+        snippet_config: &SnippetConfig,
+        snapshot: &QuillSearchSnapshot,
+        mut render: impl FnMut(u16, &mut SnippetGenerator, &str) -> Result<Option<String>, QuillIndexError>,
+    ) -> Result<Vec<Option<String>>, QuillIndexError> {
         check_cancel(cx, "snippets")?;
         if document_ids.is_empty() || classify_query(query) == QueryExplanation::Empty {
             return Ok(vec![None; document_ids.len()]);
@@ -13830,13 +13911,10 @@ impl QuillReader {
                         .map_err(|_| invalid_state("stored content contains non-UTF-8 bytes"))
                 })
                 .transpose()?;
-            snippets.push(content.and_then(|content| {
-                let mut end = content.len().min(max_source_bytes);
-                while !content.is_char_boundary(end) {
-                    end -= 1;
-                }
-                generator.snippet_or_prefix(&content[..end])
-            }));
+            snippets.push(match content {
+                Some(content) => render(content_field, &mut generator, content)?,
+                None => None,
+            });
         }
         #[cfg(feature = "conformance-internals")]
         self.conformance_controller

@@ -801,14 +801,12 @@ fn authority_payload(
     eligible_documents: Option<usize>,
     explain: bool,
 ) -> SearchResult<AuthorityPage> {
+    let lexical_query = authority_lexical_query(query);
     if explain {
-        explain_authority_results(cx, snapshot, query, mode, &mut results)?;
+        explain_authority_results(cx, snapshot, &lexical_query, mode, &mut results)?;
     }
-    let ids: Vec<&str> = results
-        .iter()
-        .map(|result| result.doc_id.as_str())
-        .collect();
-    let sources = snapshot.source_snippets_by_ids(cx, &ids, SNIPPET_CHARS, max_source_bytes)?;
+    let sources =
+        snapshot.source_snippets_for_hits(cx, &lexical_query, &results, SNIPPET_CHARS, max_source_bytes)?;
     if sources.len() != results.len() {
         return Err(refused(
             "source",
@@ -890,6 +888,15 @@ fn authority_payload(
     })
 }
 
+fn authority_lexical_query(query: &str) -> std::borrow::Cow<'_, str> {
+    let parsed = ParsedQuery::parse(query);
+    if parsed.has_negations() && parsed.is_positive_empty() {
+        std::borrow::Cow::Borrowed("*")
+    } else {
+        normalize_query_negations(query)
+    }
+}
+
 /// Enrich only actual lexical evidence, using the reader that ranked the hit.
 /// Aggregate source ranks and blending were already captured inside retrieval;
 /// this step never reconstructs them from the displayed page or reopens a path.
@@ -901,12 +908,6 @@ fn explain_authority_results(
     results: &mut [ScoredResult],
 ) -> SearchResult<()> {
     retained_search_checkpoint(cx)?;
-    let parsed = ParsedQuery::parse(query);
-    let lexical_query = if parsed.has_negations() && parsed.is_positive_empty() {
-        std::borrow::Cow::Borrowed("*")
-    } else {
-        normalize_query_negations(query)
-    };
     for result in results {
         retained_search_checkpoint(cx)?;
         if mode == AuthorityMode::Lexical {
@@ -934,7 +935,7 @@ fn explain_authority_results(
             continue;
         };
         let lexical = snapshot
-            .explain_lexical_document(cx, &lexical_query, result.doc_id.as_str())?
+            .explain_lexical_document(cx, query, result.doc_id.as_str())?
             .ok_or_else(|| {
                 refused(
                     "explain",

@@ -632,8 +632,8 @@ pub(super) struct CompositeReaders {
     topology: NativeGenerationTopology,
 }
 
-/// Display fields copied from one retained document. The snippet is a prefix
-/// of the original content; the identifier, title and metadata are complete.
+/// Display fields copied from one retained document. The snippet is plain
+/// source text. The identifier, title and metadata are complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeSourceSnippet {
     /// Retained, case-sensitive document identifier.
@@ -644,6 +644,14 @@ pub struct NativeSourceSnippet {
     pub title: Option<String>,
     /// Complete canonical source metadata.
     pub metadata: std::collections::HashMap<String, String>,
+}
+
+#[derive(Clone, Copy)]
+enum SourceContent {
+    Complete,
+    Prefix(usize),
+    // Query-aware hydration reads this field after charging all display fields.
+    DeferredExcerpt,
 }
 
 impl NativeGenerationSnapshot {
@@ -985,13 +993,83 @@ impl NativeGenerationSnapshot {
         cx: &Cx,
         doc_ids: &[&str],
         max_chars: usize,
-        max_source_bytes: usize,
+        mut max_source_bytes: usize,
+    ) -> SearchResult<Vec<Option<NativeSourceSnippet>>> {
+        self.source_display_fields(
+            cx,
+            doc_ids.iter().map(|&id| (id, SourceContent::Prefix(max_chars))),
+            &mut max_source_bytes,
+        )
+    }
+
+    /// Hydrate query-relevant plain-text excerpts and complete display fields.
+    /// For a lexically scored hit Quill searches the first 64 KiB of the
+    /// retained body for a matching fragment. A purely semantic hit or a
+    /// body without a matching term in that window uses the original prefix.
+    /// Each returned slice is capped at `max_chars` Unicode scalar values.
+    /// The aggregate budget, duplicate handling and membership rules match
+    /// [`Self::source_snippets_by_ids`]. Supply the lexical expression used
+    /// for scoring, including any native exclusion normalization.
+    ///
+    /// # Errors
+    /// Propagates source, lexical query, budget, fuel and cancellation failures.
+    pub fn source_snippets_for_hits(
+        &self,
+        cx: &Cx,
+        lexical_query: &str,
+        hits: &[ScoredResult],
+        max_chars: usize,
+        mut max_source_bytes: usize,
+    ) -> SearchResult<Vec<Option<NativeSourceSnippet>>> {
+        let mut rows = self.source_display_fields(
+            cx,
+            hits.iter().map(|hit| {
+                let content = if hit.lexical_score.is_some() {
+                    SourceContent::DeferredExcerpt
+                } else {
+                    SourceContent::Prefix(max_chars)
+                };
+                (hit.doc_id.as_str(), content)
+            }),
+            &mut max_source_bytes,
+        )?;
+        let lexical_rows: Vec<_> = rows
+            .iter_mut()
+            .zip(hits)
+            .filter(|(_, hit)| hit.lexical_score.is_some())
+            .filter_map(|(row, _)| row.as_mut())
+            .collect();
+        if !lexical_rows.is_empty() {
+            let ids: Vec<_> = lexical_rows.iter().map(|row| row.id.as_str()).collect();
+            let query = self.readers.lexical.query_text(lexical_query);
+            let excerpts = self
+                .readers
+                .lexical
+                .plain_excerpts_for_documents(cx, &query, &ids, max_chars, max_source_bytes)
+                .map_err(|error| match error {
+                    QuillIndexError::StoredFieldBudgetExceeded { .. } => {
+                        refused("source", "stored-payload-limit")
+                    }
+                    error => crate::SearchError::from(error),
+                })?;
+            for (row, excerpt) in lexical_rows.into_iter().zip(excerpts) {
+                row.snippet = excerpt.ok_or_else(|| refused("source", "missing-stored-field"))?;
+            }
+        }
+        checkpoint(cx, "native_ann.generation.excerpts_complete")?;
+        Ok(rows)
+    }
+
+    fn source_display_fields<'a>(
+        &self,
+        cx: &Cx,
+        selection: impl ExactSizeIterator<Item = (&'a str, SourceContent)>,
+        remaining_bytes: &mut usize,
     ) -> SearchResult<Vec<Option<NativeSourceSnippet>>> {
         self.readers.read_selected_sources(
             cx,
-            doc_ids,
-            max_source_bytes,
-            Some(max_chars),
+            selection,
+            remaining_bytes,
             |document| NativeSourceSnippet {
                 id: document.id,
                 snippet: document.content,
@@ -2518,26 +2596,29 @@ impl CompositeReaders {
         &self,
         cx: &Cx,
         doc_ids: &[&str],
-        max_source_bytes: usize,
+        mut max_source_bytes: usize,
     ) -> SearchResult<Vec<Option<IndexableDocument>>> {
-        self.read_selected_sources(cx, doc_ids, max_source_bytes, None, std::convert::identity)
+        self.read_selected_sources(
+            cx,
+            doc_ids.iter().map(|&id| (id, SourceContent::Complete)),
+            &mut max_source_bytes,
+            std::convert::identity,
+        )
     }
 
-    fn read_selected_sources<T>(
+    fn read_selected_sources<'a, T>(
         &self,
         cx: &Cx,
-        doc_ids: &[&str],
-        max_source_bytes: usize,
-        content_chars: Option<usize>,
+        selection: impl ExactSizeIterator<Item = (&'a str, SourceContent)>,
+        remaining_bytes: &mut usize,
         project: impl Fn(IndexableDocument) -> T,
     ) -> SearchResult<Vec<Option<T>>> {
         let (snapshot, _, field_ids) = self.source_context(cx)?;
         let mut documents = Vec::new();
         documents
-            .try_reserve_exact(doc_ids.len())
+            .try_reserve_exact(selection.len())
             .map_err(|_| refused("source", "allocation-failed"))?;
-        let mut remaining_bytes = max_source_bytes;
-        for doc_id in doc_ids {
+        for (doc_id, content) in selection {
             checkpoint(cx, "native_ann.generation.source_row")?;
             if !self.has_live_document(doc_id)? {
                 documents.push(None);
@@ -2548,8 +2629,8 @@ impl CompositeReaders {
                 &snapshot,
                 field_ids,
                 doc_id,
-                &mut remaining_bytes,
-                content_chars,
+                remaining_bytes,
+                content,
             )?;
             documents.push(Some(project(document)));
         }
@@ -2565,7 +2646,14 @@ impl CompositeReaders {
         doc_id: &str,
         remaining_bytes: &mut usize,
     ) -> SearchResult<IndexableDocument> {
-        self.read_source_fields(cx, snapshot, field_ids, doc_id, remaining_bytes, None)
+        self.read_source_fields(
+            cx,
+            snapshot,
+            field_ids,
+            doc_id,
+            remaining_bytes,
+            SourceContent::Complete,
+        )
     }
 
     fn read_source_fields(
@@ -2575,7 +2663,7 @@ impl CompositeReaders {
         field_ids: [u16; 4],
         doc_id: &str,
         remaining_bytes: &mut usize,
-        content_chars: Option<usize>,
+        content: SourceContent,
     ) -> SearchResult<IndexableDocument> {
         let resolved = snapshot
             .resolve_document_id(doc_id)
@@ -2584,8 +2672,9 @@ impl CompositeReaders {
         let mut values: [Vec<u8>; 4] = std::array::from_fn(|_| Vec::new());
         for (value, field_id) in values.iter_mut().zip(field_ids) {
             checkpoint(cx, "native_ann.generation.source_field")?;
-            let bytes = match content_chars {
-                Some(chars) if field_id == field_ids[1] => self.lexical.stored_text_prefix_bounded(
+            let bytes = match content {
+                SourceContent::DeferredExcerpt if field_id == field_ids[1] => continue,
+                SourceContent::Prefix(chars) if field_id == field_ids[1] => self.lexical.stored_text_prefix_bounded(
                     field_id,
                     resolved.global_docid,
                     chars,
