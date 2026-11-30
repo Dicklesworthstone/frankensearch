@@ -194,7 +194,7 @@ fn capture_embedding_producer(
     let identity = identity?;
     let admitted_dimension = validate_embedder_identity(identity, dimension());
     embedding_checkpoint(cx, phase)?;
-    Ok((identity.clone(), admitted_dimension?))
+    admitted_dimension.map(|dimension| (identity.clone(), dimension))
 }
 
 fn recheck_embedding_producer(
