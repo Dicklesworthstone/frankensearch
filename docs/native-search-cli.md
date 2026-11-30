@@ -146,6 +146,36 @@ and vector retrieval limits in every phase. Its construction reads no document
 bodies, so unrelated large files consume none of the source hydration budget.
 Filtered output includes the eligible document count alongside the corpus total.
 
+Add `--explain` (or enable `search.explain`) to include scoring evidence from
+the same retained generation:
+
+```sh
+fsfs search "retry timeout" --authority-receipt /path/to/receipts/g3.json \
+  --authority-mode full --explain --stream --format jsonl
+```
+
+Lexical components include BM25 term and field contributions with available
+document frequencies and inverse document frequencies. Vector explanations
+retain the actual owner scores and weighted reciprocal rank fusion (RRF)
+contributions from the input rankings. Full and partial searches also show
+normalization over the complete supplemented tier pools and the effective
+blend weights. A document without a stored quality vector keeps its
+single-tier normalized score. Explanation capture starts no extra model
+inference and preserves result ordering. `--no-explain` overrides the
+configuration for an individual request.
+
+Each streamed retrieval phase carries its own explanation. Rank movement
+compares the retained Initial and Refined windows, which can exceed the displayed
+limit when reranking is configured. A document outside the retained Initial
+window has no invented earlier rank. Reranked results preserve their retrieval
+explanation; the separate `rerank_score` determines the final order.
+The payload identifies this with `explanation_scope: "retrieval"`.
+
+JSON, JSONL and TOON include each hit's `explanation` object. Table output adds
+the component breakdown below each hit. CSV has an `explanation` column
+containing a quoted JSON object, or an empty cell when explanations are disabled.
+The standalone `fsfs explain` command still refuses authority receipts.
+
 Native publication, updates and recovery remain available through
 `frankensearch-native`. Unsupported ordinary fsfs options are refused before
 model work, including daemon transport, query
@@ -155,9 +185,7 @@ inside the normal fsfs envelope. The default table shows ranked hits, scores,
 snippets and the selected generation. CSV emits one row per hit, with the
 document ID, title, source path, score provenance and available per-tier scores.
 Both formats identify the retained authority and, for historical queries, the
-head that authenticated it. The existing `fsfs explain` command is not a native rank-explanation
-adapter: the native fused result does not yet expose the original per-arm rank
-evidence needed by that command. The native CLI also supports source scopes
+head that authenticated it. The native CLI also supports source scopes
 and retained-source reranking.
 
 ## Query exclusions

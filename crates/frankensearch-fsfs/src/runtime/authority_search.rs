@@ -15,8 +15,11 @@ use frankensearch::native_ann::{
     NativeGenerationReceipt, NativeGenerationSnapshot, NativeGenerationTopology,
     NativePhaseCandidates, NativeSearchPhase,
 };
+use frankensearch_core::parsed_query::normalize_query_negations;
 use frankensearch_core::{
-    Embedder, EmbedderTierTag, Reranker, ScoredResult, SearchError, SearchResult, with_cancellation,
+    Embedder, EmbedderTierTag, ExplainedSource, ExplanationPhase, HitExplanation,
+    LexicalTermScore, ParsedQuery, Reranker, ScoreComponent, ScoredResult, SearchError,
+    SearchResult, with_cancellation,
 };
 use frankensearch_fusion::RrfConfig;
 use serde::Serialize;
@@ -179,13 +182,14 @@ impl FsfsRuntime {
             .unwrap_or(self.config.search.rerank)
     }
 
+    fn authority_explain_requested(&self) -> bool {
+        self.cli_input
+            .overrides
+            .explain
+            .unwrap_or(self.config.search.explain)
+    }
+
     fn validate_authority_policy(&self, mode: AuthorityMode) -> SearchResult<()> {
-        if self.config.search.explain || self.cli_input.overrides.explain == Some(true) {
-            return Err(refused(
-                "explain",
-                "native receipt search does not provide fsfs rank explanations",
-            ));
-        }
         if self
             .cli_input
             .overrides
@@ -503,6 +507,7 @@ impl FsfsRuntime {
         let receipt = NativeGenerationReceipt::read(path)?;
         let mode = AuthorityMode::select(&receipt, self.cli_input.authority_mode.as_deref())?;
         self.validate_authority_policy(mode)?;
+        let explain = self.authority_explain_requested();
         let max_image_bytes = self
             .cli_input
             .authority_max_image_bytes
@@ -597,6 +602,7 @@ impl FsfsRuntime {
                         candidates,
                         max_source_bytes,
                         eligible_documents,
+                        explain,
                     )
                 })
                 .await?
@@ -612,6 +618,7 @@ impl FsfsRuntime {
                     candidates,
                     max_source_bytes,
                     eligible_documents,
+                    explain,
                 )
             }?;
             if rerank_requested {
@@ -691,7 +698,8 @@ impl FsfsRuntime {
                     ..RrfConfig::default()
                 },
                 self.effective_quality_weight(),
-            )?;
+            )?
+            .with_explanations(explain)?;
             if let Some(plan) = &rerank {
                 search = search.with_retained_reranker(
                     plan.model.as_ref(),
@@ -787,11 +795,15 @@ fn authority_payload(
     query: &str,
     mode: AuthorityMode,
     phase: &'static str,
-    results: Vec<ScoredResult>,
+    mut results: Vec<ScoredResult>,
     candidates: Option<NativePhaseCandidates>,
     max_source_bytes: usize,
     eligible_documents: Option<usize>,
+    explain: bool,
 ) -> SearchResult<AuthorityPage> {
+    if explain {
+        explain_authority_results(cx, snapshot, query, mode, &mut results)?;
+    }
     let ids: Vec<&str> = results
         .iter()
         .map(|result| result.doc_id.as_str())
@@ -837,6 +849,9 @@ fn authority_payload(
         "total_documents": snapshot.metadata().total_documents,
         "returned_hits": hits.len(),
     });
+    if explain {
+        payload["explanation_scope"] = "retrieval".into();
+    }
     if let Some(count) = eligible_documents {
         payload["scope"] = serde_json::json!({
             "filtered": true, "eligible_documents": count,
@@ -873,6 +888,87 @@ fn authority_payload(
         phase,
         results: hits,
     })
+}
+
+/// Enrich only actual lexical evidence, using the reader that ranked the hit.
+/// Aggregate source ranks and blending were already captured inside retrieval;
+/// this step never reconstructs them from the displayed page or reopens a path.
+fn explain_authority_results(
+    cx: &Cx,
+    snapshot: &NativeGenerationSnapshot,
+    query: &str,
+    mode: AuthorityMode,
+    results: &mut [ScoredResult],
+) -> SearchResult<()> {
+    retained_search_checkpoint(cx)?;
+    let parsed = ParsedQuery::parse(query);
+    let lexical_query = if parsed.has_negations() && parsed.is_positive_empty() {
+        std::borrow::Cow::Borrowed("*")
+    } else {
+        normalize_query_negations(query)
+    };
+    for result in results {
+        retained_search_checkpoint(cx)?;
+        if mode == AuthorityMode::Lexical {
+            let score = f64::from(result.score);
+            result.explanation = Some(Box::new(HitExplanation {
+                final_score: score,
+                components: vec![ScoreComponent {
+                    source: ExplainedSource::LexicalBm25 { terms: Vec::new() },
+                    raw_score: score,
+                    normalized_score: score,
+                    rrf_contribution: 0.0,
+                    weight: 1.0,
+                }],
+                phase: ExplanationPhase::Initial,
+                rank_movement: None,
+            }));
+        }
+        let explanation = result.explanation.as_mut().ok_or_else(|| {
+            refused("explain", "retrieval did not retain the requested score evidence")
+        })?;
+        let Some(score) = result.lexical_score else {
+            continue;
+        };
+        let lexical = snapshot
+            .explain_lexical_document(cx, &lexical_query, result.doc_id.as_str())?
+            .ok_or_else(|| {
+                refused("explain", "a ranked lexical document has no retained explanation")
+            })?;
+        // Quill's per-clause accumulation can round differently from its
+        // top-k kernel. Match the ordinary fsfs explanation consistency bound.
+        if !lexical.score.is_finite()
+            || (lexical.score - score).abs() > score.abs() * 1e-5
+        {
+            return Err(refused(
+                "explain",
+                "retained lexical explanation disagrees with the ranked score",
+            ));
+        }
+        let terms = lexical
+            .terms
+            .into_iter()
+            .map(|part| LexicalTermScore {
+                term: part.text,
+                field: part.field.to_owned(),
+                score: f64::from(part.score),
+                doc_freq: part.doc_freq,
+                idf: part.idf.map(f64::from),
+            })
+            .collect();
+        let source = explanation
+            .components
+            .iter_mut()
+            .find_map(|component| match &mut component.source {
+                ExplainedSource::LexicalBm25 { terms } => Some(terms),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                refused("explain", "retained lexical score is missing its fusion component")
+            })?;
+        *source = terms;
+    }
+    retained_search_checkpoint(cx)
 }
 
 #[cfg(test)]

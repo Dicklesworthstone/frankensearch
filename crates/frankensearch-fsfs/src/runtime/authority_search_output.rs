@@ -7,7 +7,7 @@ use frankensearch::native_ann::NativeGenerationSnapshot;
 use frankensearch_core::SearchResult;
 
 use super::super::sha256_digest_hex;
-use super::AuthorityPage;
+use super::{AuthorityPage, refused};
 use crate::adapters::format_emitter::{
     collect_query_terms, detect_terminal_width, focused_preview, terminal_safe, write_csv_row,
     write_err,
@@ -116,6 +116,18 @@ pub(super) fn write_table(
             let preview = focused_preview(&hit.snippet, &terms, width);
             writeln!(writer, "     {}", terminal_safe(&preview)).map_err(write_err)?;
         }
+        if let Some(explanation) = &scored.explanation {
+            if scored.rerank_score.is_some() {
+                writeln!(
+                    writer,
+                    "     Retrieval evidence (final order uses the rerank score):"
+                )
+                .map_err(write_err)?;
+            }
+            for line in explanation.to_string().lines() {
+                writeln!(writer, "     {}", terminal_safe(line)).map_err(write_err)?;
+            }
+        }
     }
     Ok(())
 }
@@ -148,6 +160,7 @@ pub(super) fn write_csv(
             "quality_score",
             "rerank_score",
             "snippet",
+            "explanation",
         ],
     )?;
     let selection = Selection::from_snapshot(snapshot);
@@ -157,6 +170,13 @@ pub(super) fn write_csv(
     for (index, hit) in page.results.iter().enumerate() {
         let scored = &hit.result;
         let optional_score = |score: Option<f32>| score.map(|s| s.to_string()).unwrap_or_default();
+        let explanation = scored
+            .explanation
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| refused("explain", "could not encode retained score evidence"))?
+            .unwrap_or_default();
         write_csv_row(
             writer,
             &[
@@ -180,6 +200,7 @@ pub(super) fn write_csv(
                 &optional_score(scored.quality_score),
                 &optional_score(scored.rerank_score),
                 &hit.snippet,
+                &explanation,
             ],
         )?;
     }

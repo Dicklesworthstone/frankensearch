@@ -32,8 +32,8 @@ use frankensearch_index::native_hnsw::{
 use frankensearch_index::vector_cohort::{ExactVectorCohortV1, VectorCohortCoverage};
 use frankensearch_index::{FsviV2IdentityBinding, ValidatedFsviBytes};
 use frankensearch_quill::{
-    DEFAULT_SCHEMA, KeeperSnapshot, QuillConfig, QuillIndexError, QuillSnapshotIndex,
-    SchemaDescriptor,
+    DEFAULT_SCHEMA, KeeperSnapshot, QuillConfig, QuillIndexError, QuillScoreExplanation,
+    QuillSnapshotIndex, SchemaDescriptor,
 };
 use sha2::Digest as _;
 
@@ -1793,6 +1793,38 @@ impl NativeGenerationSnapshot {
         self.readers
             .search_lexical_with_reader(cx, &self.readers.lexical, text, k)
             .await
+    }
+
+    /// Explain lexical scoring within this generation's retained Quill image.
+    ///
+    /// This returns aggregate and per-clause scores for the supplied lexical
+    /// expression. It performs no inference, opens no component paths and does
+    /// not follow a newer authority. Unknown-field colons use the same rendering
+    /// as lexical retrieval. The caller supplies the expression used for scoring,
+    /// including any native exclusion normalization.
+    ///
+    /// This is a lexical explanation, not proof of eligibility under a separate
+    /// vector query or source filter. Returns `None` for a missing or nonmatching
+    /// document. A consumer explaining a ranked hit must compare the aggregate
+    /// score with that hit's retained lexical score before attaching its terms.
+    ///
+    /// # Errors
+    /// Propagates cancellation, query parsing, scoring, dictionary and fuel
+    /// failures. Publishing another generation cannot change the returned facts.
+    pub fn explain_lexical_document(
+        &self,
+        cx: &Cx,
+        text: &str,
+        document_id: &str,
+    ) -> SearchResult<Option<QuillScoreExplanation>> {
+        checkpoint(cx, "native_ann.generation.lexical_explanation")?;
+        let query = self.readers.lexical.query_text(text);
+        let explanation = self
+            .readers
+            .lexical
+            .explain_document(cx, &query, document_id);
+        checkpoint(cx, "native_ann.generation.lexical_explanation_complete")?;
+        explanation.map_err(Into::into)
     }
 
     // Only the closed scope adapter may replace the lexical view; its reader

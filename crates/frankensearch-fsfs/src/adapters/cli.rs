@@ -379,8 +379,6 @@ impl CliInput {
             || self.daemon_stop
         {
             Some("authority receipt search runs locally and cannot use daemon options")
-        } else if self.overrides.explain == Some(true) {
-            Some("authority receipt search does not yet provide fsfs rank explanations")
         } else if self.stream && !matches!(self.format, OutputFormat::Jsonl | OutputFormat::Toon) {
             Some("authority streaming requires --format jsonl or --format toon")
         } else if self.expand || self.compact {
@@ -846,6 +844,10 @@ where
             }
             "--explain" | "-e" => {
                 input.overrides.explain = Some(true);
+                idx += 1;
+            }
+            "--no-explain" => {
+                input.overrides.explain = Some(false);
                 idx += 1;
             }
             "--stream" => {
@@ -1614,6 +1616,7 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--watch-mode"
                 | "--no-watch-mode"
                 | "--explain"
+                | "--no-explain"
                 | "-e"
                 | "--stream"
                 | "--daemon"
@@ -1712,6 +1715,32 @@ mod tests {
     }
 
     #[test]
+    fn authority_search_accepts_explanations_in_each_display_and_stream_format() {
+        for format in ["table", "json", "jsonl", "toon", "csv"] {
+            for (flag, enabled) in [("--explain", true), ("--no-explain", false)] {
+                let mut args = vec![
+                    "search",
+                    "retry timeout",
+                    "--authority-receipt=selection.json",
+                    "--authority-mode=full",
+                    "--format",
+                    format,
+                    flag,
+                ];
+                let input = parse_cli_args(args.clone()).unwrap();
+                assert_eq!(input.overrides.explain, Some(enabled));
+                assert!(!input.daemon);
+                if matches!(format, "jsonl" | "toon") {
+                    args.push("--stream");
+                    let input = parse_cli_args(args).unwrap();
+                    assert!(input.stream);
+                    assert_eq!(input.overrides.explain, Some(enabled));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn previous_search_and_explain_are_local_and_refuse_ambiguous_selection() {
         for args in [
             vec![
@@ -1791,7 +1820,6 @@ mod tests {
             vec!["--daemon"],
             vec!["--daemon-socket", "socket"],
             vec!["--stream", "--format", "json"],
-            vec!["--explain"],
             vec!["--compact"],
             vec!["--expand"],
             vec!["--fast-only"],

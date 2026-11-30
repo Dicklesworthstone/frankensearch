@@ -43,6 +43,9 @@ use super::SNIPPET_CHARS;
 use crate::runtime::FsfsRuntime;
 use crate::{CliCommand, CliInput, FsfsConfig, OutputFormat};
 
+#[path = "authority_search_explanation_tests.rs"]
+mod explanation_tests;
+
 const IMAGE_BUDGET: usize = 16 * 1024 * 1024;
 const ROOT_ID: [u8; 16] = [0x51; 16];
 const PROFILE: GenerationRootSecurityProfileV1 = GenerationRootSecurityProfileV1::CooperativeLocal;
@@ -965,6 +968,10 @@ fn authority_search_retains_its_admitted_generation_across_model_loading() {
     run_test_with_cx(|cx| async move {
         let fixture = Fixture::new(&cx, Topology::Fast).await;
         let selected = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+        let lexical_before = selected
+            .explain_lexical_document(&cx, "guidance", "fast-leader")
+            .unwrap()
+            .unwrap();
         let successor = build(
             &cx,
             &fixture.parent.path().join("successor-work"),
@@ -983,6 +990,7 @@ fn authority_search_retains_its_admitted_generation_across_model_loading() {
         let mut output = Vec::new();
         let model = Arc::new(RerankProbe::new("fast-leader", RerankBehavior::Succeed));
         let mut runtime = fixture.runtime(Some("fast"), RERANK_QUERY, 1);
+        runtime.cli_input.overrides.explain = Some(true);
         enable_authority_rerank(&mut runtime, model.clone());
         runtime
             .run_authority_search_with_writer_and_loader(&cx, &mut output, |tier| {
@@ -1008,8 +1016,29 @@ fn authority_search_retains_its_admitted_generation_across_model_loading() {
             serde_json::json!(fixture.receipt.authority)
         );
         assert_eq!(data["phase"], "reranked");
+        assert_eq!(data["explanation_scope"], "retrieval");
         assert_eq!(data["results"][0]["doc_id"], "fast-leader");
         assert_eq!(data["results"][0]["metadata"]["version"], "original");
+        assert_eq!(data["results"][0]["explanation"]["phase"], "Initial");
+        assert_eq!(
+            data["results"][0]["explanation"]["final_score"],
+            data["results"][0]["score"]
+        );
+        let lexical_after = selected
+            .explain_lexical_document(&cx, "guidance", "fast-leader")
+            .unwrap()
+            .unwrap();
+        assert_eq!(lexical_before.score.to_bits(), lexical_after.score.to_bits());
+        assert_eq!(lexical_before.terms.len(), lexical_after.terms.len());
+        assert!(lexical_after.terms.iter().any(|term| {
+            term.text == "guidance" && term.score > 0.0 && term.doc_freq == Some(1)
+        }));
+        assert!(
+            selected
+                .explain_lexical_document(&cx, "replacement", "successor-only")
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(model.calls.load(Ordering::SeqCst), 1);
         assert!(model.documents.lock().unwrap()[0].iter().all(|document| {
             document.doc_id != "successor-only" && !document.text.contains("replacement body")
@@ -1238,7 +1267,6 @@ fn authority_search_rejects_unsupported_runtime_policy_and_honors_quality_overri
             "stream",
             "lexical_rerank",
             "priors",
-            "explain",
             "shadow",
             "fast_only",
             "deferred_quality",
@@ -1256,7 +1284,6 @@ fn authority_search_rejects_unsupported_runtime_policy_and_honors_quality_overri
                     runtime.cli_input.authority_mode = Some("lexical".to_owned());
                 }
                 "priors" => runtime.config.search.ranking_priors = true,
-                "explain" => runtime.config.search.explain = true,
                 "shadow" => runtime.config.search.shadow_mode = true,
                 "fast_only" => runtime.config.search.fast_only = true,
                 "deferred_quality" => {
@@ -1362,6 +1389,7 @@ fn authority_stream_flushes_initial_before_loading_quality_and_never_replays_fas
                 fixture.fast.reset();
                 fixture.quality.reset();
                 let mut runtime = fixture.runtime(Some(mode), "semantic-query", 1);
+                runtime.cli_input.overrides.explain = Some(true);
                 runtime.cli_input.stream = true;
                 runtime.cli_input.format = OutputFormat::Jsonl;
                 let mut wire = Transport::default();
@@ -1385,6 +1413,13 @@ fn authority_stream_flushes_initial_before_loading_quality_and_never_replays_fas
                         );
                         assert_eq!(initial[1]["native_authority"]["phase"], "initial");
                         assert_eq!(initial[2]["payload"]["item"]["doc_id"], "fast-leader");
+                        let item = &initial[2]["payload"]["item"];
+                        assert_eq!(item["explanation"]["phase"], "Initial");
+                        assert!(item["explanation"]["components"].is_array());
+                        assert_eq!(
+                            initial[1]["native_authority"]["explanation_scope"],
+                            "retrieval"
+                        );
                         assert_eq!(fixture.quality.calls(), 0);
                         ready(match failure {
                             Some("load") => Err(SearchError::EmbedderUnavailable {
@@ -1419,6 +1454,10 @@ fn authority_stream_flushes_initial_before_loading_quality_and_never_replays_fas
                         all[1]["native_authority"]["authority"]
                     );
                     assert_eq!(all[4]["event"], "result");
+                    assert_eq!(
+                        all[4]["payload"]["item"]["explanation"]["phase"],
+                        "Refined"
+                    );
                     assert_eq!(terminal["payload"]["status"], "completed");
                     assert_eq!(fixture.quality.calls(), 1);
                 }
