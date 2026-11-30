@@ -1484,6 +1484,10 @@ pub(crate) enum WalAppendIoStage {
     FileSync,
     #[cfg(all(test, unix))]
     DirectorySync,
+    #[cfg(all(test, unix))]
+    ReplacementSync,
+    #[cfg(test)]
+    FlagFlush,
     #[cfg(test)]
     Rollback,
     #[cfg(test)]
@@ -1505,7 +1509,7 @@ fn write_append_bytes(
 }
 
 #[cfg(test)]
-fn append_io_checkpoint(stage: WalAppendIoStage) -> std::io::Result<()> {
+pub(crate) fn append_io_checkpoint(stage: WalAppendIoStage) -> std::io::Result<()> {
     if take_append_fault(stage) {
         return Err(std::io::Error::other("injected WAL durability failure"));
     }

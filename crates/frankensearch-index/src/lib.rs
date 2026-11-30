@@ -775,6 +775,8 @@ impl VectorIndexData {
                     ));
                 }
                 mapping[offset..end].copy_from_slice(bytes);
+                #[cfg(test)]
+                wal::append_io_checkpoint(wal::WalAppendIoStage::FlagFlush)?;
                 mapping
                     .flush_range(offset, bytes.len())
                     .map_err(SearchError::Io)
@@ -947,10 +949,8 @@ pub struct VectorIndex {
     pub(crate) wal_entries: Vec<wal::WalEntry>,
     /// WAL configuration.
     wal_config: WalConfig,
-    /// A failed append whose rollback could not be made durable forbids more
-    /// mutations on this owner. Reads keep its previously admitted rows; a
-    /// fresh write-capable open performs normal WAL recovery before clearing it.
-    wal_append_requires_reopen: bool,
+    /// A mutation with uncertain durability fences this owner until reopen.
+    mutation_recovery_field: Option<&'static str>,
     /// Lazily-built int8 quantization of the (contiguous, F16) main vector region,
     /// for the optional int8 two-pass scan (`search_top_k_int8_two_pass`). Built on
     /// first two-pass use, so exact-only callers never pay the quantization cost or
@@ -1981,7 +1981,7 @@ impl ValidatedFsviBytes {
             vectors_offset,
             wal_entries: Vec::new(),
             wal_config: WalConfig::default(),
-            wal_append_requires_reopen: false,
+            mutation_recovery_field: None,
             vectors_i8: OnceLock::new(),
             vectors_i8_building: AtomicBool::new(false),
             vectors_nibbles: OnceLock::new(),
@@ -2351,7 +2351,7 @@ impl VectorIndex {
                 vectors_offset,
                 wal_entries,
                 wal_config: WalConfig::default(),
-                wal_append_requires_reopen: false,
+                mutation_recovery_field: None,
                 vectors_i8: OnceLock::new(),
                 vectors_i8_building: AtomicBool::new(false),
                 vectors_nibbles: OnceLock::new(),
@@ -2383,6 +2383,11 @@ impl VectorIndex {
             }
             WalOpenRecovery::KeepPrefix(_) => {}
         }
+        // A previous writer may have installed (or removed) its WAL and lost
+        // the final directory sync. Subsequent appends to an existing WAL only
+        // sync the file. Stabilize the observed binding before admitting them.
+        #[cfg(unix)]
+        sync_parent_directory(&wal_path)?;
         Ok(())
     }
 
@@ -2806,23 +2811,17 @@ impl VectorIndex {
     ///
     /// # Errors
     ///
-    /// Returns the first IO/corruption error encountered while updating flags.
+    /// Failures before WAL replacement roll back the attempted flag writes.
+    /// Failed rollback or a directory-sync failure after replacement requires a
+    /// fresh writer before further mutation. The latter leaves the visible
+    /// deletion installed, with its durability across power loss unknown.
     pub fn soft_delete_batch(&mut self, doc_ids: &[&str]) -> SearchResult<usize> {
         self.legacy_writer_file("soft_delete_batch")?;
-        let mut deleted = 0usize;
-        let mut wal_changed = false;
+        let to_delete: std::collections::HashSet<&str> = doc_ids.iter().copied().collect();
+        let mut main_rows = Vec::new();
 
-        // Track modified main index entries for potential rollback
-        let mut modified_main_entries = Vec::new();
-
-        // Use a fast lookup for WAL entries to delete
-        let mut to_delete_set = std::collections::HashSet::with_capacity(doc_ids.len());
-        for &id in doc_ids {
-            to_delete_set.insert(id);
-        }
-
-        // 1. Mark all matching records in the main index as tombstoned.
-        for &doc_id in doc_ids {
+        // Resolve every target before issuing the first write.
+        for &doc_id in &to_delete {
             let doc_id_hash = fnv1a_hash(doc_id.as_bytes());
             if let Some(mut index) = self.find_first_hash_match(doc_id_hash)? {
                 while index > 0 {
@@ -2841,61 +2840,80 @@ impl VectorIndex {
                     if !is_tombstoned_flags(entry.flags) {
                         let candidate_doc_id = self.doc_id_at(candidate)?;
                         if candidate_doc_id == doc_id {
-                            let flags = entry.flags | RECORD_FLAG_TOMBSTONE;
-                            self.set_record_flags(candidate, flags)?;
-                            modified_main_entries.push((candidate, entry.flags));
-                            deleted += 1;
+                            main_rows.push((candidate, entry.flags));
                         }
                     }
                 }
             }
         }
 
-        // 2. Remove all matching records from WAL entries.
-        let original_wal_len = self.wal_entries.len();
-        let filtered: Vec<wal::WalEntry> = self
+        let wal_removed = self
             .wal_entries
             .iter()
-            .filter(|entry| !to_delete_set.contains(entry.doc_id.as_str()))
-            .cloned()
-            .collect();
-
-        let prev_wal = if filtered.len() < original_wal_len {
-            deleted += original_wal_len - filtered.len();
-            wal_changed = true;
-            std::mem::replace(&mut self.wal_entries, filtered)
-        } else {
-            Vec::new()
-        };
-
-        // 3. Rewrite WAL sidecar once if anything was removed.
-        if wal_changed {
-            if let Err(err) = self.rewrite_wal_sidecar() {
-                self.wal_entries = prev_wal;
-                // Rollback main index modifications
-                for (candidate, original_flags) in modified_main_entries {
-                    if let Err(rollback_err) = self.set_record_flags(candidate, original_flags) {
-                        tracing::error!(
-                            error = %rollback_err,
-                            candidate,
-                            "failed to rollback main index flag during soft_delete_batch failure"
-                        );
-                    }
-                }
-                tracing::error!(
-                    error = %err,
-                    "failed to rewrite WAL sidecar during batch delete"
-                );
-                return Err(err);
+            .filter(|entry| to_delete.contains(entry.doc_id.as_str()))
+            .count();
+        for (index, &(row, flags)) in main_rows.iter().enumerate() {
+            if let Err(error) = self.set_record_flags(row, flags | RECORD_FLAG_TOMBSTONE) {
+                // flush_range can fail after the mmap bytes were changed.
+                return Err(self.rollback_delete_flags(&main_rows[..=index], error));
             }
         }
-
-        if !modified_main_entries.is_empty() {
-            self.touch_main_file()?;
-            remove_durability_sidecar(&self.path);
+        if !main_rows.is_empty()
+            && let Err(error) = self.touch_main_file()
+        {
+            return Err(self.rollback_delete_flags(&main_rows, error));
         }
 
-        Ok(deleted)
+        if wal_removed > 0 {
+            let survivors = self
+                .wal_entries
+                .iter()
+                .filter(|entry| !to_delete.contains(entry.doc_id.as_str()))
+                .cloned()
+                .collect::<Vec<_>>();
+            let wal_path = wal::wal_path_for(&self.path);
+            if let Err(error) = self.replace_wal_sidecar(&wal_path, &survivors) {
+                return Err(self.rollback_delete_flags(&main_rows, error));
+            }
+            // The rename/unlink is already visible to the next opener. From
+            // this point restoring the old rows would resurrect them in memory.
+            self.wal_entries = survivors;
+            if !main_rows.is_empty() {
+                remove_durability_sidecar(&self.path);
+            }
+            if let Err(error) = sync_replaced_wal(&wal_path) {
+                self.mutation_recovery_field = Some("fsvi.delete_recovery");
+                return Err(error);
+            }
+        } else if !main_rows.is_empty() {
+            remove_durability_sidecar(&self.path);
+        }
+        Ok(main_rows.len() + wal_removed)
+    }
+
+    fn rollback_delete_flags(
+        &mut self,
+        attempted: &[(usize, u16)],
+        cause: SearchError,
+    ) -> SearchError {
+        let mut failure = None;
+        for &(row, flags) in attempted.iter().rev() {
+            if let Err(error) = self.set_record_flags(row, flags) {
+                failure = Some(error);
+            }
+        }
+        if let Some(error) = failure {
+            self.mutation_recovery_field = Some("fsvi.delete_recovery");
+            remove_durability_sidecar(&self.path);
+            return SearchError::SubsystemError {
+                subsystem: "fsvi-delete",
+                source: format!(
+                    "delete failed ({cause}); flag rollback failed ({error}); reopen the writer"
+                )
+                .into(),
+            };
+        }
+        cause
     }
 
     /// Whether the record at `record_index` is tombstoned.
@@ -3167,7 +3185,9 @@ impl VectorIndex {
             self.metadata.compaction_gen,
             self.wal_config.fsync_on_write,
         ) {
-            self.wal_append_requires_reopen |= wal::append_requires_reopen(&error);
+            if wal::append_requires_reopen(&error) {
+                self.mutation_recovery_field = Some("wal.append_recovery");
+            }
             return Err(error);
         }
 
@@ -3199,14 +3219,30 @@ impl VectorIndex {
         // failure or crash here merely leaves old+new pairs on disk for
         // `open`'s last-wins dedup — so it must never fail the append.
         if superseded_resident {
-            if let Err(err) = self.rewrite_wal_sidecar() {
-                tracing::warn!(
-                    target: "frankensearch.index",
-                    path = %self.path.display(),
-                    error = %err,
-                    "post-append WAL sidecar compaction failed; superseded \
-                     duplicates remain until the next rewrite"
-                );
+            match self.replace_wal_sidecar(&wal_path, &self.wal_entries) {
+                Ok(()) => {
+                    if let Err(error) = sync_replaced_wal(&wal_path) {
+                        // Both the original and rewritten WAL contain the
+                        // acknowledged update. A later append to just one
+                        // inode is unsafe until the binding becomes durable.
+                        self.mutation_recovery_field = Some("wal.rewrite_recovery");
+                        tracing::warn!(
+                            target: "frankensearch.index",
+                            path = %self.path.display(),
+                            %error,
+                            "WAL replacement is visible but not confirmed durable; reopen before further writes"
+                        );
+                        return Ok(());
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "frankensearch.index",
+                        path = %self.path.display(),
+                        %error,
+                        "WAL compaction failed before publication; durable duplicates remain"
+                    );
+                }
             }
         }
 
@@ -4059,54 +4095,26 @@ impl VectorIndex {
             .map_err(SearchError::Io)
     }
 
-    fn rewrite_wal_sidecar(&self) -> SearchResult<()> {
-        self.legacy_writer_file("rewrite_wal_sidecar")?;
-        let wal_path = wal::wal_path_for(&self.path);
-        if self.wal_entries.is_empty() {
-            wal::remove_wal(&wal_path)?;
-            // Durable removal needs the dirent update persisted: without the
-            // parent sync a crash can resurrect the removed sidecar, whose
-            // stale entries would replay over the post-delete state.
-            #[cfg(unix)]
-            sync_parent_directory(&wal_path)?;
-            return Ok(());
+    /// Publish the complete sidecar image. An error leaves the incumbent in
+    /// place. A separate directory barrier follows this visibility boundary.
+    fn replace_wal_sidecar(&self, wal_path: &Path, entries: &[wal::WalEntry]) -> SearchResult<()> {
+        self.legacy_writer_file("replace_wal_sidecar")?;
+        if entries.is_empty() {
+            return wal::remove_wal(wal_path);
         }
-
-        let mut tmp = wal_path.as_os_str().to_os_string();
-        tmp.push(".tmp");
-        let tmp_path = PathBuf::from(tmp);
-        let _ = wal::remove_wal(&tmp_path);
-
-        if let Err(e) = wal::append_wal_batch(
-            &tmp_path,
-            &self.wal_entries,
+        let staged =
+            tempfile::NamedTempFile::new_in(snapshot_parent_or_current(wal_path))?.into_temp_path();
+        wal::append_wal_batch(
+            &staged,
+            entries,
             self.dimension(),
             self.quantization(),
             next_generation(self.metadata.compaction_gen),
-            self.wal_config.fsync_on_write,
-        ) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-
-        match fs::rename(&tmp_path, &wal_path) {
-            Ok(()) => {
-                #[cfg(unix)]
-                sync_parent_directory(&wal_path)?;
-                Ok(())
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                wal::remove_wal(&wal_path)?;
-                fs::rename(&tmp_path, &wal_path)?;
-                #[cfg(unix)]
-                sync_parent_directory(&wal_path)?;
-                Ok(())
-            }
-            Err(error) => {
-                let _ = wal::remove_wal(&tmp_path);
-                Err(error.into())
-            }
-        }
+            // Replacing the incumbent also moves previously durable rows.
+            true,
+        )?;
+        replace_with_staged(staged, wal_path, true)?;
+        Ok(())
     }
 
     pub(crate) fn record_at(&self, index: usize) -> SearchResult<RecordEntry> {
@@ -4165,11 +4173,11 @@ impl VectorIndex {
 
     fn legacy_writer_file(&self, operation: &str) -> SearchResult<&File> {
         self.ensure_mutable_format(operation)?;
-        if self.wal_append_requires_reopen {
+        if let Some(field) = self.mutation_recovery_field {
             return Err(SearchError::InvalidConfig {
-                field: "wal.append_recovery".to_owned(),
+                field: field.to_owned(),
                 value: operation.to_owned(),
-                reason: "a failed WAL append could not be rolled back durably; close and reopen the writer for recovery before further mutations"
+                reason: "a previous mutation has uncertain durability; close and reopen the writer for recovery before further mutations"
                     .to_owned(),
             });
         }
@@ -6733,6 +6741,19 @@ pub(crate) fn sync_parent_directory(path: &Path) -> SearchResult<()> {
     // directory entry belongs to the current directory just like `./name`.
     let dir = File::open(snapshot_parent_or_current(path))?;
     dir.sync_all()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_replaced_wal(path: &Path) -> SearchResult<()> {
+    #[cfg(test)]
+    wal::append_io_checkpoint(wal::WalAppendIoStage::ReplacementSync)?;
+    sync_parent_directory(path)
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+const fn sync_replaced_wal(_path: &Path) -> SearchResult<()> {
     Ok(())
 }
 
