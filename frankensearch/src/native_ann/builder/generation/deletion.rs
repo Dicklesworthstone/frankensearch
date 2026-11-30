@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use asupersync::runtime::blocking_pool::BlockingPoolHandle;
+
 use frankensearch_core::generation::{
     ArtifactGenerationIdentityV1, CanonicalDocsetV1, CommitRange, EmbedderTierTag,
     ExactComponentReceiptV1, ExactGenerationComponentsV1,
@@ -25,14 +27,13 @@ use frankensearch_index::vector_cohort::{
 
 use super::{
     NativeBuildRetrieval, NativeBuiltExactGeneration, build_metadata, capture_ann_image,
-    checkpoint, hybrid, image_budget_error, invalid, lower_hex, remaining_budget,
-    timestamp_millis,
+    checkpoint, hybrid, image_budget_error, invalid, lower_hex, remaining_budget, timestamp_millis,
 };
 use crate::native_ann::generation::{
-    NATIVE_QUALITY_ANN_RECEIPT_KEY, NATIVE_QUALITY_COVERAGE_KEY,
-    NATIVE_QUALITY_DOCUMENT_IDS_KEY, encode_partial_quality_document_ids,
+    NATIVE_QUALITY_ANN_RECEIPT_KEY, NATIVE_QUALITY_COVERAGE_KEY, NATIVE_QUALITY_DOCUMENT_IDS_KEY,
+    encode_partial_quality_document_ids,
 };
-use crate::native_ann::{NativeGenerationSnapshot, NativeGenerationTopology};
+use crate::native_ann::{NativeGenerationSnapshot, NativeGenerationTopology, NativeWorker};
 use crate::{Cx, IndexableDocument, SearchResult};
 
 /// Remove documents from an admitted native generation without loading models.
@@ -62,6 +63,7 @@ pub struct NativeGenerationDeletion {
     retrieval: NativeBuildRetrieval,
     quality_retrieval: Option<NativeBuildRetrieval>,
     coverage: VectorCohortCoverage,
+    blocking_pool: Option<BlockingPoolHandle>,
 }
 
 impl NativeGenerationDeletion {
@@ -98,15 +100,18 @@ impl NativeGenerationDeletion {
         );
         if quality.is_some() != progressive
             || snapshot.quality_retrieval_configuration().is_some() != progressive
-            || quality.as_ref().is_some_and(|owner| {
-                owner.witness().generation != primary.witness().generation
-            })
+            || quality
+                .as_ref()
+                .is_some_and(|owner| owner.witness().generation != primary.witness().generation)
         {
             return Err(invalid(
                 "deletion.inventory",
                 "topology",
                 "retained vector owners and policies must match the selected topology",
             ));
+        }
+        if let Some(pool) = cx.blocking_pool_handle() {
+            NativeWorker::BUILD.require_pool(cx, &pool)?;
         }
         let directory = directory.as_ref();
         let directory = if directory.is_absolute() {
@@ -140,6 +145,7 @@ impl NativeGenerationDeletion {
             tier: snapshot.tier(),
             retrieval: snapshot.retrieval_configuration(),
             quality_retrieval: snapshot.quality_retrieval_configuration(),
+            blocking_pool: None,
             coverage: match snapshot.topology() {
                 NativeGenerationTopology::PartialQuality { .. } => {
                     VectorCohortCoverage::PartialQuality
@@ -147,6 +153,35 @@ impl NativeGenerationDeletion {
                 _ => VectorCohortCoverage::Complete,
             },
         })
+    }
+
+    /// Finalize vectors and graphs on this caller's existing blocking pool.
+    ///
+    /// Without an override, build uses the pool inherited through its Cx.
+    /// Source validation and asynchronous Quill population stay on the caller.
+    /// The pool owner must remain alive and drain its workers. A stopped pool
+    /// fails before files are created; shutdown during submission never causes
+    /// native vector or graph work to run on the async executor.
+    ///
+    /// Dropping queued work prevents it from starting. Running work observes
+    /// child cancellation and can only leave unselected private files. Its
+    /// owned predecessor pin outlives that work even if the caller is dropped.
+    #[must_use]
+    pub fn with_blocking_pool(mut self, pool: BlockingPoolHandle) -> Self {
+        self.blocking_pool = Some(pool);
+        self
+    }
+
+    fn build_pool(&self, cx: &Cx) -> SearchResult<Option<BlockingPoolHandle>> {
+        checkpoint(cx, "native_ann.deletion.pool_admission")?;
+        let pool = self
+            .blocking_pool
+            .clone()
+            .or_else(|| cx.blocking_pool_handle());
+        if let Some(pool) = &pool {
+            NativeWorker::BUILD.require_pool(cx, pool)?;
+        }
+        Ok(pool)
     }
 
     /// Remove an ID from retained source and every tier that covers it.
@@ -176,16 +211,20 @@ impl NativeGenerationDeletion {
     /// admit a boundary transition. Complete single- and two-tier generations
     /// may become empty while retaining their full embedding identities.
     ///
-    /// Vector copying, graph construction and filesystem operations run on the
-    /// caller's execution lane with cancellation checkpoints. The image budget
-    /// bounds encoded components, including the reserved activation manifest;
-    /// it does not bound parsed graph memory or work files. Failed builds may
-    /// leave an unselected private directory.
+    /// Vector copying, admission, graph construction and graph persistence use
+    /// the explicitly selected or Cx-inherited blocking pool. Without a pool,
+    /// those operations run synchronously on the caller's execution lane.
+    /// Source preflight and asynchronous Quill population stay on the caller.
+    /// All stages observe cancellation. The image budget bounds encoded
+    /// components, including the reserved activation manifest; it does not
+    /// bound parsed graph memory or work files. Failed or abandoned builds may
+    /// leave an unselected private directory and never publish a generation.
     ///
     /// # Errors
     /// Refuses empty IDs, invalid or backward source ranges, partial coverage
     /// boundaries, existing directories, image-budget exhaustion, invalid
-    /// retained rows, graph/lexical/receipt failures, I/O errors or cancellation.
+    /// retained rows, unavailable workers, graph/lexical/receipt failures, I/O
+    /// errors or cancellation.
     pub async fn build(
         self,
         cx: &Cx,
@@ -225,6 +264,7 @@ impl NativeGenerationDeletion {
         realize_coverage: bool,
     ) -> SearchResult<NativeBuiltExactGeneration> {
         checkpoint(cx, "native_ann.deletion.build")?;
+        let pool = self.build_pool(cx)?;
         if source
             .high
             .checked_sub(source.low)
@@ -284,6 +324,162 @@ impl NativeGenerationDeletion {
                 ));
             }
         }
+        self.documents = documents;
+        let source_checkpoint = SourceCheckpointV1::derive(&source);
+        // All retained source, vector and authority ownership travels with the
+        // job. A dropped caller cannot release those pins while a worker drains.
+        let finish =
+            move |worker: &Cx| self.prepare_vectors(worker, source_checkpoint, max_image_bytes);
+        let (retained, sealed) = match pool {
+            Some(pool) => Box::pin(NativeWorker::BUILD.run(cx, pool, finish)).await?,
+            None => finish(cx)?,
+        };
+        let SealedDeletionVectors {
+            primary,
+            quality,
+            cohort,
+            vector,
+            primary_receipt,
+            vector_receipt,
+            documents_receipt,
+            primary_graph,
+            quality_graph,
+            ann,
+            ann_receipt,
+            lexical_budget,
+            directory,
+            started,
+        } = sealed;
+        let ordered = ordered_sources(cx, &primary, &retained.documents)?;
+        let (writer, reader, _seal) =
+            hybrid::create_lexical(cx, &directory.join("lexical"), ordered).await?;
+        hybrid::cohort::validate(cx, &reader, &retained.documents)?;
+        checkpoint(cx, "native_ann.deletion.lexical")?;
+        let snapshot = writer.snapshot()?;
+        let image = snapshot
+            .export_exact_image(cx, source_checkpoint, lexical_budget)
+            .map_err(|error| invalid("deletion.lexical", "image", &error.to_string()))?;
+        let lexical = image.bytes();
+        let lexical_receipt = image.receipt().clone();
+        let mut metadata = build_metadata(
+            primary.identity_binding(),
+            retained.tier,
+            source,
+            started,
+            primary.witness().record_count,
+            &primary_receipt,
+            &lexical_receipt,
+            primary_graph.as_ref().map(|(_, receipt)| receipt),
+        )?;
+        if let Some(cohort) = &cohort {
+            let quality_receipt = cohort.quality_receipt();
+            let quality_binding = cohort.quality().identity_binding();
+            metadata.vector_artifacts[0].path =
+                format!("fast/{}", metadata.vector_artifacts[0].path);
+            metadata.embedders.insert(
+                "quality".to_owned(),
+                quality_binding.frozen_identity().clone(),
+            );
+            metadata.vector_artifacts.push(VectorArtifact {
+                path: format!(
+                    "quality/{}",
+                    component_object_name_v1(
+                        GenerationComponentRole::Vector,
+                        quality_receipt.bytes.sha256,
+                    )
+                ),
+                size_bytes: quality_receipt.bytes.byte_len,
+                checksum: lower_hex(&quality_receipt.bytes.sha256),
+                vector_count: cohort.quality().witness().record_count,
+                dimension: quality_binding.frozen_identity().identity.space.dimension,
+                embedder_tier: EmbedderTierTag::Quality,
+            });
+            let physical_rows = primary
+                .witness()
+                .record_count
+                .checked_add(cohort.quality().witness().record_count)
+                .ok_or_else(image_budget_error)?;
+            for invariant in &mut metadata.activation_invariants {
+                if let InvariantKind::VectorCountConsistency { expected_total } =
+                    &mut invariant.kind
+                {
+                    *expected_total = physical_rows;
+                    invariant.description =
+                        "Retained physical vector rows, including tombstones, match each admitted tier"
+                            .to_owned();
+                }
+            }
+            if let Some((_, receipt)) = &quality_graph {
+                metadata.metadata.insert(
+                    NATIVE_QUALITY_ANN_RECEIPT_KEY.to_owned(),
+                    serde_json::to_string(receipt).map_err(|error| {
+                        invalid("deletion.ann", "serialization", &error.to_string())
+                    })?,
+                );
+            }
+            if retained.coverage == VectorCohortCoverage::PartialQuality {
+                metadata.metadata.insert(
+                    NATIVE_QUALITY_COVERAGE_KEY.to_owned(),
+                    "partial_quality".to_owned(),
+                );
+                metadata.metadata.insert(
+                    NATIVE_QUALITY_DOCUMENT_IDS_KEY.to_owned(),
+                    encode_partial_quality_document_ids(cx, cohort.quality())?,
+                );
+            }
+            metadata.manifest_hash = compute_manifest_hash(&metadata)?;
+            require_valid(&validate_manifest(&metadata))?;
+        }
+        let metadata_bytes: Arc<[u8]> = serde_json::to_vec(&metadata)
+            .map_err(|error| invalid("deletion.metadata", "serialization", &error.to_string()))?
+            .into();
+        let metadata_budget = remaining_budget(lexical_budget, lexical.len())?;
+        if metadata_bytes.len() > metadata_budget {
+            return Err(image_budget_error());
+        }
+        let metadata_receipt = ExactComponentReceiptV1::for_metadata_manifest(
+            &metadata,
+            &metadata_bytes,
+            &documents_receipt,
+        )
+        .map_err(|error| invalid("deletion.metadata", "receipt", &error.to_string()))?;
+        let components = ExactGenerationComponentsV1::admit(
+            vector_receipt,
+            lexical_receipt,
+            ann_receipt,
+            metadata_receipt,
+        )
+        .map_err(|error| invalid("deletion.components", "join", &error.to_string()))?;
+        checkpoint(cx, "native_ann.deletion.complete")?;
+        // Keep the original publication pin through the entire component join.
+        drop(authority_pin);
+        Ok(NativeBuiltExactGeneration {
+            binding: primary.identity_binding().clone(),
+            quality_binding: quality
+                .as_ref()
+                .map(|owner| owner.identity_binding().clone()),
+            metadata,
+            components,
+            vector,
+            ann,
+            lexical,
+            metadata_bytes,
+            retrieval: retained.retrieval,
+            quality_retrieval: retained.quality_retrieval,
+            coverage: retained.coverage,
+            max_image_bytes,
+        })
+    }
+    // This entire native finalization stage is synchronous, so it can run on
+    // the established worker without creating a runtime or polling Quill there.
+    #[allow(clippy::too_many_lines)]
+    fn prepare_vectors(
+        self,
+        cx: &Cx,
+        source_checkpoint: SourceCheckpointV1,
+        max_image_bytes: usize,
+    ) -> SearchResult<(Self, SealedDeletionVectors)> {
+        checkpoint(cx, "native_ann.deletion.finalize_vectors")?;
         let component_budget =
             remaining_budget(max_image_bytes, GENERATION_ACTIVATION_MANIFEST_MAX_BYTES_V2)?;
         let primary_bytes = self.primary.owned_byte_len();
@@ -321,7 +517,6 @@ impl NativeGenerationDeletion {
                     .map(Arc::new)
             })
             .transpose()?;
-        let source_checkpoint = SourceCheckpointV1::derive(&source);
         let cohort = quality
             .as_ref()
             .map(|owner| {
@@ -338,8 +533,17 @@ impl NativeGenerationDeletion {
         let vector = cohort
             .as_ref()
             .map_or_else(|| primary.owned_bytes(), ExactVectorCohortV1::bytes);
-        let ordered = ordered_sources(cx, &primary, &documents)?;
-        let identifiers: Vec<String> = ordered.iter().map(|document| document.id.clone()).collect();
+        let mut identifiers = Vec::new();
+        identifiers
+            .try_reserve_exact(primary.live_count())
+            .map_err(|_| image_budget_error())?;
+        for physical in 0..primary.record_count() {
+            checkpoint(cx, "native_ann.deletion.vector_document")?;
+            let row = primary.row(physical)?;
+            if row.flags().is_live() {
+                identifiers.push(row.doc_id().to_owned());
+            }
+        }
         let primary_receipt = vector_component_receipt(
             primary.witness(),
             identifiers.iter().map(String::as_str),
@@ -426,125 +630,43 @@ impl NativeGenerationDeletion {
         };
         let lexical_budget =
             remaining_budget(ann_budget, ann.as_ref().map_or(0, |bytes| bytes.len()))?;
-        let (writer, reader, _seal) =
-            hybrid::create_lexical(cx, &directory.join("lexical"), ordered).await?;
-        hybrid::cohort::validate(cx, &reader, &documents)?;
-        checkpoint(cx, "native_ann.deletion.lexical")?;
-        let snapshot = writer.snapshot()?;
-        let image = snapshot
-            .export_exact_image(cx, source_checkpoint, lexical_budget)
-            .map_err(|error| invalid("deletion.lexical", "image", &error.to_string()))?;
-        let lexical = image.bytes();
-        let lexical_receipt = image.receipt().clone();
-        let mut metadata = build_metadata(
-            primary.identity_binding(),
-            self.tier,
-            source,
-            started,
-            primary.witness().record_count,
-            &primary_receipt,
-            &lexical_receipt,
-            primary_graph.as_ref().map(|(_, receipt)| receipt),
-        )?;
-        if let Some(cohort) = &cohort {
-            let quality_receipt = cohort.quality_receipt();
-            let quality_binding = cohort.quality().identity_binding();
-            metadata.vector_artifacts[0].path =
-                format!("fast/{}", metadata.vector_artifacts[0].path);
-            metadata.embedders.insert(
-                "quality".to_owned(),
-                quality_binding.frozen_identity().clone(),
-            );
-            metadata.vector_artifacts.push(VectorArtifact {
-                path: format!(
-                    "quality/{}",
-                    component_object_name_v1(
-                        GenerationComponentRole::Vector,
-                        quality_receipt.bytes.sha256,
-                    )
-                ),
-                size_bytes: quality_receipt.bytes.byte_len,
-                checksum: lower_hex(&quality_receipt.bytes.sha256),
-                vector_count: cohort.quality().witness().record_count,
-                dimension: quality_binding.frozen_identity().identity.space.dimension,
-                embedder_tier: EmbedderTierTag::Quality,
-            });
-            let physical_rows = primary
-                .witness()
-                .record_count
-                .checked_add(cohort.quality().witness().record_count)
-                .ok_or_else(image_budget_error)?;
-            for invariant in &mut metadata.activation_invariants {
-                if let InvariantKind::VectorCountConsistency { expected_total } =
-                    &mut invariant.kind
-                {
-                    *expected_total = physical_rows;
-                    invariant.description =
-                        "Retained physical vector rows, including tombstones, match each admitted tier"
-                            .to_owned();
-                }
-            }
-            if let Some((_, receipt)) = &quality_graph {
-                metadata.metadata.insert(
-                    NATIVE_QUALITY_ANN_RECEIPT_KEY.to_owned(),
-                    serde_json::to_string(receipt).map_err(|error| {
-                        invalid("deletion.ann", "serialization", &error.to_string())
-                    })?,
-                );
-            }
-            if self.coverage == VectorCohortCoverage::PartialQuality {
-                metadata.metadata.insert(
-                    NATIVE_QUALITY_COVERAGE_KEY.to_owned(),
-                    "partial_quality".to_owned(),
-                );
-                metadata.metadata.insert(
-                    NATIVE_QUALITY_DOCUMENT_IDS_KEY.to_owned(),
-                    encode_partial_quality_document_ids(cx, cohort.quality())?,
-                );
-            }
-            metadata.manifest_hash = compute_manifest_hash(&metadata)?;
-            require_valid(&validate_manifest(&metadata))?;
-        }
-        let metadata_bytes: Arc<[u8]> = serde_json::to_vec(&metadata)
-            .map_err(|error| invalid("deletion.metadata", "serialization", &error.to_string()))?
-            .into();
-        let metadata_budget = remaining_budget(lexical_budget, lexical.len())?;
-        if metadata_bytes.len() > metadata_budget {
-            return Err(image_budget_error());
-        }
-        let metadata_receipt = ExactComponentReceiptV1::for_metadata_manifest(
-            &metadata,
-            &metadata_bytes,
-            &documents_receipt,
-        )
-        .map_err(|error| invalid("deletion.metadata", "receipt", &error.to_string()))?;
-        let components = ExactGenerationComponentsV1::admit(
-            vector_receipt,
-            lexical_receipt,
-            ann_receipt,
-            metadata_receipt,
-        )
-        .map_err(|error| invalid("deletion.components", "join", &error.to_string()))?;
-        checkpoint(cx, "native_ann.deletion.complete")?;
-        // Keep the original publication pin through the entire component join.
-        drop(authority_pin);
-        Ok(NativeBuiltExactGeneration {
-            binding: primary.identity_binding().clone(),
-            quality_binding: quality
-                .as_ref()
-                .map(|owner| owner.identity_binding().clone()),
-            metadata,
-            components,
-            vector,
-            ann,
-            lexical,
-            metadata_bytes,
-            retrieval: self.retrieval,
-            quality_retrieval: self.quality_retrieval,
-            coverage: self.coverage,
-            max_image_bytes,
-        })
+        Ok((
+            self,
+            SealedDeletionVectors {
+                primary,
+                quality,
+                cohort,
+                vector,
+                primary_receipt,
+                vector_receipt,
+                documents_receipt,
+                primary_graph,
+                quality_graph,
+                ann,
+                ann_receipt,
+                lexical_budget,
+                directory,
+                started,
+            },
+        ))
     }
+}
+
+struct SealedDeletionVectors {
+    primary: Arc<ValidatedFsviBytes>,
+    quality: Option<Arc<ValidatedFsviBytes>>,
+    cohort: Option<ExactVectorCohortV1>,
+    vector: Arc<[u8]>,
+    primary_receipt: ExactComponentReceiptV1,
+    vector_receipt: ExactComponentReceiptV1,
+    documents_receipt: CanonicalDocsetV1,
+    primary_graph: Option<(Arc<[u8]>, NativeHnswGenerationReceiptV2)>,
+    quality_graph: Option<(Arc<[u8]>, NativeHnswGenerationReceiptV2)>,
+    ann: Option<Arc<[u8]>>,
+    ann_receipt: Option<ExactComponentReceiptV1>,
+    lexical_budget: usize,
+    directory: PathBuf,
+    started: u64,
 }
 
 fn validate_source_membership(

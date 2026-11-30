@@ -229,7 +229,10 @@ An explicit --retrieval selects exact or default HNSW for every stored tier.\n\
 Concurrent publication refuses the captured old selection; retry explicitly\n\
 from the winning receipt. Rebuild never edits the old generation's images.\n\
 Update applies bounded upsert/delete JSONL to the retained source, with the last\n\
-operation for each ID winning.\n\
+operation for each ID winning. A batch whose final operations are all deletions\n\
+loads no embedding models. It copies retained vector bytes, removes the selected\n\
+live rows, and rebuilds the surviving lexical source and any declared graphs.\n\
+Empty deltas and empty replacement inventories also need no models.\n\
 With --replace-source, input instead contains ordinary index documents defining\n\
 the complete successor inventory. Omitted IDs are deleted; duplicate IDs refuse.\n\
 Unchanged content reuses its independently admitted vectors in either mode.\n\
@@ -387,9 +390,11 @@ The request inherits --batch-size, source/image budgets and the fixed filter.\n\
 Replies report publication and serving separately. Partial coverage advertises\n\
 fast/partial/lexical; full/quality become available only after complete admission.\n\
 Explicit --lexical-only on authority-search/serve runs retained Quill keyword\n\
-search without loading or invoking a model. It excludes model options and\n\
---allow-updates, but permits source fetch and granted activation. The complete\n\
-authority still must pass component admission. Results report mode/retrieval\n\
+search without loading or invoking a model. It excludes model options. With\n\
+--allow-updates, it accepts only final deletions, including empty checkpoint\n\
+advances and empty replacement inventories; final upserts are refused. Ready and\n\
+update replies advertise update_operations. Source fetch and granted activation\n\
+remain available. The complete authority still must pass component admission. Results report mode/retrieval\n\
 lexical and raw BM25 scores. Warm requests may choose mode=lexical; a lexical\n\
 session refuses fast/quality/full. There is no automatic fallback after a model error.\n\
 With --allow-updates, an explicit update request can publish and serve a successor\n\
@@ -967,11 +972,10 @@ impl Options {
                 || options.reranker_dir.is_some()
                 || options.query_cache.enabled()
                 || seen.contains("--rerank-window")
-                || options.allow_updates
                 || options.allow_model_activation)
         {
             return Err(bad(
-                "--lexical-only excludes model options, query caching, full-query tuning, reranking, updates, and model activation",
+                "--lexical-only excludes model options, query caching, full-query tuning, reranking, and model activation",
             ));
         }
         if seen.contains("--rerank-window") && options.reranker_dir.is_none() {
@@ -2785,6 +2789,14 @@ struct PreparedAuthorityUpdate {
     quality_document_ids: Option<Vec<String>>,
 }
 
+impl PreparedAuthorityUpdate {
+    /// Classification follows validated last-operation-wins canonicalization.
+    /// An empty replacement inventory also removes only existing documents.
+    fn deletions_only(&self) -> bool {
+        self.edits.values().all(Option::is_none)
+    }
+}
+
 fn prepare_authority_update<F>(
     cx: &Cx,
     selected: &Receipt,
@@ -2877,7 +2889,7 @@ async fn build_and_publish_update(
     selected: &Receipt,
     snapshot: &NativeGenerationSnapshot,
     prepared: PreparedAuthorityUpdate,
-    loaded: &Models,
+    loaded: Option<&Models>,
     scope: Option<(&Filter, usize)>,
 ) -> Result<PublishedGeneration> {
     let PreparedAuthorityUpdate {
@@ -2887,8 +2899,34 @@ async fn build_and_publish_update(
         document_count,
         quality_document_ids,
     } = prepared;
-    admit_serving_models(selected, loaded)?;
-    let built = if selected.quality_documents.is_some() {
+    // A semantic server must still be able to serve its successor. Cold
+    // deletion and explicitly lexical sessions have no provider to admit.
+    if let Some(loaded) = loaded {
+        admit_serving_models(selected, loaded)?;
+    }
+    let built = if edits.values().all(Option::is_none) {
+        let mut transaction = snapshot.begin_deletion(
+            cx,
+            &spec.work,
+            new_generation(sequence)?,
+            spec.limits.max_source_bytes,
+        )?;
+        for id in edits.into_keys() {
+            checkpoint(cx)?;
+            transaction = transaction.delete_document(id);
+        }
+        if spec.allow_coverage_transition {
+            Box::pin(transaction.build_with_realized_coverage(
+                cx,
+                spec.source,
+                spec.max_image_bytes,
+            ))
+            .await?
+        } else {
+            Box::pin(transaction.build(cx, spec.source, spec.max_image_bytes)).await?
+        }
+    } else if selected.quality_documents.is_some() {
+        let loaded = loaded.ok_or_else(|| serve_refused("update_requires_models"))?;
         let quality = loaded
             .quality
             .as_ref()
@@ -2926,6 +2964,7 @@ async fn build_and_publish_update(
             Box::pin(transaction.build(cx, spec.source, spec.max_image_bytes)).await?
         }
     } else {
+        let loaded = loaded.ok_or_else(|| serve_refused("update_requires_models"))?;
         let transaction = if let Some(quality) = &loaded.quality {
             snapshot.begin_progressive_update(
                 cx,
@@ -2988,7 +3027,9 @@ async fn build_and_publish_update(
             .map(FsviV2IdentityBinding::frozen_identity)
             != expected_quality_identity
     {
-        return Err(bad("the provider changed after update identity admission"));
+        return Err(bad(
+            "the built update changed its admitted embedding identity",
+        ));
     }
     if built.metadata().total_documents != u64::try_from(document_count)? {
         return Err(bad(
@@ -3079,16 +3120,26 @@ where
     let edit_count = prepared.edits.len();
     let receipt_path = prepared.spec.receipt.clone();
     checkpoint(cx)?;
-    let loaded = Models {
-        fast: load_model(selected.tier)?,
-        quality: if selected.quality_identity.is_some() {
-            Some(load_model(EmbedderTierTag::Quality)?)
-        } else {
-            None
-        },
+    let loaded = if prepared.deletions_only() {
+        None
+    } else {
+        Some(Models {
+            fast: load_model(selected.tier)?,
+            quality: if selected.quality_identity.is_some() {
+                Some(load_model(EmbedderTierTag::Quality)?)
+            } else {
+                None
+            },
+        })
     };
     let published = Box::pin(build_and_publish_update(
-        cx, &root, &selected, &snapshot, prepared, &loaded, None,
+        cx,
+        &root,
+        &selected,
+        &snapshot,
+        prepared,
+        loaded.as_ref(),
+        None,
     ))
     .await?;
     let receipt = published.receipt;
@@ -4148,7 +4199,6 @@ impl AuthoritySession {
 
     fn with_updates(mut self, batch_size: usize, max_source_bytes: usize) -> Result<Self> {
         self.require_current_selection()?;
-        self.models.models()?;
         if batch_size == 0 || batch_size > MAX_DOCUMENTS || max_source_bytes == 0 {
             return Err(serve_refused("invalid_update_limits"));
         }
@@ -4255,9 +4305,15 @@ impl AuthoritySession {
             serde_json::json!(semantic && self.allow_model_activation);
         response["quality_completion_enabled"] =
             serde_json::json!(completion && self.update_limits.is_some());
+        response["update_operations"] = if self.update_limits.is_none() {
+            serde_json::json!([])
+        } else if semantic {
+            serde_json::json!(["upsert", "delete"])
+        } else {
+            serde_json::json!(["delete"])
+        };
         response["coverage_transition_enabled"] = serde_json::json!(
-            semantic
-                && self.update_limits.is_some()
+            self.update_limits.is_some()
                 && matches!(topology, NativeGenerationTopology::PartialQuality { .. })
         );
         response["full_mode_reranker"] = serde_json::json!(
@@ -4565,6 +4621,9 @@ impl AuthoritySession {
             }
             _ => return Err(serve_refused("invalid_update_input")),
         };
+        if self.models.is_lexical() && edits.values().any(Option::is_some) {
+            return Err(serve_refused("lexical_updates_require_deletions"));
+        }
         // A warm reader can intentionally outlive the head. Confirm that it is
         // still the exact writable base without adopting any refreshed pair.
         // The opener also refuses an unresolved previous publication attempt.
@@ -4607,7 +4666,8 @@ impl AuthoritySession {
         // A partial-to-fast transition retires both quality handles while
         // preserving the exact warm fast cache. Other transitions keep both
         // independently admitted providers and their existing query caches.
-        let successor_models = if prepared.spec.allow_coverage_transition
+        let successor_models = if !self.models.is_lexical()
+            && prepared.spec.allow_coverage_transition
             && prepared
                 .quality_document_ids
                 .as_ref()
@@ -4632,7 +4692,10 @@ impl AuthoritySession {
             &self.receipt,
             &self.snapshot,
             prepared,
-            self.models.models()?,
+            match &self.models {
+                AuthorityModels::Semantic(models) => Some(models),
+                AuthorityModels::Lexical => None,
+            },
             self.fixed_filter
                 .as_ref()
                 .map(|filter| (filter, self.max_source_bytes)),

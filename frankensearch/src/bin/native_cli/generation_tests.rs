@@ -304,7 +304,7 @@ fn historical_selection_requires_explicit_read_commands_without_control_grants()
 }
 
 #[test]
-fn authority_lexical_options_require_explicit_read_only_execution() {
+fn authority_lexical_options_require_explicit_model_free_execution() {
     for command in ["authority-search", "authority-serve"] {
         let mut arguments = vec![command, "--receipt", "selected.json", "--lexical-only"];
         if command == "authority-search" {
@@ -316,7 +316,6 @@ fn authority_lexical_options_require_explicit_read_only_execution() {
             vec!["--model-dir", "models"],
             vec!["--quality-backend", "onnx"],
             vec!["--quality-model-dir", "models"],
-            vec!["--allow-updates"],
             vec!["--lexical-only"],
         ] {
             let mut rejected = arguments.clone();
@@ -324,8 +323,15 @@ fn authority_lexical_options_require_explicit_read_only_execution() {
             assert!(parse(&rejected).is_err(), "{rejected:?}");
         }
         if command == "authority-serve" {
+            arguments.push("--allow-updates");
+            assert!(parse(&arguments).unwrap().unwrap().allow_updates);
             arguments.push("--allow-activation");
-            assert!(parse(&arguments).unwrap().unwrap().allow_activation);
+            let granted = parse(&arguments).unwrap().unwrap();
+            assert!(granted.allow_updates);
+            assert!(granted.allow_activation);
+        } else {
+            arguments.push("--allow-updates");
+            assert!(parse(&arguments).is_err());
         }
     }
     for command in [
@@ -4309,7 +4315,7 @@ mod warm_authority {
                 authority_after
             );
             assert_eq!(fs::read(selected.root.join("LOCK")).unwrap(), lock_after);
-            assert!(session.with_updates(2, MAX_INPUT_BYTES).is_err());
+            assert!(session.with_updates(2, MAX_INPUT_BYTES).is_ok());
         });
     }
 
@@ -7817,6 +7823,10 @@ mod warm_authority {
 
 #[cfg(target_os = "linux")]
 mod progressive_authority {
+    mod deletion_tests {
+        include!("authority_delete_tests.rs");
+    }
+
     mod partial_rebuild_tests {
         include!("authority_partial_rebuild_tests.rs");
     }

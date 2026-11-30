@@ -273,9 +273,10 @@ generation. A stopped pool refuses the operation; it cannot move graph work
 back onto the async executor. Cancellation can leave private candidate files,
 but those files do not select a generation or replace an existing receipt.
 
-Library callers can select a pool with `NativeIndexBuilder::with_blocking_pool`
-or `NativeIndexUpdate::with_blocking_pool`. Otherwise, construction inherits the
-pool attached to the supplied `Cx`. The caller owns the pool's lifetime and
+Library callers can select a pool with `NativeIndexBuilder::with_blocking_pool`,
+`NativeIndexUpdate::with_blocking_pool`, or
+`NativeGenerationDeletion::with_blocking_pool`. Otherwise, construction inherits
+the pool attached to the supplied `Cx`. The caller owns the pool's lifetime and
 shutdown. With neither source of a pool, the existing synchronous execution
 contract applies. Provider inference retains its existing async API.
 
@@ -1156,6 +1157,35 @@ and reuses the stored vectors for unchanged document content. Title and metadata
 changes update the retained source and lexical image without document inference.
 Only the final new or changed content for each ID is embedded.
 
+When every final operation is a deletion, the command loads no embedding
+models. It derives the successor from the authenticated retained vector owners,
+preserving exact stored F16/F32 values and inherited retrieval policies. Surviving
+Quill source and any declared graphs are rebuilt and admitted before the same
+expected-authority publication. This permits removing indexed documents when
+local embedding models are unavailable. A batch ending in any upsert still
+requires the matching models; earlier superseded upserts remain subject to
+normal input validation.
+
+For example, a file containing only deletion records can be applied without a
+model directory:
+
+```jsonl
+{"op":"delete","id":"obsolete-guide"}
+{"op":"delete","id":"removed-source"}
+```
+
+```sh
+./target/release/frankensearch-native authority-update \
+  --from-receipt "$HOME/frankensearch-authority/g2.json" \
+  --work-dir "$HOME/frankensearch-authority/deletion-work" \
+  --receipt "$HOME/frankensearch-authority/deleted.json" \
+  --source-low 1 --source-high 63 --input ./deletions.jsonl
+```
+
+An empty delta advances its explicit checkpoint without loading models. An
+empty `--replace-source` inventory removes the previous source through this
+same restricted deletion path.
+
 For a complete rescan, add `--replace-source` and supply the same document
 JSONL used by `authority-index`, without `op` fields. That inventory is the
 whole successor source: omitted IDs are deleted, while unchanged content keeps
@@ -1188,12 +1218,15 @@ generation leaves it fast-only. Within one delta, the final operation for an ID
 wins, so a covered ID ending in an upsert retains its original coverage.
 Title/metadata-only edits reuse vectors independently in both tiers.
 
-The resulting quality subset must remain nonempty and smaller than the complete
-source cohort. Deleting every covered ID, deleting every uncovered ID, or
-deleting the entire partial corpus refuses before model loading or staging.
-These updates cannot claim full coverage or silently discard the quality tier.
-Use explicit quality completion before edits that need a complete topology.
-The same rules apply to granted warm-server updates.
+By default, the resulting quality subset must remain nonempty and smaller than
+the complete source cohort. Deleting every covered ID, every uncovered ID, or
+the entire partial corpus refuses before model loading or staging. Explicit
+`--allow-coverage-transition` derives the successor from surviving membership:
+no covered rows becomes fast-only, complete coverage becomes full, and an empty
+corpus becomes an empty fast-only generation. It does not infer quality vectors
+for previously uncovered documents. These deletion transitions also need no
+models. Granted warm-server updates use `allow_coverage_transition: true` for
+the same explicit choice.
 
 An input file can contain:
 
@@ -1227,8 +1260,9 @@ boundaries are required and must be at least their selected predecessor values.
 An empty delta can advance the checkpoint with zero document inference. For
 single-tier and full generations, a delta that deletes the entire cohort
 publishes a complete empty generation. Its
-zero-row vector images, empty Quill source, metadata and optional graph are
-admitted and committed together. Searches return no hits, source fetches report
+vector images with no live rows, empty Quill source, metadata and optional
+graph are admitted and committed together. Deletion preserves stored vector
+bytes and marks removed rows as tombstones in the successor image. Searches return no hits, source fetches report
 the requested documents as unavailable, and later upserts repopulate the same
 root. Full generations retain both independently bound tiers when empty.
 
@@ -1246,9 +1280,10 @@ through a new, higher-sequence activation.
 
 The selected generation fixes the root, security profile, topology, complete
 producer identities, F16/F32 vector encodings, and each tier's retrieval policy,
-including all HNSW parameters and seeds. The matching local models are required even for
-metadata-only updates; quality-only generations load their quality model
-directly. Full generations independently reuse each tier's unchanged vectors;
+including all HNSW parameters and seeds. Batches containing an upsert require
+the matching local models, including metadata-only updates; quality-only
+generations load their quality model directly. Deletion-only batches copy
+authenticated stored vectors without a provider. Full generations independently reuse each tier's unchanged vectors;
 metadata-only edits perform no document inference in either tier. New or changed
 content is embedded by both producers. Use `authority-rebuild` for an intentional producer migration or
 retrieval-policy change. Original input files and original build work
@@ -1591,8 +1626,8 @@ does not build, publish, modify authority controls or write a receipt.
 
 ### Publish edits through the warm authority server
 
-Add `--allow-updates` to let the stdin controller apply durable source updates
-using the already loaded producers:
+Add `--allow-updates` to let the stdin controller apply durable source updates.
+Semantic sessions use their already loaded producers:
 
 ```sh
 ./target/release/frankensearch-native authority-serve \
@@ -1601,9 +1636,14 @@ using the already loaded producers:
   --allow-updates --batch-size 64 --max-source-bytes 268435456
 ```
 
-The `ready` response advertises `updates_enabled`, the mutation count limit,
-batch size and source-export budget. Each update is one JSON object with these
-fields:
+The `ready` response advertises `updates_enabled`, `update_operations`, the
+mutation count limit, batch size and source-export budget. A server started with
+`--lexical-only --allow-updates` requires no embedding models and advertises only
+`["delete"]`. It accepts deletion batches, empty checkpoint advances, and empty
+replacement inventories. Any final upsert is refused before constructing a
+successor. Semantic sessions advertise `["upsert", "delete"]` and keep their
+admitted models ready for querying after a deletion. Each update is one JSON
+object with these fields:
 
 | Field | Value |
 |---|---|
@@ -1727,7 +1767,11 @@ lexical-only server refuses all three model-backed modes with
 The ready frame lists the supported `query_modes`. One-shot search also accepts
 `--mode lexical`; combining `--lexical-only` with a semantic mode is an error.
 
-Lexical startup rejects model options and `--allow-updates`. Source fetching
+Lexical startup rejects model options. With `--allow-updates`, it accepts only
+batches whose final operations are deletions, including an empty replacement
+inventory. The complete successor is published and installed with its fixed
+source scope before subsequent keyword queries run. Partial coverage changes
+still require explicit `allow_coverage_transition: true`. Source fetching
 remains available, and `--allow-activation` permits a complete newer authority
 on the same qualified root, topology and security profile. Since no model is loaded,
 the successor may have different producers. Activation still prepares the fixed

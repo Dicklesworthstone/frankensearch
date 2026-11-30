@@ -32,7 +32,10 @@ fn deletion_guards_refuse_invalid_plans_before_creating_work_or_changing_authori
             CommitRange { low: 0, high: 8 },
             CommitRange { low: 1, high: 3 },
             CommitRange { low: 9, high: 8 },
-            CommitRange { low: 0, high: u64::MAX },
+            CommitRange {
+                low: 0,
+                high: u64::MAX,
+            },
         ] {
             let plan = retained
                 .begin_deletion(&cx, &work, newer, BUDGET)
@@ -175,11 +178,25 @@ fn deletion_rejects_a_historical_reader_before_borrowing_the_current_authority_p
 
 #[test]
 fn deletion_of_every_live_row_reopens_quality_and_full_hnsw_authorities() {
+    use asupersync::runtime::blocking_pool::BlockingPool;
+    use std::time::Duration;
+
     let parent = update_parent("deletion-empty-hnsw");
-    asupersync::test_utils::run_test_with_cx(|cx| async move {
+    let pool = BlockingPool::new(0, 1);
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let cx = Cx::current()
+            .expect("runtime context")
+            .with_blocking_pool_handle(None);
         for full in [false, true] {
             let label = if full { "full" } else { "quality" };
-            let tier = if full { EmbedderTierTag::Fast } else { EmbedderTierTag::Quality };
+            let tier = if full {
+                EmbedderTierTag::Fast
+            } else {
+                EmbedderTierTag::Quality
+            };
             let primary = Arc::new(ProgressiveProvider::new(!full));
             let quality = Arc::new(ProgressiveProvider::new(true));
             let mut builder = NativeIndexBuilder::new(
@@ -197,10 +214,7 @@ fn deletion_of_every_live_row_reopens_quality_and_full_hnsw_authorities() {
                 builder = builder
                     .with_quality_embedder(quality.clone())
                     .unwrap()
-                    .with_quality_storage(
-                        NativeBuildPrecision::F32,
-                        progressive_policy(true, true),
-                    )
+                    .with_quality_storage(NativeBuildPrecision::F32, progressive_policy(true, true))
                     .unwrap();
             }
             let initial = if full {
@@ -248,16 +262,23 @@ fn deletion_of_every_live_row_reopens_quality_and_full_hnsw_authorities() {
                 quality.calls.load(Ordering::SeqCst),
             );
             let authority = fs::read(root_path.join("AUTHORITY")).unwrap();
+            // Exercise both execution lanes: the full cohort inherits a live
+            // caller-owned pool, while quality-only uses the synchronous lane.
+            let build_cx = if full {
+                cx.clone().with_blocking_pool_handle(Some(pool.handle()))
+            } else {
+                cx.clone()
+            };
             let empty = retained
                 .begin_deletion(
-                    &cx,
+                    &build_cx,
                     parent.join(format!("{label}-empty")),
                     ArtifactGenerationIdentityV1::new(2, [0xec; 16]).unwrap(),
                     BUDGET,
                 )
                 .unwrap()
                 .delete_documents(["alpha", "beta", "alpha", "absent"])
-                .build(&cx, CommitRange { low: 1, high: 3 }, BUDGET)
+                .build(&build_cx, CommitRange { low: 1, high: 3 }, BUDGET)
                 .await
                 .unwrap();
             assert_eq!(empty.metadata().total_documents, 0);
@@ -266,8 +287,12 @@ fn deletion_of_every_live_row_reopens_quality_and_full_hnsw_authorities() {
                 initial.binding().frozen_identity()
             );
             assert_eq!(
-                empty.quality_binding().map(FsviV2IdentityBinding::frozen_identity),
-                initial.quality_binding().map(FsviV2IdentityBinding::frozen_identity)
+                empty
+                    .quality_binding()
+                    .map(FsviV2IdentityBinding::frozen_identity),
+                initial
+                    .quality_binding()
+                    .map(FsviV2IdentityBinding::frozen_identity)
             );
             assert_eq!(fs::read(root_path.join("AUTHORITY")).unwrap(), authority);
             let candidate = empty
@@ -336,7 +361,11 @@ fn deletion_of_every_live_row_reopens_quality_and_full_hnsw_authorities() {
             assert!(reopened.source_documents(&cx, 0).unwrap().is_empty());
             assert!(reopened.source_document(&cx, "alpha", 0).unwrap().is_none());
             assert!(
-                reopened.search_lexical_text(&cx, "common", 10).await.unwrap().is_empty()
+                reopened
+                    .search_lexical_text(&cx, "common", 10)
+                    .await
+                    .unwrap()
+                    .is_empty()
             );
             assert_eq!(
                 reopened.retrieval_configuration(),
@@ -355,5 +384,77 @@ fn deletion_of_every_live_row_reopens_quality_and_full_hnsw_authorities() {
                 calls
             );
         }
+    });
+    assert!(pool.shutdown_and_wait(Duration::from_secs(10)));
+}
+
+#[test]
+fn deletion_refuses_stopped_inherited_and_explicit_build_pools_before_work() {
+    use asupersync::runtime::blocking_pool::BlockingPool;
+    use std::time::Duration;
+
+    let parent = update_parent("deletion-stopped-pool");
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let provider = Provider::new();
+        let fixture = fixture(&cx, &provider, EmbedderTierTag::Fast).await;
+        let root_path = parent.join("root");
+        let root = create_root(&root_path);
+        let retained = publish_fixture(&cx, &root, &fixture);
+        let newer = ArtifactGenerationIdentityV1::new(8, [0xf1; 16]).unwrap();
+        let authority = fs::read(root_path.join("AUTHORITY")).unwrap();
+        let lock = fs::read(root_path.join("LOCK")).unwrap();
+        let preparation_work = parent.join("stopped-preparation");
+        let inherited_work = parent.join("stopped-inherited-build");
+        let explicit_work = parent.join("stopped-explicit-build");
+        let inherited_plan = retained
+            .begin_deletion(&cx, &inherited_work, newer, BUDGET)
+            .unwrap()
+            .delete_document("alpha");
+        let explicit_plan = retained
+            .begin_deletion(&cx, &explicit_work, newer, BUDGET)
+            .unwrap()
+            .delete_document("alpha");
+        let stopped = BlockingPool::new(0, 1);
+        let handle = stopped.handle();
+        assert!(stopped.shutdown_and_wait(Duration::from_secs(10)));
+        let inherited = cx.clone().with_blocking_pool_handle(Some(handle.clone()));
+        assert!(matches!(
+            retained.begin_deletion(&inherited, &preparation_work, newer, BUDGET),
+            Err(SearchError::SubsystemError {
+                subsystem: "native_ann.build_worker",
+                ..
+            })
+        ));
+        // A plan prepared without a pool must still honor the build caller's
+        // selected pool. Shutdown must never fall back to synchronous work.
+        assert!(matches!(
+            inherited_plan
+                .build(&inherited, CommitRange { low: 1, high: 8 }, BUDGET)
+                .await,
+            Err(SearchError::SubsystemError {
+                subsystem: "native_ann.build_worker",
+                ..
+            })
+        ));
+        let healthy = BlockingPool::new(0, 1);
+        let healthy_cx = cx.clone().with_blocking_pool_handle(Some(healthy.handle()));
+        assert!(matches!(
+            explicit_plan
+                .with_blocking_pool(handle)
+                .build(&healthy_cx, CommitRange { low: 1, high: 8 }, BUDGET)
+                .await,
+            Err(SearchError::SubsystemError {
+                subsystem: "native_ann.build_worker",
+                source,
+            }) if source.to_string().contains("shut down")
+        ));
+        assert!(healthy.shutdown_and_wait(Duration::from_secs(10)));
+        for work in [preparation_work, inherited_work, explicit_work] {
+            assert!(!work.exists());
+        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(retained.source_documents(&cx, BUDGET).unwrap().len(), 2);
+        assert_eq!(fs::read(root_path.join("AUTHORITY")).unwrap(), authority);
+        assert_eq!(fs::read(root_path.join("LOCK")).unwrap(), lock);
     });
 }

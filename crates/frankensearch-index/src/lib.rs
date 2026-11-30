@@ -1699,12 +1699,16 @@ impl ValidatedFsviBytes {
         expected.generation_fingerprint = binding.generation_fingerprint;
         expected.ordered_live_docset_digest = ordered_docset;
         expected.live_count = live_count;
-        expected.tombstone_count = expected.record_count.checked_sub(live_count).ok_or_else(|| {
-            fsvi_v2_config_error(
-                "rebind_generation.witness",
-                "surviving live rows cannot exceed the retained physical row count",
-            )
-        })?;
+        expected.tombstone_count =
+            expected
+                .record_count
+                .checked_sub(live_count)
+                .ok_or_else(|| {
+                    fsvi_v2_config_error(
+                        "rebind_generation.witness",
+                        "surviving live rows cannot exceed the retained physical row count",
+                    )
+                })?;
         expected.whole_image_sha256 = rebound.witness.whole_image_sha256;
         if rebound.witness != expected {
             return Err(fsvi_v2_config_error(
@@ -7809,11 +7813,9 @@ mod tests {
                 let prior = before.iter().find(|old| old.doc_id == hit.doc_id).unwrap();
                 assert_eq!(hit.score.to_bits(), prior.score.to_bits());
             }
-            let admitted = ValidatedFsviBytes::from_arc(
-                rebound.owned_bytes(),
-                rebound.identity_binding(),
-            )
-            .expect("typed readmission");
+            let admitted =
+                ValidatedFsviBytes::from_arc(rebound.owned_bytes(), rebound.identity_binding())
+                    .expect("typed readmission");
             assert_eq!(admitted.witness(), rebound.witness());
             assert!(!rebound.published_wal_absent());
             assert!(source.exported_image.get().is_none());
