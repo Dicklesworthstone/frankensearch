@@ -3910,7 +3910,8 @@ mod qualified_rollback {
                 let lock = fs::read(root_path.join("LOCK")).unwrap();
                 let original = vector_bits(&retained.readers.vector);
                 for case in ["generation", "quality", "input", "kind", "source", "cancel"] {
-                    let work = fixture.parent.join(case);
+                    let work = fixture.parent.join(format!("{case}-work"));
+                    assert!(!work.exists(), "test destination already exists: {case}");
                     let mut fast = ProgressiveProvider::new(false);
                     let mut quality = ProgressiveProvider::new(true);
                     if case == "quality" {
@@ -3947,7 +3948,11 @@ mod qualified_rollback {
                         if case == "source" { 0 } else { BUDGET },
                     );
                     cx.set_cancel_requested(false);
-                    assert!(result.is_err(), "{case}");
+                    if case == "source" {
+                        assert_source_refused(result, "stored-payload-limit");
+                    } else {
+                        assert!(result.is_err(), "{case}");
+                    }
                     assert!(!work.exists(), "{case}");
                     assert_eq!(fast.calls.load(Ordering::SeqCst), 0);
                     assert_eq!(quality.calls.load(Ordering::SeqCst), 0);
