@@ -3285,7 +3285,7 @@ impl VectorIndex {
         let mut wal_entries: Vec<wal::WalEntry> = Vec::with_capacity(entries.len());
         let mut seen = std::collections::HashSet::new();
         for (doc_id, embedding) in entries.iter().rev() {
-            if seen.insert(doc_id) {
+            if seen.insert(doc_id.as_str()) {
                 wal_entries.push(wal::WalEntry {
                     doc_id: doc_id.clone(),
                     doc_id_hash: fnv1a_hash(doc_id.as_bytes()),
@@ -3334,12 +3334,13 @@ impl VectorIndex {
         // produces the exact resident set the sidecar compaction below
         // persists.
         let resident_before = self.wal_entries.len();
-        for new_entry in &wal_entries {
-            self.wal_entries
-                .retain(|existing| existing.doc_id != new_entry.doc_id);
-        }
-        let superseded_resident = self.wal_entries.len() < resident_before;
-        self.wal_entries.extend(wal_entries.clone());
+        // One stable pass preserves survivor order even for a batch with many
+        // replacements. Reuse the exact IDs already gathered for last-wins dedup.
+        self.wal_entries
+            .retain(|existing| !seen.contains(existing.doc_id.as_str()));
+        let incoming_start = self.wal_entries.len();
+        let superseded_resident = incoming_start < resident_before;
+        self.wal_entries.extend(wal_entries);
 
         // BEST-EFFORT: compact superseded duplicates out of the durable
         // sidecar (keeps repeated updates from growing it — the goal the
@@ -3377,8 +3378,8 @@ impl VectorIndex {
 
         // BEST-EFFORT: Tombstone the old main index entries so they don't pollute the top-K heap.
         // If this crashes before completing, it's fine; they will be resolved out later (though they might steal a top-K slot temporarily).
-        for entry in &wal_entries {
-            let hash = entry.doc_id_hash;
+        for slot in incoming_start..self.wal_entries.len() {
+            let hash = self.wal_entries[slot].doc_id_hash;
             if let Ok(Some(mut index)) = self.find_first_hash_match(hash) {
                 while index > 0 {
                     if let Ok(prev) = self.record_at(index - 1) {
@@ -3397,14 +3398,14 @@ impl VectorIndex {
                         }
                         if !is_tombstoned_flags(rec.flags) {
                             if let Ok(candidate_doc_id) = self.doc_id_at(candidate) {
-                                if candidate_doc_id == entry.doc_id {
+                                if candidate_doc_id == self.wal_entries[slot].doc_id {
                                     let flags = rec.flags | RECORD_FLAG_TOMBSTONE;
                                     if let Err(err) = self.set_record_flags(candidate, flags) {
                                         tracing::warn!(
                                             target: "frankensearch.index",
                                             path = %self.path.display(),
                                             candidate_index = candidate,
-                                            doc_id = %entry.doc_id,
+                                            doc_id = %self.wal_entries[slot].doc_id,
                                             error = %err,
                                             "WAL replay: failed to tombstone superseded record; \
                                              duplicate may persist until next compaction"
@@ -11500,6 +11501,61 @@ mod tests {
             .search_top_k(&[1.0, 1.0, 0.0, 0.0], 10, None)
             .expect("search replacement");
         assert!(hits.is_empty(), "old WAL entries must not be resurrected");
+    }
+
+    #[test]
+    fn append_batch_preserves_survivor_and_last_occurrence_order_after_retry() {
+        fn entries(rows: &[(&str, f32)]) -> Vec<(String, Vec<f32>)> {
+            rows.iter()
+                .map(|&(id, value)| (id.to_owned(), vec![value]))
+                .collect()
+        }
+        fn observed(index: &VectorIndex) -> Vec<(&str, u32)> {
+            index
+                .wal_records()
+                .map(|(id, values)| (id, values[0].to_bits()))
+                .collect()
+        }
+
+        let path = temp_index_path("wal-stable-batch-order");
+        let mut writer = VectorIndex::create(&path, "test", 1).unwrap();
+        writer.write_record("main", &[1.0]).unwrap();
+        writer.finish().unwrap();
+
+        let mut index = VectorIndex::open_writer(&path).unwrap();
+        let resident = [("a", 1.0), ("b", 2.0), ("c", 3.0), ("d", 4.0)];
+        index.append_batch(&entries(&resident)).unwrap();
+        let batch = entries(&[
+            ("d", 5.0),
+            ("e", 6.0),
+            ("b", 7.0),
+            ("d", 8.0),
+            ("main", 9.0),
+        ]);
+        let wal_path = wal::wal_path_for(&path);
+        let before = fs::read(&wal_path).unwrap();
+        let fault = wal::fail_append_at(wal::WalAppendIoStage::Batch, None);
+        assert!(index.append_batch(&batch).is_err());
+        drop(fault);
+        assert_eq!(observed(&index), resident.map(|(id, v)| (id, v.to_bits())));
+        assert_eq!(fs::read(&wal_path).unwrap(), before);
+        assert!(!index.is_deleted(0));
+
+        index.append_batch(&batch).unwrap();
+        let expected = [
+            ("a", 1_f32),
+            ("c", 3.0),
+            ("e", 6.0),
+            ("b", 7.0),
+            ("d", 8.0),
+            ("main", 9.0),
+        ]
+        .map(|(id, v)| (id, v.to_bits()));
+        assert!(index.is_deleted(0));
+        assert_eq!(observed(&index), expected);
+        drop(index);
+        let reader = VectorIndex::open_read_only(&path).unwrap();
+        assert_eq!(observed(&reader), expected);
     }
 
     #[test]
