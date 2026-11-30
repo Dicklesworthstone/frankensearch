@@ -15565,13 +15565,8 @@ impl QuillIndex {
         cx: &Cx,
         mutations: &[QuillMutation<'_>],
     ) -> Result<QuillMutationOutcome, QuillIndexError> {
-        self.apply_visible_mutations(
-            cx,
-            mutations,
-            IngestDoc::Default,
-            IngestBatch::Default(&[]),
-        )
-        .await
+        self.apply_visible_mutations(cx, mutations, IngestDoc::Default, IngestBatch::Default(&[]))
+            .await
     }
 
     /// Apply mixed schema-projected upserts and deletions atomically, including
@@ -32701,7 +32696,7 @@ mod tests {
                 "intermediate",
                 "discarded",
                 "outdated",
-                "unpublished"
+                "unpublished",
             ] {
                 assert_eq!(
                     index
@@ -32736,7 +32731,12 @@ mod tests {
             );
             assert_eq!(index.search_snapshot().unwrap().delta_count(), 0);
             assert_eq!(
-                index.snapshot().unwrap().loaded_manifest().manifest.docid_high_watermark,
+                index
+                    .snapshot()
+                    .unwrap()
+                    .loaded_manifest()
+                    .manifest
+                    .docid_high_watermark,
                 next_id + 3
             );
             assert!(cold.refresh(&cx).await.unwrap());
@@ -32780,15 +32780,18 @@ mod tests {
                 Vec::new(),
                 vec![
                     QuillMutation::Delete("missing"),
-                    QuillMutation::Delete("missing")
+                    QuillMutation::Delete("missing"),
                 ],
                 vec![
                     QuillMutation::Upsert(&transient),
-                    QuillMutation::Delete("transient")
+                    QuillMutation::Delete("transient"),
                 ],
             ] {
                 assert_eq!(
-                    index.apply_mutations_visible(&cx, &mutations).await.unwrap(),
+                    index
+                        .apply_mutations_visible(&cx, &mutations)
+                        .await
+                        .unwrap(),
                     QuillMutationOutcome::default()
                 );
                 assert!(Arc::ptr_eq(&empty, &index.search_snapshot().unwrap()));
@@ -32839,7 +32842,10 @@ mod tests {
             assert_eq!(deleted.snapshot_epoch(), before.snapshot_epoch() + 1);
             assert_eq!(deleted.live_doc_count(), 0);
             assert_eq!(deleted.delta_count(), 0);
-            assert_eq!(index.writer_mut().next_lease_base, MAX_GLOBAL_DOCID_EXCLUSIVE);
+            assert_eq!(
+                index.writer_mut().next_lease_base,
+                MAX_GLOBAL_DOCID_EXCLUSIVE
+            );
             assert_eq!(
                 index
                     .apply_mutations_visible(&cx, &[QuillMutation::Delete("live")])
@@ -32877,7 +32883,7 @@ mod tests {
                     &cx,
                     &[
                         document("remove", "oldremove", 1),
-                        document("replace", "oldreplace", 2)
+                        document("replace", "oldreplace", 2),
                     ],
                 )
                 .await
@@ -32979,16 +32985,13 @@ mod tests {
             assert_eq!(page.total_count, Some(2));
             for (offset, (id, content)) in [
                 ("replace", b"newreplace".as_slice()),
-                ("added", b"newadded".as_slice())
+                ("added", b"newadded".as_slice()),
             ]
             .iter()
             .enumerate()
             {
                 let docid = index.document_witness(id).unwrap().unwrap().global_docid;
-                assert_eq!(
-                    u64::from(docid),
-                    next_id + u64::try_from(offset).unwrap()
-                );
+                assert_eq!(u64::from(docid), next_id + u64::try_from(offset).unwrap());
                 assert_eq!(
                     index
                         .search_snapshot()
@@ -33051,7 +33054,7 @@ mod tests {
             let replacement = IndexableDocument::new("replace", "updated shared");
             let mutations = [
                 QuillMutation::Delete("remove"),
-                QuillMutation::Upsert(&replacement)
+                QuillMutation::Upsert(&replacement),
             ];
             index
                 .writer_mut()
@@ -33113,7 +33116,7 @@ mod tests {
             assert_eq!(cold.doc_count().unwrap(), 3);
             std::fs::rename(
                 &collision,
-                directory.path().join("preserved-mixed-mutation-conflict")
+                directory.path().join("preserved-mixed-mutation-conflict"),
             )
             .unwrap();
             index.commit(&cx).await.unwrap();

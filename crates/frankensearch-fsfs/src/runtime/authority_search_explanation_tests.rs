@@ -6,8 +6,7 @@ use frankensearch_core::{ExplainedSource, ExplanationPhase, HitExplanation};
 use super::*;
 
 fn assert_score_evidence(hit: &serde_json::Value, lexical_only: bool, refined: bool) {
-    let explanation: HitExplanation =
-        serde_json::from_value(hit["explanation"].clone()).unwrap();
+    let explanation: HitExplanation = serde_json::from_value(hit["explanation"].clone()).unwrap();
     let score = hit["score"].as_f64().unwrap();
     assert!((explanation.final_score - score).abs() < 1e-6);
     assert_eq!(
@@ -20,7 +19,10 @@ fn assert_score_evidence(hit: &serde_json::Value, lexical_only: bool, refined: b
     );
     if lexical_only {
         assert_eq!(explanation.components.len(), 1);
-        assert_eq!(explanation.total_rrf_contribution().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(
+            explanation.total_rrf_contribution().to_bits(),
+            0.0_f64.to_bits()
+        );
     } else {
         assert!((explanation.total_rrf_contribution() - score).abs() < 1e-6);
     }
@@ -37,11 +39,16 @@ fn assert_score_evidence(hit: &serde_json::Value, lexical_only: bool, refined: b
         assert!(!terms.is_empty());
         let sum: f64 = terms.iter().map(|term| term.score).sum();
         assert!((sum - lexical_score).abs() <= lexical_score.abs() * 1e-5);
-        assert!(terms.iter().any(|term| {
-            term.term == "retry" && term.score > 0.0 && term.doc_freq == Some(3)
-        }));
+        assert!(
+            terms.iter().any(|term| {
+                term.term == "retry" && term.score > 0.0 && term.doc_freq == Some(3)
+            })
+        );
     } else {
-        assert!(lexical.is_none(), "a vector-only hit cannot invent lexical evidence");
+        assert!(
+            lexical.is_none(),
+            "a vector-only hit cannot invent lexical evidence"
+        );
     }
 }
 
@@ -88,17 +95,13 @@ fn authority_explanations_preserve_all_topologies_scores_and_model_work() {
             runtime.cli_input.overrides.explain = None;
             let mut explained_output = Vec::new();
             runtime
-                .run_authority_search_with_writer_and_loader(
-                    &cx,
-                    &mut explained_output,
-                    |tier| {
-                        let producer: Arc<dyn Embedder> = match tier {
-                            EmbedderTierTag::Fast => fixture.fast.clone(),
-                            EmbedderTierTag::Quality => fixture.quality.clone(),
-                        };
-                        ready(Ok(producer))
-                    },
-                )
+                .run_authority_search_with_writer_and_loader(&cx, &mut explained_output, |tier| {
+                    let producer: Arc<dyn Embedder> = match tier {
+                        EmbedderTierTag::Fast => fixture.fast.clone(),
+                        EmbedderTierTag::Quality => fixture.quality.clone(),
+                    };
+                    ready(Ok(producer))
+                })
                 .await
                 .unwrap();
             let explained = payload(&explained_output);
@@ -155,7 +158,9 @@ fn authority_explanations_follow_native_negations_and_source_scope() {
                 assert_eq!(hits[0]["doc_id"], "ordinary");
                 let explanation: HitExplanation =
                     serde_json::from_value(hits[0]["explanation"].clone()).unwrap();
-                assert!((explanation.final_score - hits[0]["score"].as_f64().unwrap()).abs() < 1e-6);
+                assert!(
+                    (explanation.final_score - hits[0]["score"].as_f64().unwrap()).abs() < 1e-6
+                );
                 if query.starts_with("retry") {
                     assert_score_evidence(&hits[0], mode == "lexical", mode == "full");
                 }

@@ -70,6 +70,7 @@ pub mod vector_cohort;
 pub mod wal;
 pub mod warmup;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -1589,6 +1590,45 @@ impl ValidatedFsviBytes {
         generation: ArtifactGenerationIdentityV1,
         max_image_bytes: usize,
     ) -> SearchResult<Self> {
+        self.rebind_generation_inner(cx, generation, None, max_image_bytes)
+    }
+
+    /// Rebind retained vectors while tombstoning selected live document IDs.
+    ///
+    /// The successor must be strictly newer. Matching live rows become
+    /// tombstones; absent IDs and already tombstoned rows are no-ops. Physical
+    /// row positions, document strings, padding, publication nonce and every
+    /// stored F16/F32 vector byte remain unchanged. In particular, retained F16
+    /// rows rounded to zero need no model or lossy decode/re-encode pass.
+    /// The canonical header binds the successor to the surviving ordered live
+    /// document set and the unchanged complete vector slab.
+    ///
+    /// This returns a fully admitted memory-only owner and never modifies the
+    /// original allocation, opens a path or publishes a generation. It does not
+    /// compact the image: the output budget must cover every retained row,
+    /// including tombstones. Cancellation is checked during the bounded copy
+    /// and each document scan, and before and after full typed admission.
+    ///
+    /// # Errors
+    /// Has the generation, allocation, budget and admission errors of
+    /// [`Self::rebind_generation`], and propagates row or cancellation failures.
+    pub fn rebind_generation_with_deletions(
+        &self,
+        cx: &frankensearch_core::Cx,
+        generation: ArtifactGenerationIdentityV1,
+        deleted: &BTreeSet<String>,
+        max_image_bytes: usize,
+    ) -> SearchResult<Self> {
+        self.rebind_generation_inner(cx, generation, Some(deleted), max_image_bytes)
+    }
+
+    fn rebind_generation_inner(
+        &self,
+        cx: &frankensearch_core::Cx,
+        generation: ArtifactGenerationIdentityV1,
+        deleted: Option<&BTreeSet<String>>,
+        max_image_bytes: usize,
+    ) -> SearchResult<Self> {
         let checkpoint = || {
             if cx.checkpoint().is_err() || cx.is_cancel_requested() {
                 Err(SearchError::Cancelled {
@@ -1616,12 +1656,29 @@ impl ValidatedFsviBytes {
         let binding =
             FsviV2IdentityBinding::new(generation, self.identity_binding.frozen_identity.clone())?;
         let identity = self.identity_v2();
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(retained.len()).map_err(|_| {
+            fsvi_v2_config_error(
+                "rebind_generation.allocation",
+                "could not reserve the bounded replacement image",
+            )
+        })?;
+        for chunk in retained.chunks(64 * 1024) {
+            checkpoint()?;
+            bytes.extend_from_slice(chunk);
+        }
+        let (live_count, ordered_docset) =
+            if let Some(deleted) = deleted.filter(|ids| !ids.is_empty()) {
+                self.tombstone_rebound_rows(&mut bytes, deleted, &checkpoint)?
+            } else {
+                (self.witness.live_count, identity.ordered_live_docset_digest)
+            };
         let header = build_v2_header(
             &binding,
             self.metadata().publication_nonce,
             self.record_count(),
             self.metadata().vectors_offset,
-            identity.ordered_live_docset_digest,
+            ordered_docset,
             identity.vector_content_digest,
         )?;
         if header.len() != identity.header_size {
@@ -1630,18 +1687,7 @@ impl ValidatedFsviBytes {
                 "generation rebinding must preserve the canonical header length",
             ));
         }
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(retained.len()).map_err(|_| {
-            fsvi_v2_config_error(
-                "rebind_generation.allocation",
-                "could not reserve the bounded replacement image",
-            )
-        })?;
-        bytes.extend_from_slice(&header);
-        for chunk in retained[identity.header_size..].chunks(64 * 1024) {
-            checkpoint()?;
-            bytes.extend_from_slice(chunk);
-        }
+        bytes[..header.len()].copy_from_slice(&header);
         checkpoint()?;
         let rebound = Self::from_arc(Arc::from(bytes), &binding).map_err(|error| match error {
             FsviAdmissionError::Index(error) => error,
@@ -1651,14 +1697,97 @@ impl ValidatedFsviBytes {
         let mut expected = self.witness.clone();
         expected.generation = generation;
         expected.generation_fingerprint = binding.generation_fingerprint;
+        expected.ordered_live_docset_digest = ordered_docset;
+        expected.live_count = live_count;
+        expected.tombstone_count = expected.record_count.checked_sub(live_count).ok_or_else(|| {
+            fsvi_v2_config_error(
+                "rebind_generation.witness",
+                "surviving live rows cannot exceed the retained physical row count",
+            )
+        })?;
         expected.whole_image_sha256 = rebound.witness.whole_image_sha256;
         if rebound.witness != expected {
             return Err(fsvi_v2_config_error(
                 "rebind_generation.witness",
-                "generation rebinding changed a retained identity or content witness",
+                "generation rebinding changed an unselected identity or content witness",
             ));
         }
         Ok(rebound)
+    }
+
+    /// Change only flag words in the private copy and derive its live-docset
+    /// digest from the admitted source rows in their original physical order.
+    fn tombstone_rebound_rows(
+        &self,
+        bytes: &mut [u8],
+        deleted: &BTreeSet<String>,
+        checkpoint: &impl Fn() -> SearchResult<()>,
+    ) -> SearchResult<(u64, [u8; SHA256_BYTES])> {
+        let mut live_count = self.witness.live_count;
+        for physical in 0..self.record_count() {
+            checkpoint()?;
+            let row = self.row(physical)?;
+            if !row.flags().is_live() || !deleted.contains(row.doc_id()) {
+                continue;
+            }
+            let flags_start = physical
+                .checked_mul(RECORD_SIZE_BYTES)
+                .and_then(|offset| offset.checked_add(self.identity_v2().header_size))
+                .and_then(|offset| offset.checked_add(14))
+                .ok_or_else(|| {
+                    fsvi_v2_config_error(
+                        "rebind_generation.deletion",
+                        "retained row flag offset overflow",
+                    )
+                })?;
+            let flags_end = flags_start.checked_add(2).ok_or_else(|| {
+                fsvi_v2_config_error(
+                    "rebind_generation.deletion",
+                    "retained row flag range overflow",
+                )
+            })?;
+            bytes
+                .get_mut(flags_start..flags_end)
+                .ok_or_else(|| {
+                    fsvi_v2_config_error(
+                        "rebind_generation.deletion",
+                        "retained row flags exceed the private image",
+                    )
+                })?
+                .copy_from_slice(&FsviRecordFlags::TOMBSTONE.bits().to_le_bytes());
+            live_count = live_count.checked_sub(1).ok_or_else(|| {
+                fsvi_v2_config_error(
+                    "rebind_generation.deletion",
+                    "deleted rows exceed the admitted live count",
+                )
+            })?;
+        }
+        if live_count == self.witness.live_count {
+            return Ok((live_count, self.identity_v2().ordered_live_docset_digest));
+        }
+        let mut hasher = Sha256::new();
+        update_digest_domain(&mut hasher, ORDERED_DOCSET_DIGEST_DOMAIN);
+        hasher.update(live_count.to_be_bytes());
+        for physical in 0..self.record_count() {
+            checkpoint()?;
+            let row = self.row(physical)?;
+            if !row.flags().is_live() || deleted.contains(row.doc_id()) {
+                continue;
+            }
+            let id = row.doc_id().as_bytes();
+            hasher.update(
+                u64::try_from(id.len())
+                    .map_err(|_| {
+                        fsvi_v2_config_error(
+                            "rebind_generation.deletion",
+                            "retained document ID length does not fit in u64",
+                        )
+                    })?
+                    .to_be_bytes(),
+            );
+            hasher.update(id);
+        }
+        Ok((live_count, hasher.finalize().into()))
     }
 
     /// Whether pathname construction proved WAL absence for this published
@@ -7546,6 +7675,261 @@ mod tests {
                 .is_empty()
         );
         assert!(!rebound.published_wal_absent());
+    }
+
+    #[test]
+    fn generation_deletions_preserve_exact_vectors_and_physical_rows() {
+        for precision in [Quantization::F16, Quantization::F32] {
+            let binding = fsvi_v2_binding("retained-deletion", 4, precision, 81, 0x81);
+            let path = temp_index_path("generation-deletion-rows");
+            let mut writer = VectorIndex::create_v2(&path, binding.clone())
+                .expect("writer")
+                .with_publication_nonce(0xabc2);
+            writer
+                .write_record("live", &[0.125, -0.75, 0.0, 1.0])
+                .expect("live row");
+            writer
+                .write_record("remove", &[1.0, 0.0, 0.0, 0.0])
+                .expect("deleted winner");
+            if precision == Quantization::F16 {
+                writer.write_legacy_f16_zero_fixture("underflow");
+            } else {
+                writer
+                    .write_record("underflow", &[1.0e-9, 0.0, 0.0, 0.0])
+                    .expect("tiny nonzero F32 row");
+            }
+            writer
+                .write_tombstone_record("already-dead", &[0.0, 0.5, 0.0, 0.0])
+                .expect("retained tombstone");
+            writer.finish().expect("finish");
+            let original = fs::read(&path).expect("source image");
+            let mut container = vec![0x92; 3];
+            container.extend_from_slice(&original);
+            container.extend_from_slice(&[0x37; 11]);
+            let container: Arc<[u8]> = container.into();
+            let source = ValidatedFsviBytes::from_arc_range(
+                Arc::clone(&container),
+                3..3 + original.len(),
+                &binding,
+            )
+            .expect("retained child owner");
+            let old_witness = source.witness().clone();
+            let deleted = BTreeSet::from([
+                "remove".to_owned(),
+                "already-dead".to_owned(),
+                "missing".to_owned(),
+            ]);
+            let generation = ArtifactGenerationIdentityV1::new(1_u64 << 40, [0x82; 16])
+                .expect("full-width successor");
+            let rebound = source
+                .rebind_generation_with_deletions(
+                    &asupersync::Cx::for_testing(),
+                    generation,
+                    &deleted,
+                    original.len(),
+                )
+                .expect("retained deletion");
+            assert_eq!(
+                (
+                    rebound.record_count(),
+                    rebound.live_count(),
+                    rebound.tombstone_count()
+                ),
+                (4, 2, 2)
+            );
+            assert_eq!(rebound.witness().generation, generation);
+            assert_eq!(rebound.metadata().publication_nonce, 0xabc2);
+            assert_eq!(rebound.quantization(), precision);
+            assert_eq!(
+                rebound.identity_binding().frozen_identity(),
+                binding.frozen_identity()
+            );
+            assert_eq!(
+                rebound.witness().vector_content_digest,
+                old_witness.vector_content_digest
+            );
+            assert_ne!(
+                rebound.witness().ordered_live_docset_digest,
+                old_witness.ordered_live_docset_digest
+            );
+            let header = source.identity_v2().header_size;
+            for physical in 0..source.record_count() {
+                let old_row = source.row(physical).expect("old row");
+                let new_row = rebound.row(physical).expect("new row");
+                assert_eq!(new_row.physical_index(), old_row.physical_index());
+                assert_eq!(new_row.doc_id(), old_row.doc_id());
+                assert_eq!(new_row.vector_bytes(), old_row.vector_bytes());
+                assert_eq!(
+                    new_row.flags(),
+                    if old_row.doc_id() == "remove" {
+                        FsviRecordFlags::TOMBSTONE
+                    } else {
+                        old_row.flags()
+                    }
+                );
+                let record = header + physical * RECORD_SIZE_BYTES;
+                assert_eq!(
+                    &rebound.image_bytes()[record..record + 14],
+                    &original[record..record + 14]
+                );
+            }
+            let strings = header + source.record_count() * RECORD_SIZE_BYTES;
+            assert_eq!(
+                &rebound.image_bytes()[strings..],
+                &original[strings..],
+                "strings, alignment padding and the full vector slab stay exact"
+            );
+            assert!(
+                rebound
+                    .find_live_row_by_doc_id("remove")
+                    .expect("removed lookup")
+                    .is_none()
+            );
+            assert!(
+                source
+                    .find_live_row_by_doc_id("remove")
+                    .expect("old lookup")
+                    .is_some()
+            );
+            let tiny = rebound
+                .find_live_row_by_doc_id("underflow")
+                .expect("tiny lookup")
+                .expect("surviving row");
+            if precision == Quantization::F16 {
+                assert!(tiny.vector_bytes().iter().all(|byte| *byte == 0));
+            }
+            let query = [1.0, 0.0, 0.0, 0.0];
+            let before = source.search_top_k(&query, 4, None).expect("old search");
+            assert_eq!(before[0].doc_id, "remove");
+            let after = rebound.search_top_k(&query, 4, None).expect("new search");
+            assert_eq!(after[0].doc_id, "live");
+            for hit in &after {
+                assert!(!deleted.contains(hit.doc_id.as_str()));
+                let prior = before.iter().find(|old| old.doc_id == hit.doc_id).unwrap();
+                assert_eq!(hit.score.to_bits(), prior.score.to_bits());
+            }
+            let admitted = ValidatedFsviBytes::from_arc(
+                rebound.owned_bytes(),
+                rebound.identity_binding(),
+            )
+            .expect("typed readmission");
+            assert_eq!(admitted.witness(), rebound.witness());
+            assert!(!rebound.published_wal_absent());
+            assert!(source.exported_image.get().is_none());
+            assert_eq!(source.witness(), &old_witness);
+            assert_eq!(&container[3..3 + original.len()], original.as_slice());
+            assert_eq!(fs::read(&path).expect("source file"), original);
+        }
+    }
+
+    #[test]
+    fn generation_deletions_handle_noops_empty_cohorts_and_repeat_deletions() {
+        let (path, binding) = write_v2_fixture(
+            "generation-deletion-noops",
+            fsvi_v2_binding("deletion-noops", 4, Quantization::F16, 90, 0x90),
+        );
+        let source = admit_owned_v2_fixture(&path, &binding).expect("owner");
+        let cx = asupersync::Cx::for_testing();
+        let next = ArtifactGenerationIdentityV1::new(91, [0x91; 16]).unwrap();
+        let ordinary = source.rebind_generation(&cx, next, usize::MAX).unwrap();
+        for deleted in [BTreeSet::new(), BTreeSet::from(["missing".to_owned()])] {
+            let no_op = source
+                .rebind_generation_with_deletions(&cx, next, &deleted, usize::MAX)
+                .expect("no-op deletion");
+            assert_eq!(no_op.owned_bytes(), ordinary.owned_bytes());
+        }
+        let all = BTreeSet::from(["doc-alpha".to_owned(), "doc-beta".to_owned()]);
+        let deleted = source
+            .rebind_generation_with_deletions(&cx, next, &all, usize::MAX)
+            .expect("all documents deleted");
+        assert_eq!((deleted.live_count(), deleted.tombstone_count()), (0, 2));
+        assert!(
+            deleted
+                .search_top_k(&[1.0, 0.0, 0.0, 0.0], 2, None)
+                .unwrap()
+                .is_empty()
+        );
+        let repeated = deleted
+            .rebind_generation_with_deletions(
+                &cx,
+                ArtifactGenerationIdentityV1::new(92, [0x92; 16]).unwrap(),
+                &all,
+                usize::MAX,
+            )
+            .expect("already-dead IDs remain dead");
+        assert_eq!((repeated.live_count(), repeated.tombstone_count()), (0, 2));
+        assert_eq!(
+            repeated.witness().ordered_live_docset_digest,
+            deleted.witness().ordered_live_docset_digest
+        );
+        assert_eq!(
+            &repeated.image_bytes()[repeated.identity_v2().header_size..],
+            &deleted.image_bytes()[deleted.identity_v2().header_size..]
+        );
+        assert_eq!((source.live_count(), source.tombstone_count()), (2, 0));
+
+        let empty_path = temp_index_path("generation-deletion-empty");
+        let empty_binding = fsvi_v2_binding("deletion-empty", 4, Quantization::F16, 90, 0x90);
+        VectorIndex::create_v2(&empty_path, empty_binding.clone())
+            .unwrap()
+            .finish()
+            .unwrap();
+        let empty = admit_owned_v2_fixture(&empty_path, &empty_binding).unwrap();
+        let rebound = empty
+            .rebind_generation_with_deletions(&cx, next, &all, usize::MAX)
+            .expect("empty owner");
+        assert_eq!((rebound.record_count(), rebound.live_count()), (0, 0));
+        assert_eq!(
+            rebound.witness().ordered_live_docset_digest,
+            deleted.witness().ordered_live_docset_digest,
+            "an all-tombstoned image has the canonical empty live-docset digest"
+        );
+    }
+
+    #[test]
+    fn generation_deletions_refuse_stale_budget_and_cancelled_work_without_mutation() {
+        let (path, binding) = write_v2_fixture(
+            "generation-deletion-refusals",
+            fsvi_v2_binding("deletion-refusals", 4, Quantization::F32, 100, 0xa0),
+        );
+        let source = admit_owned_v2_fixture(&path, &binding).expect("owner");
+        let before = source.owned_bytes();
+        let witness = source.witness().clone();
+        let deleted = BTreeSet::from(["doc-alpha".to_owned()]);
+        let cx = asupersync::Cx::for_testing();
+        for sequence in [0, 99, 100] {
+            assert!(matches!(
+                source.rebind_generation_with_deletions(
+                    &cx,
+                    ArtifactGenerationIdentityV1::new(sequence, [0xa1; 16]).unwrap(),
+                    &deleted,
+                    usize::MAX,
+                ),
+                Err(SearchError::InvalidConfig { field, .. })
+                    if field == "fsvi_v2.rebind_generation.generation"
+            ));
+        }
+        let next = ArtifactGenerationIdentityV1::new(101, [0xa1; 16]).unwrap();
+        assert!(matches!(
+            source.rebind_generation_with_deletions(&cx, next, &deleted, before.len() - 1),
+            Err(SearchError::InvalidConfig { field, .. })
+                if field == "fsvi_v2.rebind_generation.max_image_bytes"
+        ));
+        let mut invalid = next;
+        invalid.nonce = [0; 16];
+        assert!(
+            source
+                .rebind_generation_with_deletions(&cx, invalid, &deleted, usize::MAX)
+                .is_err()
+        );
+        cx.set_cancel_requested(true);
+        assert!(matches!(
+            source.rebind_generation_with_deletions(&cx, next, &deleted, usize::MAX),
+            Err(SearchError::Cancelled { .. })
+        ));
+        assert_eq!(source.witness(), &witness);
+        assert!(Arc::ptr_eq(&before, &source.owned_bytes()));
+        assert_eq!(fs::read(&path).expect("unchanged file"), before.as_ref());
     }
 
     #[test]

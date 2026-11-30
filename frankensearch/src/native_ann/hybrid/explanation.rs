@@ -84,8 +84,11 @@ impl RefinementExplanation<'_> {
             .enumerate()
             .map(|(rank, hit)| {
                 checkpoint(cx, "native_ann.refined_explanation")?;
-                let mut components: Vec<_> =
-                    fusion.refined_components(hit).into_iter().flatten().collect();
+                let mut components: Vec<_> = fusion
+                    .refined_components(hit)
+                    .into_iter()
+                    .flatten()
+                    .collect();
                 // Classification comes from the admitted fusion lane, never
                 // from a guess based on the display name of either model.
                 let hash_control = hit.hash_rank.is_some();

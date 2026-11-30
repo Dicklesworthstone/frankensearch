@@ -16,16 +16,18 @@ fn explained_component(
 }
 
 fn assert_exact_float(actual: f64, expected: f64) {
-    assert_eq!(actual.to_bits(), expected.to_bits(), "{actual} != {expected}");
+    assert_eq!(
+        actual.to_bits(),
+        expected.to_bits(),
+        "{actual} != {expected}"
+    );
 }
 
 fn assert_explained_score(result: &ScoredResult, phase: ExplanationPhase) {
     let explanation = result.explanation.as_ref().unwrap();
     assert_eq!(explanation.phase, phase);
     assert_exact_float(explanation.final_score, f64::from(result.score));
-    assert!(
-        (explanation.total_rrf_contribution() - f64::from(result.score)).abs() < 1.0e-6
-    );
+    assert!((explanation.total_rrf_contribution() - f64::from(result.score)).abs() < 1.0e-6);
 }
 
 #[test]
@@ -217,21 +219,11 @@ fn partial_quality_explanations_preserve_single_source_weight() {
             &cx,
             &quality,
             generation(),
-            &[
-                ("a-quality", &[1.0, 0.0, 0.0]),
-                ("near", &[0.0, 1.0, 0.0]),
-            ],
+            &[("a-quality", &[1.0, 0.0, 0.0]), ("near", &[0.0, 1.0, 0.0])],
         );
         let lexical = Lexical::new(&[]);
         let results = index
-            .search_hybrid_progressive(
-                &cx,
-                &fast,
-                Some((&qindex, &quality)),
-                &lexical,
-                "query",
-                4,
-            )
+            .search_hybrid_progressive(&cx, &fast, Some((&qindex, &quality)), &lexical, "query", 4)
             .unwrap()
             .with_fusion(RrfConfig::default(), 1.0)
             .unwrap()
@@ -262,9 +254,8 @@ fn partial_quality_explanations_preserve_single_source_weight() {
                     !matches!(component.source, ExplainedSource::SemanticQuality { .. })
                 })
         );
-        let blend_part = explained_component(z, |source| {
-            matches!(source, ExplainedSource::SemanticBlend)
-        });
+        let blend_part =
+            explained_component(z, |source| matches!(source, ExplainedSource::SemanticBlend));
         assert_exact_float(blend_part.raw_score, 1.0);
         assert_exact_float(blend_part.rrf_contribution, 1.0 / 62.0);
     });
@@ -274,8 +265,7 @@ fn partial_quality_explanations_preserve_single_source_weight() {
 fn hash_explanations_use_admitted_kind_for_both_tiers_and_the_blend() {
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         let mut fast = Provider::new("looks-semantic-fast", 2);
-        fast.identity =
-            EmbeddingIdentityBundleV1::explicit_test_model("looks-semantic-fast", 2);
+        fast.identity = EmbeddingIdentityBundleV1::explicit_test_model("looks-semantic-fast", 2);
         let mut quality = Provider::new("looks-semantic-quality", 3);
         quality.identity =
             EmbeddingIdentityBundleV1::explicit_test_model("looks-semantic-quality", 3);
@@ -283,14 +273,7 @@ fn hash_explanations_use_admitted_kind_for_both_tiers_and_the_blend() {
         let qindex = quality_index(&cx, &quality);
         let lexical = Lexical::new(&[]);
         let mut stream = index
-            .search_hybrid_progressive(
-                &cx,
-                &fast,
-                Some((&qindex, &quality)),
-                &lexical,
-                "query",
-                4,
-            )
+            .search_hybrid_progressive(&cx, &fast, Some((&qindex, &quality)), &lexical, "query", 4)
             .unwrap()
             .with_explanations(true)
             .unwrap();
@@ -306,9 +289,7 @@ fn hash_explanations_use_admitted_kind_for_both_tiers_and_the_blend() {
                 .unwrap()
                 .components
                 .iter()
-                .all(|component| {
-                    matches!(component.source, ExplainedSource::HashControl { .. })
-                })
+                .all(|component| matches!(component.source, ExplainedSource::HashControl { .. }))
         }));
         let NativeSearchPhase::Refined { results, .. } =
             stream.next_phase().await.unwrap().unwrap()
@@ -433,9 +414,17 @@ fn reranking_preserves_explanations_from_either_retrieval_phase() {
                     ExplanationPhase::Initial
                 },
             );
-            assert!(results[0].explanation.as_ref().unwrap().components.iter().all(|component| {
-                !matches!(component.source, ExplainedSource::Rerank { .. })
-            }));
+            assert!(
+                results[0]
+                    .explanation
+                    .as_ref()
+                    .unwrap()
+                    .components
+                    .iter()
+                    .all(|component| {
+                        !matches!(component.source, ExplainedSource::Rerank { .. })
+                    })
+            );
             assert_eq!(fast.calls.load(Ordering::SeqCst), 1);
             assert_eq!(quality.calls.load(Ordering::SeqCst), usize::from(refine));
             assert_eq!(lexical.calls.load(Ordering::SeqCst), 1);

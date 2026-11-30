@@ -17,9 +17,9 @@ use frankensearch::native_ann::{
 };
 use frankensearch_core::parsed_query::normalize_query_negations;
 use frankensearch_core::{
-    Embedder, EmbedderTierTag, ExplainedSource, ExplanationPhase, HitExplanation,
-    LexicalTermScore, ParsedQuery, Reranker, ScoreComponent, ScoredResult, SearchError,
-    SearchResult, with_cancellation,
+    Embedder, EmbedderTierTag, ExplainedSource, ExplanationPhase, HitExplanation, LexicalTermScore,
+    ParsedQuery, Reranker, ScoreComponent, ScoredResult, SearchError, SearchResult,
+    with_cancellation,
 };
 use frankensearch_fusion::RrfConfig;
 use serde::Serialize;
@@ -925,7 +925,10 @@ fn explain_authority_results(
             }));
         }
         let explanation = result.explanation.as_mut().ok_or_else(|| {
-            refused("explain", "retrieval did not retain the requested score evidence")
+            refused(
+                "explain",
+                "retrieval did not retain the requested score evidence",
+            )
         })?;
         let Some(score) = result.lexical_score else {
             continue;
@@ -933,13 +936,14 @@ fn explain_authority_results(
         let lexical = snapshot
             .explain_lexical_document(cx, &lexical_query, result.doc_id.as_str())?
             .ok_or_else(|| {
-                refused("explain", "a ranked lexical document has no retained explanation")
+                refused(
+                    "explain",
+                    "a ranked lexical document has no retained explanation",
+                )
             })?;
         // Quill's per-clause accumulation can round differently from its
         // top-k kernel. Match the ordinary fsfs explanation consistency bound.
-        if !lexical.score.is_finite()
-            || (lexical.score - score).abs() > score.abs() * 1e-5
-        {
+        if !lexical.score.is_finite() || (lexical.score - score).abs() > score.abs() * 1e-5 {
             return Err(refused(
                 "explain",
                 "retained lexical explanation disagrees with the ranked score",
@@ -964,7 +968,10 @@ fn explain_authority_results(
                 _ => None,
             })
             .ok_or_else(|| {
-                refused("explain", "retained lexical score is missing its fusion component")
+                refused(
+                    "explain",
+                    "retained lexical score is missing its fusion component",
+                )
             })?;
         *source = terms;
     }

@@ -1028,7 +1028,10 @@ fn authority_search_retains_its_admitted_generation_across_model_loading() {
             .explain_lexical_document(&cx, "guidance", "fast-leader")
             .unwrap()
             .unwrap();
-        assert_eq!(lexical_before.score.to_bits(), lexical_after.score.to_bits());
+        assert_eq!(
+            lexical_before.score.to_bits(),
+            lexical_after.score.to_bits()
+        );
         assert_eq!(lexical_before.terms.len(), lexical_after.terms.len());
         assert!(lexical_after.terms.iter().any(|term| {
             term.text == "guidance" && term.score > 0.0 && term.doc_freq == Some(1)
@@ -1454,10 +1457,7 @@ fn authority_stream_flushes_initial_before_loading_quality_and_never_replays_fas
                         all[1]["native_authority"]["authority"]
                     );
                     assert_eq!(all[4]["event"], "result");
-                    assert_eq!(
-                        all[4]["payload"]["item"]["explanation"]["phase"],
-                        "Refined"
-                    );
+                    assert_eq!(all[4]["payload"]["item"]["explanation"]["phase"], "Refined");
                     assert_eq!(terminal["payload"]["status"], "completed");
                     assert_eq!(fixture.quality.calls(), 1);
                 }
