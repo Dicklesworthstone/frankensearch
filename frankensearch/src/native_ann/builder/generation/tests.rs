@@ -672,7 +672,7 @@ fn partial_quality_metadata_authenticates_exact_live_membership_before_search() 
                 .unwrap();
             };
             for encoded in [
-                r#"[]"#,
+                "[]",
                 r#"[""]"#,
                 r#"["b","b"]"#,
                 r#"["z","b"]"#,
