@@ -240,6 +240,7 @@ mod lifecycle {
         compute_manifest_hash,
     };
     use frankensearch_core::{ModelCategory, SearchFuture, SearchResult};
+    use frankensearch_index::generation_root::authority_publisher::ExpectedAuthorityPairV1;
     use frankensearch_index::generation_root::generation_reader::{
         activation_manifest_path_v1, component_object_name_v1, component_object_path_v1,
     };
@@ -609,7 +610,7 @@ mod lifecycle {
         let attempt = publisher
             .prepare_attempt(
                 &candidate,
-                Default::default(),
+                ExpectedAuthorityPairV1::default(),
                 new_generation(1).unwrap().nonce,
                 new_generation(1).unwrap().nonce,
             )
