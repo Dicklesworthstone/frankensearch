@@ -1385,8 +1385,9 @@ impl Fts5State {
             return Err(SearchError::InvalidConfig {
                 field: "fts5.content_mode".to_owned(),
                 value: "external".to_owned(),
-                reason: "external content requires a governed source through PersistedFts5LexicalSearch"
-                    .to_owned(),
+                reason:
+                    "external content requires a governed source through PersistedFts5LexicalSearch"
+                        .to_owned(),
             });
         }
         let tokenizer = match config.tokenizer {
@@ -1470,13 +1471,13 @@ impl Fts5State {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let search_results =
-            self.table
-                .search_queries_with_weights(&[query], &self.weights)
-                .map_err(|error| SearchError::QueryParseError {
-                    query: query.to_owned(),
-                    detail: error.to_string(),
-                })?;
+        let search_results = self
+            .table
+            .search_queries_with_weights(&[query], &self.weights)
+            .map_err(|error| SearchError::QueryParseError {
+                query: query.to_owned(),
+                detail: error.to_string(),
+            })?;
         fts5_checkpoint(cx, "fts5.search")?;
         debug!(hits = search_results.len(), "fts5 BM25 search completed");
 

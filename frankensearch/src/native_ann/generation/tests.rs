@@ -3924,10 +3924,8 @@ mod qualified_rollback {
                             fast.identity.space.fingerprint();
                     }
                     if case == "kind" {
-                        fast.identity = EmbeddingIdentityBundleV1::explicit_test_model(
-                            "nonsemantic-fast",
-                            2,
-                        );
+                        fast.identity =
+                            EmbeddingIdentityBundleV1::explicit_test_model("nonsemantic-fast", 2);
                     }
                     fast.identity.validate().unwrap();
                     quality.identity.validate().unwrap();

@@ -1622,15 +1622,17 @@ fn prepare_publication_with_intent(
                     snapshot.topology() == NativeGenerationTopology::QualityOnly
                         && built.coverage() == VectorCohortCoverage::Complete
                         && built.quality_binding().is_some_and(|binding| {
-                            snapshot.metadata().embedders.get("quality").is_some_and(
-                                |previous| {
+                            snapshot
+                                .metadata()
+                                .embedders
+                                .get("quality")
+                                .is_some_and(|previous| {
                                     previous == binding.frozen_identity()
                                         && previous.identity.input
                                             == built.binding().frozen_identity().identity.input
                                         && previous.identity.space.kind
                                             == built.binding().frozen_identity().identity.space.kind
-                                },
-                            )
+                                })
                         })
                         && built.quality_retrieval_configuration()
                             == Some(snapshot.retrieval_configuration())
