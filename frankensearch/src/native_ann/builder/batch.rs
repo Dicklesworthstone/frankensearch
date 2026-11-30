@@ -36,6 +36,7 @@ fn admit_current_producer(
         return Err(error);
     }
     let dimension = embedder.dimension();
+    checkpoint(cx, phase)?;
     let current_native_batch = embedder.bound_batch_is_native();
     // Provider metadata access is user code too. Cancellation during that
     // access must win before another inference call or any writer admission.

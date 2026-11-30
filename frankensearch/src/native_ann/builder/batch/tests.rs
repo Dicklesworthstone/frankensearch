@@ -39,6 +39,8 @@ struct Provider {
     calls: Mutex<Vec<Vec<String>>>,
     raw_calls: AtomicUsize,
     dropped: AtomicUsize,
+    cancel_on_dimension: Option<Cx>,
+    batch_mode_reads: AtomicUsize,
 }
 
 impl Provider {
@@ -56,6 +58,8 @@ impl Provider {
             calls: Mutex::new(Vec::new()),
             raw_calls: AtomicUsize::new(0),
             dropped: AtomicUsize::new(0),
+            cancel_on_dimension: None,
+            batch_mode_reads: AtomicUsize::new(0),
         }
     }
 
@@ -185,6 +189,7 @@ impl Embedder for Provider {
     // identity. Faults deliberately violate the advertised native contract.
     // The independent BoundSingle fixture below deliberately does NOT opt in.
     fn bound_batch_is_native(&self) -> bool {
+        self.batch_mode_reads.fetch_add(1, Ordering::SeqCst);
         true
     }
 
@@ -205,6 +210,9 @@ impl Embedder for Provider {
         }
     }
     fn dimension(&self) -> usize {
+        if let Some(cx) = &self.cancel_on_dimension {
+            cx.set_cancel_requested(true);
+        }
         usize::try_from(self.identity.space.dimension).unwrap()
     }
     fn id(&self) -> &str {
@@ -499,6 +507,28 @@ fn every_foreign_bound_single_identity_layer_is_terminal_and_redacted() {
             assert!(matches!(error, SearchError::UnverifiableRemoteSpace { .. }));
             assert_eq!(provider.0.calls.lock().unwrap().len(), 2);
             assert_eq!(provider.0.raw_calls.load(Ordering::SeqCst), 0);
+        }
+    });
+}
+
+#[test]
+fn cancellation_during_dimension_admission_skips_later_metadata() {
+    run_test_with_cx(|cx| async move {
+        for splitting in [false, true] {
+            let mut provider = Provider::new("fast", 2, 8);
+            provider.cancel_on_dimension = Some(cx.clone());
+            let provider = Arc::new(provider);
+            let result = if splitting {
+                split(&provider).embed_batch_bound(&cx, &["a", "b"]).await
+            } else {
+                infer_admitted(&cx, provider.as_ref(), &provider.identity, &["a", "b"]).await
+            };
+            cx.set_cancel_requested(false);
+            assert!(matches!(result, Err(SearchError::Cancelled { .. })));
+            // Only the initial dispatch probe may run.
+            assert_eq!(provider.batch_mode_reads.load(Ordering::SeqCst), 1);
+            assert!(provider.calls.lock().unwrap().is_empty());
+            assert_eq!(provider.raw_calls.load(Ordering::SeqCst), 0);
         }
     });
 }

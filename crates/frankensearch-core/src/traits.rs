@@ -151,14 +151,14 @@ fn embedding_identity_changed() -> SearchError {
 fn validate_embedding_producer(
     expected: &EmbeddingIdentityBundleV1,
     actual: SearchResult<&EmbeddingIdentityBundleV1>,
-    dimension: usize,
+    dimension: impl FnOnce() -> usize,
 ) -> SearchResult<()> {
     let identity_matches = match actual {
         Ok(identity) => identity == expected,
         Err(error @ SearchError::Cancelled { .. }) => return Err(error),
         Err(_) => false,
     };
-    if identity_matches && usize::try_from(expected.space.dimension).ok() == Some(dimension) {
+    if identity_matches && usize::try_from(expected.space.dimension).ok() == Some(dimension()) {
         Ok(())
     } else {
         Err(embedding_identity_changed())
@@ -182,16 +182,32 @@ fn admit_embedding_outcome<T>(
     }
 }
 
-// Capture fallible metadata as a Result before the caller's post-admission
-// checkpoint. An identity/dimension error must not hide cancellation requested
-// by that same metadata accessor, nor trigger inference under a new producer.
+// Observe cancellation between provider callbacks and before using their
+// results. Metadata access can request cancellation just like inference.
 fn capture_embedding_producer(
+    cx: &Cx,
+    phase: &'static str,
     identity: SearchResult<&EmbeddingIdentityBundleV1>,
     dimension: impl FnOnce() -> usize,
 ) -> SearchResult<(EmbeddingIdentityBundleV1, usize)> {
+    embedding_checkpoint(cx, phase)?;
     let identity = identity?;
-    let dimension = validate_embedder_identity(identity, dimension())?;
-    Ok((identity.clone(), dimension))
+    let admitted_dimension = validate_embedder_identity(identity, dimension());
+    embedding_checkpoint(cx, phase)?;
+    Ok((identity.clone(), admitted_dimension?))
+}
+
+fn recheck_embedding_producer(
+    cx: &Cx,
+    phase: &'static str,
+    expected: &EmbeddingIdentityBundleV1,
+    actual: SearchResult<&EmbeddingIdentityBundleV1>,
+    dimension: impl FnOnce() -> usize,
+) -> SearchResult<()> {
+    embedding_checkpoint(cx, phase)?;
+    let admission = validate_embedding_producer(expected, actual, dimension);
+    embedding_checkpoint(cx, phase)?;
+    admission
 }
 
 fn validate_embedding_response(
@@ -395,20 +411,19 @@ pub trait Embedder: Send + Sync {
         text: &'a str,
     ) -> SearchFuture<'a, IdentityBoundEmbedding> {
         Box::pin(async move {
-            embedding_checkpoint(cx, "embedder.embed_bound")?;
-            let admission = capture_embedding_producer(self.identity(), || self.dimension());
-            embedding_checkpoint(cx, "embedder.embed_bound")?;
-            let (identity, dimension) = admission?;
+            let phase = "embedder.embed_bound";
+            embedding_checkpoint(cx, phase)?;
+            let (identity, dimension) =
+                capture_embedding_producer(cx, phase, self.identity(), || self.dimension())?;
             let outcome = self.embed(cx, text).await;
-            embedding_checkpoint(cx, "embedder.embed_bound")?;
+            embedding_checkpoint(cx, phase)?;
             let values = admit_embedding_outcome(outcome, || {
-                let admission =
-                    validate_embedding_producer(&identity, self.identity(), self.dimension());
-                embedding_checkpoint(cx, "embedder.embed_bound")?;
-                admission
+                recheck_embedding_producer(cx, phase, &identity, self.identity(), || {
+                    self.dimension()
+                })
             })?;
             validate_embedding_values(&values, dimension)?;
-            embedding_checkpoint(cx, "embedder.embed_bound")?;
+            embedding_checkpoint(cx, phase)?;
             Ok(IdentityBoundEmbedding { values, identity })
         })
     }
@@ -427,23 +442,22 @@ pub trait Embedder: Send + Sync {
         texts: &'a [&'a str],
     ) -> SearchFuture<'a, Vec<IdentityBoundEmbedding>> {
         Box::pin(async move {
-            embedding_checkpoint(cx, "embedder.embed_batch_bound")?;
-            let admission = capture_embedding_producer(self.identity(), || self.dimension());
-            embedding_checkpoint(cx, "embedder.embed_batch_bound")?;
-            let (identity, dimension) = admission?;
+            let phase = "embedder.embed_batch_bound";
+            embedding_checkpoint(cx, phase)?;
+            let (identity, dimension) =
+                capture_embedding_producer(cx, phase, self.identity(), || self.dimension())?;
             let outcome = self.embed_batch(cx, texts).await;
-            embedding_checkpoint(cx, "embedder.embed_batch_bound")?;
+            embedding_checkpoint(cx, phase)?;
             let vectors = admit_embedding_outcome(outcome, || {
-                let admission =
-                    validate_embedding_producer(&identity, self.identity(), self.dimension());
-                embedding_checkpoint(cx, "embedder.embed_batch_bound")?;
-                admission
+                recheck_embedding_producer(cx, phase, &identity, self.identity(), || {
+                    self.dimension()
+                })
             })?;
             validate_embedding_batch_length(vectors.len(), texts.len())?;
             let bound = vectors
                 .into_iter()
                 .map(|values| {
-                    embedding_checkpoint(cx, "embedder.embed_batch_bound")?;
+                    embedding_checkpoint(cx, phase)?;
                     validate_embedding_values(&values, dimension)?;
                     Ok(IdentityBoundEmbedding {
                         values,
@@ -451,7 +465,7 @@ pub trait Embedder: Send + Sync {
                     })
                 })
                 .collect::<SearchResult<Vec<_>>>()?;
-            embedding_checkpoint(cx, "embedder.embed_batch_bound")?;
+            embedding_checkpoint(cx, phase)?;
             Ok(bound)
         })
     }
@@ -613,7 +627,7 @@ pub trait SyncEmbed: Send + Sync {
         let identity = self.identity()?.clone();
         let dimension = validate_embedder_identity(&identity, self.dimension())?;
         let values = admit_embedding_outcome(self.embed_sync(text), || {
-            validate_embedding_producer(&identity, self.identity(), self.dimension())
+            validate_embedding_producer(&identity, self.identity(), || self.dimension())
         })?;
         validate_embedding_values(&values, dimension)?;
         Ok(IdentityBoundEmbedding { values, identity })
@@ -631,7 +645,7 @@ pub trait SyncEmbed: Send + Sync {
         let identity = self.identity()?.clone();
         let dimension = validate_embedder_identity(&identity, self.dimension())?;
         let vectors = admit_embedding_outcome(self.embed_batch_sync(texts), || {
-            validate_embedding_producer(&identity, self.identity(), self.dimension())
+            validate_embedding_producer(&identity, self.identity(), || self.dimension())
         })?;
         validate_embedding_batch_length(vectors.len(), texts.len())?;
         vectors
@@ -757,20 +771,19 @@ impl<T: SyncEmbed + 'static> Embedder for SyncEmbedderAdapter<T> {
         text: &'a str,
     ) -> SearchFuture<'a, IdentityBoundEmbedding> {
         Box::pin(async move {
-            embedding_checkpoint(cx, "sync_embed.embed_bound")?;
-            let admission = capture_embedding_producer(self.0.identity(), || self.0.dimension());
-            embedding_checkpoint(cx, "sync_embed.embed_bound")?;
-            let (identity, _) = admission?;
+            let phase = "sync_embed.embed_bound";
+            embedding_checkpoint(cx, phase)?;
+            let (identity, _) =
+                capture_embedding_producer(cx, phase, self.0.identity(), || self.0.dimension())?;
             let outcome = self.0.embed_bound_sync(text);
-            embedding_checkpoint(cx, "sync_embed.embed_bound")?;
+            embedding_checkpoint(cx, phase)?;
             let response = admit_embedding_outcome(outcome, || {
-                let admission =
-                    validate_embedding_producer(&identity, self.0.identity(), self.0.dimension());
-                embedding_checkpoint(cx, "sync_embed.embed_bound")?;
-                admission
+                recheck_embedding_producer(cx, phase, &identity, self.0.identity(), || {
+                    self.0.dimension()
+                })
             })?;
             validate_embedding_response(&response, &identity)?;
-            embedding_checkpoint(cx, "sync_embed.embed_bound")?;
+            embedding_checkpoint(cx, phase)?;
             Ok(response)
         })
     }
@@ -781,24 +794,23 @@ impl<T: SyncEmbed + 'static> Embedder for SyncEmbedderAdapter<T> {
         texts: &'a [&'a str],
     ) -> SearchFuture<'a, Vec<IdentityBoundEmbedding>> {
         Box::pin(async move {
-            embedding_checkpoint(cx, "sync_embed.embed_batch_bound")?;
-            let admission = capture_embedding_producer(self.0.identity(), || self.0.dimension());
-            embedding_checkpoint(cx, "sync_embed.embed_batch_bound")?;
-            let (identity, _) = admission?;
+            let phase = "sync_embed.embed_batch_bound";
+            embedding_checkpoint(cx, phase)?;
+            let (identity, _) =
+                capture_embedding_producer(cx, phase, self.0.identity(), || self.0.dimension())?;
             let outcome = self.0.embed_batch_bound_sync(texts);
-            embedding_checkpoint(cx, "sync_embed.embed_batch_bound")?;
+            embedding_checkpoint(cx, phase)?;
             let responses = admit_embedding_outcome(outcome, || {
-                let admission =
-                    validate_embedding_producer(&identity, self.0.identity(), self.0.dimension());
-                embedding_checkpoint(cx, "sync_embed.embed_batch_bound")?;
-                admission
+                recheck_embedding_producer(cx, phase, &identity, self.0.identity(), || {
+                    self.0.dimension()
+                })
             })?;
             validate_embedding_batch_length(responses.len(), texts.len())?;
             for response in &responses {
-                embedding_checkpoint(cx, "sync_embed.embed_batch_bound")?;
+                embedding_checkpoint(cx, phase)?;
                 validate_embedding_response(response, &identity)?;
             }
-            embedding_checkpoint(cx, "sync_embed.embed_batch_bound")?;
+            embedding_checkpoint(cx, phase)?;
             Ok(responses)
         })
     }
@@ -877,6 +889,7 @@ mod bound_completion_contract_tests {
         changed: AtomicBool,
         calls: AtomicUsize,
         identity_reads: AtomicUsize,
+        dimension_reads: AtomicUsize,
         widths: std::sync::Mutex<Vec<usize>>,
     }
 
@@ -893,6 +906,7 @@ mod bound_completion_contract_tests {
                 changed: AtomicBool::new(false),
                 calls: AtomicUsize::new(0),
                 identity_reads: AtomicUsize::new(0),
+                dimension_reads: AtomicUsize::new(0),
                 widths: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -933,6 +947,7 @@ mod bound_completion_contract_tests {
         }
 
         fn current_dimension(&self) -> usize {
+            self.dimension_reads.fetch_add(1, Ordering::SeqCst);
             if self.changed.load(Ordering::SeqCst) && matches!(self.drift, Drift::Dimension) {
                 3
             } else {
@@ -1283,18 +1298,19 @@ mod bound_completion_contract_tests {
                             }
                         }
                         assert!(!cx.is_cancel_requested());
-                        for (state, post_inference_reads) in states.into_iter().zip([2, 2, 3, 2]) {
+                        for (state, admission_reads) in states.into_iter().zip([1, 1, 2, 1]) {
                             assert_eq!(
                                 state.calls.load(Ordering::SeqCst),
                                 usize::from(!at_admission)
                             );
                             assert_eq!(
                                 state.identity_reads.load(Ordering::SeqCst),
-                                if at_admission {
-                                    1
-                                } else {
-                                    post_inference_reads
-                                }
+                                if at_admission { 1 } else { admission_reads + 1 }
+                            );
+                            assert_eq!(
+                                state.dimension_reads.load(Ordering::SeqCst),
+                                if at_admission { 0 } else { admission_reads },
+                                "dimension called after typed identity cancellation"
                             );
                             let widths = state.widths.lock().unwrap();
                             if at_admission {
@@ -1389,6 +1405,7 @@ mod bound_completion_contract_tests {
                     };
                     assert!(matches!(error, SearchError::Cancelled { .. }));
                     assert_eq!(provider.state.calls.load(Ordering::SeqCst), 0);
+                    assert_eq!(provider.state.dimension_reads.load(Ordering::SeqCst), 0);
                     cx.set_cancel_requested(false);
                 }
             }
@@ -1417,6 +1434,7 @@ mod bound_completion_contract_tests {
                         };
                         assert!(matches!(error, SearchError::Cancelled { .. }));
                         assert_eq!(provider.state.calls.load(Ordering::SeqCst), 1);
+                        assert_eq!(provider.state.dimension_reads.load(Ordering::SeqCst), 1);
                         cx.set_cancel_requested(false);
                     }
                 }

@@ -609,17 +609,18 @@ impl IndexBuilder {
         // response; consulting only identity() before inference would let a
         // provider return foreign vectors under an unchanged advertised label.
         let identities = BuildEmbeddingIdentities {
-            fast: capture_build_identity(fast_embedder.as_ref(), "fast")
+            fast: capture_build_identity(cx, fast_embedder.as_ref(), "fast")
                 .inspect_err(|error| export_error(metrics_exporter.as_ref(), error))?,
             quality: quality_embedder
                 .as_ref()
-                .map(|embedder| capture_build_identity(embedder.as_ref(), "quality"))
+                .map(|embedder| capture_build_identity(cx, embedder.as_ref(), "quality"))
                 .transpose()
                 .inspect_err(|error| export_error(metrics_exporter.as_ref(), error))?
                 .flatten(),
         };
 
         // Create index builder.
+        build_checkpoint(cx, "vector index producer admission")?;
         let mut index_builder = match TwoTierIndex::create(&self.data_dir, self.config) {
             Ok(builder) => builder,
             Err(error) => {
@@ -1350,13 +1351,20 @@ fn missing_build_identity(error: &SearchError) -> bool {
 }
 
 fn capture_build_identity(
+    cx: &Cx,
     embedder: &dyn Embedder,
     tier: &'static str,
 ) -> SearchResult<Option<EmbeddingIdentityBundleV1>> {
-    match embedder.identity() {
+    let phase = "vector index producer admission";
+    build_checkpoint(cx, phase)?;
+    let identity = embedder.identity();
+    build_checkpoint(cx, phase)?;
+    match identity {
         Ok(identity) => {
             identity.validate()?;
-            if usize::try_from(identity.space.dimension).ok() != Some(embedder.dimension()) {
+            let dimension = embedder.dimension();
+            build_checkpoint(cx, phase)?;
+            if usize::try_from(identity.space.dimension).ok() != Some(dimension) {
                 return Err(SearchError::InvalidConfig {
                     field: format!("{tier}_identity.space.dimension"),
                     value: identity.space.dimension.to_string(),
@@ -3210,6 +3218,9 @@ mod tests {
         fault: BoundBuildFault,
         changed_identity: EmbeddingIdentityBundleV1,
         changed: AtomicBool,
+        cancel_on_identity: Option<Cx>,
+        identity_calls: AtomicUsize,
+        dimension_calls: AtomicUsize,
         raw_calls: AtomicUsize,
         bound_calls: AtomicUsize,
     }
@@ -3233,6 +3244,9 @@ mod tests {
                 fault,
                 changed_identity,
                 changed: AtomicBool::new(false),
+                cancel_on_identity: None,
+                identity_calls: AtomicUsize::new(0),
+                dimension_calls: AtomicUsize::new(0),
                 raw_calls: AtomicUsize::new(0),
                 bound_calls: AtomicUsize::new(0),
             }
@@ -3241,6 +3255,10 @@ mod tests {
 
     impl Embedder for BoundBuildEmbedder {
         fn identity(&self) -> SearchResult<&EmbeddingIdentityBundleV1> {
+            self.identity_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(cx) = &self.cancel_on_identity {
+                cx.set_cancel_requested(true);
+            }
             if self.fault == BoundBuildFault::RejectIdentity {
                 return Err(SearchError::UnverifiableRemoteSpace {
                     producer: self.id().to_owned(),
@@ -3321,6 +3339,7 @@ mod tests {
         }
 
         fn dimension(&self) -> usize {
+            self.dimension_calls.fetch_add(1, Ordering::SeqCst);
             self.inner.dimension()
         }
         fn id(&self) -> &str {
@@ -3648,6 +3667,69 @@ mod tests {
                  (value 8, refusing an identity that does not describe the \
                  written vectors), got {error:?}"
             );
+        });
+    }
+
+    #[test]
+    fn cancellation_during_initial_producer_identity_stops_before_opening_destination() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            for tier in ["fast", "quality"] {
+                for fault in [BoundBuildFault::None, BoundBuildFault::RejectIdentity] {
+                    let root = tempfile::tempdir().unwrap();
+                    let destination = root.path().join("new-index");
+                    let make_provider = |name, dimension| {
+                        let mut provider = BoundBuildEmbedder::new(
+                            name,
+                            dimension,
+                            if tier == name {
+                                fault
+                            } else {
+                                BoundBuildFault::None
+                            },
+                        );
+                        if tier == name {
+                            provider.cancel_on_identity = Some(cx.clone());
+                        }
+                        Arc::new(provider)
+                    };
+                    let fast = make_provider("fast", 4);
+                    let quality = make_provider("quality", 6);
+                    let stack = EmbedderStack::from_parts(
+                        fast.clone() as Arc<dyn Embedder>,
+                        Some(quality.clone() as Arc<dyn Embedder>),
+                    );
+                    let error = IndexBuilder::new(&destination)
+                        .with_embedder_stack(stack)
+                        .add_document("doc", "untouched")
+                        .build(&cx)
+                        .await
+                        .unwrap_err();
+                    cx.set_cancel_requested(false);
+
+                    assert!(
+                        matches!(error, SearchError::Cancelled { .. }),
+                        "{tier}/{fault:?}: {error}"
+                    );
+                    assert!(
+                        !destination.exists(),
+                        "{tier}/{fault:?}: destination opened"
+                    );
+                    assert_eq!(fast.identity_calls.load(Ordering::SeqCst), 1);
+                    assert_eq!(
+                        fast.dimension_calls.load(Ordering::SeqCst),
+                        usize::from(tier == "quality")
+                    );
+                    assert_eq!(
+                        quality.identity_calls.load(Ordering::SeqCst),
+                        usize::from(tier == "quality")
+                    );
+                    assert_eq!(quality.dimension_calls.load(Ordering::SeqCst), 0);
+                    for provider in [&fast, &quality] {
+                        assert_eq!(provider.raw_calls.load(Ordering::SeqCst), 0);
+                        assert_eq!(provider.bound_calls.load(Ordering::SeqCst), 0);
+                    }
+                }
+            }
         });
     }
 
