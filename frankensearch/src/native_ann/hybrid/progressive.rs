@@ -5,11 +5,13 @@ use std::sync::Arc;
 
 use asupersync::runtime::blocking_pool::BlockingPoolHandle;
 
-use frankensearch_core::LexicalCandidateBatch;
 use frankensearch_core::generation::EmbeddingSpaceKindV1;
 use frankensearch_core::traits::Reranker;
+use frankensearch_core::{FusionStrategy, LexicalCandidateBatch};
+use frankensearch_fusion::rrf::FusionExplanation;
 use frankensearch_fusion::{RrfConfig, rrf_fuse_for_vector_lane};
 
+use super::explanation::{self, RefinementExplanation};
 use super::query::ImmutableTextQuery;
 use super::refinement::{
     RefinementFusion, RetainedCandidates, admit_pair, checked_lexical, refined_winners,
@@ -77,6 +79,7 @@ impl NativeAnnIndex {
             candidate_multiplier: 3,
             rrf: RrfConfig::default(),
             quality_weight: 0.7,
+            explain: false,
             fast_ef: None,
             quality_ef: None,
             budget: k.checked_mul(3).ok_or_else(|| {
@@ -134,6 +137,7 @@ impl NativeAnnIndex {
             candidate_multiplier: 3,
             rrf: RrfConfig::default(),
             quality_weight: 0.7,
+            explain: false,
             fast_ef: None,
             quality_ef: None,
             budget: k.checked_mul(3).ok_or_else(|| {
@@ -189,6 +193,8 @@ pub enum NativeSearchPhase {
     /// Final cross-encoder ordering of the retained retrieval candidate window.
     Reranked {
         /// At most the requested `k` winners, with original retrieval evidence.
+        /// An attached explanation describes the retrieval score and phase;
+        /// `rerank_score` separately records the score used for this ordering.
         results: Vec<ScoredResult>,
         /// Counts from the retrieval phase, not cross-encoder model calls.
         candidates: NativePhaseCandidates,
@@ -260,6 +266,7 @@ pub struct NativeProgressiveSearch<'a> {
     candidate_multiplier: usize,
     rrf: RrfConfig,
     quality_weight: f32,
+    explain: bool,
     fast_ef: Option<usize>,
     quality_ef: Option<usize>,
     reranker: Option<RerankRequest<'a>>,
@@ -347,6 +354,32 @@ impl<'a> NativeProgressiveSearch<'a> {
     ) -> Self {
         self.retained_metadata = Some(source);
         self.with_immutable_query()
+    }
+
+    /// Capture score explanations for every requested retrieval phase.
+    ///
+    /// Disabled by default. When enabled, each returned result carries the
+    /// actual source scores and weighted RRF contributions. Refined results
+    /// also describe normalization over the complete supplemented tier pools
+    /// and their intermediate blend. Explanations add no provider inference,
+    /// retrieval, or lexical calls and do not change ranking or candidate budgets.
+    ///
+    /// Rank movement compares the retained Initial and Refined result windows,
+    /// including any configured rerank window. A newly entering document that
+    /// was outside the retained Initial window has no invented initial rank.
+    /// Lexical components contain aggregate scores; term details remain empty
+    /// unless the caller fills them from the same retained lexical reader.
+    ///
+    /// Reranking preserves the retrieval explanation and its phase, score and
+    /// rank movement. Its separate `rerank_score` determines the final order;
+    /// no reranker logit or probability is inferred from that score.
+    ///
+    /// # Errors
+    /// Refuses cancellation or a query whose first phase has already started.
+    pub fn with_explanations(mut self, enabled: bool) -> SearchResult<Self> {
+        self.configure()?;
+        self.explain = enabled;
+        Ok(self)
     }
 
     /// Set the fusion policy for BOTH Initial and Refined before either starts.
@@ -787,6 +820,26 @@ impl<'a> NativeProgressiveSearch<'a> {
             &self.rrf,
             is_hash,
         );
+        let explanations = if self.explain {
+            let fusion = FusionExplanation::new(
+                FusionStrategy::Rrf,
+                batch.results(),
+                &fast.hits,
+                &[],
+                0.0,
+                &self.rrf,
+            );
+            Some(explanation::initial(
+                self.cx,
+                &fused,
+                &fusion,
+                explanation::model_id(self.fast),
+                is_hash,
+                self.primary_quality,
+            )?)
+        } else {
+            None
+        };
         let mut results = hydrate_winners(self.cx, self.lexical, fused, &batch).await?;
         #[cfg(feature = "quill")]
         if let Some(source) = self.retained_metadata {
@@ -795,6 +848,9 @@ impl<'a> NativeProgressiveSearch<'a> {
         #[cfg(feature = "quill")]
         if self.primary_quality {
             crate::native_ann::builder::scope::quality_provenance(self.cx, &mut results)?;
+        }
+        if let Some(explanations) = explanations {
+            explanation::attach(self.cx, &mut results, explanations)?;
         }
         checkpoint(self.cx, "native_ann.progressive_initial_complete")?;
         if self.quality.is_some() || self.deferred_quality.is_some() {
@@ -892,6 +948,11 @@ impl<'a> NativeProgressiveSearch<'a> {
                 quality_weight: self.quality_weight,
                 rrf: &self.rrf,
                 is_hash,
+                explain: self.explain.then(|| RefinementExplanation {
+                    fast_model: explanation::model_id(self.fast),
+                    quality_model: explanation::model_id(quality),
+                    initial_results: &pending.initial_results,
+                }),
             },
         )
         .await?;
@@ -974,6 +1035,8 @@ impl<'a> NativeProgressiveSearch<'a> {
 
 #[cfg(test)]
 mod tests {
+    mod explanation_tests;
+
     use super::*;
     use std::future::Future;
     use std::sync::Arc;

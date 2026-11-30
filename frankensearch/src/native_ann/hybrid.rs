@@ -15,6 +15,7 @@ use frankensearch_fusion::{RrfConfig, candidate_count, rrf_fuse_for_vector_lane}
 use super::{NativeAnnIndex, checkpoint, invalid};
 use crate::{Cx, Embedder, ScoreSource, ScoredResult, SearchResult};
 
+mod explanation;
 mod progressive;
 mod query;
 mod refinement;

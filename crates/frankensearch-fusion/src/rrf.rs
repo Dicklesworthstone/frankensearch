@@ -604,7 +604,7 @@ fn minmax_norm(score: f32, min: f32, max: f32) -> f64 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct FusionArmExplanation {
     bounds: Option<(f32, f32)>,
     k: f64,
@@ -655,9 +655,13 @@ impl FusionArmExplanation {
     }
 }
 
-/// Retain the scoring settings and pool bounds used by lexical-semantic fusion.
-#[derive(Clone, Copy)]
-pub(crate) struct FusionExplanation<'a> {
+/// Retain the scoring settings and pool bounds used by lexical-vector fusion.
+///
+/// Construct this from the complete inputs of the corresponding fusion call,
+/// then explain its actual [`FusedHit`] rows. The ranks carried by those rows
+/// refer to the input rankings, not their positions on a displayed result page.
+#[derive(Debug, Clone, Copy)]
+pub struct FusionExplanation<'a> {
     lexical: FusionArmExplanation,
     vector: FusionArmExplanation,
     graph: &'a [ScoredResult],
@@ -665,7 +669,12 @@ pub(crate) struct FusionExplanation<'a> {
 }
 
 impl<'a> FusionExplanation<'a> {
-    pub(crate) fn new(
+    /// Capture the exact policy and candidate pools used by fusion.
+    ///
+    /// A nonempty graph pool selects RRF, matching the fusion entry points.
+    /// The retained graph slice must be the ranking supplied to that fusion.
+    #[must_use]
+    pub fn new(
         strategy: FusionStrategy,
         lexical: &[ScoredResult],
         vector: &[VectorHit],
@@ -692,7 +701,14 @@ impl<'a> FusionExplanation<'a> {
         }
     }
 
-    pub(crate) fn for_hit(
+    /// Explain an initial fused hit using its retained source ranks and scores.
+    ///
+    /// `score` is the final public result score. `hash_control` must be the
+    /// admitted classification used by fusion, independently of model naming.
+    /// Lexical term details remain empty because fusion has only aggregate
+    /// lexical scores; a producer may supply its own verified breakdown later.
+    #[must_use]
+    pub fn for_hit(
         &self,
         hit: &FusedHit,
         score: f32,
@@ -721,22 +737,33 @@ impl<'a> FusionExplanation<'a> {
     }
 
     /// Describe the final fusion arms independently of the per-tier blend.
-    pub(crate) fn refined_components(&self, hit: &FusedHit) -> [Option<ScoreComponent>; 2] {
-        [
-            self.lexical.lexical_component(hit),
-            hit.semantic_rank
-                .zip(hit.semantic_score)
-                .map(|(rank, score)| {
+    ///
+    /// The vector component carries the actual blended rank and score. Add
+    /// per-tier blend components separately, with zero RRF contribution, to
+    /// avoid counting the intermediate vector score twice.
+    #[must_use]
+    pub fn refined_components(&self, hit: &FusedHit) -> [Option<ScoreComponent>; 2] {
+        let vector = hit
+            .semantic_rank
+            .zip(hit.semantic_score)
+            .map(|(rank, score)| {
+                self.vector
+                    .component(ExplainedSource::SemanticBlend, rank, score)
+            })
+            .or_else(|| {
+                hit.hash_rank.zip(hit.hash_score).map(|(rank, score)| {
                     self.vector
-                        .component(ExplainedSource::SemanticBlend, rank, score)
-                }),
-        ]
+                        .component(ExplainedSource::HashControlBlend, rank, score)
+                })
+            });
+        [self.lexical.lexical_component(hit), vector]
     }
 
     /// The public fused row omits graph internals. Resolve its graph evidence
     /// from the exact retained ranking used by fusion, only when explanations
     /// were requested. Graph contribution is always rank-based RRF.
-    pub(crate) fn graph_component(&self, hit: &FusedHit) -> Option<ScoreComponent> {
+    #[must_use]
+    pub fn graph_component(&self, hit: &FusedHit) -> Option<ScoreComponent> {
         if self.graph_weight <= 0.0 {
             return None;
         }

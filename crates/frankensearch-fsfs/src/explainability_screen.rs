@@ -582,6 +582,7 @@ fn source_label(source: ScoreComponentSource) -> String {
         ScoreComponentSource::Graph => "GraphRank".to_string(),
         ScoreComponentSource::Rerank => "Rerank".to_string(),
         ScoreComponentSource::HashControl => "HashControl".to_string(),
+        ScoreComponentSource::HashControlBlend => "BlendedHashControl".to_string(),
     }
 }
 

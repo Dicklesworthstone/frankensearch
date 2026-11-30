@@ -686,6 +686,7 @@ fn explained_source_kind(source: &ExplainedSource) -> &'static str {
         ExplainedSource::Graph => "graph",
         ExplainedSource::Rerank { .. } => "rerank",
         ExplainedSource::HashControl { .. } => "hash_control",
+        ExplainedSource::HashControlBlend => "hash_control_blend",
     }
 }
 

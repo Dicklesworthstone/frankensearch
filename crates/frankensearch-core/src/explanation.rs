@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 /// Which search phase produced this explanation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExplanationPhase {
-    /// Fast-tier results (Phase 1).
+    /// Initial retrieval results from the selected primary tier (Phase 1).
     Initial,
     /// Quality-refined results (Phase 2).
     Refined,
@@ -120,6 +120,13 @@ pub enum ExplainedSource {
         /// Cosine similarity in the control space.
         cosine_sim: f64,
     },
+
+    /// Blended hash-control arm of the final lexical-vector fusion.
+    ///
+    /// As with [`Self::SemanticBlend`], the per-tier components explain the
+    /// intermediate normalization and blend, while this component carries the
+    /// final fusion contribution. Hash controls never become semantic evidence.
+    HashControlBlend,
 }
 
 /// One query term's share of a document's BM25 score in one field.
@@ -227,6 +234,7 @@ impl std::fmt::Display for ExplainedSource {
             } => {
                 write!(f, "HashControl({embedder}, cos={cosine_sim:.4})")
             }
+            Self::HashControlBlend => f.write_str("BlendedHashControl"),
         }
     }
 }
@@ -291,14 +299,19 @@ impl std::fmt::Display for RankMovement {
 /// When `explain = false`, no `HitExplanation` is allocated.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HitExplanation {
-    /// The final composite score for this hit.
+    /// The composite score described by these components.
+    ///
+    /// A caller may preserve retrieval provenance through a later rerank. In
+    /// that case this remains the retrieval score, and the result's separate
+    /// rerank score determines its final ordering.
     pub final_score: f64,
     /// Individual scoring components that contributed to the final score.
     pub components: Vec<ScoreComponent>,
     /// Which search phase produced this explanation.
     pub phase: ExplanationPhase,
     /// How this document's rank changed between phases, if applicable.
-    /// `None` for Phase 1 results (no prior phase to compare).
+    /// `None` for Phase 1 results or a document absent from the retained prior
+    /// result window, where no earlier rank was observed.
     pub rank_movement: Option<RankMovement>,
 }
 

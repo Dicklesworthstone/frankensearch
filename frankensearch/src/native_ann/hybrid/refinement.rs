@@ -6,9 +6,12 @@ use std::sync::Arc;
 use asupersync::runtime::blocking_pool::BlockingPoolHandle;
 
 use frankensearch_core::generation::EmbeddingSpaceKindV1;
-use frankensearch_core::{BoundQueryEmbedding, DocId, LexicalCandidateBatch};
+use frankensearch_core::{BoundQueryEmbedding, DocId, FusionStrategy, LexicalCandidateBatch};
+use frankensearch_fusion::blend::BlendExplanation;
+use frankensearch_fusion::rrf::FusionExplanation;
 use frankensearch_fusion::{RrfConfig, blend_two_tier, candidate_count, rrf_fuse_for_vector_lane};
 
+use super::explanation::{self, RefinementExplanation};
 use super::{NativeAnnIndex, checkpoint, hydrate_winners, invalid, join_sources, validate_lexical};
 use crate::native_ann::NativeWorker;
 use crate::{Cx, Embedder, LexicalRead, ScoreSource, ScoredResult, SearchResult, VectorHit};
@@ -173,6 +176,7 @@ impl NativeAnnIndex {
                 quality_weight: 0.7,
                 rrf: &RrfConfig::default(),
                 is_hash,
+                explain: None,
             },
         )
         .await
@@ -264,6 +268,7 @@ impl NativeAnnIndex {
                 quality_weight: 0.7,
                 rrf: &RrfConfig::default(),
                 is_hash,
+                explain: None,
             },
         )
         .await
@@ -481,6 +486,7 @@ pub(super) struct RefinementFusion<'a> {
     pub quality_weight: f32,
     pub rrf: &'a RrfConfig,
     pub is_hash: bool,
+    pub explain: Option<RefinementExplanation<'a>>,
 }
 
 pub(super) async fn refined_winners(
@@ -497,10 +503,10 @@ pub(super) async fn refined_winners(
         quality_weight,
         rrf,
         is_hash,
+        explain,
     } = fusion;
     let vectors = blend_two_tier(fast_hits, quality_hits, quality_weight);
     let hits = rrf_fuse_for_vector_lane(batch.results(), &vectors, k, 0, rrf, is_hash);
-    let mut results = hydrate_winners(cx, lexical, hits, batch).await?;
     let fast: BTreeMap<_, _> = fast_hits
         .iter()
         .map(|hit| (hit.doc_id.as_str(), hit))
@@ -509,6 +515,25 @@ pub(super) async fn refined_winners(
         .iter()
         .map(|hit| (hit.doc_id.as_str(), hit))
         .collect();
+    let explanations = if let Some(explain) = explain {
+        let fusion = FusionExplanation::new(
+            FusionStrategy::Rrf,
+            batch.results(),
+            &vectors,
+            &[],
+            0.0,
+            rrf,
+        );
+        let blend = BlendExplanation::new(
+            fast_hits,
+            quality_hits.iter().map(|hit| &hit.score),
+            quality_weight,
+        );
+        Some(explain.capture(cx, &hits, &fusion, &blend, &fast, &quality)?)
+    } else {
+        None
+    };
+    let mut results = hydrate_winners(cx, lexical, hits, batch).await?;
     for result in &mut results {
         checkpoint(cx, "native_ann.tiered_result")?;
         let fast_hit = fast.get(result.doc_id.as_str());
@@ -532,6 +557,9 @@ pub(super) async fn refined_winners(
         if result.lexical_score.is_none() && !is_hash && quality_hit.is_some() {
             result.source = ScoreSource::SemanticQuality;
         }
+    }
+    if let Some(explanations) = explanations {
+        explanation::attach(cx, &mut results, explanations)?;
     }
     Ok(results)
 }

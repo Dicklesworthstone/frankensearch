@@ -368,6 +368,7 @@ pub enum ScoreComponentSource {
     Graph,
     Rerank,
     HashControl,
+    HashControlBlend,
 }
 
 impl std::fmt::Display for ScoreComponentSource {
@@ -380,6 +381,7 @@ impl std::fmt::Display for ScoreComponentSource {
             Self::Graph => "graph",
             Self::Rerank => "rerank",
             Self::HashControl => "hash_control",
+            Self::HashControlBlend => "hash_control_blend",
         };
         write!(f, "{value}")
     }
@@ -689,6 +691,7 @@ fn source_from_explained(source: &ExplainedSource) -> ScoreComponentSource {
     match source {
         ExplainedSource::LexicalBm25 { .. } => ScoreComponentSource::LexicalBm25,
         ExplainedSource::HashControl { .. } => ScoreComponentSource::HashControl,
+        ExplainedSource::HashControlBlend => ScoreComponentSource::HashControlBlend,
         ExplainedSource::SemanticFast { embedder, .. } if is_hash_control_embedder(embedder) => {
             ScoreComponentSource::HashControl
         }
@@ -1149,6 +1152,10 @@ mod tests {
             ScoreComponentSource::HashControl.to_string(),
             "hash_control"
         );
+        assert_eq!(
+            ScoreComponentSource::HashControlBlend.to_string(),
+            "hash_control_blend"
+        );
     }
 
     #[test]
@@ -1471,6 +1478,7 @@ mod tests {
             ScoreComponentSource::SemanticQuality,
             ScoreComponentSource::Rerank,
             ScoreComponentSource::HashControl,
+            ScoreComponentSource::HashControlBlend,
         ];
         for source in &sources {
             let json = serde_json::to_string(source).unwrap();

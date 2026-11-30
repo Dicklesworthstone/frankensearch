@@ -84,15 +84,25 @@ impl NormBounds {
     }
 }
 
-/// Reconstruct the semantic blend from the pools and factor used for ranking.
-pub(crate) struct BlendExplanation {
+/// Explain a two-tier blend using the complete pools and factor used for ranking.
+///
+/// Capture this from the same inputs passed to [`blend_two_tier`]. Bounds are
+/// computed from the full input pools, including candidates outside the final
+/// displayed page. A missing tier keeps the present tier's normalized score
+/// without a weight penalty, just as it does during ranking.
+#[derive(Debug, Clone, Copy)]
+pub struct BlendExplanation {
     fast: NormBounds,
     quality: NormBounds,
     quality_weight: f32,
 }
 
 impl BlendExplanation {
-    pub(crate) fn new<'a>(
+    /// Capture the normalization bounds and sanitized blend factor.
+    ///
+    /// `quality_scores` must include every score in the quality blend input.
+    #[must_use]
+    pub fn new<'a>(
         fast_hits: &[VectorHit],
         quality_scores: impl Iterator<Item = &'a f32>,
         blend_factor: f32,
@@ -104,7 +114,15 @@ impl BlendExplanation {
         }
     }
 
-    pub(crate) fn components(
+    /// Describe the scores actually selected for one document's blend.
+    ///
+    /// The caller supplies truthful source identities and the same raw scores
+    /// chosen by the blend (the first occurrence of each document per tier).
+    /// These components have zero RRF contribution: their weighted normalized
+    /// scores explain the intermediate vector score, which is subsequently
+    /// fused with lexical evidence. Rounding follows the blend's f32 arithmetic.
+    #[must_use]
+    pub fn components(
         &self,
         fast_score: Option<f32>,
         quality_score: Option<f32>,
