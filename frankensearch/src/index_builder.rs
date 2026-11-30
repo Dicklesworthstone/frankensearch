@@ -922,11 +922,16 @@ impl IndexBuilder {
             build_checkpoint(cx, "vector index finalize")?;
         }
 
-        validate_build_producer(fast_embedder.as_ref(), identities.fast.as_ref(), "fast")
+        validate_build_producer(cx, fast_embedder.as_ref(), identities.fast.as_ref(), "fast")
             .inspect_err(|error| export_error(metrics_exporter.as_ref(), error))?;
         if let Some(embedder) = quality_embedder.as_ref() {
-            validate_build_producer(embedder.as_ref(), identities.quality.as_ref(), "quality")
-                .inspect_err(|error| export_error(metrics_exporter.as_ref(), error))?;
+            validate_build_producer(
+                cx,
+                embedder.as_ref(),
+                identities.quality.as_ref(),
+                "quality",
+            )
+            .inspect_err(|error| export_error(metrics_exporter.as_ref(), error))?;
         }
         build_checkpoint(cx, "vector index producer admission")?;
         let built_index = match index_builder.finish() {
@@ -1390,18 +1395,25 @@ fn capture_build_identity(
 }
 
 fn validate_build_producer(
+    cx: &Cx,
     embedder: &dyn Embedder,
     expected: Option<&EmbeddingIdentityBundleV1>,
     tier: &'static str,
 ) -> SearchResult<()> {
-    let unchanged = match (expected, embedder.identity()) {
+    let phase = "vector index producer admission";
+    build_checkpoint(cx, phase)?;
+    let current = embedder.identity();
+    build_checkpoint(cx, phase)?;
+    let unchanged = match (expected, current) {
         (Some(expected), Ok(actual)) => {
             actual == expected
                 && usize::try_from(expected.space.dimension).ok() == Some(embedder.dimension())
         }
+        (_, Err(error @ SearchError::Cancelled { .. })) => return Err(error),
         (None, Err(error)) => missing_build_identity(&error),
         _ => false,
     };
+    build_checkpoint(cx, phase)?;
     if !unchanged {
         return Err(SearchError::UnverifiableRemoteSpace {
             producer: format!("index_builder.{tier}"),
@@ -1437,6 +1449,22 @@ async fn await_build_inference<T>(
     }
 }
 
+fn finish_build_inference<T>(
+    cx: &Cx,
+    embedder: &dyn Embedder,
+    identity: Option<&EmbeddingIdentityBundleV1>,
+    tier: &'static str,
+    response: SearchResult<T>,
+) -> SearchResult<T> {
+    if matches!(&response, Err(SearchError::Cancelled { .. })) {
+        return response;
+    }
+    // Ordinary inference failures may be skipped or split only while the
+    // same producer still owns the response.
+    validate_build_producer(cx, embedder, identity, tier)?;
+    response
+}
+
 async fn embed_build_document(
     cx: &Cx,
     embedder: &dyn Embedder,
@@ -1444,14 +1472,15 @@ async fn embed_build_document(
     tier: &'static str,
     text: &str,
 ) -> SearchResult<Vec<f32>> {
-    validate_build_producer(embedder, identity, tier)?;
+    validate_build_producer(cx, embedder, identity, tier)?;
     let completion_phase = match tier {
         "fast" => "fast document embedding completion",
         _ => "quality document embedding completion",
     };
     let values = if let Some(expected) = identity {
-        let bound =
-            await_build_inference(cx, completion_phase, embedder.embed_bound(cx, text)).await?;
+        let response =
+            await_build_inference(cx, completion_phase, embedder.embed_bound(cx, text)).await;
+        let bound = finish_build_inference(cx, embedder, identity, tier, response)?;
         if &bound.identity != expected {
             return Err(SearchError::UnverifiableRemoteSpace {
                 producer: format!("index_builder.{tier}"),
@@ -1462,9 +1491,9 @@ async fn embed_build_document(
         bound.validate()?;
         bound.values
     } else {
-        await_build_inference(cx, completion_phase, embedder.embed(cx, text)).await?
+        let response = await_build_inference(cx, completion_phase, embedder.embed(cx, text)).await;
+        finish_build_inference(cx, embedder, identity, tier, response)?
     };
-    validate_build_producer(embedder, identity, tier)?;
     // Bound responses already validate their declared dimension. Explicit
     // legacy providers lack that wrapper, but a malformed first response must
     // not establish the writer's dimension for every following document.
@@ -1582,7 +1611,7 @@ async fn embed_build_bound_batch(
     texts: &[&str],
     metrics_exporter: Option<&Arc<dyn MetricsExporter>>,
 ) -> SearchResult<Vec<Vec<f32>>> {
-    validate_build_producer(embedder, Some(expected), tier)?;
+    validate_build_producer(cx, embedder, Some(expected), tier)?;
     let completion_phase = match tier {
         "fast" => "fast document embedding completion",
         _ => "quality document embedding completion",
@@ -1590,11 +1619,7 @@ async fn embed_build_bound_batch(
     let started = Instant::now();
     let response =
         await_build_inference(cx, completion_phase, embedder.embed_batch_bound(cx, texts)).await;
-    if let Err(error @ SearchError::Cancelled { .. }) = response {
-        return Err(error);
-    }
-    validate_build_producer(embedder, Some(expected), tier)?;
-    let bound = response?;
+    let bound = finish_build_inference(cx, embedder, Some(expected), tier, response)?;
     // A foreign producer response is terminal even when its cardinality is
     // also malformed. Splitting on length first would discard that refusal
     // and let a provider answer the single-input retries under another space.
@@ -3174,6 +3199,8 @@ mod tests {
         NonFinite,
         WrongDimension,
         CancelWithError,
+        CancelIdentityAfterSuccess,
+        CancelIdentityAfterFailure,
         RejectIdentity,
         PersistedOutputContract,
     }
@@ -3221,6 +3248,16 @@ mod tests {
                 });
             }
             if self.changed.load(Ordering::SeqCst) {
+                if matches!(
+                    self.fault,
+                    BoundBuildFault::CancelIdentityAfterSuccess
+                        | BoundBuildFault::CancelIdentityAfterFailure
+                ) {
+                    return Err(SearchError::Cancelled {
+                        phase: "provider.identity".to_owned(),
+                        reason: "provider cancelled identity lookup".to_owned(),
+                    });
+                }
                 Ok(&self.changed_identity)
             } else {
                 self.inner.identity()
@@ -3252,6 +3289,16 @@ mod tests {
                         }
                         BoundBuildFault::ChangedProducer => {
                             self.changed.store(true, Ordering::SeqCst);
+                        }
+                        BoundBuildFault::CancelIdentityAfterSuccess
+                        | BoundBuildFault::CancelIdentityAfterFailure => {
+                            self.changed.store(true, Ordering::SeqCst);
+                            if self.fault == BoundBuildFault::CancelIdentityAfterFailure {
+                                return Err(SearchError::EmbeddingFailed {
+                                    model: self.id().to_owned(),
+                                    source: "ordinary provider failure".into(),
+                                });
+                            }
                         }
                         BoundBuildFault::NonFinite => bound.values[0] = f32::NAN,
                         BoundBuildFault::WrongDimension => {
@@ -3613,6 +3660,8 @@ mod tests {
                     BoundBuildFault::MalformedForeignIdentity,
                     BoundBuildFault::ChangedProducer,
                     BoundBuildFault::CancelWithError,
+                    BoundBuildFault::CancelIdentityAfterSuccess,
+                    BoundBuildFault::CancelIdentityAfterFailure,
                 ] {
                     let dir = tempfile::tempdir().unwrap();
                     let (seed, _, _) = bound_build_stack("", BoundBuildFault::None);
@@ -3632,14 +3681,25 @@ mod tests {
                         .build(&cx)
                         .await
                         .unwrap_err();
-                    cx.set_cancel_requested(false);
-                    if fault == BoundBuildFault::CancelWithError {
-                        assert!(matches!(error, SearchError::Cancelled { .. }));
-                    } else {
-                        assert!(
+                    match fault {
+                        BoundBuildFault::CancelWithError => {
+                            assert!(matches!(error, SearchError::Cancelled { .. }));
+                            cx.set_cancel_requested(false);
+                        }
+                        BoundBuildFault::CancelIdentityAfterSuccess
+                        | BoundBuildFault::CancelIdentityAfterFailure => {
+                            assert!(
+                                matches!(error, SearchError::Cancelled { ref phase, ref reason }
+                                    if phase == "provider.identity"
+                                        && reason == "provider cancelled identity lookup"),
+                                "{tier}/{fault:?}: {error:?}"
+                            );
+                            assert!(!cx.is_cancel_requested());
+                        }
+                        _ => assert!(
                             matches!(error, SearchError::UnverifiableRemoteSpace { producer, .. }
-                            if producer == format!("index_builder.{tier}"))
-                        );
+                                if producer == format!("index_builder.{tier}"))
+                        ),
                     }
                     assert_eq!(fast.raw_calls.load(Ordering::SeqCst), 0);
                     assert_eq!(quality.raw_calls.load(Ordering::SeqCst), 0);
@@ -3970,6 +4030,7 @@ mod tests {
         faulty: bool,
         foreign_identity: EmbeddingIdentityBundleV1,
         drifted: AtomicBool,
+        identity_cancelled: AtomicBool,
         single_calls: AtomicUsize,
         batches: Mutex<Vec<Vec<String>>>,
     }
@@ -3988,6 +4049,7 @@ mod tests {
                 faulty,
                 foreign_identity,
                 drifted: AtomicBool::new(false),
+                identity_cancelled: AtomicBool::new(false),
                 single_calls: AtomicUsize::new(0),
                 batches: Mutex::default(),
             })
@@ -4031,7 +4093,10 @@ mod tests {
                     .unwrap()
                     .push(texts.iter().map(|text| (*text).to_owned()).collect());
                 let faulted = |fault: &str| self.faulty && texts.contains(&fault);
-                if faulted("reject") {
+                if faulted("identity-cancel") || faulted("identity-cancel-after-error") {
+                    self.identity_cancelled.store(true, Ordering::SeqCst);
+                }
+                if faulted("reject") || faulted("identity-cancel-after-error") {
                     return Err(SearchError::EmbeddingFailed {
                         model: self.id().to_owned(),
                         source: "injected batch rejection".into(),
@@ -4089,7 +4154,12 @@ mod tests {
         }
 
         fn identity(&self) -> SearchResult<&EmbeddingIdentityBundleV1> {
-            if self.drifted.load(Ordering::SeqCst) {
+            if self.identity_cancelled.load(Ordering::SeqCst) {
+                Err(SearchError::Cancelled {
+                    phase: "provider.identity".to_owned(),
+                    reason: "provider cancelled identity lookup".to_owned(),
+                })
+            } else if self.drifted.load(Ordering::SeqCst) {
                 Ok(&self.foreign_identity)
             } else {
                 self.inner.identity()
@@ -4495,6 +4565,8 @@ mod tests {
                     "drift",
                     "cancel",
                     "racing",
+                    "identity-cancel",
+                    "identity-cancel-after-error",
                 ] {
                     let dir = tempfile::tempdir().unwrap();
                     let exporter = Arc::new(RecordingExporter::default());
@@ -4514,7 +4586,14 @@ mod tests {
                     cx.set_cancel_requested(false);
 
                     let case = format!("{tier}/{fault}");
-                    if matches!(fault, "cancel" | "racing") {
+                    if fault.starts_with("identity-cancel") {
+                        assert!(
+                            matches!(error, SearchError::Cancelled { ref phase, ref reason }
+                                if phase == "provider.identity"
+                                    && reason == "provider cancelled identity lookup"),
+                            "{case}: {error:?}"
+                        );
+                    } else if matches!(fault, "cancel" | "racing") {
                         assert!(matches!(error, SearchError::Cancelled { .. }), "{case}");
                     } else {
                         assert!(

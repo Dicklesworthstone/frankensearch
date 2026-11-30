@@ -31,6 +31,10 @@ fn admit_current_producer(
 ) -> SearchResult<()> {
     checkpoint(cx, phase)?;
     let identity = embedder.identity();
+    checkpoint(cx, phase)?;
+    if let Err(error @ SearchError::Cancelled { .. }) = identity {
+        return Err(error);
+    }
     let dimension = embedder.dimension();
     let current_native_batch = embedder.bound_batch_is_native();
     // Provider metadata access is user code too. Cancellation during that

@@ -24,6 +24,8 @@ enum Fault {
     CancelFailure,
     DriftSuccess,
     DriftFailure,
+    CancelIdentitySuccess,
+    CancelIdentityFailure,
     Pending,
 }
 
@@ -133,7 +135,10 @@ impl Embedder for Provider {
                     });
                 }
                 Fault::CancelSuccess | Fault::CancelFailure => cx.set_cancel_requested(true),
-                Fault::DriftSuccess | Fault::DriftFailure => {
+                Fault::DriftSuccess
+                | Fault::DriftFailure
+                | Fault::CancelIdentitySuccess
+                | Fault::CancelIdentityFailure => {
                     self.changed.store(true, Ordering::SeqCst);
                 }
                 Fault::Pending => {
@@ -142,8 +147,10 @@ impl Embedder for Provider {
                 }
                 _ => {}
             }
-            if matches!(fault, Fault::CancelFailure | Fault::DriftFailure)
-                || texts.len() > self.max_batch
+            if matches!(
+                fault,
+                Fault::CancelFailure | Fault::DriftFailure | Fault::CancelIdentityFailure
+            ) || texts.len() > self.max_batch
                 || texts.contains(&"poison")
             {
                 return Err(Self::failure());
@@ -182,11 +189,20 @@ impl Embedder for Provider {
     }
 
     fn identity(&self) -> SearchResult<&EmbeddingIdentityBundleV1> {
-        Ok(if self.changed.load(Ordering::SeqCst) {
-            &self.foreign
+        if self.changed.load(Ordering::SeqCst) {
+            if matches!(
+                self.fault,
+                Fault::CancelIdentitySuccess | Fault::CancelIdentityFailure
+            ) {
+                return Err(SearchError::Cancelled {
+                    phase: "provider.identity".to_owned(),
+                    reason: "provider cancelled identity lookup".to_owned(),
+                });
+            }
+            Ok(&self.foreign)
         } else {
-            &self.identity
-        })
+            Ok(&self.identity)
+        }
     }
     fn dimension(&self) -> usize {
         usize::try_from(self.identity.space.dimension).unwrap()
@@ -266,7 +282,10 @@ impl Embedder for BoundSingle {
                     });
                 }
                 Fault::CancelSuccess | Fault::CancelFailure => cx.set_cancel_requested(true),
-                Fault::DriftSuccess | Fault::DriftFailure => {
+                Fault::DriftSuccess
+                | Fault::DriftFailure
+                | Fault::CancelIdentitySuccess
+                | Fault::CancelIdentityFailure => {
                     self.0.changed.store(true, Ordering::SeqCst);
                 }
                 Fault::Pending => {
@@ -275,7 +294,11 @@ impl Embedder for BoundSingle {
                 }
                 _ => {}
             }
-            if matches!(fault, Fault::CancelFailure | Fault::DriftFailure) || text == "poison" {
+            if matches!(
+                fault,
+                Fault::CancelFailure | Fault::DriftFailure | Fault::CancelIdentityFailure
+            ) || text == "poison"
+            {
                 return Err(Provider::failure());
             }
             let mut output = IdentityBoundEmbedding {
@@ -400,6 +423,8 @@ fn late_bound_single_failure_writes_none_of_the_group_and_stops_later_inputs() {
                 Fault::CancelFailure,
                 Fault::DriftSuccess,
                 Fault::DriftFailure,
+                Fault::CancelIdentitySuccess,
+                Fault::CancelIdentityFailure,
             ] {
                 let directory = tempfile::tempdir().unwrap();
                 let path = directory.path().join("candidate.fsvi");
@@ -416,6 +441,13 @@ fn late_bound_single_failure_writes_none_of_the_group_and_stops_later_inputs() {
                     .write_batch(&cx, &mut writer, &input)
                     .await
                     .unwrap_err();
+                if matches!(
+                    fault,
+                    Fault::CancelIdentitySuccess | Fault::CancelIdentityFailure
+                ) {
+                    assert_provider_identity_cancellation(&error);
+                    assert!(!cx.is_cancel_requested());
+                }
                 cx.set_cancel_requested(false);
                 if matches!(
                     fault,
@@ -469,6 +501,65 @@ fn every_foreign_bound_single_identity_layer_is_terminal_and_redacted() {
             assert_eq!(provider.0.raw_calls.load(Ordering::SeqCst), 0);
         }
     });
+}
+
+#[test]
+fn native_batch_identity_cancellation_keeps_the_writer_prefix() {
+    use super::super::TierPlan;
+    use frankensearch_index::{ValidatedFsviBytes, VectorIndex};
+
+    run_test_with_cx(|cx| async move {
+        for splitting in [false, true] {
+            for (before_inference, fault) in [
+                (true, Fault::CancelIdentitySuccess),
+                (false, Fault::CancelIdentitySuccess),
+                (false, Fault::CancelIdentityFailure),
+            ] {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("candidate.fsvi");
+                let mut provider = Provider::new("fast", 2, 8);
+                provider.fault = fault;
+                let provider = Arc::new(provider);
+                let embedder: Arc<dyn Embedder> = if splitting {
+                    split(&provider)
+                } else {
+                    provider.clone()
+                };
+                let tier = TierPlan::new(embedder).unwrap();
+                let binding = tier.binding(&generation(1)).unwrap();
+                let mut writer = VectorIndex::create_v2(&path, binding.clone()).unwrap();
+                writer.write_record("earlier-batch", &[0.25, -0.0]).unwrap();
+                let input = ["a", "b"].map(|id| IndexableDocument::new(id, id));
+                provider.changed.store(before_inference, Ordering::SeqCst);
+
+                let error = tier
+                    .write_batch(&cx, &mut writer, &input)
+                    .await
+                    .unwrap_err();
+
+                assert_provider_identity_cancellation(&error);
+                assert!(!cx.is_cancel_requested());
+                assert_eq!(
+                    provider.calls.lock().unwrap().len(),
+                    usize::from(!before_inference)
+                );
+                assert_eq!(provider.raw_calls.load(Ordering::SeqCst), 0);
+                writer.finish().unwrap();
+                let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+                let owner = ValidatedFsviBytes::from_arc(bytes, &binding).unwrap();
+                assert_eq!(owner.record_count(), 1);
+                assert_eq!(owner.row(0).unwrap().doc_id(), "earlier-batch");
+            }
+        }
+    });
+}
+
+fn assert_provider_identity_cancellation(error: &SearchError) {
+    assert!(
+        matches!(error, SearchError::Cancelled { phase, reason }
+            if phase == "provider.identity" && reason == "provider cancelled identity lookup"),
+        "{error:?}"
+    );
 }
 
 #[test]

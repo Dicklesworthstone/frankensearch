@@ -71,6 +71,7 @@ pub struct NativeScopedGenerationSnapshot {
 }
 
 /// Search membership frozen from the live document IDs of one admitted generation.
+///
 /// Building this scope reads only row identifiers. Stored fields remain on the
 /// snapshot and can be fetched separately for the returned hits.
 pub struct NativeGenerationQueryScope {
