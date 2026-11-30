@@ -17,6 +17,8 @@
 //! The lock is held only for the brief `HashMap` lookup/insert — never across an
 //! async `.await` boundary. Clearing replaces the admission epoch, so inference
 //! started before a clear cannot refill or evict entries in the new cache.
+//! Caller cancellation wakes and drops pending inference even when the inner
+//! embedder does not observe the request context.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -26,14 +28,15 @@ use frankensearch_core::generation::EmbeddingIdentityBundleV1;
 use frankensearch_core::traits::{
     Embedder, IdentityBoundEmbedding, ModelCategory, ModelTier, SearchFuture,
 };
-use frankensearch_core::{QuantizationFormat, SearchError, SearchResult};
+use frankensearch_core::{QuantizationFormat, SearchError, SearchResult, with_cancellation};
 
 /// Default maximum number of cached query embeddings.
 const DEFAULT_CAPACITY: usize = 128;
+const CACHE_PHASE: &str = "embedding.cache";
 
 fn cache_checkpoint(cx: &Cx) -> SearchResult<()> {
     cx.checkpoint().map_err(|_| SearchError::Cancelled {
-        phase: "embedding.cache".to_owned(),
+        phase: CACHE_PHASE.to_owned(),
         reason: "embedding request cancelled".to_owned(),
     })
 }
@@ -425,19 +428,19 @@ impl CachedEmbedder {
             )
     }
 
-    fn capture_bound_identity(&self) -> SearchResult<EmbeddingIdentityBundleV1> {
-        let identity = self
-            .inner
-            .identity()
-            .map_err(|error| match error {
-                error @ SearchError::Cancelled { .. } => error,
-                _ => Self::bound_identity_error(),
-            })?
-            .clone();
-        if !Self::native_identity_matches_dimension(&identity, self.inner.dimension()) {
+    fn capture_bound_identity(&self, cx: &Cx) -> SearchResult<EmbeddingIdentityBundleV1> {
+        let declared = self.inner.identity();
+        cache_checkpoint(cx)?;
+        let identity = declared.map_err(|error| match error {
+            error @ SearchError::Cancelled { .. } => error,
+            _ => Self::bound_identity_error(),
+        })?;
+        let dimension = self.inner.dimension();
+        cache_checkpoint(cx)?;
+        if !Self::native_identity_matches_dimension(identity, dimension) {
             return Err(Self::bound_identity_error());
         }
-        Ok(identity)
+        Ok(identity.clone())
     }
 
     fn raw_identity_error() -> SearchError {
@@ -452,9 +455,11 @@ impl CachedEmbedder {
         matches!(field, "embedder.identity" | "sync_embedder.identity")
     }
 
-    fn capture_raw_contract(&self) -> SearchResult<RawProviderContract> {
-        let identity = match self.inner.identity() {
-            Ok(identity) => Some(Arc::new(identity.clone())),
+    fn capture_raw_contract(&self, cx: &Cx) -> SearchResult<RawProviderContract> {
+        let declared = self.inner.identity();
+        cache_checkpoint(cx)?;
+        let identity = match declared {
+            Ok(identity) => Some(identity),
             Err(SearchError::InvalidConfig { field, .. })
                 if Self::raw_identity_is_absent(&field) =>
             {
@@ -464,21 +469,25 @@ impl CachedEmbedder {
             Err(_) => return Err(Self::raw_identity_error()),
         };
         let dimension = self.inner.dimension();
+        cache_checkpoint(cx)?;
         if identity
-            .as_ref()
             .is_some_and(|identity| !Self::native_identity_matches_dimension(identity, dimension))
         {
             return Err(Self::raw_identity_error());
         }
+        let id = self.inner.id();
+        cache_checkpoint(cx)?;
         Ok(RawProviderContract {
-            identity,
-            id: self.inner.id().to_owned(),
+            identity: identity.map(|identity| Arc::new(identity.clone())),
+            id: id.to_owned(),
             dimension,
         })
     }
 
-    fn validate_raw_producer(&self, expected: &RawProviderContract) -> SearchResult<()> {
-        let identity_matches = match (&expected.identity, self.inner.identity()) {
+    fn validate_raw_producer(&self, cx: &Cx, expected: &RawProviderContract) -> SearchResult<()> {
+        let declared = self.inner.identity();
+        cache_checkpoint(cx)?;
+        let identity_matches = match (&expected.identity, declared) {
             (Some(expected), Ok(actual)) => actual == expected.as_ref(),
             (None, Err(SearchError::InvalidConfig { field, .. })) => {
                 Self::raw_identity_is_absent(&field)
@@ -486,10 +495,17 @@ impl CachedEmbedder {
             (_, Err(error @ SearchError::Cancelled { .. })) => return Err(error),
             _ => false,
         };
-        if identity_matches
-            && self.inner.dimension() == expected.dimension
-            && self.inner.id() == expected.id
-        {
+        if !identity_matches {
+            return Err(Self::raw_identity_error());
+        }
+        let dimension = self.inner.dimension();
+        cache_checkpoint(cx)?;
+        if dimension != expected.dimension {
+            return Err(Self::raw_identity_error());
+        }
+        let id = self.inner.id();
+        cache_checkpoint(cx)?;
+        if id == expected.id {
             Ok(())
         } else {
             Err(Self::raw_identity_error())
@@ -506,21 +522,28 @@ impl CachedEmbedder {
         if matches!(&outcome, Err(SearchError::Cancelled { .. })) {
             return outcome;
         }
-        let producer = self.validate_raw_producer(expected);
-        cache_checkpoint(cx)?;
-        producer?;
+        self.validate_raw_producer(cx, expected)?;
         outcome
     }
 
-    fn validate_bound_producer(&self, expected: &EmbeddingIdentityBundleV1) -> SearchResult<()> {
-        let identity_matches = match self.inner.identity() {
+    fn validate_bound_producer(
+        &self,
+        cx: &Cx,
+        expected: &EmbeddingIdentityBundleV1,
+    ) -> SearchResult<()> {
+        let declared = self.inner.identity();
+        cache_checkpoint(cx)?;
+        let identity_matches = match declared {
             Ok(identity) => identity == expected,
             Err(error @ SearchError::Cancelled { .. }) => return Err(error),
             Err(_) => false,
         };
-        if identity_matches
-            && usize::try_from(expected.space.dimension).ok() == Some(self.inner.dimension())
-        {
+        if !identity_matches {
+            return Err(Self::bound_identity_error());
+        }
+        let dimension = self.inner.dimension();
+        cache_checkpoint(cx)?;
+        if usize::try_from(expected.space.dimension).ok() == Some(dimension) {
             Ok(())
         } else {
             Err(Self::bound_identity_error())
@@ -539,11 +562,7 @@ impl CachedEmbedder {
         if matches!(&outcome, Err(SearchError::Cancelled { .. })) {
             return outcome;
         }
-        let producer = self.validate_bound_producer(expected);
-        // Metadata callbacks may themselves cancel while returning success or
-        // failure. Cancellation outranks both metadata and inference failures.
-        cache_checkpoint(cx)?;
-        producer?;
+        self.validate_bound_producer(cx, expected)?;
         outcome
     }
 
@@ -640,9 +659,7 @@ impl Embedder for CachedEmbedder {
             // Resolve lazily: constructing an unpolled future must not capture
             // a stale cache hit, update statistics or begin provider work.
             cache_checkpoint(cx)?;
-            let contract = self.capture_raw_contract();
-            cache_checkpoint(cx)?;
-            let contract = contract?;
+            let contract = self.capture_raw_contract(cx)?;
             let (cached, epoch) = {
                 let mut cache = self.state_lock();
                 cache_checkpoint(cx)?;
@@ -661,7 +678,9 @@ impl Embedder for CachedEmbedder {
                 cache_checkpoint(cx)?;
                 return Ok(vec);
             }
-            let outcome = self.inner.embed(cx, text).await;
+            let outcome =
+                with_cancellation(cx, CACHE_PHASE, async { self.inner.embed(cx, text).await })
+                    .await;
             let vec = self.admit_raw_outcome(cx, &contract, outcome)?;
             self.validate_vector(&vec, contract.dimension)?;
             {
@@ -683,10 +702,9 @@ impl Embedder for CachedEmbedder {
     ) -> SearchFuture<'a, IdentityBoundEmbedding> {
         Box::pin(async move {
             cache_checkpoint(cx)?;
-            let identity = self.capture_bound_identity();
-            cache_checkpoint(cx)?;
+            let identity = self.capture_bound_identity(cx)?;
             let key = BoundCacheKey {
-                identity: Arc::new(identity?),
+                identity: Arc::new(identity),
                 text: text.to_owned(),
             };
             let (cached, epoch) = {
@@ -697,9 +715,7 @@ impl Embedder for CachedEmbedder {
             if let Some(response) = cached {
                 // Provider callbacks run outside the mutex: even identity() may
                 // reenter clear_cache(). Its epoch fences any deferred hit count.
-                let producer = self.validate_bound_producer(&key.identity);
-                cache_checkpoint(cx)?;
-                producer?;
+                self.validate_bound_producer(cx, &key.identity)?;
                 {
                     let mut cache = self.state_lock();
                     cache_checkpoint(cx)?;
@@ -710,7 +726,10 @@ impl Embedder for CachedEmbedder {
                 cache_checkpoint(cx)?;
                 return Ok(response);
             }
-            let outcome = self.inner.embed_bound(cx, text).await;
+            let outcome = with_cancellation(cx, CACHE_PHASE, async {
+                self.inner.embed_bound(cx, text).await
+            })
+            .await;
             let response = self.admit_bound_outcome(cx, &key.identity, outcome)?;
             // Compare before diagnostics inspect provider-controlled fields.
             // Equal names, dimensions, or mathematical spaces are insufficient.
@@ -739,12 +758,13 @@ impl Embedder for CachedEmbedder {
             cache_checkpoint(cx)?;
             // Admit the producer independently of its response. Agreement among
             // returned rows alone would accept an entirely foreign batch.
-            let identity = self.capture_bound_identity();
-            cache_checkpoint(cx)?;
-            let identity = identity?;
+            let identity = self.capture_bound_identity(cx)?;
             // Preserve the exact input, including duplicate and empty slots.
             // Bound batches bypass both cache namespaces and their statistics.
-            let outcome = self.inner.embed_batch_bound(cx, texts).await;
+            let outcome = with_cancellation(cx, CACHE_PHASE, async {
+                self.inner.embed_batch_bound(cx, texts).await
+            })
+            .await;
             let responses = self.admit_bound_outcome(cx, &identity, outcome)?;
             if responses.len() != texts.len() {
                 return Err(SearchError::InvalidConfig {
@@ -776,9 +796,7 @@ impl Embedder for CachedEmbedder {
     ) -> SearchFuture<'a, Vec<Vec<f32>>> {
         Box::pin(async move {
             cache_checkpoint(cx)?;
-            let contract = self.capture_raw_contract();
-            cache_checkpoint(cx)?;
-            let contract = contract?;
+            let contract = self.capture_raw_contract(cx)?;
             // Resolve hits and distinct misses under one raw contract. No
             // provider callback runs while the cache mutex is held.
             let mut out: Vec<Option<Vec<f32>>> = Vec::with_capacity(texts.len());
@@ -823,7 +841,10 @@ impl Embedder for CachedEmbedder {
                 self.admit_raw_outcome(cx, &contract, Ok(Vec::new()))?
             } else {
                 cache_checkpoint(cx)?;
-                let outcome = self.inner.embed_batch(cx, &miss_texts).await;
+                let outcome = with_cancellation(cx, CACHE_PHASE, async {
+                    self.inner.embed_batch(cx, &miss_texts).await
+                })
+                .await;
                 let embedded = self.admit_raw_outcome(cx, &contract, outcome)?;
                 self.validate_batch(&embedded, miss_texts.len(), contract.dimension)?;
                 embedded
@@ -1826,10 +1847,14 @@ mod tests {
         raw_values: Mutex<Vec<f32>>,
         raw_action: AtomicUsize,
         raw_yield: AtomicBool,
+        park: AtomicBool,
+        dropped: AtomicUsize,
         missing_identity: AtomicBool,
         renamed: AtomicBool,
         bound_calls: AtomicUsize,
         identity_calls: AtomicUsize,
+        dimension_calls: AtomicUsize,
+        id_calls: AtomicUsize,
         identity_hook: Mutex<Option<IdentityHook>>,
         values: Mutex<Vec<f32>>,
         response_identity: Mutex<Option<EmbeddingIdentityBundleV1>>,
@@ -1868,10 +1893,14 @@ mod tests {
                 raw_values: Mutex::new(vec![99.0, 0.0]),
                 raw_action: AtomicUsize::new(0),
                 raw_yield: AtomicBool::new(false),
+                park: AtomicBool::new(false),
+                dropped: AtomicUsize::new(0),
                 missing_identity: AtomicBool::new(false),
                 renamed: AtomicBool::new(false),
                 bound_calls: AtomicUsize::new(0),
                 identity_calls: AtomicUsize::new(0),
+                dimension_calls: AtomicUsize::new(0),
+                id_calls: AtomicUsize::new(0),
                 identity_hook: Mutex::new(None),
                 values: Mutex::new(vec![-0.0, f32::from_bits(1)]),
                 response_identity: Mutex::new(None),
@@ -1883,8 +1912,22 @@ mod tests {
             *self.identity_hook.lock().unwrap() = Some((read, Box::new(action)));
         }
 
+        async fn park_if_requested(&self) {
+            struct DropCount<'a>(&'a AtomicUsize);
+            impl Drop for DropCount<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if self.park.load(Ordering::Relaxed) {
+                let _guard = DropCount(&self.dropped);
+                std::future::pending::<()>().await;
+            }
+        }
+
         async fn raw_response(&self, cx: &Cx, count: usize) -> SearchResult<Vec<Vec<f32>>> {
             self.raw_calls.fetch_add(1, Ordering::Relaxed);
+            self.park_if_requested().await;
             let values = self.raw_values.lock().unwrap().clone();
             let action = self.raw_action.load(Ordering::Relaxed);
             if self.raw_yield.load(Ordering::Relaxed) {
@@ -1936,6 +1979,7 @@ mod tests {
         ) -> SearchFuture<'a, IdentityBoundEmbedding> {
             Box::pin(async move {
                 self.bound_calls.fetch_add(1, Ordering::Relaxed);
+                self.park_if_requested().await;
                 let response = IdentityBoundEmbedding {
                     values: self.values.lock().unwrap().clone(),
                     identity: self
@@ -2009,10 +2053,12 @@ mod tests {
         }
 
         fn dimension(&self) -> usize {
+            self.dimension_calls.fetch_add(1, Ordering::Relaxed);
             self.dimension.load(Ordering::Relaxed)
         }
 
         fn id(&self) -> &'static str {
+            self.id_calls.fetch_add(1, Ordering::Relaxed);
             if self.renamed.load(Ordering::Relaxed) {
                 "renamed-raw-provider"
             } else {
@@ -2043,6 +2089,114 @@ mod tests {
         } else {
             cached.embed(cx, "query").await.map(|values| vec![values])
         }
+    }
+
+    #[test]
+    fn parked_cache_misses_wake_on_cancellation_and_drop_the_provider() {
+        use std::future::Future as _;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        #[derive(Default)]
+        struct WakeCount(AtomicUsize);
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            for bound in [false, true] {
+                for batch in [false, true] {
+                    let inner = Arc::new(BoundCacheProvider::new());
+                    let cached = CachedEmbedder::new(inner.clone(), 4);
+                    let warm = cached.embed_bound(&cx, "retained").await.unwrap();
+                    let before = cached.cache_stats();
+                    let request = Cx::for_testing();
+                    inner.park.store(true, Ordering::Relaxed);
+                    let mut flight = Box::pin(async {
+                        match (bound, batch) {
+                            (true, true) => cached
+                                .embed_batch_bound(&request, &["new"])
+                                .await
+                                .map(|_| ()),
+                            (true, false) => cached.embed_bound(&request, "new").await.map(|_| ()),
+                            (false, batch) => raw_query(&cached, &request, batch).await.map(|_| ()),
+                        }
+                    });
+                    let notifications = Arc::new(WakeCount::default());
+                    let waker = Waker::from(Arc::clone(&notifications));
+                    assert!(
+                        flight
+                            .as_mut()
+                            .poll(&mut Context::from_waker(&waker))
+                            .is_pending()
+                    );
+                    assert_eq!(notifications.0.load(Ordering::Relaxed), 0);
+
+                    request.cancel_fast(asupersync::CancelKind::User);
+                    assert_ne!(
+                        notifications.0.load(Ordering::Relaxed),
+                        0,
+                        "{bound}/{batch}"
+                    );
+                    assert!(matches!(
+                        flight.as_mut().poll(&mut Context::from_waker(&waker)),
+                        Poll::Ready(Err(SearchError::Cancelled { .. }))
+                    ));
+                    assert_eq!(inner.dropped.load(Ordering::Relaxed), 1);
+                    assert_eq!(cached.cache_stats().entries, before.entries);
+                    assert_eq!(cached.cache_stats().hits, before.hits);
+
+                    assert_eq!(cached.embed_bound(&cx, "retained").await.unwrap(), warm);
+                    inner.park.store(false, Ordering::Relaxed);
+                    assert_eq!(cached.embed_bound(&cx, "new").await.unwrap(), warm);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn cancelling_identity_callback_skips_later_cache_metadata() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            for bound in [false, true] {
+                for batch in [false, true] {
+                    for recheck in [false, true] {
+                        let inner = Arc::new(BoundCacheProvider::new());
+                        let cached = CachedEmbedder::new(inner.clone(), 4);
+                        // Bound batches also exercise the inner default's two
+                        // identity/dimension reads before the cache's recheck.
+                        let reads_before_cancel =
+                            usize::from(recheck) * if bound && batch { 3 } else { 1 };
+                        let cancel_cx = cx.clone();
+                        inner.at_identity_read(reads_before_cancel + 1, move || {
+                            cancel_cx.set_cancel_requested(true);
+                        });
+                        let outcome = match (bound, batch) {
+                            (true, true) => {
+                                cached.embed_batch_bound(&cx, &["query"]).await.map(|_| ())
+                            }
+                            (true, false) => cached.embed_bound(&cx, "query").await.map(|_| ()),
+                            (false, batch) => raw_query(&cached, &cx, batch).await.map(|_| ()),
+                        };
+                        cx.set_cancel_requested(false);
+                        assert!(matches!(outcome, Err(SearchError::Cancelled { .. })));
+                        assert_eq!(
+                            inner.dimension_calls.load(Ordering::Relaxed),
+                            reads_before_cancel
+                        );
+                        assert_eq!(
+                            inner.id_calls.load(Ordering::Relaxed),
+                            usize::from(recheck && !bound)
+                        );
+                        assert_eq!(cached.cache_stats().entries, 0);
+                    }
+                }
+            }
+        });
     }
 
     #[test]
