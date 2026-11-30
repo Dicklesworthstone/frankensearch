@@ -1,0 +1,626 @@
+//! Successor generations derived only by removing retained live documents.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use frankensearch_core::generation::{
+    ArtifactGenerationIdentityV1, CanonicalDocsetV1, CommitRange, EmbedderTierTag,
+    ExactComponentReceiptV1, ExactGenerationComponentsV1,
+    GENERATION_ACTIVATION_MANIFEST_MAX_BYTES_V2, GenerationComponentRole, InvariantKind,
+    SourceCheckpointV1, VectorArtifact, compute_manifest_hash, require_valid, validate_manifest,
+};
+use frankensearch_index::ValidatedFsviBytes;
+use frankensearch_index::ann_cohort::{ANN_COHORT_HEADER_BYTES_V1, NativeAnnCohortV1};
+use frankensearch_index::exact_component_adapters::{
+    ann_component_receipt, vector_component_receipt,
+};
+use frankensearch_index::generation_root::generation_reader::{
+    OpenedGenerationSnapshotV1, component_object_name_v1,
+};
+use frankensearch_index::native_hnsw::{NativeHnswGenerationReceiptV2, ValidatedNativeHnsw};
+use frankensearch_index::vector_cohort::{
+    ExactVectorCohortV1, VECTOR_COHORT_HEADER_BYTES_V1, VectorCohortCoverage,
+};
+
+use super::{
+    NativeBuildRetrieval, NativeBuiltExactGeneration, build_metadata, capture_ann_image,
+    checkpoint, hybrid, image_budget_error, invalid, lower_hex, remaining_budget,
+    timestamp_millis,
+};
+use crate::native_ann::generation::{
+    NATIVE_QUALITY_ANN_RECEIPT_KEY, NATIVE_QUALITY_COVERAGE_KEY,
+    NATIVE_QUALITY_DOCUMENT_IDS_KEY, encode_partial_quality_document_ids,
+};
+use crate::native_ann::{NativeGenerationSnapshot, NativeGenerationTopology};
+use crate::{Cx, IndexableDocument, SearchResult};
+
+/// Remove documents from an admitted native generation without loading models.
+///
+/// Only an authenticated retained snapshot can create this plan. No provider,
+/// replacement vector, storage override or source upsert can be supplied. Each
+/// tier preserves its complete frozen identity and all stored vector bytes;
+/// deletions tombstone that tier's matching live rows. The new Quill image
+/// contains only surviving source records, including their titles and metadata.
+/// Each exact/HNSW policy is inherited independently from the selected owner.
+///
+/// Preparation exports the retained source within the caller's payload budget
+/// and pins the original authority. Build writes only a fresh private directory.
+/// The result still requires ordinary candidate admission and expected-authority
+/// publication; preparing or building it never changes the selected generation.
+/// Physical tombstones remain in the vector images and are not secure erasure.
+pub struct NativeGenerationDeletion {
+    authority: Arc<OpenedGenerationSnapshotV1>,
+    directory: PathBuf,
+    generation: ArtifactGenerationIdentityV1,
+    source: CommitRange,
+    primary: Arc<ValidatedFsviBytes>,
+    quality: Option<Arc<ValidatedFsviBytes>>,
+    documents: Vec<IndexableDocument>,
+    deleted: BTreeSet<String>,
+    tier: EmbedderTierTag,
+    retrieval: NativeBuildRetrieval,
+    quality_retrieval: Option<NativeBuildRetrieval>,
+    coverage: VectorCohortCoverage,
+}
+
+impl NativeGenerationDeletion {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::native_ann) fn from_authority(
+        cx: &Cx,
+        directory: impl AsRef<Path>,
+        generation: ArtifactGenerationIdentityV1,
+        snapshot: &NativeGenerationSnapshot,
+        max_source_bytes: usize,
+        primary: Arc<ValidatedFsviBytes>,
+        quality: Option<Arc<ValidatedFsviBytes>>,
+    ) -> SearchResult<Self> {
+        checkpoint(cx, "native_ann.deletion.prepare")?;
+        generation.validate()?;
+        if snapshot.retained_snapshot().selected_history_of().is_some() {
+            return Err(invalid(
+                "deletion.authority",
+                "reopened-predecessor",
+                "deletions require the snapshot's originally selected authority pair",
+            ));
+        }
+        if generation.sequence <= primary.witness().generation.sequence {
+            return Err(invalid(
+                "deletion.generation",
+                "not-newer",
+                "a deletion requires a strictly higher generation sequence",
+            ));
+        }
+        let progressive = matches!(
+            snapshot.topology(),
+            NativeGenerationTopology::FullProgressive
+                | NativeGenerationTopology::PartialQuality { .. }
+        );
+        if quality.is_some() != progressive
+            || snapshot.quality_retrieval_configuration().is_some() != progressive
+            || quality.as_ref().is_some_and(|owner| {
+                owner.witness().generation != primary.witness().generation
+            })
+        {
+            return Err(invalid(
+                "deletion.inventory",
+                "topology",
+                "retained vector owners and policies must match the selected topology",
+            ));
+        }
+        let directory = directory.as_ref();
+        let directory = if directory.is_absolute() {
+            directory.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(directory)
+        };
+        let mut documents = snapshot.source_documents(cx, max_source_bytes)?;
+        documents.sort_by(|left, right| left.id.cmp(&right.id));
+        // Source export already joins each live primary ID to retained Quill.
+        // Check both independent owners as well, before any work directory exists.
+        validate_source_membership(cx, &primary, &documents, true)?;
+        if let Some(owner) = &quality {
+            validate_source_membership(
+                cx,
+                owner,
+                &documents,
+                snapshot.topology() == NativeGenerationTopology::FullProgressive,
+            )?;
+        }
+        checkpoint(cx, "native_ann.deletion.prepared")?;
+        Ok(Self {
+            authority: Arc::clone(snapshot.retained_snapshot()),
+            directory,
+            generation,
+            source: snapshot.metadata().commit_range.clone(),
+            primary,
+            quality,
+            documents,
+            deleted: BTreeSet::new(),
+            tier: snapshot.tier(),
+            retrieval: snapshot.retrieval_configuration(),
+            quality_retrieval: snapshot.quality_retrieval_configuration(),
+            coverage: match snapshot.topology() {
+                NativeGenerationTopology::PartialQuality { .. } => {
+                    VectorCohortCoverage::PartialQuality
+                }
+                _ => VectorCohortCoverage::Complete,
+            },
+        })
+    }
+
+    /// Remove an ID from retained source and every tier that covers it.
+    ///
+    /// Repeated IDs are idempotent and absent IDs are no-ops. Build refuses an
+    /// empty identifier before creating files. An old reader keeps its old rows.
+    #[must_use]
+    pub fn delete_document(mut self, id: impl Into<String>) -> Self {
+        self.deleted.insert(id.into());
+        self
+    }
+
+    /// Remove identifiers with the same semantics as [`Self::delete_document`].
+    #[must_use]
+    pub fn delete_documents<I, S>(self, ids: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        ids.into_iter().fold(self, Self::delete_document)
+    }
+
+    /// Build a successor while preserving the selected tier topology.
+    ///
+    /// A partial quality owner must remain a nonempty proper subset of the
+    /// surviving source. Use [`Self::build_with_realized_coverage`] to explicitly
+    /// admit a boundary transition. Complete single- and two-tier generations
+    /// may become empty while retaining their full embedding identities.
+    ///
+    /// Vector copying, graph construction and filesystem operations run on the
+    /// caller's execution lane with cancellation checkpoints. The image budget
+    /// bounds encoded components, including the reserved activation manifest;
+    /// it does not bound parsed graph memory or work files. Failed builds may
+    /// leave an unselected private directory.
+    ///
+    /// # Errors
+    /// Refuses empty IDs, invalid or backward source ranges, partial coverage
+    /// boundaries, existing directories, image-budget exhaustion, invalid
+    /// retained rows, graph/lexical/receipt failures, I/O errors or cancellation.
+    pub async fn build(
+        self,
+        cx: &Cx,
+        source: CommitRange,
+        max_image_bytes: usize,
+    ) -> SearchResult<NativeBuiltExactGeneration> {
+        Box::pin(self.build_with_coverage_policy(cx, source, max_image_bytes, false)).await
+    }
+
+    /// Build the topology actually left by deleting retained quality membership.
+    ///
+    /// For a partial predecessor, no surviving quality IDs yields fast-only;
+    /// coverage of every surviving source ID yields complete progressive; a
+    /// proper subset stays partial. Empty source becomes fast-only. A dropped
+    /// quality owner contributes no vector, graph, policy or metadata entry.
+    /// No surviving ID can gain coverage or acquire a newly inferred vector.
+    /// Nonpartial predecessors keep their selected topology.
+    ///
+    /// # Errors
+    /// Has the same errors and execution-lane contract as [`Self::build`], except
+    /// that partial coverage boundaries are explicitly permitted.
+    pub async fn build_with_realized_coverage(
+        self,
+        cx: &Cx,
+        source: CommitRange,
+        max_image_bytes: usize,
+    ) -> SearchResult<NativeBuiltExactGeneration> {
+        Box::pin(self.build_with_coverage_policy(cx, source, max_image_bytes, true)).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn build_with_coverage_policy(
+        mut self,
+        cx: &Cx,
+        source: CommitRange,
+        max_image_bytes: usize,
+        realize_coverage: bool,
+    ) -> SearchResult<NativeBuiltExactGeneration> {
+        checkpoint(cx, "native_ann.deletion.build")?;
+        if source
+            .high
+            .checked_sub(source.low)
+            .and_then(|span| span.checked_add(1))
+            .is_none()
+            || source.low < self.source.low
+            || source.high < self.source.high
+        {
+            return Err(invalid(
+                "deletion.source",
+                "invalid-or-backward",
+                "deletions require a representable, nondecreasing source range",
+            ));
+        }
+        if self.deleted.contains("") {
+            return Err(invalid(
+                "deletion.document_id",
+                "empty",
+                "deletions require nonempty document IDs",
+            ));
+        }
+        let authority_pin = Arc::clone(&self.authority);
+        let mut documents = Vec::new();
+        for document in self.documents {
+            checkpoint(cx, "native_ann.deletion.source")?;
+            if !self.deleted.contains(&document.id) {
+                documents.push(document);
+            }
+        }
+        if self.coverage == VectorCohortCoverage::PartialQuality {
+            let quality = self.quality.as_ref().ok_or_else(|| {
+                invalid(
+                    "deletion.inventory",
+                    "missing-quality",
+                    "a partial generation must retain its admitted quality owner",
+                )
+            })?;
+            let mut covered = 0_usize;
+            for physical in 0..quality.record_count() {
+                checkpoint(cx, "native_ann.deletion.quality_membership")?;
+                let row = quality.row(physical)?;
+                if row.flags().is_live() && !self.deleted.contains(row.doc_id()) {
+                    covered = covered.checked_add(1).ok_or_else(image_budget_error)?;
+                }
+            }
+            if realize_coverage && covered == 0 {
+                self.quality = None;
+                self.quality_retrieval = None;
+                self.coverage = VectorCohortCoverage::Complete;
+            } else if realize_coverage && covered == documents.len() {
+                self.coverage = VectorCohortCoverage::Complete;
+            } else if covered == 0 || covered >= documents.len() {
+                return Err(invalid(
+                    "deletion.coverage",
+                    "boundary",
+                    "partial deletions must preserve a nonempty proper subset unless realized coverage is requested",
+                ));
+            }
+        }
+        let component_budget =
+            remaining_budget(max_image_bytes, GENERATION_ACTIVATION_MANIFEST_MAX_BYTES_V2)?;
+        let primary_bytes = self.primary.owned_byte_len();
+        let quality_budget = if let Some(owner) = &self.quality {
+            let remaining = remaining_budget(
+                remaining_budget(component_budget, primary_bytes)?,
+                VECTOR_COHORT_HEADER_BYTES_V1,
+            )?;
+            if owner.owned_byte_len() > remaining {
+                return Err(image_budget_error());
+            }
+            remaining
+        } else {
+            component_budget
+        };
+        // These owners retain the exact vector slab, IDs and physical rows.
+        // Only the successor header and matching live flags can change.
+        let primary = Arc::new(self.primary.rebind_generation_with_deletions(
+            cx,
+            self.generation,
+            &self.deleted,
+            component_budget,
+        )?);
+        let quality = self
+            .quality
+            .as_ref()
+            .map(|owner| {
+                owner
+                    .rebind_generation_with_deletions(
+                        cx,
+                        self.generation,
+                        &self.deleted,
+                        quality_budget,
+                    )
+                    .map(Arc::new)
+            })
+            .transpose()?;
+        let source_checkpoint = SourceCheckpointV1::derive(&source);
+        let cohort = quality
+            .as_ref()
+            .map(|owner| {
+                ExactVectorCohortV1::build_with_coverage(
+                    cx,
+                    (primary.identity_binding(), primary.owned_bytes()),
+                    (owner.identity_binding(), owner.owned_bytes()),
+                    source_checkpoint,
+                    self.coverage,
+                    component_budget,
+                )
+            })
+            .transpose()?;
+        let vector = cohort
+            .as_ref()
+            .map_or_else(|| primary.owned_bytes(), ExactVectorCohortV1::bytes);
+        let ordered = ordered_sources(cx, &primary, &documents)?;
+        let identifiers: Vec<String> = ordered.iter().map(|document| document.id.clone()).collect();
+        let primary_receipt = vector_component_receipt(
+            primary.witness(),
+            identifiers.iter().map(String::as_str),
+            source_checkpoint,
+        )
+        .map_err(|error| invalid("deletion.vector", "receipt", &error.to_string()))?;
+        let vector_receipt = cohort.as_ref().map_or_else(
+            || primary_receipt.clone(),
+            |cohort| cohort.receipt().clone(),
+        );
+        let documents_receipt =
+            CanonicalDocsetV1::from_ordered_live_documents(identifiers.iter().cloned())
+                .map_err(|error| invalid("deletion.source", "receipt", &error.to_string()))?;
+        let has_graph = matches!(self.retrieval, NativeBuildRetrieval::Hnsw { .. })
+            || self
+                .quality_retrieval
+                .is_some_and(|policy| matches!(policy, NativeBuildRetrieval::Hnsw { .. }));
+        let ann_budget = remaining_budget(component_budget, vector.len())?;
+        let graph_budget = if cohort.is_some() && has_graph {
+            remaining_budget(ann_budget, ANN_COHORT_HEADER_BYTES_V1)?
+        } else {
+            ann_budget
+        };
+        let started = timestamp_millis()?;
+        checkpoint(cx, "native_ann.deletion.create")?;
+        // Never adopt or truncate an existing directory, including a symlink.
+        std::fs::create_dir(&self.directory)?;
+        let directory = std::fs::canonicalize(&self.directory)?;
+        let primary_graph = build_graph(
+            cx,
+            Arc::clone(&primary),
+            self.retrieval,
+            &directory.join("primary.fshnsw"),
+            graph_budget,
+        )?;
+        let quality_graph = quality
+            .as_ref()
+            .zip(self.quality_retrieval)
+            .map(|(owner, policy)| {
+                build_graph(
+                    cx,
+                    Arc::clone(owner),
+                    policy,
+                    &directory.join("quality.fshnsw"),
+                    remaining_budget(
+                        graph_budget,
+                        primary_graph.as_ref().map_or(0, |(bytes, _)| bytes.len()),
+                    )?,
+                )
+            })
+            .transpose()?
+            .flatten();
+        let (ann, ann_receipt) = if let Some(cohort) = &cohort
+            && has_graph
+        {
+            let graphs = NativeAnnCohortV1::build(
+                cx,
+                cohort,
+                primary_graph
+                    .as_ref()
+                    .map(|(bytes, receipt)| (receipt, Arc::clone(bytes))),
+                quality_graph
+                    .as_ref()
+                    .map(|(bytes, receipt)| (receipt, Arc::clone(bytes))),
+                ann_budget,
+            )?;
+            (Some(graphs.bytes()), Some(graphs.receipt().clone()))
+        } else {
+            let receipt = primary_graph
+                .as_ref()
+                .map(|(_, receipt)| {
+                    ann_component_receipt(
+                        receipt,
+                        identifiers.iter().map(String::as_str),
+                        source_checkpoint,
+                    )
+                    .map_err(|error| invalid("deletion.ann", "receipt", &error.to_string()))
+                })
+                .transpose()?;
+            (
+                primary_graph.as_ref().map(|(bytes, _)| Arc::clone(bytes)),
+                receipt,
+            )
+        };
+        let lexical_budget =
+            remaining_budget(ann_budget, ann.as_ref().map_or(0, |bytes| bytes.len()))?;
+        let (writer, reader, _seal) =
+            hybrid::create_lexical(cx, &directory.join("lexical"), ordered).await?;
+        hybrid::cohort::validate(cx, &reader, &documents)?;
+        checkpoint(cx, "native_ann.deletion.lexical")?;
+        let snapshot = writer.snapshot()?;
+        let image = snapshot
+            .export_exact_image(cx, source_checkpoint, lexical_budget)
+            .map_err(|error| invalid("deletion.lexical", "image", &error.to_string()))?;
+        let lexical = image.bytes();
+        let lexical_receipt = image.receipt().clone();
+        let mut metadata = build_metadata(
+            primary.identity_binding(),
+            self.tier,
+            source,
+            started,
+            primary.witness().record_count,
+            &primary_receipt,
+            &lexical_receipt,
+            primary_graph.as_ref().map(|(_, receipt)| receipt),
+        )?;
+        if let Some(cohort) = &cohort {
+            let quality_receipt = cohort.quality_receipt();
+            let quality_binding = cohort.quality().identity_binding();
+            metadata.vector_artifacts[0].path =
+                format!("fast/{}", metadata.vector_artifacts[0].path);
+            metadata.embedders.insert(
+                "quality".to_owned(),
+                quality_binding.frozen_identity().clone(),
+            );
+            metadata.vector_artifacts.push(VectorArtifact {
+                path: format!(
+                    "quality/{}",
+                    component_object_name_v1(
+                        GenerationComponentRole::Vector,
+                        quality_receipt.bytes.sha256,
+                    )
+                ),
+                size_bytes: quality_receipt.bytes.byte_len,
+                checksum: lower_hex(&quality_receipt.bytes.sha256),
+                vector_count: cohort.quality().witness().record_count,
+                dimension: quality_binding.frozen_identity().identity.space.dimension,
+                embedder_tier: EmbedderTierTag::Quality,
+            });
+            let physical_rows = primary
+                .witness()
+                .record_count
+                .checked_add(cohort.quality().witness().record_count)
+                .ok_or_else(image_budget_error)?;
+            for invariant in &mut metadata.activation_invariants {
+                if let InvariantKind::VectorCountConsistency { expected_total } =
+                    &mut invariant.kind
+                {
+                    *expected_total = physical_rows;
+                    invariant.description =
+                        "Retained physical vector rows, including tombstones, match each admitted tier"
+                            .to_owned();
+                }
+            }
+            if let Some((_, receipt)) = &quality_graph {
+                metadata.metadata.insert(
+                    NATIVE_QUALITY_ANN_RECEIPT_KEY.to_owned(),
+                    serde_json::to_string(receipt).map_err(|error| {
+                        invalid("deletion.ann", "serialization", &error.to_string())
+                    })?,
+                );
+            }
+            if self.coverage == VectorCohortCoverage::PartialQuality {
+                metadata.metadata.insert(
+                    NATIVE_QUALITY_COVERAGE_KEY.to_owned(),
+                    "partial_quality".to_owned(),
+                );
+                metadata.metadata.insert(
+                    NATIVE_QUALITY_DOCUMENT_IDS_KEY.to_owned(),
+                    encode_partial_quality_document_ids(cx, cohort.quality())?,
+                );
+            }
+            metadata.manifest_hash = compute_manifest_hash(&metadata)?;
+            require_valid(&validate_manifest(&metadata))?;
+        }
+        let metadata_bytes: Arc<[u8]> = serde_json::to_vec(&metadata)
+            .map_err(|error| invalid("deletion.metadata", "serialization", &error.to_string()))?
+            .into();
+        let metadata_budget = remaining_budget(lexical_budget, lexical.len())?;
+        if metadata_bytes.len() > metadata_budget {
+            return Err(image_budget_error());
+        }
+        let metadata_receipt = ExactComponentReceiptV1::for_metadata_manifest(
+            &metadata,
+            &metadata_bytes,
+            &documents_receipt,
+        )
+        .map_err(|error| invalid("deletion.metadata", "receipt", &error.to_string()))?;
+        let components = ExactGenerationComponentsV1::admit(
+            vector_receipt,
+            lexical_receipt,
+            ann_receipt,
+            metadata_receipt,
+        )
+        .map_err(|error| invalid("deletion.components", "join", &error.to_string()))?;
+        checkpoint(cx, "native_ann.deletion.complete")?;
+        // Keep the original publication pin through the entire component join.
+        drop(authority_pin);
+        Ok(NativeBuiltExactGeneration {
+            binding: primary.identity_binding().clone(),
+            quality_binding: quality
+                .as_ref()
+                .map(|owner| owner.identity_binding().clone()),
+            metadata,
+            components,
+            vector,
+            ann,
+            lexical,
+            metadata_bytes,
+            retrieval: self.retrieval,
+            quality_retrieval: self.quality_retrieval,
+            coverage: self.coverage,
+            max_image_bytes,
+        })
+    }
+}
+
+fn validate_source_membership(
+    cx: &Cx,
+    owner: &ValidatedFsviBytes,
+    documents: &[IndexableDocument],
+    complete: bool,
+) -> SearchResult<()> {
+    if complete && owner.live_count() != documents.len() {
+        return Err(invalid(
+            "deletion.source",
+            "cardinality",
+            "the live primary source cohort must match its retained owner",
+        ));
+    }
+    for physical in 0..owner.record_count() {
+        checkpoint(cx, "native_ann.deletion.source_membership")?;
+        let row = owner.row(physical)?;
+        if row.flags().is_live()
+            && documents
+                .binary_search_by(|document| document.id.as_str().cmp(row.doc_id()))
+                .is_err()
+        {
+            return Err(invalid(
+                "deletion.source",
+                "membership",
+                "each retained live vector must belong to the authenticated source cohort",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ordered_sources<'a>(
+    cx: &Cx,
+    owner: &ValidatedFsviBytes,
+    documents: &'a [IndexableDocument],
+) -> SearchResult<Vec<&'a IndexableDocument>> {
+    validate_source_membership(cx, owner, documents, true)?;
+    let mut ordered = Vec::new();
+    ordered
+        .try_reserve_exact(owner.live_count())
+        .map_err(|_| image_budget_error())?;
+    for physical in 0..owner.record_count() {
+        checkpoint(cx, "native_ann.deletion.source_order")?;
+        let row = owner.row(physical)?;
+        if row.flags().is_live() {
+            let position = documents
+                .binary_search_by(|document| document.id.as_str().cmp(row.doc_id()))
+                .map_err(|_| {
+                    invalid(
+                        "deletion.source",
+                        "membership",
+                        "each surviving vector must retain its complete source document",
+                    )
+                })?;
+            ordered.push(&documents[position]);
+        }
+    }
+    Ok(ordered)
+}
+
+fn build_graph(
+    cx: &Cx,
+    owner: Arc<ValidatedFsviBytes>,
+    policy: NativeBuildRetrieval,
+    path: &Path,
+    budget: usize,
+) -> SearchResult<Option<(Arc<[u8]>, NativeHnswGenerationReceiptV2)>> {
+    let NativeBuildRetrieval::Hnsw { params, seed } = policy else {
+        return Ok(None);
+    };
+    checkpoint(cx, "native_ann.deletion.graph")?;
+    let graph = ValidatedNativeHnsw::build(cx, Arc::clone(&owner), params, seed)?;
+    checkpoint(cx, "native_ann.deletion.graph_save")?;
+    let receipt = graph.save(path)?;
+    checkpoint(cx, "native_ann.deletion.graph_saved")?;
+    capture_ann_image(cx, path, &receipt, owner, budget).map(Some)
+}

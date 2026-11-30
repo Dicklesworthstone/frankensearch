@@ -60,7 +60,7 @@ pub use hybrid::{NativeBuiltHybridIndex, NativeHybridReopenLimits};
 #[cfg(feature = "quill")]
 mod generation;
 #[cfg(feature = "quill")]
-pub use generation::NativeBuiltExactGeneration;
+pub use generation::{NativeBuiltExactGeneration, NativeGenerationDeletion};
 
 /// Live whole-cohort serving and stale-safe installation of native hybrid updates.
 #[cfg(feature = "quill")]

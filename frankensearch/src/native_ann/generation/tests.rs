@@ -3413,6 +3413,10 @@ fn zero_k_admits_producer_without_inference_and_cancellation_is_terminal() {
 
 #[cfg(target_os = "linux")]
 mod qualified_rollback {
+    mod deletion_tests {
+        include!("deletion_tests.rs");
+    }
+
     use super::*;
     use std::fs::{self, File, OpenOptions};
     use std::io::Write as _;

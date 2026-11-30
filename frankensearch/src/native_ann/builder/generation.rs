@@ -38,6 +38,9 @@ use super::scope::PreparedNativeGenerationScope;
 use super::{NativeBuildRetrieval, NativeBuiltTier, NativeIndexBuilder, hybrid};
 use crate::{Cx, IndexableDocument, SearchResult};
 
+mod deletion;
+pub use deletion::NativeGenerationDeletion;
+
 mod vector_recovery;
 
 /// Complete owned vector, lexical, metadata, and optional native ANN images.

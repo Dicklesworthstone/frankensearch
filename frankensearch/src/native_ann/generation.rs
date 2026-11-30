@@ -38,8 +38,8 @@ use frankensearch_quill::{
 use sha2::Digest as _;
 
 use super::builder::{
-    NativeBuildRetrieval, NativeFastCompletion, NativeIndexUpdate, NativePartialQualityUpdate,
-    NativeQualityCompletion,
+    NativeBuildRetrieval, NativeFastCompletion, NativeGenerationDeletion, NativeIndexUpdate,
+    NativePartialQualityUpdate, NativeQualityCompletion,
 };
 use super::{
     NativeAnnIndex, NativeBackend, NativeProgressiveSearch, NativeRetrievalMode, checkpoint,
@@ -998,6 +998,44 @@ impl NativeGenerationSnapshot {
                 title: document.title,
                 metadata: document.metadata,
             },
+        )
+    }
+
+    /// Prepare deletions from this exact retained generation without loading models.
+    ///
+    /// Both independent vector owners, their complete embedding/storage identities,
+    /// and their exact/HNSW policies are inherited. Only IDs may be removed; this
+    /// route cannot upsert source, change providers or synthesize missing vectors.
+    /// Surviving source fields come from the admitted Quill image within the
+    /// supplied payload budget. No source pathname or model provider is opened.
+    ///
+    /// Preparation is synchronous and creates no directory or publication. The
+    /// returned plan pins this snapshot's original authority through component
+    /// admission. Publish its result through the ordinary expected-old publisher.
+    /// Partial quality boundaries require the plan's explicit realized-coverage
+    /// build method; complete and quality-only generations may become empty.
+    ///
+    /// # Errors
+    /// Refuses an explicitly reopened historical selection, non-newer artifact
+    /// generation, source-budget exhaustion, inconsistent owners or cancellation.
+    pub fn begin_deletion(
+        &self,
+        cx: &Cx,
+        directory: impl AsRef<Path>,
+        generation: ArtifactGenerationIdentityV1,
+        max_source_bytes: usize,
+    ) -> SearchResult<NativeGenerationDeletion> {
+        NativeGenerationDeletion::from_authority(
+            cx,
+            directory,
+            generation,
+            self,
+            max_source_bytes,
+            Arc::clone(&self.readers.vector.owner),
+            self.readers
+                .quality
+                .as_ref()
+                .map(|index| Arc::clone(&index.owner)),
         )
     }
 
