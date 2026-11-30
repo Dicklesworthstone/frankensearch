@@ -8300,14 +8300,29 @@ impl QuillWriterState {
         replace_existing: bool,
     ) -> Result<(), QuillIndexError> {
         check_cancel(cx, "visible index")?;
+        self.mutate_visible_batch(cx, documents, replace_existing, &[])
+            .await
+            .map(|_| ())
+    }
+
+    /// Apply disjoint final upserts and deletions in one private fork. The
+    /// facade canonicalizes mixed operations before entering this writer lane.
+    async fn mutate_visible_batch(
+        &mut self,
+        cx: &Cx,
+        documents: IngestBatch<'_>,
+        replace_existing: bool,
+        document_ids: &[&str],
+    ) -> Result<QuillMutationOutcome, QuillIndexError> {
+        check_cancel(cx, "visible mutation")?;
         if self.has_scalar_changes() || self.ingest_retry_required {
             return Err(invalid_state(
-                "commit or reconcile staged writes before visible indexing",
+                "commit or reconcile staged writes before visible mutations",
             ));
         }
         if self.has_active_deltas() && !self.visible_ingest {
             return Err(invalid_state(
-                "visible indexing cannot replace caller-managed Delta epochs",
+                "visible mutations cannot replace caller-managed Delta epochs",
             ));
         }
         let current = self.reader.checked_published_snapshot()?;
@@ -8320,9 +8335,6 @@ impl QuillWriterState {
         self.admit_batch(cx, documents, &replacement_ids, |document_id| {
             Ok(current.resolve_document_id(document_id)?.is_some())
         })?;
-        if documents.is_empty() {
-            return Ok(());
-        }
         let unpublished_since = self.unpublished_since.unwrap_or_else(Instant::now);
         let document_count = u64::try_from(documents.len())
             .map_err(|_| invalid_state("visible batch document count does not fit u64"))?;
@@ -8333,15 +8345,59 @@ impl QuillWriterState {
             .ok_or_else(|| invalid_state("global Q1 document-id space exhausted"))?;
         // Construct every fallible bookkeeping value before publication. No
         // issued id or reader epoch changes when private batch analysis fails.
-        let allocator = DocIdAllocator::open(successor_watermark, self.shard_router.shard_count())
-            .map_err(|error| invalid_state(error.to_string()))?;
+        let allocator = if documents.is_empty() {
+            None
+        } else {
+            Some(
+                DocIdAllocator::open(successor_watermark, self.shard_router.shard_count())
+                    .map_err(|error| invalid_state(error.to_string()))?,
+            )
+        };
         let mut deltas = current.delta_snapshots().to_vec();
         let mut sealed_tombstones = Arc::clone(&current.sealed_tombstones);
+        // Both kinds of mutation share one mutable fork for each touched
+        // segment, including the final lease when it receives new rows.
+        let mut changed_deltas = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        let mut deleted = 0_usize;
+        for &document_id in document_ids {
+            #[cfg(test)]
+            if self.ingest_test_controls.cancel_visible_delete_after_ids == Some(deleted) {
+                cx.set_cancel_requested(true);
+            }
+            check_cancel(cx, "visible delete analysis")?;
+            if !seen.insert(document_id) || current.resolve_document_id(document_id)?.is_none() {
+                continue;
+            }
+            if let Some(delta_index) = current
+                .deltas
+                .iter()
+                .rposition(|delta| delta.segment().probe_id(document_id).is_some())
+            {
+                let delta = changed_deltas
+                    .entry(delta_index)
+                    .or_insert_with(|| current.deltas[delta_index].fork_segment());
+                if delta.delete_delta_id(document_id).is_none() {
+                    return Err(invalid_state("visible Delta deletion lost its source row"));
+                }
+            }
+            // Deleting a visible replacement must also suppress its original
+            // sealed row, so sealing cannot resurrect the earlier version.
+            if let Some(resolved) = current.keeper.resolve_document_id(document_id)? {
+                Arc::make_mut(&mut sealed_tombstones)
+                    .insert(resolved.global_docid, VisibleSealedMutation::Deleted);
+            }
+            deleted = deleted
+                .checked_add(1)
+                .ok_or_else(|| invalid_state("visible deletion count overflow"))?;
+        }
+        if documents.is_empty() && deleted == 0 {
+            return Ok(QuillMutationOutcome::default());
+        }
         if replace_existing || !sealed_tombstones.is_empty() {
             // Fork each touched Delta once. Prior readers retain its old
             // rows even when a replacement crosses a lease boundary or
             // replaces an earlier process-local replacement.
-            let mut replaced_deltas = BTreeMap::new();
             for document in documents {
                 check_cancel(cx, "visible replacement analysis")?;
                 if replace_existing {
@@ -8350,7 +8406,7 @@ impl QuillWriterState {
                         .iter()
                         .rposition(|delta| delta.segment().probe_id(document.id()).is_some())
                     {
-                        let delta = replaced_deltas
+                        let delta = changed_deltas
                             .entry(delta_index)
                             .or_insert_with(|| current.deltas[delta_index].fork_segment());
                         if delta.delete_delta_id(document.id()).is_none() {
@@ -8368,56 +8424,71 @@ impl QuillWriterState {
                         .insert(resolved.global_docid, VisibleSealedMutation::Replaced);
                 }
             }
-            for (delta_index, delta) in replaced_deltas {
-                deltas[delta_index] = Arc::new(delta.into_snapshot(current.keeper_generation()));
-            }
         }
-        let lease_width = u64::from(DOC_ORDS_PER_LEASE);
-        let lease_base = self.next_lease_base / lease_width * lease_width;
-        let mut delta = if deltas
-            .last()
-            .is_some_and(|last| last.lease_base() == lease_base)
-        {
-            deltas
-                .pop()
-                .expect("the matching final Delta remains present")
-                .fork_segment()
-        } else {
-            DeltaSegment::new(self.schema, lease_base, self.config.delta_budget_bytes)?
-        };
-        let mut scratch = ColumnarAccumulator::new(self.schema)?;
-        let mut metadata = Vec::new();
-        for (next_docid, (document_index, document)) in
-            (self.next_lease_base..successor_watermark).zip(documents.iter().enumerate())
-        {
-            #[cfg(test)]
-            if self.ingest_test_controls.cancel_ingest_after_documents == Some(document_index) {
-                cx.set_cancel_requested(true);
+        // A deletion-only batch must not create a Delta or issue an ID,
+        // including when the document-id space has already been exhausted.
+        if !documents.is_empty() {
+            let lease_width = u64::from(DOC_ORDS_PER_LEASE);
+            let lease_base = self.next_lease_base / lease_width * lease_width;
+            let mut delta = if deltas
+                .last()
+                .is_some_and(|last| last.lease_base() == lease_base)
+            {
+                let delta_index = deltas.len() - 1;
+                let last = deltas
+                    .pop()
+                    .expect("the matching final Delta remains present");
+                changed_deltas
+                    .remove(&delta_index)
+                    .unwrap_or_else(|| last.fork_segment())
+            } else {
+                DeltaSegment::new(self.schema, lease_base, self.config.delta_budget_bytes)?
+            };
+            let mut scratch = ColumnarAccumulator::new(self.schema)?;
+            let mut metadata = Vec::new();
+            for (next_docid, (document_index, document)) in
+                (self.next_lease_base..successor_watermark).zip(documents.iter().enumerate())
+            {
+                #[cfg(test)]
+                if self.ingest_test_controls.cancel_ingest_after_documents == Some(document_index) {
+                    cx.set_cancel_requested(true);
+                }
+                // The index is used only by the deterministic cancellation seam.
+                #[cfg(not(test))]
+                let _ = document_index;
+                check_cancel(cx, "visible index analysis")?;
+                if next_docid == delta.lease_end() {
+                    deltas.push(Arc::new(delta.into_snapshot(current.keeper_generation())));
+                    delta =
+                        DeltaSegment::new(self.schema, next_docid, self.config.delta_budget_bytes)?;
+                }
+                scratch.reset();
+                document.write_canonical_metadata(&mut metadata)?;
+                document.accumulate(&mut scratch, 0, next_docid, &metadata)?;
+                let content_hash = document.content_hash(&metadata)?;
+                append_accumulated_delta_document(
+                    &mut delta,
+                    &scratch,
+                    u32::try_from(next_docid)
+                        .map_err(|_| invalid_state("visible document id does not fit u32"))?,
+                    document.id(),
+                    content_hash,
+                )?;
             }
-            // The index is used only by the deterministic cancellation seam.
-            #[cfg(not(test))]
-            let _ = document_index;
-            check_cancel(cx, "visible index analysis")?;
-            if next_docid == delta.lease_end() {
-                deltas.push(Arc::new(delta.into_snapshot(current.keeper_generation())));
-                delta = DeltaSegment::new(self.schema, next_docid, self.config.delta_budget_bytes)?;
-            }
-            scratch.reset();
-            document.write_canonical_metadata(&mut metadata)?;
-            document.accumulate(&mut scratch, 0, next_docid, &metadata)?;
-            let content_hash = document.content_hash(&metadata)?;
-            append_accumulated_delta_document(
-                &mut delta,
-                &scratch,
-                u32::try_from(next_docid)
-                    .map_err(|_| invalid_state("visible document id does not fit u32"))?,
-                document.id(),
-                content_hash,
-            )?;
+            deltas.push(Arc::new(delta.into_snapshot(current.keeper_generation())));
         }
-        deltas.push(Arc::new(delta.into_snapshot(current.keeper_generation())));
+        for (delta_index, delta) in changed_deltas {
+            deltas[delta_index] = Arc::new(delta.into_snapshot(current.keeper_generation()));
+        }
         let logical_bytes = Self::visible_logical_bytes(&deltas, &sealed_tombstones)?;
-        check_cancel(cx, "visible index publication")?;
+        check_cancel(
+            cx,
+            if documents.is_empty() {
+                "visible delete publication"
+            } else {
+                "visible index publication"
+            },
+        )?;
         let visibility_due =
             unpublished_since.elapsed() >= Duration::from_millis(self.config.max_visibility_lag_ms);
         if logical_bytes >= self.config.delta_budget_bytes || visibility_due {
@@ -8432,11 +8503,16 @@ impl QuillWriterState {
             // No await or fallible work between the ArcSwap and ownership/id
             // bookkeeping. Ordinary writes cannot enter while this lock is held.
             self.next_lease_base = successor_watermark;
-            self.docid_allocator = allocator;
+            if let Some(allocator) = allocator {
+                self.docid_allocator = allocator;
+            }
             self.visible_ingest = true;
             self.unpublished_since = Some(unpublished_since);
         }
-        Ok(())
+        Ok(QuillMutationOutcome {
+            upserted: documents.len(),
+            deleted,
+        })
     }
 
     /// Delete a complete batch in private copies, preserving every old pin.
@@ -8446,78 +8522,9 @@ impl QuillWriterState {
         document_ids: &[&str],
     ) -> Result<usize, QuillIndexError> {
         check_cancel(cx, "visible delete")?;
-        if self.has_scalar_changes() || self.ingest_retry_required {
-            return Err(invalid_state(
-                "commit or reconcile staged writes before visible deletion",
-            ));
-        }
-        if self.has_active_deltas() && !self.visible_ingest {
-            return Err(invalid_state(
-                "visible deletion cannot replace caller-managed Delta epochs",
-            ));
-        }
-        let current = self.reader.checked_published_snapshot()?;
-        self.authority_snapshot()?;
-        let mut deltas = current.delta_snapshots().to_vec();
-        let mut sealed_tombstones = Arc::clone(&current.sealed_tombstones);
-        let mut deleted_deltas = BTreeMap::new();
-        let mut seen = BTreeSet::new();
-        let mut deleted = 0_usize;
-        for &document_id in document_ids {
-            #[cfg(test)]
-            if self.ingest_test_controls.cancel_visible_delete_after_ids == Some(deleted) {
-                cx.set_cancel_requested(true);
-            }
-            check_cancel(cx, "visible delete analysis")?;
-            if !seen.insert(document_id) || current.resolve_document_id(document_id)?.is_none() {
-                continue;
-            }
-            if let Some(delta_index) = current
-                .deltas
-                .iter()
-                .rposition(|delta| delta.segment().probe_id(document_id).is_some())
-            {
-                let delta = deleted_deltas
-                    .entry(delta_index)
-                    .or_insert_with(|| current.deltas[delta_index].fork_segment());
-                if delta.delete_delta_id(document_id).is_none() {
-                    return Err(invalid_state("visible Delta deletion lost its source row"));
-                }
-            }
-            // A visible replacement resolves to its Delta row first. Its
-            // original Keeper row still needs explicit deletion intent so
-            // dropping that replacement cannot bring the old version back.
-            if let Some(resolved) = current.keeper.resolve_document_id(document_id)? {
-                Arc::make_mut(&mut sealed_tombstones)
-                    .insert(resolved.global_docid, VisibleSealedMutation::Deleted);
-            }
-            deleted = deleted
-                .checked_add(1)
-                .ok_or_else(|| invalid_state("visible deletion count overflow"))?;
-        }
-        if deleted == 0 {
-            return Ok(0);
-        }
-        for (delta_index, delta) in deleted_deltas {
-            deltas[delta_index] = Arc::new(delta.into_snapshot(current.keeper_generation()));
-        }
-        let logical_bytes = Self::visible_logical_bytes(&deltas, &sealed_tombstones)?;
-        let unpublished_since = self.unpublished_since.unwrap_or_else(Instant::now);
-        check_cancel(cx, "visible delete publication")?;
-        let visibility_due =
-            unpublished_since.elapsed() >= Duration::from_millis(self.config.max_visibility_lag_ms);
-        if logical_bytes >= self.config.delta_budget_bytes || visibility_due {
-            self.seal_visible_deltas(cx, deltas, sealed_tombstones, self.next_lease_base)
-                .await?;
-        } else {
-            self.reader
-                .publish_visible(&current, deltas, sealed_tombstones)?;
-            // No IDs were issued. After the one publication, only infallible
-            // ownership bookkeeping remains while the writer lock is held.
-            self.visible_ingest = true;
-            self.unpublished_since = Some(unpublished_since);
-        }
-        Ok(deleted)
+        self.mutate_visible_batch(cx, IngestBatch::Default(&[]), false, document_ids)
+            .await
+            .map(|outcome| outcome.deleted)
     }
 
     /// Seal the entire writer-owned table through the existing exact-retry
@@ -15511,6 +15518,130 @@ impl QuillIndex {
         writer.index_visible_batch(cx, documents, true).await
     }
 
+    /// Apply mixed upserts and deletions in one process-local publication.
+    ///
+    /// Operations are ordered by their position in the batch: the last
+    /// operation for each caller-defined ID wins. Only the final upserts are
+    /// validated and receive fresh global document IDs, in their final
+    /// operation order. Final deletions count only IDs live before this call.
+    /// In particular, inserting and then deleting a previously absent ID is
+    /// a no-op. A batch with no final upserts or live deletions leaves the
+    /// snapshot epoch and document-id frontier unchanged.
+    ///
+    /// Existing sealed rows, visible replacements and new rows change
+    /// together. Queries see either the complete preceding state or the
+    /// complete result; pinned readers retain their old versions. This lets
+    /// callers publish a rename or a source update that removes obsolete
+    /// documents without exposing an intermediate search result set.
+    ///
+    /// Durability, budget thresholds and retry behavior follow
+    /// [`Self::index_documents_visible`]. [`Self::commit`] makes the complete
+    /// transaction durable in one MANIFEST. Ordinary staged writes and
+    /// caller-managed Delta publication require committing this lane first.
+    ///
+    /// ```no_run
+    /// # async fn example(cx: &asupersync::Cx, index: &frankensearch_quill::QuillIndex) -> Result<(), frankensearch_quill::QuillIndexError> {
+    /// use frankensearch_core::IndexableDocument;
+    /// use frankensearch_quill::QuillMutation;
+    /// let renamed = IndexableDocument::new("notes/new", "updated searchable text");
+    /// let outcome = index.apply_mutations_visible(cx, &[
+    ///     QuillMutation::Delete("notes/old"),
+    ///     QuillMutation::Upsert(&renamed),
+    /// ]).await?;
+    /// assert_eq!(outcome.upserted, 1);
+    /// index.commit(cx).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Validation or cancellation during private analysis preserves the whole
+    /// preceding snapshot and consumes no IDs. Once a budget-triggered seal
+    /// starts, its exact mixed transaction is retained on failure; retry with
+    /// `commit` without replaying the operations.
+    pub async fn apply_mutations_visible(
+        &self,
+        cx: &Cx,
+        mutations: &[QuillMutation<'_>],
+    ) -> Result<QuillMutationOutcome, QuillIndexError> {
+        self.apply_visible_mutations(
+            cx,
+            mutations,
+            IngestDoc::Default,
+            IngestBatch::Default(&[]),
+        )
+        .await
+    }
+
+    /// Apply mixed schema-projected upserts and deletions atomically, including
+    /// indexed, numeric and stored columns.
+    ///
+    /// # Errors
+    ///
+    /// Has the same last-operation-wins, atomicity, durability and retry
+    /// contract as [`Self::apply_mutations_visible`].
+    pub async fn apply_schema_mutations_visible(
+        &self,
+        cx: &Cx,
+        mutations: &[QuillMutation<'_, SchemaDocument>],
+    ) -> Result<QuillMutationOutcome, QuillIndexError> {
+        self.apply_visible_mutations(cx, mutations, IngestDoc::Schema, IngestBatch::Schema(&[]))
+            .await
+    }
+
+    async fn apply_visible_mutations<'a, D>(
+        &self,
+        cx: &Cx,
+        mutations: &[QuillMutation<'a, D>],
+        as_ingest: fn(&'a D) -> IngestDoc<'a>,
+        document_shape: IngestBatch<'_>,
+    ) -> Result<QuillMutationOutcome, QuillIndexError> {
+        check_cancel(cx, "visible mutation canonicalization")?;
+        let mut final_positions = HashMap::new();
+        final_positions
+            .try_reserve(mutations.len())
+            .map_err(|_| invalid_state("could not reserve visible mutation identity map"))?;
+        for (position, mutation) in mutations.iter().enumerate() {
+            check_cancel(cx, "visible mutation canonicalization")?;
+            let document_id = match mutation {
+                QuillMutation::Upsert(document) => as_ingest(document).id(),
+                QuillMutation::Delete(document_id) => *document_id,
+            };
+            final_positions.insert(document_id, position);
+        }
+        let upsert_count = final_positions
+            .values()
+            .filter(|&&position| matches!(&mutations[position], QuillMutation::Upsert(_)))
+            .count();
+        let mut documents = OwnedIngestBatch::with_capacity_like(document_shape, upsert_count)?;
+        let mut deleted_ids = Vec::new();
+        deleted_ids
+            .try_reserve_exact(final_positions.len() - upsert_count)
+            .map_err(|_| invalid_state("could not reserve visible mutation deletion batch"))?;
+        for (position, mutation) in mutations.iter().enumerate() {
+            check_cancel(cx, "visible mutation canonicalization")?;
+            match mutation {
+                QuillMutation::Upsert(document) => {
+                    let document = as_ingest(document);
+                    if final_positions.get(document.id()) == Some(&position) {
+                        documents.push(document)?;
+                    }
+                }
+                QuillMutation::Delete(document_id) => {
+                    if final_positions.get(document_id) == Some(&position) {
+                        deleted_ids.push(*document_id);
+                    }
+                }
+            }
+        }
+        drop(final_positions);
+        let mut writer = self.lock_writer(cx, "visible mutation writer lock").await?;
+        writer
+            .mutate_visible_batch(cx, documents.as_batch(), true, &deleted_ids)
+            .await
+    }
+
     /// Hide one live document at a process-local visibility boundary.
     ///
     /// Returns whether the ID was live. Has the same atomicity, durability,
@@ -17770,6 +17901,32 @@ pub struct SchemaDocument {
     pub stored: Vec<(u16, Vec<u8>)>,
 }
 
+/// One operation in an atomic, process-local visible mutation batch.
+///
+/// [`QuillIndex::apply_mutations_visible`] accepts the default document shape;
+/// [`QuillIndex::apply_schema_mutations_visible`] accepts [`SchemaDocument`].
+/// For repeated IDs, only the last operation takes effect. Superseded upserts
+/// are neither validated nor assigned global document IDs.
+#[derive(Debug, Clone)]
+pub enum QuillMutation<'a, D = IndexableDocument> {
+    /// Insert or replace the document identified by its caller-defined ID.
+    Upsert(&'a D),
+    /// Remove this ID if it was live before the batch.
+    Delete(&'a str),
+}
+
+/// Counts of the final operations published by one visible mutation batch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QuillMutationOutcome {
+    /// Unique IDs whose final operation is an upsert, including replacements.
+    pub upserted: usize,
+    /// Unique IDs live before the batch whose final operation is a deletion.
+    ///
+    /// An upsert followed by a deletion of a previously absent ID counts as
+    /// neither an upsert nor a deletion and consumes no document ID.
+    pub deleted: usize,
+}
+
 /// Domain separator for [`SchemaDocument`] content witnesses.
 ///
 /// Distinct from [`CONTENT_HASH_DOMAIN`] so that a five-field document and a
@@ -17834,9 +17991,8 @@ impl<'a> IngestBatch<'a> {
 
 /// An owned ingest batch.
 ///
-/// The facade materializes one only when its input carries repeated ids and a
-/// last-write-wins canonicalization has to be handed to the writer as a
-/// contiguous batch.
+/// The facade materializes one when repeated IDs or mixed mutations require
+/// the surviving upserts to be handed to the writer as a contiguous batch.
 enum OwnedIngestBatch {
     Default(Vec<IndexableDocument>),
     Schema(Vec<SchemaDocument>),
@@ -32416,6 +32572,608 @@ mod tests {
                     .unwrap()
                     .total_count,
                 Some(2)
+            );
+        });
+    }
+
+    #[test]
+    fn visible_mutations_publish_last_operations_across_leases_and_survive_reopen() {
+        run_with_cx(|cx| async move {
+            let directory = tempfile::tempdir().unwrap();
+            let config = QuillConfig {
+                delta_budget_bytes: usize::MAX,
+                max_visibility_lag_ms: u64::MAX,
+                compaction_tombstone_density: 1.0,
+                tier_fanout: 32,
+                ..deterministic_config()
+            };
+            let mut index = QuillIndex::create(&cx, directory.path(), config.clone())
+                .await
+                .unwrap();
+            index
+                .index_documents(
+                    &cx,
+                    &[
+                        IndexableDocument::new("replace", "original shared"),
+                        IndexableDocument::new("remove", "removed shared"),
+                        IndexableDocument::new("keep", "survivor shared"),
+                    ],
+                )
+                .await
+                .unwrap();
+            index.commit(&cx).await.unwrap();
+            let cold = QuillSearchIndex::open(&cx, directory.path(), config.clone())
+                .await
+                .unwrap();
+            // Touch two leases and append into the same fork that loses rows.
+            let frontier = u64::from(DOC_ORDS_PER_LEASE) - 1;
+            index.writer_mut().next_lease_base = frontier;
+            index.writer_mut().docid_allocator = DocIdAllocator::open(frontier, 1).unwrap();
+            index
+                .upsert_documents_visible(
+                    &cx,
+                    &[
+                        IndexableDocument::new("replace", "intermediate shared"),
+                        IndexableDocument::new("delta-remove", "discarded shared"),
+                        IndexableDocument::new("delta-replace", "outdated shared"),
+                    ],
+                )
+                .await
+                .unwrap();
+            let before = index.search_snapshot().unwrap();
+            let next_id = index.writer_mut().next_lease_base;
+            let discarded_remove = IndexableDocument::new("remove", "unpublished");
+            let discarded_replace = IndexableDocument::new("replace", "unpublished");
+            let transient = IndexableDocument::new("transient", "unpublished");
+            let mut replacement = IndexableDocument::new("replace", "updated shared shared");
+            replacement
+                .metadata
+                .insert("revision".into(), "final".into());
+            let delta_replacement = IndexableDocument::new("delta-replace", "renewed shared");
+            let added = IndexableDocument::new("added", "added shared");
+            let outcome = index
+                .apply_mutations_visible(
+                    &cx,
+                    &[
+                        QuillMutation::Upsert(&discarded_remove),
+                        QuillMutation::Delete("replace"),
+                        QuillMutation::Upsert(&discarded_replace),
+                        QuillMutation::Delete("delta-remove"),
+                        QuillMutation::Upsert(&transient),
+                        QuillMutation::Delete("remove"),
+                        QuillMutation::Delete("transient"),
+                        QuillMutation::Delete("missing"),
+                        QuillMutation::Delete("delta-replace"),
+                        QuillMutation::Upsert(&replacement),
+                        QuillMutation::Upsert(&delta_replacement),
+                        QuillMutation::Delete("added"),
+                        QuillMutation::Upsert(&added),
+                        QuillMutation::Delete("missing"),
+                    ],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome,
+                QuillMutationOutcome {
+                    upserted: 3,
+                    deleted: 2
+                }
+            );
+            let visible = index.search_snapshot().unwrap();
+            assert_eq!(visible.snapshot_epoch(), before.snapshot_epoch() + 1);
+            assert_eq!(visible.live_doc_count(), 4);
+            assert_eq!(visible.bm25_doc_count(), 6);
+            assert_eq!(visible.delta_count(), 2);
+            assert_eq!(visible.sealed_tombstones.len(), 2);
+            assert_eq!(index.writer_mut().next_lease_base, next_id + 3);
+            for (offset, document) in [&replacement, &delta_replacement, &added]
+                .iter()
+                .enumerate()
+            {
+                let witness = index.document_witness(&document.id).unwrap().unwrap();
+                assert_eq!(
+                    u64::from(witness.global_docid),
+                    next_id + u64::try_from(offset).unwrap()
+                );
+                assert_eq!(
+                    witness.content_hash,
+                    indexable_document_content_hash(document).unwrap()
+                );
+            }
+            let replacement_id = index
+                .document_witness("replace")
+                .unwrap()
+                .unwrap()
+                .global_docid;
+            assert_eq!(
+                visible
+                    .stored_field_value(METADATA_FIELD, replacement_id)
+                    .unwrap(),
+                Some(canonical_metadata(&replacement.metadata).unwrap())
+            );
+            for removed in ["remove", "delta-remove", "transient", "missing"] {
+                assert!(index.document_witness(removed).unwrap().is_none());
+            }
+            for obsolete in [
+                "original",
+                "removed",
+                "intermediate",
+                "discarded",
+                "outdated",
+                "unpublished"
+            ] {
+                assert_eq!(
+                    index
+                        .search_paginated(&cx, obsolete, 10, 0, true)
+                        .unwrap()
+                        .total_count,
+                    Some(0),
+                    "{obsolete} leaked from a superseded operation"
+                );
+            }
+            assert_eq!(
+                index
+                    .reader
+                    .search_paginated_on(&cx, "shared", 10, 0, true, &before)
+                    .unwrap()
+                    .total_count,
+                Some(5)
+            );
+            assert_eq!(
+                before
+                    .materialize_document_id(u32::try_from(frontier).unwrap())
+                    .as_deref(),
+                Some("replace")
+            );
+            assert_eq!(cold.doc_count().unwrap(), 3);
+            let expected = index.search_paginated(&cx, "shared", 10, 0, true).unwrap();
+            assert_eq!(expected.total_count, Some(4));
+            index.commit(&cx).await.unwrap();
+            assert_eq!(
+                index.search_paginated(&cx, "shared", 10, 0, true).unwrap(),
+                expected
+            );
+            assert_eq!(index.search_snapshot().unwrap().delta_count(), 0);
+            assert_eq!(
+                index.snapshot().unwrap().loaded_manifest().manifest.docid_high_watermark,
+                next_id + 3
+            );
+            assert!(cold.refresh(&cx).await.unwrap());
+            assert_eq!(
+                cold.search_paginated(&cx, "shared", 10, 0, true).unwrap(),
+                expected
+            );
+            drop(index);
+            let reopened = QuillSearchIndex::open(&cx, directory.path(), config)
+                .await
+                .unwrap();
+            assert_eq!(
+                reopened
+                    .search_paginated(&cx, "shared", 10, 0, true)
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(
+                reopened
+                    .reader
+                    .search_paginated_on(&cx, "shared", 10, 0, true, &before)
+                    .unwrap()
+                    .total_count,
+                Some(5)
+            );
+        });
+    }
+
+    #[test]
+    fn visible_mutations_noops_and_deletions_do_not_issue_ids_at_exhaustion() {
+        run_with_cx(|cx| async move {
+            let mut index = QuillIndex::in_memory(QuillConfig {
+                delta_budget_bytes: usize::MAX,
+                max_visibility_lag_ms: u64::MAX,
+                ..deterministic_config()
+            })
+            .unwrap();
+            let empty = index.search_snapshot().unwrap();
+            let transient = IndexableDocument::new("transient", "never visible");
+            for mutations in [
+                Vec::new(),
+                vec![
+                    QuillMutation::Delete("missing"),
+                    QuillMutation::Delete("missing")
+                ],
+                vec![
+                    QuillMutation::Upsert(&transient),
+                    QuillMutation::Delete("transient")
+                ],
+            ] {
+                assert_eq!(
+                    index.apply_mutations_visible(&cx, &mutations).await.unwrap(),
+                    QuillMutationOutcome::default()
+                );
+                assert!(Arc::ptr_eq(&empty, &index.search_snapshot().unwrap()));
+                assert_eq!(index.writer_mut().next_lease_base, 0);
+                assert!(!index.has_uncommitted_changes());
+            }
+            index
+                .index_documents(&cx, &[IndexableDocument::new("live", "survivor")])
+                .await
+                .unwrap();
+            index.commit(&cx).await.unwrap();
+            let before = index.search_snapshot().unwrap();
+            index.writer_mut().next_lease_base = MAX_GLOBAL_DOCID_EXCLUSIVE;
+            index.writer_mut().docid_allocator =
+                DocIdAllocator::open(MAX_GLOBAL_DOCID_EXCLUSIVE, 1).unwrap();
+            assert!(
+                index
+                    .apply_mutations_visible(
+                        &cx,
+                        &[
+                            QuillMutation::Delete("live"),
+                            QuillMutation::Upsert(&transient)
+                        ],
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(Arc::ptr_eq(&before, &index.search_snapshot().unwrap()));
+            assert_eq!(index.doc_count().unwrap(), 1);
+            assert_eq!(
+                index
+                    .apply_mutations_visible(
+                        &cx,
+                        &[
+                            QuillMutation::Upsert(&transient),
+                            QuillMutation::Delete("transient"),
+                            QuillMutation::Delete("live"),
+                        ],
+                    )
+                    .await
+                    .unwrap(),
+                QuillMutationOutcome {
+                    upserted: 0,
+                    deleted: 1
+                }
+            );
+            let deleted = index.search_snapshot().unwrap();
+            assert_eq!(deleted.snapshot_epoch(), before.snapshot_epoch() + 1);
+            assert_eq!(deleted.live_doc_count(), 0);
+            assert_eq!(deleted.delta_count(), 0);
+            assert_eq!(index.writer_mut().next_lease_base, MAX_GLOBAL_DOCID_EXCLUSIVE);
+            assert_eq!(
+                index
+                    .apply_mutations_visible(&cx, &[QuillMutation::Delete("live")])
+                    .await
+                    .unwrap(),
+                QuillMutationOutcome::default()
+            );
+            assert!(Arc::ptr_eq(&deleted, &index.search_snapshot().unwrap()));
+            assert_eq!(before.live_doc_count(), 1);
+        });
+    }
+
+    #[test]
+    fn visible_mutations_schema_errors_and_partial_cancellation_preserve_the_whole_batch() {
+        run_with_cx(|cx| async move {
+            let mut index = QuillIndex::from_backend(
+                IndexBackend::Memory(KeeperSnapshot::in_memory(DELTA_PARITY_SCHEMA).unwrap()),
+                DELTA_PARITY_SCHEMA,
+                QuillConfig {
+                    delta_budget_bytes: usize::MAX,
+                    max_visibility_lag_ms: u64::MAX,
+                    compaction_tombstone_density: 1.0,
+                    ..deterministic_config()
+                },
+            )
+            .unwrap();
+            let document = |id: &str, text: &str, rank| SchemaDocument {
+                id: id.into(),
+                indexed: vec![(0, id.into()), (1, text.into())],
+                numeric: vec![(2, NumericValue::U64(rank))],
+                stored: vec![(3, text.as_bytes().to_vec())],
+            };
+            index
+                .index_schema_documents(
+                    &cx,
+                    &[
+                        document("remove", "oldremove", 1),
+                        document("replace", "oldreplace", 2)
+                    ],
+                )
+                .await
+                .unwrap();
+            index.commit(&cx).await.unwrap();
+            index
+                .index_schema_documents_visible(&cx, &[document("delta", "olddelta", 3)])
+                .await
+                .unwrap();
+            let before = index.search_snapshot().unwrap();
+            let next_id = index.writer_mut().next_lease_base;
+            let revised = document("replace", "newreplace", 7);
+            let added = document("added", "newadded", 8);
+            let mut malformed = added.clone();
+            malformed.numeric[0].1 = NumericValue::I64(-1);
+            assert!(matches!(
+                index
+                    .apply_schema_mutations_visible(
+                        &cx,
+                        &[
+                            QuillMutation::Delete("remove"),
+                            QuillMutation::Delete("delta"),
+                            QuillMutation::Upsert(&revised),
+                            QuillMutation::Upsert(&malformed),
+                        ],
+                    )
+                    .await,
+                Err(QuillIndexError::Accumulator(_))
+            ));
+            assert!(Arc::ptr_eq(&before, &index.search_snapshot().unwrap()));
+            assert_eq!(index.writer_mut().next_lease_base, next_id);
+            let valid = [
+                QuillMutation::Delete("remove"),
+                QuillMutation::Delete("delta"),
+                // This malformed version is superseded and must not be analyzed.
+                QuillMutation::Upsert(&malformed),
+                QuillMutation::Upsert(&revised),
+                QuillMutation::Upsert(&added),
+            ];
+            index
+                .writer_mut()
+                .ingest_test_controls
+                .cancel_visible_delete_after_ids = Some(1);
+            assert!(matches!(
+                index
+                    .apply_schema_mutations_visible(&Cx::for_testing(), &valid)
+                    .await,
+                Err(QuillIndexError::Cancelled {
+                    phase: "visible delete analysis"
+                })
+            ));
+            index
+                .writer_mut()
+                .ingest_test_controls
+                .cancel_visible_delete_after_ids = None;
+            assert!(Arc::ptr_eq(&before, &index.search_snapshot().unwrap()));
+            index
+                .writer_mut()
+                .ingest_test_controls
+                .cancel_ingest_after_documents = Some(1);
+            assert!(matches!(
+                index
+                    .apply_schema_mutations_visible(&Cx::for_testing(), &valid)
+                    .await,
+                Err(QuillIndexError::Cancelled {
+                    phase: "visible index analysis"
+                })
+            ));
+            index
+                .writer_mut()
+                .ingest_test_controls
+                .cancel_ingest_after_documents = None;
+            assert!(Arc::ptr_eq(&before, &index.search_snapshot().unwrap()));
+            assert_eq!(index.writer_mut().next_lease_base, next_id);
+            assert!(index.writer_mut().pending_visible_batch.is_none());
+            assert!(index.writer_mut().pending_delta_seal.is_none());
+            assert_eq!(
+                index
+                    .search_paginated(&cx, "oldremove OR oldreplace OR olddelta", 10, 0, true)
+                    .unwrap()
+                    .total_count,
+                Some(3)
+            );
+            assert_eq!(
+                index
+                    .apply_schema_mutations_visible(&cx, &valid)
+                    .await
+                    .unwrap(),
+                QuillMutationOutcome {
+                    upserted: 2,
+                    deleted: 2
+                }
+            );
+            assert_eq!(index.writer_mut().next_lease_base, next_id + 2);
+            assert_eq!(index.doc_count().unwrap(), 2);
+            let page = index
+                .search_paginated(&cx, "rank:[7 TO 8]", 10, 0, true)
+                .unwrap();
+            assert_eq!(page.total_count, Some(2));
+            for (offset, (id, content)) in [
+                ("replace", b"newreplace".as_slice()),
+                ("added", b"newadded".as_slice())
+            ]
+            .iter()
+            .enumerate()
+            {
+                let docid = index.document_witness(id).unwrap().unwrap().global_docid;
+                assert_eq!(
+                    u64::from(docid),
+                    next_id + u64::try_from(offset).unwrap()
+                );
+                assert_eq!(
+                    index
+                        .search_snapshot()
+                        .unwrap()
+                        .stored_field_value(3, docid)
+                        .unwrap(),
+                    Some(content.to_vec())
+                );
+            }
+            assert_eq!(
+                index
+                    .search_paginated(&cx, "oldremove OR oldreplace OR olddelta", 10, 0, true)
+                    .unwrap()
+                    .total_count,
+                Some(0)
+            );
+            index.commit(&cx).await.unwrap();
+            assert_eq!(
+                index
+                    .search_paginated(&cx, "rank:[7 TO 8]", 10, 0, true)
+                    .unwrap(),
+                page
+            );
+            assert_eq!(before.live_doc_count(), 3);
+        });
+    }
+
+    #[test]
+    fn visible_mutations_budget_retry_retains_replacements_and_explicit_deletions() {
+        run_with_cx(|cx| async move {
+            let directory = tempfile::tempdir().unwrap();
+            let config = QuillConfig {
+                delta_budget_bytes: 1,
+                max_visibility_lag_ms: u64::MAX,
+                compaction_tombstone_density: 1.0,
+                tier_fanout: 32,
+                ..deterministic_config()
+            };
+            let mut index = QuillIndex::create(&cx, directory.path(), config.clone())
+                .await
+                .unwrap();
+            index
+                .index_documents(
+                    &cx,
+                    &[
+                        IndexableDocument::new("replace", "original shared"),
+                        IndexableDocument::new("remove", "obsolete shared"),
+                        IndexableDocument::new("keep", "survivor shared"),
+                    ],
+                )
+                .await
+                .unwrap();
+            index.commit(&cx).await.unwrap();
+            let before = index.search_snapshot().unwrap();
+            let generation = before.keeper_generation();
+            let next_id = index.writer_mut().next_lease_base;
+            let cold = QuillSearchIndex::open(&cx, directory.path(), config.clone())
+                .await
+                .unwrap();
+            let replacement = IndexableDocument::new("replace", "updated shared");
+            let mutations = [
+                QuillMutation::Delete("remove"),
+                QuillMutation::Upsert(&replacement)
+            ];
+            index
+                .writer_mut()
+                .ingest_test_controls
+                .cancel_visible_seal_after_build = true;
+            assert!(matches!(
+                index
+                    .apply_mutations_visible(&Cx::for_testing(), &mutations)
+                    .await,
+                Err(QuillIndexError::Cancelled {
+                    phase: "visible Delta install"
+                })
+            ));
+            index
+                .writer_mut()
+                .ingest_test_controls
+                .cancel_visible_seal_after_build = false;
+            assert!(Arc::ptr_eq(&before, &index.search_snapshot().unwrap()));
+            assert_eq!(index.writer_mut().next_lease_base, next_id);
+            let pending = index.writer_mut().pending_visible_batch.as_ref().unwrap();
+            assert_eq!(pending.publish_intent, PublishIntent::ExplicitDeletion);
+            assert_eq!(pending.expected_live_doc_count, 2);
+            assert_eq!(pending.successor_watermark, next_id + 1);
+            assert_eq!(pending.deltas.len(), 1);
+            assert_eq!(
+                pending.sealed_tombstones.get(&0),
+                Some(&VisibleSealedMutation::Replaced)
+            );
+            assert_eq!(
+                pending.sealed_tombstones.get(&1),
+                Some(&VisibleSealedMutation::Deleted)
+            );
+            assert!(index.writer_mut().pending_delta_seal.is_none());
+            assert!(
+                index
+                    .apply_mutations_visible(&cx, &mutations)
+                    .await
+                    .is_err()
+            );
+            let collision = directory
+                .path()
+                .join(format!(".tmp-manifest-{}", generation + 1));
+            std::fs::write(&collision, b"preserved mixed mutation conflict").unwrap();
+            assert!(matches!(
+                index.commit(&cx).await,
+                Err(QuillIndexError::Keeper(KeeperError::TempConflict { .. }))
+            ));
+            assert!(Arc::ptr_eq(&before, &index.search_snapshot().unwrap()));
+            assert!(index.writer_mut().pending_visible_batch.is_none());
+            let pending = index.writer_mut().pending_delta_seal.as_ref().unwrap();
+            assert_eq!(pending.publish_intent, PublishIntent::ExplicitDeletion);
+            assert_eq!(pending.prepared.live_doc_count, 2);
+            let retained_segments = pending
+                .encoded
+                .iter()
+                .map(|segment| segment.header().segment_id)
+                .collect::<Vec<_>>();
+            assert_eq!(retained_segments.len(), 1);
+            assert_eq!(cold.doc_count().unwrap(), 3);
+            std::fs::rename(
+                &collision,
+                directory.path().join("preserved-mixed-mutation-conflict")
+            )
+            .unwrap();
+            index.commit(&cx).await.unwrap();
+            assert_eq!(
+                index.search_snapshot().unwrap().keeper_generation(),
+                generation + 1
+            );
+            assert_eq!(index.doc_count().unwrap(), 2);
+            assert_eq!(index.writer_mut().next_lease_base, next_id + 1);
+            assert!(!index.has_uncommitted_changes());
+            assert!(index.document_witness("remove").unwrap().is_none());
+            assert_eq!(
+                u64::from(
+                    index
+                        .document_witness("replace")
+                        .unwrap()
+                        .unwrap()
+                        .global_docid
+                ),
+                next_id
+            );
+            assert!(retained_segments.iter().all(|segment_id| {
+                index
+                    .snapshot()
+                    .unwrap()
+                    .segments()
+                    .iter()
+                    .any(|segment| segment.manifest().segment_id == *segment_id)
+            }));
+            assert_eq!(
+                index
+                    .search_paginated(&cx, "original OR obsolete", 10, 0, true)
+                    .unwrap()
+                    .total_count,
+                Some(0)
+            );
+            let expected = index.search_paginated(&cx, "shared", 10, 0, true).unwrap();
+            assert_eq!(expected.total_count, Some(2));
+            assert!(cold.refresh(&cx).await.unwrap());
+            assert_eq!(
+                cold.search_paginated(&cx, "shared", 10, 0, true).unwrap(),
+                expected
+            );
+            drop(index);
+            let reopened = QuillSearchIndex::open(&cx, directory.path(), config)
+                .await
+                .unwrap();
+            assert_eq!(
+                reopened
+                    .search_paginated(&cx, "shared", 10, 0, true)
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(
+                reopened
+                    .reader
+                    .search_paginated_on(&cx, "shared", 10, 0, true, &before)
+                    .unwrap()
+                    .total_count,
+                Some(3)
             );
         });
     }

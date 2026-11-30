@@ -58,10 +58,10 @@ pub use index::{
 };
 pub use index::{
     ParallelIngestTerminal, QUILL_LEXICAL_BACKEND, QuillClauseKind, QuillDocumentWitness, QuillHit,
-    QuillIndex, QuillIndexError, QuillObservedUpsert, QuillScaleoutRoute, QuillScaleoutWitness,
-    QuillScoreExplanation, QuillSearchIndex, QuillSearchResult, QuillSearchSession,
-    QuillSearchSnapshot, QuillSnapshotIndex, QuillSnippetHit, QuillTermScore,
-    RootBoundQuillSearchIndex, SchemaDocument, SnapshotError, SnapshotPublisher,
+    QuillIndex, QuillIndexError, QuillMutation, QuillMutationOutcome, QuillObservedUpsert,
+    QuillScaleoutRoute, QuillScaleoutWitness, QuillScoreExplanation, QuillSearchIndex,
+    QuillSearchResult, QuillSearchSession, QuillSearchSnapshot, QuillSnapshotIndex, QuillSnippetHit,
+    QuillTermScore, RootBoundQuillSearchIndex, SchemaDocument, SnapshotError, SnapshotPublisher,
     indexable_document_content_hash,
 };
 #[cfg(feature = "profile-internals")]
