@@ -733,7 +733,18 @@ impl FileProtector {
     #[allow(clippy::too_many_lines)]
     #[allow(unsafe_code)] // Mmap::map requires unsafe for memory-mapped I/O.
     pub fn repair_file(&self, path: &Path, sidecar_path: &Path) -> SearchResult<FileRepairOutcome> {
-        self.repair_file_from(path, path, sidecar_path, None)
+        self.repair_file_with_backup(path, sidecar_path, None)
+    }
+
+    /// Preserve the pinned source before publishing a proven repair. Healthy
+    /// and unrecoverable inputs leave both the source and any prior backup alone.
+    pub(crate) fn repair_file_with_backup(
+        &self,
+        path: &Path,
+        sidecar_path: &Path,
+        backup: Option<(&fs::File, &Path)>,
+    ) -> SearchResult<FileRepairOutcome> {
+        self.repair_file_from(path, path, sidecar_path, None, backup)
     }
 
     /// Reconstruct a protected source into owned bytes without publishing a
@@ -780,6 +791,7 @@ impl FileProtector {
         source_path: &Path,
         sidecar_path: &Path,
         verified_decode: Option<(RepairTrailerHeader, Vec<RepairSymbol>)>,
+        backup: Option<(&fs::File, &Path)>,
     ) -> SearchResult<FileRepairOutcome> {
         self.metrics.record_repair_attempt();
         let recovered =
@@ -797,7 +809,17 @@ impl FileProtector {
                 bytes,
                 symbols_used,
             } => {
-                if let Err(error) = write_durable(dest_path, &bytes) {
+                let publish = || -> std::io::Result<()> {
+                    if let Some((mut source, backup_path)) = backup {
+                        publish_durable(backup_path, |out| {
+                            out.set_permissions(source.metadata()?.permissions())?;
+                            std::io::copy(&mut source, out)?;
+                            Ok(())
+                        })?;
+                    }
+                    write_durable(dest_path, &bytes)
+                };
+                if let Err(error) = publish() {
                     self.metrics.record_repair_failure();
                     return Err(error.into());
                 }
@@ -1144,7 +1166,8 @@ impl FileProtector {
 
         let repair_start = Instant::now();
         let source_path_to_read = if had_source { &backup_path } else { path };
-        let outcome = self.repair_file_from(path, source_path_to_read, &sidecar, verified_decode);
+        let outcome =
+            self.repair_file_from(path, source_path_to_read, &sidecar, verified_decode, None);
         let repair_time = repair_start.elapsed();
 
         self.finalize_repair(
@@ -1666,6 +1689,13 @@ fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
 /// durable even under sudden power loss.  Used for repair outputs and
 /// other writes where silent data loss would be unacceptable.
 fn write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    publish_durable(path, |out| out.write_all(data))
+}
+
+fn publish_durable(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     // Concurrent repairs of files with the same stem, or concurrent sidecar
     // writers, must never open the same staging inode. A complete image is
     // installed only after its own descriptor has been flushed to disk.
@@ -1689,7 +1719,7 @@ fn write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
         builder.permissions(permissions);
     }
     let mut staged = builder.tempfile_in(parent)?;
-    staged.write_all(data)?;
+    write(staged.as_file_mut())?;
     staged.as_file().sync_all()?;
     staged.persist(path).map_err(|error| error.error)?;
     #[cfg(unix)]
@@ -1897,7 +1927,9 @@ mod tests {
         corrupt[0] ^= 0xff;
         std::fs::write(&source, corrupt).unwrap();
         assert!(matches!(
-            protector.repair_file(&source, &protected.sidecar_path).unwrap(),
+            protector
+                .repair_file(&source, &protected.sidecar_path)
+                .unwrap(),
             FileRepairOutcome::Repaired { .. }
         ));
         assert_eq!(std::fs::read(&source).unwrap(), original);
@@ -1921,7 +1953,13 @@ mod tests {
         std::fs::create_dir(&blocked_destination).expect("occupy publication destination");
 
         protector
-            .repair_file_from(&blocked_destination, &source, &protected.sidecar_path, None)
+            .repair_file_from(
+                &blocked_destination,
+                &source,
+                &protected.sidecar_path,
+                None,
+                None,
+            )
             .expect_err("publishing over a directory must fail");
         let metrics = protector.metrics_snapshot();
         assert_eq!(metrics.repair_attempts, 1);

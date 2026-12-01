@@ -377,7 +377,7 @@ impl FsviProtector {
             .as_ref()
             .map(|file| acquire_exclusive_fsvi_writer_lock(file, fsvi_path))
             .transpose()?;
-        let (hash_before, len, had_source) = match source_lock.as_ref() {
+        let (hash_before, len) = match source_lock.as_ref() {
             Some(file) => {
                 let len = file.metadata().map_err(SearchError::Io)?.len();
                 let hash_before = if len == 0 {
@@ -388,44 +388,31 @@ impl FsviProtector {
                     let mmap = unsafe { Mmap::map(file).map_err(SearchError::Io)? };
                     xxh3_64(&mmap)
                 };
-                (hash_before, len, true)
+                (hash_before, len)
             }
-            None => (0, 0, false),
+            None => (0, 0),
         };
 
-        let backup_path = if had_source {
-            let mut backup_name = fsvi_path.as_os_str().to_os_string();
-            backup_name.push(".corrupted");
-            let backup_path = PathBuf::from(backup_name);
-            fs::copy(fsvi_path, &backup_path).map_err(SearchError::Io)?;
-            debug!(
-                backup = %backup_path.display(),
-                "backed up corrupted FSVI file before repair"
-            );
-            Some(backup_path)
-        } else {
-            None
-        };
-
-        // Attempt repair
-        let outcome = self.protector.repair_file(fsvi_path, &sidecar_path)?;
+        let mut backup_name = fsvi_path.as_os_str().to_os_string();
+        backup_name.push(".corrupted");
+        let backup_path = PathBuf::from(backup_name);
+        let backup = source_lock
+            .as_ref()
+            .map(|file| (file, backup_path.as_path()));
+        let outcome = self
+            .protector
+            .repair_file_with_backup(fsvi_path, &sidecar_path, backup)?;
 
         let decode_time = start.elapsed();
 
         match outcome {
-            FileRepairOutcome::NotNeeded => {
-                // Clean up unnecessary backup
-                if let Some(path) = &backup_path {
-                    let _ = fs::remove_file(path);
-                }
-                Ok(FsviRepairResult {
-                    bytes_written: usize::try_from(len).unwrap_or(usize::MAX),
-                    symbols_used: 0,
-                    decode_time,
-                    source_hash_before: hash_before,
-                    source_hash_after: hash_before,
-                })
-            }
+            FileRepairOutcome::NotNeeded => Ok(FsviRepairResult {
+                bytes_written: usize::try_from(len).unwrap_or(usize::MAX),
+                symbols_used: 0,
+                decode_time,
+                source_hash_before: hash_before,
+                source_hash_after: hash_before,
+            }),
             FileRepairOutcome::Repaired {
                 bytes_written,
                 symbols_used,
@@ -481,13 +468,8 @@ impl FsviProtector {
                     ?reason,
                     symbols_received,
                     k_required,
-                    "FSVI repair failed, restoring backup"
+                    "FSVI repair could not reconstruct the source"
                 );
-
-                // Restore the backup
-                if let Some(path) = &backup_path {
-                    fs::copy(path, fsvi_path).map_err(SearchError::Io)?;
-                }
 
                 Err(SearchError::IndexCorrupted {
                     path: fsvi_path.to_path_buf(),
@@ -734,7 +716,9 @@ mod tests {
         let native = temp.path().join(OsStr::from_bytes(b"index-\xff.fsvi"));
         let sibling = temp.path().join("index-\u{fffd}.fsvi");
         assert_eq!(native.display().to_string(), sibling.display().to_string());
-        let native_backup = temp.path().join(OsStr::from_bytes(b"index-\xff.fsvi.corrupted"));
+        let native_backup = temp
+            .path()
+            .join(OsStr::from_bytes(b"index-\xff.fsvi.corrupted"));
         let sibling_backup = sibling.with_extension("fsvi.corrupted");
         let protector = make_protector();
         let original = vec![0x34; 512];
@@ -746,7 +730,10 @@ mod tests {
         let protected = protector.protect_atomic(&native).unwrap();
         protector.protect_atomic(&sibling).unwrap();
         assert_eq!(protected.sidecar_path, FsviProtector::sidecar_path(&native));
-        assert_ne!(protected.sidecar_path, FsviProtector::sidecar_path(&sibling));
+        assert_ne!(
+            protected.sidecar_path,
+            FsviProtector::sidecar_path(&sibling)
+        );
         assert_eq!(protector.verify(&native).unwrap(), FsviVerifyResult::Intact);
         let mut damaged = original.clone();
         damaged[0] ^= 0xff;
@@ -757,7 +744,10 @@ mod tests {
         assert_eq!(std::fs::read(&native_backup).unwrap(), damaged);
         assert_eq!(std::fs::read(&sibling).unwrap(), other);
         assert_eq!(std::fs::read(&sibling_backup).unwrap(), b"prior backup");
-        assert_eq!(protector.verify(&sibling).unwrap(), FsviVerifyResult::Intact);
+        assert_eq!(
+            protector.verify(&sibling).unwrap(),
+            FsviVerifyResult::Intact
+        );
     }
 
     /// A real duplicated descriptor retains the open-file description used by
@@ -1079,6 +1069,42 @@ mod tests {
         // Content is restored
         let restored = std::fs::read(&path).expect("read restored");
         assert_eq!(restored, payload);
+    }
+
+    #[test]
+    fn repeat_repair_preserves_original_corruption_backup() {
+        let path = temp_path("repeat-repair");
+        let backup = path.with_extension("fsvi.corrupted");
+        let protector = make_protector();
+        let original = vec![0xa5; 700];
+        let mut damaged = original.clone();
+        damaged[0] ^= 0xff;
+        std::fs::write(&path, &original).unwrap();
+        protector.protect_atomic(&path).unwrap();
+        std::fs::write(&path, &damaged).unwrap();
+
+        protector.repair(&path).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), damaged);
+        let repeated = protector.repair(&path).unwrap();
+        assert_eq!(repeated.symbols_used, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read(&backup).unwrap(), damaged);
+    }
+
+    #[test]
+    fn failed_decode_preserves_source_and_prior_backup() {
+        let path = temp_path("unrecoverable-backup");
+        let backup = path.with_extension("fsvi.corrupted");
+        let protector = make_unrepairable_protector();
+        std::fs::write(&path, vec![0x36; 700]).unwrap();
+        protector.protect_atomic(&path).unwrap();
+        let damaged = vec![0xaa; 700];
+        std::fs::write(&path, &damaged).unwrap();
+        std::fs::write(&backup, b"prior evidence").unwrap();
+
+        assert!(protector.repair(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        assert_eq!(std::fs::read(&backup).unwrap(), b"prior evidence");
     }
 
     #[test]
