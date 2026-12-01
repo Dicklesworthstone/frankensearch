@@ -406,9 +406,8 @@ impl NativeGenerationDeletion {
                     &mut invariant.kind
                 {
                     *expected_total = physical_rows;
-                    invariant.description =
-                        "Retained physical vector rows, including tombstones, match each admitted tier"
-                            .to_owned();
+                    "Retained physical vector rows, including tombstones, match each admitted tier"
+                        .clone_into(&mut invariant.description);
                 }
             }
             if let Some((_, receipt)) = &quality_graph {
