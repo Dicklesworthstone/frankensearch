@@ -2850,7 +2850,6 @@ impl VectorIndex {
         #[cfg(test)]
         tests::probe_rewrite_publication(&path);
         sync_replaced_entry(&path)?;
-        remove_durability_sidecar(&path);
         if incumbent.is_some() {
             // An acknowledged predecessor WAL stays available until the new
             // directory entry is durable. The locked successor cannot acquire
@@ -3147,6 +3146,9 @@ impl VectorIndex {
             .iter()
             .filter(|entry| to_delete.contains(entry.doc_id.as_str()))
             .count();
+        if !main_rows.is_empty() {
+            invalidate_durability_sidecar(&self.path)?;
+        }
         for (index, &(row, flags)) in main_rows.iter().enumerate() {
             if let Err(error) = self.set_record_flags(row, flags | RECORD_FLAG_TOMBSTONE) {
                 // flush_range can fail after the mmap bytes were changed.
@@ -3173,15 +3175,10 @@ impl VectorIndex {
             // The rename/unlink is already visible to the next opener. From
             // this point restoring the old rows would resurrect them in memory.
             self.wal_entries = survivors;
-            if !main_rows.is_empty() {
-                remove_durability_sidecar(&self.path);
-            }
             if let Err(error) = sync_replaced_entry(&wal_path) {
                 self.mutation_recovery_field = Some("fsvi.delete_recovery");
                 return Err(error);
             }
-        } else if !main_rows.is_empty() {
-            remove_durability_sidecar(&self.path);
         }
         Ok(main_rows.len() + wal_removed)
     }
@@ -3199,7 +3196,6 @@ impl VectorIndex {
         }
         if let Some(error) = failure {
             self.mutation_recovery_field = Some("fsvi.delete_recovery");
-            remove_durability_sidecar(&self.path);
             return SearchError::SubsystemError {
                 subsystem: "fsvi-delete",
                 source: format!(
@@ -3545,6 +3541,7 @@ impl VectorIndex {
         // The durable WAL shadows every older main row with this exact ID.
         // Retire every copy best-effort, so a main-only lookup cannot keep
         // selecting a duplicate. Readers handle the pre-tombstone crash window.
+        let mut invalidated_fec = false;
         for slot in incoming_start..self.wal_entries.len() {
             let hash = self.wal_entries[slot].doc_id_hash;
             let Ok(Some((start, end))) = self.hash_range(hash) else {
@@ -3559,6 +3556,14 @@ impl VectorIndex {
                         != Some(self.wal_entries[slot].doc_id.as_str())
                 {
                     continue;
+                }
+                if !invalidated_fec {
+                    if let Err(error) = invalidate_durability_sidecar(&self.path) {
+                        tracing::warn!(path = %self.path.display(), %error,
+                            "keeping the protected main unchanged; the acknowledged WAL shadows it");
+                        return Ok(());
+                    }
+                    invalidated_fec = true;
                 }
                 if let Err(error) =
                     self.set_record_flags(candidate, record.flags | RECORD_FLAG_TOMBSTONE)
@@ -3802,6 +3807,7 @@ impl VectorIndex {
         // locked predecessor or a locked successor at the published path.
         let lock = Self::lock_file(&self.path, file, true).map_err(|error| error.error)?;
         let mut replacement = Self::map_locked_main(lock)?;
+        invalidate_durability_sidecar(&self.path)?;
         replace_with_staged(staged, &self.path, true)?;
         #[cfg(test)]
         tests::probe_rewrite_publication(&self.path);
@@ -3812,7 +3818,6 @@ impl VectorIndex {
         }
         replacement.wal_config = self.wal_config.clone();
         *self = replacement;
-        remove_durability_sidecar(&self.path);
         if let Err(error) = sync_replaced_entry(&self.path) {
             // The new inode is already visible. Keep its lock and mapping,
             // and leave the WAL in place until a fresh writer reconciles the
@@ -4729,7 +4734,6 @@ impl VectorIndexWriter {
             publish_staged_main(staged, &self.path, incumbent.as_ref(), true)?;
             #[cfg(unix)]
             sync_parent_directory(&self.path)?;
-            remove_durability_sidecar(&self.path);
         }
 
         debug!(
@@ -6990,8 +6994,20 @@ fn publish_staged_main(
                 "publication destination changed before installation",
             ));
         }
+        invalidate_durability_sidecar(destination).map_err(std::io::Error::other)?;
         replace_with_staged(staged, destination, remove_on_failure)
     } else {
+        // A missing main can still have a recoverable FEC. No creator owns
+        // that orphan, or the FEC of a racing winner, until no-clobber wins.
+        let fec = durability_sidecar_path(destination);
+        match fs::symlink_metadata(&fec) {
+            Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
+                format!("orphan repair sidecar {}; recover or remove it before creating an index", fec.display()))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        #[cfg(unix)]
+        sync_parent_directory(destination).map_err(std::io::Error::other)?;
         // A creator that observed an absent destination cannot overwrite a
         // generation that appeared while it was staging or checking sidecars.
         staged
@@ -7033,30 +7049,25 @@ pub(crate) fn replace_with_staged(
     Ok(())
 }
 
-/// Drop the durability crate's `<fsvi>.fec` repair sidecar after the main
-/// file's bytes change (compaction, vacuum, `finish`, in-place tombstones).
-///
-/// The sidecar is a `RaptorQ` encoding of the exact bytes it was built from;
-/// a stale one would let a later repair "restore" the previous contents and
-/// silently discard everything written since (observed: a watcher's shutdown
-/// compaction followed by `fsfs compact` dropped a merged record). The file
-/// owner drops it here; publishers re-protect after they finish writing.
-fn remove_durability_sidecar(fsvi_path: &Path) {
-    let mut sidecar = fsvi_path.as_os_str().to_os_string();
+fn durability_sidecar_path(path: &Path) -> PathBuf {
+    let mut sidecar = path.as_os_str().to_owned();
     sidecar.push(".fec");
-    let sidecar = PathBuf::from(sidecar);
-    match fs::remove_file(&sidecar) {
-        Ok(()) => tracing::debug!(
-            path = %sidecar.display(),
-            "durability sidecar removed after the FSVI bytes changed"
-        ),
+    PathBuf::from(sidecar)
+}
+
+/// Invalidate the previous repair image before changing any main bytes.
+/// A failed unlink or barrier leaves the selected generation untouched. Also
+/// stabilize an observed absence: an earlier failed barrier could otherwise
+/// make the old FEC reappear beside the new generation after power loss.
+fn invalidate_durability_sidecar(path: &Path) -> SearchResult<()> {
+    match fs::remove_file(durability_sidecar_path(path)) {
+        Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => tracing::warn!(
-            path = %sidecar.display(),
-            error = %error,
-            "stale durability sidecar could not be removed; a later repair would restore old bytes"
-        ),
+        Err(error) => return Err(error.into()),
     }
+    #[cfg(unix)]
+    sync_parent_directory(path)?;
+    Ok(())
 }
 
 fn map_lock_error(
@@ -12602,6 +12613,37 @@ mod tests {
     /// A `RaptorQ` sidecar encodes exact bytes; every write that changes the
     /// main file must drop it, or a later repair restores stale contents.
     #[test]
+    fn blocked_fec_retirement_preserves_main_bytes_and_acknowledged_wal() {
+        let path = temp_index_path("blocked-fec");
+        let mut builder = VectorIndex::create(&path, "old", 2).unwrap();
+        builder.write_record("live", &[1.0, 0.0]).unwrap();
+        builder.finish().unwrap();
+        let original = fs::read(&path).unwrap();
+        let fec = durability_sidecar_path(&path);
+        fs::create_dir(&fec).unwrap();
+        assert!(VectorIndex::create(&path, "new", 2).unwrap().finish().is_err());
+        let mut owner = VectorIndex::open_writer(&path).unwrap();
+        assert!(owner.soft_delete("live").is_err());
+        owner.append("live", &[0.0, 1.0]).unwrap();
+        assert_eq!(owner.wal_record_count(), 1);
+        assert_eq!(owner.tombstone_count(), 0);
+        assert!(owner.compact().is_err());
+        drop(owner);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(VectorIndex::open_read_only(&path).unwrap().wal_record_count(), 1);
+    }
+
+    #[test]
+    fn fresh_creation_preserves_an_orphan_repair_image() {
+        let path = temp_index_path("orphan-protected");
+        let fec = durability_sidecar_path(&path);
+        fs::write(&fec, b"last remaining recovery data").unwrap();
+        assert!(VectorIndex::create(&path, "new", 2).unwrap().finish().is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(&fec).unwrap(), b"last remaining recovery data");
+    }
+
+    #[test]
     fn main_file_writes_remove_the_durability_sidecar() {
         let path = temp_index_path("sidecar-invalidated-by-writes");
         let dim = 4;
@@ -12614,6 +12656,7 @@ mod tests {
         writer
             .write_record("main-1", &sample_vector(0.5, dim))
             .expect("write");
+        VectorIndex::create(&path, "predecessor", dim).unwrap().finish().unwrap();
         std::fs::write(&sidecar, b"stale sidecar from before finish").expect("plant sidecar");
         writer.finish().expect("finish");
         assert!(
