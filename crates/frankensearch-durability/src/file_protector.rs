@@ -524,18 +524,7 @@ impl FileProtector {
         let trailer = serialize_repair_trailer(&header, &repair_symbols)?;
 
         let sidecar_path = Self::sidecar_path(path);
-        // Atomic write: write to a temp file, fsync, then rename to the final
-        // path.  This prevents a crash mid-write from leaving a corrupt
-        // partial sidecar at the final path.
-        {
-            let tmp_path = sidecar_path.with_extension("fec.tmp");
-            let mut file = fs::File::create(&tmp_path)?;
-            file.write_all(&trailer)?;
-            file.sync_all()?;
-            fs::rename(&tmp_path, &sidecar_path)?;
-            #[cfg(unix)]
-            sync_parent_directory(&sidecar_path)?;
-        }
+        write_durable(&sidecar_path, &trailer)?;
 
         info!(
             path = %path.display(),
@@ -1677,26 +1666,35 @@ fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
 /// durable even under sudden power loss.  Used for repair outputs and
 /// other writes where silent data loss would be unacceptable.
 fn write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    // Atomic write: write to a temp file, fsync, then rename.  File::create
-    // truncates immediately — a crash after truncation but before write_all
-    // completes would lose both the original and the new data.
-    let tmp_path = path.with_extension("durable.tmp");
-    let result = (|| {
-        let mut file = fs::File::create(&tmp_path)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        fs::rename(&tmp_path, path)?;
-        // The rename lives in the directory entry; without syncing the parent
-        // a power loss can undo the rename even though the data blocks are
-        // durable (bd-xx286, same idiom as the sidecar publication above).
-        #[cfg(unix)]
-        sync_parent_directory(path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+    // Concurrent repairs of files with the same stem, or concurrent sidecar
+    // writers, must never open the same staging inode. A complete image is
+    // installed only after its own descriptor has been flushed to disk.
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".frankensearch-durable-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Preserve permission restrictions on a replaced artifact. New
+        // outputs retain File::create's normal 0666 subject to the umask.
+        let permissions = match fs::metadata(path) {
+            Ok(metadata) => fs::Permissions::from_mode(metadata.permissions().mode() & 0o777),
+            Err(error) if error.kind() == ErrorKind::NotFound => fs::Permissions::from_mode(0o666),
+            Err(error) => return Err(error),
+        };
+        builder.permissions(permissions);
     }
-    result
+    let mut staged = builder.tempfile_in(parent)?;
+    staged.write_all(data)?;
+    staged.as_file().sync_all()?;
+    staged.persist(path).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    sync_parent_directory(path)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1883,6 +1881,32 @@ mod tests {
     }
 
     #[test]
+    fn protection_and_repair_preserve_neighboring_staging_names() {
+        let protector = FileProtector::new(Arc::new(MockRepairCodec), test_config()).unwrap();
+        let source = temp_path("staging-neighbors");
+        let original = vec![0x58; 700];
+        std::fs::write(&source, &original).unwrap();
+        let sidecar_neighbor = FileProtector::sidecar_path(&source).with_extension("fec.tmp");
+        let repair_neighbor = source.with_extension("durable.tmp");
+        for neighbor in [&sidecar_neighbor, &repair_neighbor] {
+            std::fs::write(neighbor, b"unrelated file").unwrap();
+        }
+
+        let protected = protector.protect_file(&source).unwrap();
+        let mut corrupt = original.clone();
+        corrupt[0] ^= 0xff;
+        std::fs::write(&source, corrupt).unwrap();
+        assert!(matches!(
+            protector.repair_file(&source, &protected.sidecar_path).unwrap(),
+            FileRepairOutcome::Repaired { .. }
+        ));
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        for neighbor in [&sidecar_neighbor, &repair_neighbor] {
+            assert_eq!(std::fs::read(neighbor).unwrap(), b"unrelated file");
+        }
+    }
+
+    #[test]
     fn failed_repair_publication_records_a_failure() {
         let protector =
             FileProtector::new(Arc::new(MockRepairCodec), test_config()).expect("protector");
@@ -1893,12 +1917,12 @@ mod tests {
         let mut corrupted = payload;
         corrupted[23] ^= 0xff;
         std::fs::write(&source, &corrupted).expect("corrupt source");
-        std::fs::create_dir(source.with_extension("durable.tmp"))
-            .expect("occupy durable staging path with a directory");
+        let blocked_destination = source.with_extension("blocked");
+        std::fs::create_dir(&blocked_destination).expect("occupy publication destination");
 
         protector
-            .repair_file(&source, &protected.sidecar_path)
-            .expect_err("publication through an occupied staging path must fail");
+            .repair_file_from(&blocked_destination, &source, &protected.sidecar_path, None)
+            .expect_err("publishing over a directory must fail");
         let metrics = protector.metrics_snapshot();
         assert_eq!(metrics.repair_attempts, 1);
         assert_eq!(metrics.repair_successes, 0);

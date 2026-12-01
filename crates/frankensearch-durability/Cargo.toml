@@ -21,6 +21,7 @@ memmap2 = { workspace = true }
 rustix = { version = "1.1.5", features = ["fs"] }
 libc = "0.2"
 raptorq = "2.0.2"
+tempfile = "3.27"
 
 [features]
 # Engine-neutral by construction (bd-tkjm): durability primitives compose with
@@ -32,7 +33,6 @@ bench-internals = []
 
 [dev-dependencies]
 criterion = { workspace = true }
-tempfile = "3.27"
 
 [[bench]]
 name = "durability_bench"
