@@ -881,6 +881,12 @@ impl FsviMapLock {
         }
     }
 
+    fn file(&self) -> &File {
+        match self {
+            Self::Shared { file, .. } | Self::Exclusive { file, .. } => file,
+        }
+    }
+
     fn path(&self) -> &Path {
         match self {
             Self::Shared { path, .. } | Self::Exclusive { path, .. } => path,
@@ -2397,6 +2403,26 @@ impl VectorIndex {
         let absolute = std::path::absolute(path).map_err(SearchError::Io)?;
         let path = absolute.as_path();
         let file = open_fsvi_main_file(path, writer).map_err(|e| fsvi_open_error(path, e))?;
+        Self::lock_current_file(path, file, writer)
+    }
+
+    fn lock_current_file(path: &Path, file: File, writer: bool) -> Result<FsviMapLock, FsviOpenError> {
+        let guard = Self::lock_file(path, file, writer)?;
+        // A contender can open the predecessor, pause, then acquire that
+        // obsolete inode's lock after a completed rewrite. Check the binding
+        // under the lock before opening the pathname's WAL or mapping bytes.
+        if !locked_file_is_selected(guard.file(), path).map_err(SearchError::Io)? {
+            return Err(SearchError::InvalidConfig {
+                field: "fsvi.map_identity".to_owned(),
+                value: path.display().to_string(),
+                reason: "FSVI was replaced during lock acquisition; reopen the selected file".to_owned(),
+            }
+            .into());
+        }
+        Ok(guard)
+    }
+
+    fn lock_file(path: &Path, file: File, writer: bool) -> Result<FsviMapLock, FsviOpenError> {
         let acquired = Instant::now();
         let map_lock = if writer {
             file.try_lock().map_err(|error| {
@@ -2453,10 +2479,7 @@ impl VectorIndex {
     }
 
     #[allow(unsafe_code)] // memmap constructors require unsafe for memory-mapped I/O.
-    fn prepare_locked(
-        map_lock: FsviMapLock,
-        recover_torn_header: bool,
-    ) -> SearchResult<(Self, WalOpenRecovery)> {
+    fn map_locked_main(map_lock: FsviMapLock) -> SearchResult<Self> {
         let path = map_lock.path();
         let data = match &map_lock {
             FsviMapLock::Exclusive { file, .. } => VectorIndexData::Mutable(unsafe {
@@ -2484,6 +2507,30 @@ impl VectorIndex {
             );
         }
 
+        Ok(Self {
+            path: path.to_path_buf(),
+            data,
+            map_lock: Some(map_lock),
+            metadata,
+            records_offset,
+            strings_offset,
+            vectors_offset,
+            wal_entries: Vec::new(),
+            wal_config: WalConfig::default(),
+            mutation_recovery_field: None,
+            vectors_i8: OnceLock::new(),
+            vectors_i8_building: AtomicBool::new(false),
+            vectors_nibbles: OnceLock::new(),
+        })
+    }
+
+    fn prepare_locked(
+        map_lock: FsviMapLock,
+        recover_torn_header: bool,
+    ) -> SearchResult<(Self, WalOpenRecovery)> {
+        let mut index = Self::map_locked_main(map_lock)?;
+        let path = &index.path;
+        let metadata = &index.metadata;
         // Load WAL entries if a sidecar file exists.
         let wal_path = wal::wal_path_for(path);
         // Only a single writer open can recover a malformed header here.
@@ -2532,31 +2579,19 @@ impl VectorIndex {
             WalOpenRecovery::KeepPrefix(valid_len)
         };
 
-        Ok((
-            Self {
-                path: path.to_path_buf(),
-                data,
-                map_lock: Some(map_lock),
-                metadata,
-                records_offset,
-                strings_offset,
-                vectors_offset,
-                wal_entries,
-                wal_config: WalConfig::default(),
-                mutation_recovery_field: None,
-                vectors_i8: OnceLock::new(),
-                vectors_i8_building: AtomicBool::new(false),
-                vectors_nibbles: OnceLock::new(),
-            },
-            recovery,
-        ))
+        index.wal_entries = wal_entries;
+        Ok((index, recovery))
     }
 
     fn recover_wal_after_open(&self, recovery: WalOpenRecovery) -> SearchResult<()> {
         let wal_path = wal::wal_path_for(&self.path);
         match recovery {
             WalOpenRecovery::RemoveStale => {
-                // Future appends must not land behind a stale generation header.
+                // Stabilize the observed main binding before retiring a WAL it
+                // absorbed. Otherwise a crash could recover the predecessor
+                // main after its only copy of recent rows was unlinked.
+                #[cfg(unix)]
+                sync_parent_directory(&self.path)?;
                 wal::remove_wal(&wal_path)?;
             }
             WalOpenRecovery::KeepPrefix(valid_len) if wal_path.try_exists()? => {
@@ -3073,7 +3108,7 @@ impl VectorIndex {
             if !main_rows.is_empty() {
                 remove_durability_sidecar(&self.path);
             }
-            if let Err(error) = sync_replaced_wal(&wal_path) {
+            if let Err(error) = sync_replaced_entry(&wal_path) {
                 self.mutation_recovery_field = Some("fsvi.delete_recovery");
                 return Err(error);
             }
@@ -3414,7 +3449,7 @@ impl VectorIndex {
         if superseded_resident {
             match self.replace_wal_sidecar(&wal_path, &self.wal_entries) {
                 Ok(()) => {
-                    if let Err(error) = sync_replaced_wal(&wal_path) {
+                    if let Err(error) = sync_replaced_entry(&wal_path) {
                         // Both the original and rewritten WAL contain the
                         // acknowledged update. A later append to just one
                         // inode is unsafe until the binding becomes durable.
@@ -3597,16 +3632,12 @@ impl VectorIndex {
             next_generation(self.metadata.compaction_gen),
         )?;
 
-        // After rewrite_index succeeds, clear in-memory WAL state immediately
-        // (the data is now in the main index). If remove_wal fails, the stale
-        // WAL file on disk will be detected and discarded on next open() via
-        // the generation counter.
-        self.wal_entries.clear();
-
-        // Then try to remove the WAL file (best-effort).
+        // Retire the absorbed WAL only after the replacement main is durable.
+        // A failed unlink is recognized as stale on the next writer open.
         let wal_path = wal::wal_path_for(&self.path);
         if let Err(e) = wal::remove_wal(&wal_path) {
-            tracing::warn!("failed to remove WAL file after compaction: {e}");
+            self.mutation_recovery_field = Some("fsvi.rewrite_recovery");
+            tracing::warn!("compact committed but WAL cleanup failed; reopen before writing: {e}");
         }
 
         let elapsed = start.elapsed();
@@ -3645,7 +3676,7 @@ impl VectorIndex {
 
     #[allow(clippy::too_many_lines)]
     fn rewrite_index(&mut self, sources: &[MergeSource], new_gen: u8) -> SearchResult<()> {
-        self.legacy_writer_file("rewrite_index")?;
+        let incumbent = self.legacy_writer_file("rewrite_index")?;
         let record_count = sources.len();
         let records_bytes = record_count.checked_mul(RECORD_SIZE_BYTES).ok_or_else(|| {
             SearchError::InvalidConfig {
@@ -3734,161 +3765,110 @@ impl VectorIndex {
             }
         })?;
 
-        // Open temp file
-        let tmp_path = temporary_output_path(&self.path);
+        let (mut file, staged) =
+            tempfile::NamedTempFile::new_in(snapshot_parent_or_current(&self.path))?.into_parts();
+        {
+            let mut writer = BufWriter::with_capacity(256 * 1024, &mut file);
 
-        // Helper: perform all I/O into tmp_path, rename atomically, and reload.
-        // If anything fails after the temp file is created, we clean it up.
-        let result = (|| -> SearchResult<()> {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp_path)?;
-            {
-                let mut writer = BufWriter::with_capacity(256 * 1024, &mut file);
+            // Pass 2: Write Header and Record Table
+            let mut header_prefix = build_header_prefix(
+                &self.metadata.embedder_id,
+                &self.metadata.embedder_revision,
+                self.dimension(),
+                self.quantization(),
+                new_gen,
+                self.metadata.publication_nonce,
+                record_count,
+                vectors_offset,
+            )?;
+            let header_crc = crc32(&header_prefix);
+            header_prefix.extend_from_slice(&header_crc.to_le_bytes());
 
-                // Pass 2: Write Header and Record Table
-                let mut header_prefix = build_header_prefix(
-                    &self.metadata.embedder_id,
-                    &self.metadata.embedder_revision,
-                    self.dimension(),
-                    self.quantization(),
-                    new_gen,
-                    self.metadata.publication_nonce,
-                    record_count,
-                    vectors_offset,
-                )?;
-                let header_crc = crc32(&header_prefix);
-                header_prefix.extend_from_slice(&header_crc.to_le_bytes());
+            writer.write_all(&header_prefix)?;
+            writer.write_all(&record_table)?;
 
-                writer.write_all(&header_prefix)?;
-                writer.write_all(&record_table)?;
+            // Pass 3: Write String Table
+            for source in sources {
+                let (_, doc_id) = self.resolve_sort_key(source)?;
+                writer.write_all(doc_id.as_bytes())?;
+            }
 
-                // Pass 3: Write String Table
-                for source in sources {
-                    let (_, doc_id) = self.resolve_sort_key(source)?;
-                    writer.write_all(doc_id.as_bytes())?;
-                }
+            // Padding
+            if padding_len > 0 {
+                writer.write_all(&vec![0u8; padding_len])?;
+            }
 
-                // Padding
-                if padding_len > 0 {
-                    writer.write_all(&vec![0u8; padding_len])?;
-                }
-
-                // Pass 4: Write Vectors
-                match self.quantization() {
-                    Quantization::F16 => {
-                        for source in sources {
-                            match source {
-                                MergeSource::Main(idx) => {
-                                    // Fast path: copy raw bytes
-                                    let start = self.vector_start(*idx)?;
-                                    let len = self.dimension() * 2;
-                                    let bytes = &self.data[start..start + len];
-                                    writer.write_all(bytes)?;
-                                }
-                                MergeSource::Wal(idx) => {
-                                    // Slow path: encode
-                                    let entry = &self.wal_entries[*idx];
-                                    for &val in &entry.embedding {
-                                        writer.write_all(&f16::from_f32(val).to_le_bytes())?;
-                                    }
-                                }
+            // Pass 4: Write Vectors
+            match self.quantization() {
+                Quantization::F16 => {
+                    for source in sources {
+                        match source {
+                            MergeSource::Main(idx) => {
+                                // Fast path: copy raw bytes
+                                let start = self.vector_start(*idx)?;
+                                let len = self.dimension() * 2;
+                                let bytes = &self.data[start..start + len];
+                                writer.write_all(bytes)?;
                             }
-                        }
-                    }
-                    Quantization::F32 => {
-                        for source in sources {
-                            match source {
-                                MergeSource::Main(idx) => {
-                                    // Fast path: copy raw bytes
-                                    let start = self.vector_start(*idx)?;
-                                    let len = self.dimension() * 4;
-                                    let bytes = &self.data[start..start + len];
-                                    writer.write_all(bytes)?;
-                                }
-                                MergeSource::Wal(idx) => {
-                                    // Slow path: encode
-                                    let entry = &self.wal_entries[*idx];
-                                    for &val in &entry.embedding {
-                                        writer.write_all(&val.to_le_bytes())?;
-                                    }
+                            MergeSource::Wal(idx) => {
+                                // Slow path: encode
+                                let entry = &self.wal_entries[*idx];
+                                for &val in &entry.embedding {
+                                    writer.write_all(&f16::from_f32(val).to_le_bytes())?;
                                 }
                             }
                         }
                     }
                 }
-                writer.flush()?;
-            }
-
-            file.sync_all()?;
-            fs::rename(&tmp_path, &self.path)?;
-            #[cfg(unix)]
-            sync_parent_directory(&self.path)?;
-            remove_durability_sidecar(&self.path);
-            Ok(())
-        })();
-
-        if result.is_err() {
-            // Clean up the temp file on error (best-effort).
-            if tmp_path.exists() {
-                if let Err(cleanup_err) = fs::remove_file(&tmp_path) {
-                    tracing::warn!(
-                        "failed to clean up temp file {} after rewrite error: {cleanup_err}",
-                        tmp_path.display()
-                    );
+                Quantization::F32 => {
+                    for source in sources {
+                        match source {
+                            MergeSource::Main(idx) => {
+                                // Fast path: copy raw bytes
+                                let start = self.vector_start(*idx)?;
+                                let len = self.dimension() * 4;
+                                let bytes = &self.data[start..start + len];
+                                writer.write_all(bytes)?;
+                            }
+                            MergeSource::Wal(idx) => {
+                                // Slow path: encode
+                                let entry = &self.wal_entries[*idx];
+                                for &val in &entry.embedding {
+                                    writer.write_all(&val.to_le_bytes())?;
+                                }
+                            }
+                        }
+                    }
                 }
             }
-        }
-        result?;
-
-        // A generation bump means the merge sources absorbed the WAL sidecar
-        // and the renamed main file is now the durable home of those entries.
-        // Remove the sidecar BEFORE reloading: `open` stamps the sidecar
-        // against the just-published generation, classifies it as stale (it
-        // is merely superseded), and warns "discarding stale/mismatched WAL
-        // entries" for data it has already merged. Vacuum keeps the
-        // generation, so its still-live sidecar survives the reload.
-        if new_gen != self.metadata.compaction_gen {
-            let wal_path = wal::wal_path_for(&self.path);
-            if let Err(error) = wal::remove_wal(&wal_path) {
-                tracing::warn!(
-                    path = %wal_path.display(),
-                    "failed to remove the superseded WAL before reload: {error}"
-                );
-            }
+            writer.flush()?;
         }
 
-        // Reload
-        let config = self.wal_config.clone();
-        let reloaded = Self::open(&self.path)?;
-        self.data = reloaded.data;
-        // The new mapping must retain the new inode's lock. Replacing data
-        // first destroys the old mapping before releasing its former lock.
-        self.map_lock = reloaded.map_lock;
-        self.metadata = reloaded.metadata;
-        self.records_offset = reloaded.records_offset;
-        self.strings_offset = reloaded.strings_offset;
-        self.vectors_offset = reloaded.vectors_offset;
-        // WAL entries are cleared by caller if compacting, or preserved if vacuuming
-        // But vacuum preserves WAL on disk, so open() loads them.
-        // Vacuum caller ignores the reloaded WAL entries? No, vacuum preserves them.
-        // self.vacuum() impl:
-        //   writer.finish()
-        //   Self::open() -> loads WAL entries
-        //   self.wal_entries = reloaded.wal_entries
-        // So we need to update self.wal_entries from reloaded.
-        self.wal_entries = reloaded.wal_entries;
-        self.wal_config = config;
-        // The lazy int8/4-bit slabs quantized the PRE-rewrite vector region;
-        // carrying them across the swap scores pass-1 candidates from rows
-        // that no longer exist (or reads past a shrunken slab). Reset so the
-        // next two-pass search re-quantizes the new region (bd-0ho5p).
-        self.vectors_i8 = OnceLock::new();
-        self.vectors_i8_building = AtomicBool::new(false);
-        self.vectors_nibbles = OnceLock::new();
+        file.set_permissions(incumbent.metadata()?.permissions())?;
+        file.sync_all()?;
+        // Map and validate the exact staged descriptor, with its exclusive
+        // lock already held before rename. A contender can observe only a
+        // locked predecessor or a locked successor at the published path.
+        let lock = Self::lock_file(&self.path, file, true).map_err(|error| error.error)?;
+        let mut replacement = Self::map_locked_main(lock)?;
+        replace_with_staged(staged, &self.path, true)?;
+        #[cfg(test)]
+        tests::probe_rewrite_publication(&self.path);
 
+        if new_gen == self.metadata.compaction_gen {
+            // Vacuum dropped tombstones but did not absorb the WAL.
+            replacement.wal_entries = std::mem::take(&mut self.wal_entries);
+        }
+        replacement.wal_config = self.wal_config.clone();
+        *self = replacement;
+        remove_durability_sidecar(&self.path);
+        if let Err(error) = sync_replaced_entry(&self.path) {
+            // The new inode is already visible. Keep its lock and mapping,
+            // and leave the WAL in place until a fresh writer reconciles the
+            // observed generation and stabilizes the directory.
+            self.mutation_recovery_field = Some("fsvi.rewrite_recovery");
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -4925,6 +4905,32 @@ fn parse_header(path: &Path, data: &[u8]) -> SearchResult<(VectorMetadata, usize
             identity_v2: None,
         },
         cursor,
+    ))
+}
+
+#[cfg(unix)]
+fn locked_file_is_selected(file: &File, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let opened = file.metadata()?;
+    let selected = fs::metadata(path)?;
+    Ok((opened.dev(), opened.ino()) == (selected.dev(), selected.ino()))
+}
+
+#[cfg(windows)]
+fn locked_file_is_selected(file: &File, path: &Path) -> std::io::Result<bool> {
+    // Keep both handles live. ReFS can use all 128 bits of FILE_ID_INFO;
+    // a truncated file index, timestamps or matching lengths cannot fence it.
+    let selected = open_fsvi_main_file(path, false)?;
+    let opened_id = fs_id::FileID::new(file)?;
+    Ok(opened_id.internal_file_id() != 0 && opened_id == fs_id::FileID::new(&selected)?)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn locked_file_is_selected(_file: &File, _path: &Path) -> std::io::Result<bool> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "FSVI map lock admission requires descriptor identity on this target",
     ))
 }
 
@@ -6926,7 +6932,7 @@ pub(crate) fn sync_parent_directory(path: &Path) -> SearchResult<()> {
 }
 
 #[cfg(unix)]
-fn sync_replaced_wal(path: &Path) -> SearchResult<()> {
+fn sync_replaced_entry(path: &Path) -> SearchResult<()> {
     #[cfg(test)]
     wal::append_io_checkpoint(wal::WalAppendIoStage::ReplacementSync)?;
     sync_parent_directory(path)
@@ -6934,7 +6940,7 @@ fn sync_replaced_wal(path: &Path) -> SearchResult<()> {
 
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
-const fn sync_replaced_wal(_path: &Path) -> SearchResult<()> {
+const fn sync_replaced_entry(_path: &Path) -> SearchResult<()> {
     Ok(())
 }
 
@@ -13650,6 +13656,145 @@ mod tests {
                 .unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].doc_id, "kept");
+        }
+    }
+
+    std::thread_local! {
+        static PROBE_REWRITE_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    const REWRITE_PROBE_PATH: &str = "FRANKENSEARCH_TEST_REWRITE_PUBLISHED_PATH";
+    const REWRITE_PROBE_RECEIPT: &str = "both published-map opens contended";
+
+    pub(super) fn probe_rewrite_publication(path: &Path) {
+        if PROBE_REWRITE_PUBLICATION.with(|armed| armed.replace(false)) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::map_lock_rewrite_refuses_both_new_and_delayed_predecessor_handles",
+                    "--nocapture",
+                ])
+                .env(REWRITE_PROBE_PATH, path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "contender failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains(REWRITE_PROBE_RECEIPT));
+        }
+    }
+
+    fn rewrite_fixture(path: &Path) -> VectorIndex {
+        let mut builder = VectorIndex::create(path, "test", 2).unwrap();
+        builder.write_record("deleted", &[1.0, 0.0]).unwrap();
+        builder.write_record("live", &[0.0, 1.0]).unwrap();
+        builder.finish().unwrap();
+        let mut owner = VectorIndex::open_writer(path).unwrap();
+        owner.soft_delete("deleted").unwrap();
+        owner.append("pending", &[1.0, 0.0]).unwrap();
+        owner
+    }
+
+    #[test]
+    fn map_lock_rewrite_refuses_both_new_and_delayed_predecessor_handles() {
+        if let Some(path) = std::env::var_os(REWRITE_PROBE_PATH) {
+            let path = Path::new(&path);
+            assert!(VectorIndex::try_open_writer(path).unwrap().is_none());
+            assert!(matches!(
+                VectorIndex::open_read_only(path),
+                Err(SearchError::InvalidConfig { field, .. }) if field == "fsvi.map_lock"
+            ));
+            println!("{REWRITE_PROBE_RECEIPT}");
+            return;
+        }
+        for compact in [false, true] {
+            let path = temp_index_path("rewrite-publication-contenders");
+            let mut owner = rewrite_fixture(&path);
+            // These opens have resolved the old inode but have not locked
+            // it. Resume the contenders after the old owner releases it.
+            let old_reader = open_fsvi_main_file(&path, false).unwrap();
+            let old_writer = open_fsvi_main_file(&path, true).unwrap();
+            PROBE_REWRITE_PUBLICATION.with(|armed| armed.set(true));
+            if compact {
+                owner.compact().unwrap();
+            } else {
+                owner.vacuum().unwrap();
+            }
+            assert!(!PROBE_REWRITE_PUBLICATION.with(std::cell::Cell::get));
+            for (delayed, writable) in [(old_reader, false), (old_writer, true)] {
+                let error = VectorIndex::lock_current_file(&path, delayed, writable).unwrap_err();
+                assert!(!error.lock_contended);
+                assert!(matches!(
+                    error.error, SearchError::InvalidConfig { field, .. } if field == "fsvi.map_identity"
+                ));
+            }
+            assert_eq!(owner.wal_record_count(), usize::from(!compact));
+            owner.append("next", &[-1.0, 0.0]).unwrap();
+            drop(owner);
+            let reader = VectorIndex::open_read_only(&path).unwrap();
+            assert_eq!(
+                reader.live_doc_ids().unwrap(),
+                ["live", "pending", "next"].map(str::to_owned).into_iter().collect()
+            );
+        }
+    }
+
+    #[test]
+    fn committed_compaction_fences_writes_if_the_absorbed_wal_cannot_be_unlinked() {
+        let path = temp_index_path("rewrite-wal-unlink-failure");
+        let mut owner = rewrite_fixture(&path);
+        let expected = owner.live_doc_ids().unwrap();
+        let wal_path = wal::wal_path_for(&path);
+        let saved = wal_path.with_extension("saved");
+        fs::rename(&wal_path, &saved).unwrap();
+        fs::create_dir(&wal_path).unwrap();
+        owner.compact().unwrap();
+        assert_eq!(owner.live_doc_ids().unwrap(), expected);
+        assert!(matches!(
+            owner.append("late", &[1.0, 0.0]),
+            Err(SearchError::InvalidConfig { field, .. }) if field == "fsvi.rewrite_recovery"
+        ));
+        drop(owner);
+        fs::rename(&wal_path, wal_path.with_extension("obstacle")).unwrap();
+        fs::rename(saved, &wal_path).unwrap();
+        let mut recovered = VectorIndex::open_writer(&path).unwrap();
+        assert!(!wal_path.exists());
+        assert_eq!(recovered.live_doc_ids().unwrap(), expected);
+        recovered.append("late", &[1.0, 0.0]).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewrite_sync_failure_retains_new_locked_image_and_recovery_wal() {
+        for compact in [false, true] {
+            let path = temp_index_path("rewrite-durability-failure");
+            let mut owner = rewrite_fixture(&path);
+            let expected = owner.live_doc_ids().unwrap();
+            let wal_path = wal::wal_path_for(&path);
+            let old_wal = fs::read(&wal_path).unwrap();
+            let fault = wal::fail_append_at(wal::WalAppendIoStage::ReplacementSync, None);
+            if compact {
+                assert!(owner.compact().is_err());
+            } else {
+                assert!(owner.vacuum().is_err());
+            }
+            drop(fault);
+            assert_eq!(owner.tombstone_count(), 0);
+            assert_eq!(owner.wal_record_count(), usize::from(!compact));
+            assert_eq!(owner.live_doc_ids().unwrap(), expected);
+            assert_eq!(fs::read(&wal_path).unwrap(), old_wal);
+            assert!(VectorIndex::try_open_writer(&path).unwrap().is_none());
+            assert!(matches!(
+                owner.append("late", &[1.0, 0.0]),
+                Err(SearchError::InvalidConfig { field, .. }) if field == "fsvi.rewrite_recovery"
+            ));
+            drop(owner);
+            let mut recovered = VectorIndex::open_writer(&path).unwrap();
+            assert_eq!(recovered.live_doc_ids().unwrap(), expected);
+            assert_eq!(wal_path.exists(), !compact);
+            recovered.append("late", &[1.0, 0.0]).unwrap();
         }
     }
 

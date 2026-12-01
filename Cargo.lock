@@ -1921,6 +1921,7 @@ dependencies = [
  "criterion",
  "frankenhnsw",
  "frankensearch-core",
+ "fs-id",
  "half",
  "hnsw_rs",
  "libc",
@@ -2170,6 +2171,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d0f92d46cd5e1320cb35a9155a6adfedd1876de47cfa3f518cb56e2a0300a8b"
 dependencies = [
  "frankentorch-core",
+]
+
+[[package]]
+name = "fs-id"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1648c1b89e98d042d61b5c1ed0fbcd9dbd7815163864d20f8e7976a9b3af938"
+dependencies = [
+ "libc",
+ "wasi",
+ "winapi",
 ]
 
 [[package]]

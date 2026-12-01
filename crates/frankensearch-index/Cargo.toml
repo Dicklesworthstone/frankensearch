@@ -44,6 +44,10 @@ hnsw_rs_034 = { package = "hnsw_rs", version = "=0.3.4", optional = true }
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+# Full-width FILE_ID_INFO from an already-open handle, including ReFS.
+fs-id = "0.2.0"
+
 [dev-dependencies]
 asupersync = { workspace = true, features = ["test-internals"] }
 serde_json = { workspace = true }
