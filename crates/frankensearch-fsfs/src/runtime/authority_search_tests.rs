@@ -1515,6 +1515,95 @@ fn authority_stream_flushes_initial_before_loading_quality_and_never_replays_fas
 }
 
 #[test]
+fn authority_fast_model_load_wakes_on_cancellation_and_drops_the_loader() {
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl std::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct LoadLifetime<'a>(&'a AtomicUsize);
+
+    impl Drop for LoadLifetime<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Full).await;
+        for stream in [false, true] {
+            let request = Cx::for_testing();
+            let mut runtime = fixture.runtime(Some("full"), "semantic-query", 1);
+            runtime.cli_input.stream = stream;
+            if stream {
+                runtime.cli_input.format = OutputFormat::Jsonl;
+            }
+            let mut output = Vec::new();
+            let polls = AtomicUsize::new(0);
+            let drops = AtomicUsize::new(0);
+            let count = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&count));
+            let mut task = Context::from_waker(&waker);
+            let mut query = Box::pin(runtime.run_authority_search_with_writer_and_loader(
+                &request,
+                &mut output,
+                |tier| {
+                    assert_eq!(tier, EmbedderTierTag::Fast);
+                    let lifetime = LoadLifetime(&drops);
+                    let polls = &polls;
+                    async move {
+                        let _lifetime = lifetime;
+                        std::future::poll_fn(|_| {
+                            polls.fetch_add(1, Ordering::SeqCst);
+                            Poll::Pending
+                        })
+                        .await
+                    }
+                },
+            ));
+            assert!(query.as_mut().poll(&mut task).is_pending());
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+            let wakes_before_cancel = count.0.load(Ordering::SeqCst);
+            request.cancel_fast(asupersync::CancelKind::User);
+            assert!(
+                count.0.load(Ordering::SeqCst) > wakes_before_cancel,
+                "cancellation must wake the request before it is polled again"
+            );
+            let Poll::Ready(Err(error)) = query.as_mut().poll(&mut task) else {
+                panic!("cancelled fast-model acquisition must finish the request");
+            };
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            drop(query);
+            if stream {
+                let frames = authority_frames(&output);
+                assert_eq!(frames.len(), 2);
+                assert_eq!(frames[0]["event"], "started");
+                assert_eq!(frames[1]["event"], "terminal");
+                assert_eq!(frames[1]["payload"]["status"], "cancelled");
+                assert_eq!(
+                    frames[1]["payload"]["exit_code"],
+                    crate::adapters::cli::exit_code::INTERRUPTED
+                );
+            } else {
+                assert!(matches!(error, SearchError::Cancelled { .. }));
+                assert!(output.is_empty());
+            }
+        }
+        assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
+    });
+}
+
+#[test]
 fn authority_search_quality_loading_obeys_the_virtual_deadline() {
     run_with_virtual_time(|cx, clock, timer| async move {
         let fixture = Fixture::new(&cx, Topology::Quality).await;

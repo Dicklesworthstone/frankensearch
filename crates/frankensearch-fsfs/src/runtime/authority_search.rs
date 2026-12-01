@@ -596,7 +596,12 @@ impl FsfsRuntime {
         let rerank_requested = self.authority_rerank_requested();
         let rerank = self.plan_authority_rerank(&query, limit, available);
         let fast = if mode.needs_fast() {
-            Some(load(EmbedderTierTag::Fast).await?)
+            Some(
+                with_cancellation(cx, "fsfs.authority.fast_model", async {
+                    load(EmbedderTierTag::Fast).await
+                })
+                .await?,
+            )
         } else {
             None
         };
