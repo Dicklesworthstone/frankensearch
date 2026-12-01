@@ -754,6 +754,35 @@ pub(crate) struct RecordEntry {
     pub(crate) flags: u16,
 }
 
+impl RecordEntry {
+    fn for_id(hash: u64, id: &str, offset: u64, flags: u16) -> SearchResult<Self> {
+        // The format bounds each starting offset, not the end of the last ID.
+        let doc_id_offset = u32::try_from(offset).map_err(|_| SearchError::InvalidConfig {
+            field: "doc_id_offset".to_owned(),
+            value: offset.to_string(),
+            reason: "string table offset exceeds u32".to_owned(),
+        })?;
+        let doc_id_len = u16::try_from(id.len()).map_err(|_| SearchError::InvalidConfig {
+            field: "doc_id_len".to_owned(),
+            value: id.len().to_string(),
+            reason: "doc_id length exceeds u16".to_owned(),
+        })?;
+        Ok(Self {
+            doc_id_hash: hash,
+            doc_id_offset,
+            doc_id_len,
+            flags,
+        })
+    }
+
+    fn write_to(self, out: &mut impl Write) -> std::io::Result<()> {
+        out.write_all(&self.doc_id_hash.to_le_bytes())?;
+        out.write_all(&self.doc_id_offset.to_le_bytes())?;
+        out.write_all(&self.doc_id_len.to_le_bytes())?;
+        out.write_all(&self.flags.to_le_bytes())
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum VectorIndexData {
     Mutable(MmapMut),
@@ -3730,86 +3759,8 @@ impl VectorIndex {
                 reason: "record table size does not fit in u64".to_owned(),
             })?;
 
-        // Pass 1: Build Record Table and calculate layout.
-        // We buffer the Record Table in memory (16 bytes * N).
-        // 10M records = 160MB, which is acceptable.
-        let mut record_table = Vec::with_capacity(records_bytes);
-        let mut current_string_offset = 0u32;
-        let mut string_table_len = 0u64;
-
-        for source in sources {
-            let (doc_id_hash, doc_id) = self.resolve_sort_key(source)?;
-            let doc_id_len = doc_id.len();
-
-            // Validation
-            let len_u16 = u16::try_from(doc_id_len).map_err(|_| SearchError::InvalidConfig {
-                field: "doc_id_len".to_owned(),
-                value: doc_id_len.to_string(),
-                reason: "doc_id length exceeds u16".to_owned(),
-            })?;
-            let len_u32 = u32::from(len_u16);
-            let len_u64 = u64::from(len_u16);
-            if current_string_offset.checked_add(len_u32).is_none() {
-                return Err(SearchError::InvalidConfig {
-                    field: "doc_id_offset".to_owned(),
-                    value: "overflow".to_owned(),
-                    reason: "string table offset exceeds u32".to_owned(),
-                });
-            }
-
-            // Append to record table
-            record_table.extend_from_slice(&doc_id_hash.to_le_bytes());
-            record_table.extend_from_slice(&current_string_offset.to_le_bytes());
-            record_table.extend_from_slice(&len_u16.to_le_bytes());
-            record_table.extend_from_slice(&0u16.to_le_bytes()); // Flags cleared (tombstones gone)
-
-            current_string_offset += len_u32;
-            string_table_len += len_u64;
-        }
-
-        // Calculate layout
-        let provisional_header = build_header_prefix(
-            &self.metadata.embedder_id,
-            &self.metadata.embedder_revision,
-            self.dimension(),
-            self.quantization(),
-            new_gen,
-            self.metadata.publication_nonce,
-            record_count,
-            0,
-        )?;
-        let header_len = provisional_header.len() + 4; // + CRC
-        let header_len_u64 = u64::try_from(header_len).map_err(|_| SearchError::InvalidConfig {
-            field: "header".to_owned(),
-            value: header_len.to_string(),
-            reason: "header length does not fit in u64".to_owned(),
-        })?;
-
-        let pre_vector = header_len_u64
-            .checked_add(records_bytes_u64)
-            .and_then(|v| v.checked_add(string_table_len))
-            .ok_or_else(|| SearchError::InvalidConfig {
-                field: "layout".to_owned(),
-                value: "overflow".to_owned(),
-                reason: "layout offset overflow".to_owned(),
-            })?;
-
-        let vectors_offset = align_up(pre_vector, VECTOR_ALIGN_BYTES)?;
-        let padding_len = usize::try_from(vectors_offset - pre_vector).map_err(|_| {
-            SearchError::InvalidConfig {
-                field: "padding_len".to_owned(),
-                value: (vectors_offset - pre_vector).to_string(),
-                reason: "padding length exceeds usize".to_owned(),
-            }
-        })?;
-
-        let (mut file, staged) =
-            tempfile::NamedTempFile::new_in(snapshot_parent_or_current(&self.path))?.into_parts();
-        {
-            let mut writer = BufWriter::with_capacity(256 * 1024, &mut file);
-
-            // Pass 2: Write Header and Record Table
-            let mut header_prefix = build_header_prefix(
+        let header = |vectors_offset| {
+            build_header_prefix(
                 &self.metadata.embedder_id,
                 &self.metadata.embedder_revision,
                 self.dimension(),
@@ -3818,12 +3769,47 @@ impl VectorIndex {
                 self.metadata.publication_nonce,
                 record_count,
                 vectors_offset,
-            )?;
-            let header_crc = crc32(&header_prefix);
-            header_prefix.extend_from_slice(&header_crc.to_le_bytes());
-
-            writer.write_all(&header_prefix)?;
-            writer.write_all(&record_table)?;
+            )
+        };
+        let (mut file, staged) =
+            tempfile::NamedTempFile::new_in(snapshot_parent_or_current(&self.path))?.into_parts();
+        {
+            let mut writer = BufWriter::with_capacity(256 * 1024, &mut file);
+            // The vector offset is known after the last directory entry. Reserve
+            // its fixed-size header, then stream the entries straight to disk.
+            let provisional_header = header(0)?;
+            writer.write_all(&provisional_header)?;
+            writer.write_all(&[0; 4])?; // Header CRC, filled in before publication.
+            let mut string_table_len = 0_u64;
+            for source in sources {
+                let (hash, id) = self.resolve_sort_key(source)?;
+                let entry = RecordEntry::for_id(hash, id, string_table_len, 0)?;
+                entry.write_to(&mut writer)?;
+                string_table_len += u64::from(entry.doc_id_len);
+            }
+            let header_len = u64::try_from(provisional_header.len() + 4).map_err(|_| {
+                SearchError::InvalidConfig {
+                    field: "header".to_owned(),
+                    value: provisional_header.len().to_string(),
+                    reason: "header length does not fit in u64".to_owned(),
+                }
+            })?;
+            let pre_vector = header_len
+                .checked_add(records_bytes_u64)
+                .and_then(|v| v.checked_add(string_table_len))
+                .ok_or_else(|| SearchError::InvalidConfig {
+                    field: "layout".to_owned(),
+                    value: "overflow".to_owned(),
+                    reason: "layout offset overflow".to_owned(),
+                })?;
+            let vectors_offset = align_up(pre_vector, VECTOR_ALIGN_BYTES)?;
+            let padding_len = usize::try_from(vectors_offset - pre_vector).map_err(|_| {
+                SearchError::InvalidConfig {
+                    field: "padding_len".to_owned(),
+                    value: (vectors_offset - pre_vector).to_string(),
+                    reason: "padding length exceeds usize".to_owned(),
+                }
+            })?;
 
             // Pass 3: Write String Table
             for source in sources {
@@ -3879,6 +3865,10 @@ impl VectorIndex {
                     }
                 }
             }
+            writer.rewind()?;
+            let final_header = header(vectors_offset)?;
+            writer.write_all(&final_header)?;
+            writer.write_all(&crc32(&final_header).to_le_bytes())?;
             writer.flush()?;
         }
 
@@ -4601,28 +4591,14 @@ impl VectorIndexWriter {
         // Preflight the packed directory before opening the staging file.
         // The format bounds each row's starting offset, so the final ID may
         // end beyond u32::MAX. Keep the running length wide in both passes.
-        let entry_at = |record: &PendingRecord, offset: u64| -> SearchResult<RecordEntry> {
-            let doc_id_offset = u32::try_from(offset).map_err(|_| SearchError::InvalidConfig {
-                field: "doc_id_offset".to_owned(),
-                value: offset.to_string(),
-                reason: "string table offset exceeds u32".to_owned(),
-            })?;
-            let doc_id_len =
-                u16::try_from(record.doc_id.len()).map_err(|_| SearchError::InvalidConfig {
-                    field: "doc_id_len".to_owned(),
-                    value: record.doc_id.len().to_string(),
-                    reason: "doc_id length exceeds u16".to_owned(),
-                })?;
-            Ok(RecordEntry {
-                doc_id_hash: record.doc_id_hash,
-                doc_id_offset,
-                doc_id_len,
-                flags: record.flags,
-            })
-        };
         let mut string_table_len_u64 = 0_u64;
         for record in &self.records {
-            let entry = entry_at(record, string_table_len_u64)?;
+            let entry = RecordEntry::for_id(
+                record.doc_id_hash,
+                &record.doc_id,
+                string_table_len_u64,
+                record.flags,
+            )?;
             string_table_len_u64 += u64::from(entry.doc_id_len);
         }
 
@@ -4721,11 +4697,13 @@ impl VectorIndexWriter {
                 }
                 let mut offset = 0_u64;
                 for record in &self.records {
-                    let entry = entry_at(record, offset)?;
-                    writer.write_all(&entry.doc_id_hash.to_le_bytes())?;
-                    writer.write_all(&entry.doc_id_offset.to_le_bytes())?;
-                    writer.write_all(&entry.doc_id_len.to_le_bytes())?;
-                    writer.write_all(&entry.flags.to_le_bytes())?;
+                    let entry = RecordEntry::for_id(
+                        record.doc_id_hash,
+                        &record.doc_id,
+                        offset,
+                        record.flags,
+                    )?;
+                    entry.write_to(&mut writer)?;
                     offset += u64::from(entry.doc_id_len);
                 }
                 for record in &self.records {
@@ -8161,6 +8139,50 @@ mod tests {
             snapshot_parent_or_current(Path::new("nested/index.fsvi")),
             Path::new("nested")
         );
+    }
+
+    #[test]
+    fn compact_and_vacuum_rewrite_the_exact_fresh_writer_image() {
+        for precision in [Quantization::F16, Quantization::F32] {
+            for compact in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("current.fsvi");
+                let reference = dir.path().join("reference.fsvi");
+                let create = |path: &Path, generation| {
+                    VectorIndex::create_with_revision(path, "test", "r1", 2, precision)
+                        .unwrap()
+                        .with_generation(generation)
+                        .with_publication_nonce(73)
+                };
+                let mut original = create(&path, 1);
+                original.write_record("é", &[1.0, 2.0]).unwrap();
+                original.write_record("gone", &[-1.0, 1.0]).unwrap();
+                original.finish().unwrap();
+                let mut owner = VectorIndex::open_writer(&path).unwrap();
+                owner.soft_delete("gone").unwrap();
+                owner.append("added", &[1.0, -0.25]).unwrap();
+                let mut expected = create(&reference, if compact { 2 } else { 1 });
+                expected.write_record("é", &[1.0, 2.0]).unwrap();
+                if compact {
+                    owner.compact().unwrap();
+                    expected.write_record("added", &[1.0, -0.25]).unwrap();
+                } else {
+                    owner.vacuum().unwrap();
+                    assert_eq!(owner.wal_record_count(), 1);
+                }
+                drop(owner);
+                expected.finish().unwrap();
+                assert_eq!(fs::read(&path).unwrap(), fs::read(&reference).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn packed_directory_limits_apply_to_id_starts() {
+        let last = RecordEntry::for_id(0, "tail", u64::from(u32::MAX), 0).unwrap();
+        assert_eq!(last.doc_id_offset, u32::MAX);
+        assert_eq!(last.doc_id_len, 4);
+        assert!(RecordEntry::for_id(0, "", u64::from(u32::MAX) + 4, 0).is_err());
     }
 
     #[test]
