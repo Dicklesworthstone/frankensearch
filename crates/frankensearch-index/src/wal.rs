@@ -1604,6 +1604,7 @@ fn rollback_append(
 #[cfg(test)]
 #[derive(Clone, Copy)]
 struct WalAppendFault {
+    skip_primary: usize,
     primary: Option<WalAppendIoStage>,
     rollback: Option<WalAppendIoStage>,
 }
@@ -1621,7 +1622,10 @@ fn take_append_fault(stage: WalAppendIoStage) -> bool {
         let Some(mut fault) = slot.get() else {
             return false;
         };
-        let should_fail = if fault.primary == Some(stage) {
+        let should_fail = if fault.primary == Some(stage) && fault.skip_primary > 0 {
+            fault.skip_primary -= 1;
+            false
+        } else if fault.primary == Some(stage) {
             fault.primary = None;
             true
         } else if fault.rollback == Some(stage) {
@@ -1652,8 +1656,19 @@ pub(crate) fn fail_append_at(
     primary: WalAppendIoStage,
     rollback: Option<WalAppendIoStage>,
 ) -> WalAppendFaultGuard {
+    fail_append_after(primary, 0, rollback)
+}
+
+/// Allow the first matching checkpoints to complete before failing this stage.
+#[cfg(test)]
+pub(crate) fn fail_append_after(
+    primary: WalAppendIoStage,
+    skip_primary: usize,
+    rollback: Option<WalAppendIoStage>,
+) -> WalAppendFaultGuard {
     WalAppendFaultGuard(APPEND_FAULT.with(|slot| {
         slot.replace(Some(WalAppendFault {
+            skip_primary,
             primary: Some(primary),
             rollback,
         }))

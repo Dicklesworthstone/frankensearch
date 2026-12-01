@@ -48,6 +48,7 @@
 
 pub mod ann_cohort;
 mod compaction;
+mod flag_updates;
 pub mod exact_component_adapters;
 #[cfg(unix)]
 pub mod fd_acl;
@@ -794,41 +795,6 @@ pub(crate) enum VectorIndexData {
         bytes: Arc<[u8]>,
         range: Range<usize>,
     },
-}
-
-impl VectorIndexData {
-    fn write_and_flush(&mut self, offset: usize, bytes: &[u8]) -> SearchResult<()> {
-        let end = offset
-            .checked_add(bytes.len())
-            .ok_or_else(|| index_corrupted(Path::new("<fsvi>"), "write range overflow"))?;
-        match self {
-            Self::Mutable(mapping) => {
-                if end > mapping.len() {
-                    return Err(index_corrupted(
-                        Path::new("<fsvi>"),
-                        "write range extends beyond mapped data",
-                    ));
-                }
-                mapping[offset..end].copy_from_slice(bytes);
-                #[cfg(test)]
-                wal::append_io_checkpoint(wal::WalAppendIoStage::FlagFlush)?;
-                mapping
-                    .flush_range(offset, bytes.len())
-                    .map_err(SearchError::Io)
-            }
-            Self::ReadOnly(_) => Err(SearchError::InvalidConfig {
-                field: "fsvi.writer_lock".to_owned(),
-                value: "read-only mapping".to_owned(),
-                reason: "mutating a published FSVI requires VectorIndex::open_writer and its retained exclusive writer lock".to_owned(),
-            }),
-            Self::Immutable { .. } => Err(SearchError::InvalidConfig {
-                field: "fsvi_v2.mutation".to_owned(),
-                value: "immutable-owned-image".to_owned(),
-                reason: "FSVI v2 artifacts are immutable; create a new generation instead"
-                    .to_owned(),
-            }),
-        }
-    }
 }
 
 impl Deref for VectorIndexData {
@@ -3107,34 +3073,7 @@ impl VectorIndex {
     pub fn soft_delete_batch(&mut self, doc_ids: &[&str]) -> SearchResult<usize> {
         self.legacy_writer_file("soft_delete_batch")?;
         let to_delete: std::collections::HashSet<&str> = doc_ids.iter().copied().collect();
-        let mut main_rows = Vec::new();
-
-        // Resolve every target before issuing the first write.
-        for &doc_id in &to_delete {
-            let doc_id_hash = fnv1a_hash(doc_id.as_bytes());
-            if let Some(mut index) = self.find_first_hash_match(doc_id_hash)? {
-                while index > 0 {
-                    let prev = self.record_at(index - 1)?;
-                    if prev.doc_id_hash != doc_id_hash {
-                        break;
-                    }
-                    index -= 1;
-                }
-
-                for candidate in index..self.record_count() {
-                    let entry = self.record_at(candidate)?;
-                    if entry.doc_id_hash != doc_id_hash {
-                        break;
-                    }
-                    if !is_tombstoned_flags(entry.flags) {
-                        let candidate_doc_id = self.doc_id_at(candidate)?;
-                        if candidate_doc_id == doc_id {
-                            main_rows.push((candidate, entry.flags));
-                        }
-                    }
-                }
-            }
-        }
+        let main_rows = self.main_flag_updates(&to_delete)?;
 
         let wal_removed = self
             .wal_entries
@@ -3144,10 +3083,12 @@ impl VectorIndex {
         if !main_rows.is_empty() {
             invalidate_durability_sidecar(&self.path)?;
         }
-        for (index, &(row, flags)) in main_rows.iter().enumerate() {
-            if let Err(error) = self.set_record_flags(row, flags | RECORD_FLAG_TOMBSTONE) {
-                // flush_range can fail after the mmap bytes were changed.
-                return Err(self.rollback_delete_flags(&main_rows[..=index], error));
+        let mut attempted = 0;
+        for span in flag_updates::flag_spans(&main_rows) {
+            attempted += span.len();
+            if let Err(error) = self.data.write_flag_span(span, RECORD_FLAG_TOMBSTONE) {
+                // The complete span was dirtied before the failing flush.
+                return Err(self.rollback_delete_flags(&main_rows[..attempted], error));
             }
         }
         if !main_rows.is_empty()
@@ -3180,12 +3121,12 @@ impl VectorIndex {
 
     fn rollback_delete_flags(
         &mut self,
-        attempted: &[(usize, u16)],
+        attempted: &[flag_updates::FlagUpdate],
         cause: SearchError,
     ) -> SearchError {
         let mut failure = None;
-        for &(row, flags) in attempted.iter().rev() {
-            if let Err(error) = self.set_record_flags(row, flags) {
+        for span in flag_updates::flag_spans(attempted).rev() {
+            if let Err(error) = self.data.write_flag_span(span, 0) {
                 failure = Some(error);
             }
         }
@@ -3536,43 +3477,9 @@ impl VectorIndex {
         // The durable WAL shadows every older main row with this exact ID.
         // Retire every copy best-effort, so a main-only lookup cannot keep
         // selecting a duplicate. Readers handle the pre-tombstone crash window.
-        let mut invalidated_fec = false;
-        for slot in incoming_start..self.wal_entries.len() {
-            let hash = self.wal_entries[slot].doc_id_hash;
-            let Ok(Some((start, end))) = self.hash_range(hash) else {
-                continue;
-            };
-            for candidate in start..end {
-                let Ok(record) = self.record_at(candidate) else {
-                    break;
-                };
-                if is_tombstoned_flags(record.flags)
-                    || self.doc_id_at(candidate).ok()
-                        != Some(self.wal_entries[slot].doc_id.as_str())
-                {
-                    continue;
-                }
-                if !invalidated_fec {
-                    if let Err(error) = invalidate_durability_sidecar(&self.path) {
-                        tracing::warn!(path = %self.path.display(), %error,
-                            "keeping the protected main unchanged; the acknowledged WAL shadows it");
-                        return Ok(());
-                    }
-                    invalidated_fec = true;
-                }
-                if let Err(error) =
-                    self.set_record_flags(candidate, record.flags | RECORD_FLAG_TOMBSTONE)
-                {
-                    tracing::warn!(
-                        target: "frankensearch.index",
-                        path = %self.path.display(),
-                        candidate_index = candidate,
-                        doc_id = %self.wal_entries[slot].doc_id,
-                        %error,
-                        "failed to tombstone superseded main record; resident WAL takes precedence"
-                    );
-                }
-            }
+        if let Err(error) = self.retire_wal_replacements(&seen) {
+            tracing::warn!(path = %self.path.display(), %error,
+                "keeping older main rows; the acknowledged WAL shadows them");
         }
 
         debug!(
@@ -4176,22 +4083,6 @@ impl VectorIndex {
         record_offset
             .checked_add(14)
             .ok_or_else(|| index_corrupted(&self.path, "flags offset overflow"))
-    }
-
-    fn set_record_flags(&mut self, index: usize, flags: u16) -> SearchResult<()> {
-        let flags_offset = self.record_flags_offset(index)?;
-        let end = flags_offset
-            .checked_add(2)
-            .ok_or_else(|| index_corrupted(&self.path, "flags end overflow"))?;
-        if end > self.data.len() {
-            return Err(index_corrupted(
-                &self.path,
-                "flags offset points beyond mapped data",
-            ));
-        }
-
-        self.data
-            .write_and_flush(flags_offset, &flags.to_le_bytes())
     }
 
     /// In-place flag writes go through the shared mapping. On tmpfs a page
