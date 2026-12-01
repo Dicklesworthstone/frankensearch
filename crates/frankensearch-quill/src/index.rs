@@ -15663,7 +15663,7 @@ impl QuillIndex {
             .await
     }
 
-    async fn apply_visible_mutations<'a, D>(
+    async fn apply_visible_mutations<'a, D: Sync>(
         &self,
         cx: &Cx,
         mutations: &[QuillMutation<'a, D>],
