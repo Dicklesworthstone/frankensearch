@@ -4580,37 +4580,33 @@ impl VectorIndexWriter {
                 reason: "record table size does not fit in u64".to_owned(),
             })?;
 
-        let mut string_table = Vec::<u8>::new();
-        let mut record_entries = Vec::<RecordEntry>::with_capacity(record_count);
-        for record in &self.records {
-            let offset_u32 =
-                u32::try_from(string_table.len()).map_err(|_| SearchError::InvalidConfig {
-                    field: "doc_id_offset".to_owned(),
-                    value: string_table.len().to_string(),
-                    reason: "string table offset exceeds u32".to_owned(),
-                })?;
-            let doc_id_bytes = record.doc_id.as_bytes();
-            let len_u16 =
-                u16::try_from(doc_id_bytes.len()).map_err(|_| SearchError::InvalidConfig {
+        // Preflight the packed directory before opening the staging file.
+        // The format bounds each row's starting offset, so the final ID may
+        // end beyond u32::MAX. Keep the running length wide in both passes.
+        let entry_at = |record: &PendingRecord, offset: u64| -> SearchResult<RecordEntry> {
+            let doc_id_offset = u32::try_from(offset).map_err(|_| SearchError::InvalidConfig {
+                field: "doc_id_offset".to_owned(),
+                value: offset.to_string(),
+                reason: "string table offset exceeds u32".to_owned(),
+            })?;
+            let doc_id_len =
+                u16::try_from(record.doc_id.len()).map_err(|_| SearchError::InvalidConfig {
                     field: "doc_id_len".to_owned(),
-                    value: doc_id_bytes.len().to_string(),
+                    value: record.doc_id.len().to_string(),
                     reason: "doc_id length exceeds u16".to_owned(),
                 })?;
-            string_table.extend_from_slice(doc_id_bytes);
-            record_entries.push(RecordEntry {
+            Ok(RecordEntry {
                 doc_id_hash: record.doc_id_hash,
-                doc_id_offset: offset_u32,
-                doc_id_len: len_u16,
+                doc_id_offset,
+                doc_id_len,
                 flags: record.flags,
-            });
+            })
+        };
+        let mut string_table_len_u64 = 0_u64;
+        for record in &self.records {
+            let entry = entry_at(record, string_table_len_u64)?;
+            string_table_len_u64 += u64::from(entry.doc_id_len);
         }
-
-        let string_table_len_u64 =
-            u64::try_from(string_table.len()).map_err(|_| SearchError::InvalidConfig {
-                field: "string_table".to_owned(),
-                value: string_table.len().to_string(),
-                reason: "string table length does not fit in u64".to_owned(),
-            })?;
 
         let header_len = if let Some(binding) = &self.identity_v2 {
             fsvi_v2_header_len(binding)?
@@ -4700,13 +4696,18 @@ impl VectorIndexWriter {
                 } else {
                     writer.write_all(&vec![0_u8; header_len])?;
                 }
-                for entry in &record_entries {
+                let mut offset = 0_u64;
+                for record in &self.records {
+                    let entry = entry_at(record, offset)?;
                     writer.write_all(&entry.doc_id_hash.to_le_bytes())?;
                     writer.write_all(&entry.doc_id_offset.to_le_bytes())?;
                     writer.write_all(&entry.doc_id_len.to_le_bytes())?;
                     writer.write_all(&entry.flags.to_le_bytes())?;
+                    offset += u64::from(entry.doc_id_len);
                 }
-                writer.write_all(&string_table)?;
+                for record in &self.records {
+                    writer.write_all(record.doc_id.as_bytes())?;
+                }
                 if padding_len > 0 {
                     writer.write_all(&vec![0_u8; padding_len])?;
                 }
@@ -7999,6 +8000,68 @@ mod tests {
             snapshot_parent_or_current(Path::new("nested/index.fsvi")),
             Path::new("nested")
         );
+    }
+
+    #[test]
+    fn writer_streams_exact_record_string_and_vector_layout() {
+        for precision in [Quantization::F16, Quantization::F32] {
+            for v2 in [false, true] {
+                let path = temp_index_path("packed-writer-layout");
+                let binding = fsvi_v2_binding("layout", 1, precision, 1, 0x42);
+                let mut writer = if v2 {
+                    VectorIndex::create_v2(&path, binding.clone()).unwrap()
+                } else {
+                    VectorIndex::create_with_revision(&path, "layout", "r1", 1, precision).unwrap()
+                };
+                writer.write_record("z", &[2.0]).unwrap();
+                writer.write_record("é", &[3.0]).unwrap();
+                // Frozen physical order, independent of the writer's sorting
+                // and offset machinery. The repeated v1 ID keeps insert order.
+                let rows: &[(&str, u32, u16, f32)] = if v2 {
+                    writer.write_tombstone_record("a", &[4.0]).unwrap();
+                    &[("é", 0, 0, 3.0), ("a", 2, 1, 4.0), ("z", 3, 0, 2.0)]
+                } else {
+                    writer.write_record("z", &[4.0]).unwrap();
+                    writer.write_record("", &[5.0]).unwrap();
+                    &[
+                        ("é", 0, 0, 3.0),
+                        ("z", 2, 0, 2.0),
+                        ("z", 3, 0, 4.0),
+                        ("", 4, 0, 5.0),
+                    ]
+                };
+                writer.finish().unwrap();
+                let bytes = fs::read(&path).unwrap();
+                let header_len = if v2 {
+                    let owner = admit_owned_v2_fixture(&path, &binding).unwrap();
+                    assert_eq!(owner.live_count(), 2);
+                    owner.identity_v2().header_size
+                } else {
+                    parse_header(&path, &bytes).unwrap().1
+                };
+                let mut expected = Vec::new();
+                for &(id, offset, flags, _) in rows {
+                    expected.extend_from_slice(&fnv1a_hash(id.as_bytes()).to_le_bytes());
+                    expected.extend_from_slice(&offset.to_le_bytes());
+                    expected.extend_from_slice(&u16::try_from(id.len()).unwrap().to_le_bytes());
+                    expected.extend_from_slice(&flags.to_le_bytes());
+                }
+                for &(id, _, _, _) in rows {
+                    expected.extend_from_slice(id.as_bytes());
+                }
+                let aligned = (header_len + expected.len()).next_multiple_of(64);
+                expected.resize(aligned - header_len, 0);
+                for &(_, _, _, value) in rows {
+                    match precision {
+                        Quantization::F16 => {
+                            expected.extend_from_slice(&f16::from_f32(value).to_le_bytes());
+                        }
+                        Quantization::F32 => expected.extend_from_slice(&value.to_le_bytes()),
+                    }
+                }
+                assert_eq!(&bytes[header_len..], expected.as_slice());
+            }
+        }
     }
 
     #[test]
