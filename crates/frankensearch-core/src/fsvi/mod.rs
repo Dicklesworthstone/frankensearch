@@ -26,6 +26,7 @@ pub struct FsviPublicationGuard {
 
 impl FsviPublicationGuard {
     /// Return the sibling marker name without losing native path bytes.
+    #[must_use]
     pub fn path_for(destination: &Path) -> PathBuf {
         let mut name = destination.as_os_str().to_owned();
         name.push(".publish-lock");

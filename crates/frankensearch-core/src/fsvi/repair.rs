@@ -56,9 +56,12 @@ pub fn validate_fsvi_repair_candidate(
         ));
     };
     let current_rows = current[header.len()..]
-        .chunks_exact(V1_RECORD_BYTES)
+        .as_chunks::<V1_RECORD_BYTES>()
+        .0
+        .iter()
         .take(records);
-    for (row, repair) in current_rows.zip(recovered_body.chunks_exact(V1_RECORD_BYTES)) {
+    let recovered_rows = recovered_body.as_chunks::<V1_RECORD_BYTES>().0;
+    for (row, repair) in current_rows.zip(recovered_rows) {
         // The first 14 bytes identify the same legacy record. Bit zero of
         // the trailing little-endian flags is the in-place tombstone.
         if row[..14] == repair[..14] && row[14] & 1 != 0 && repair[14] & 1 == 0 {
@@ -130,8 +133,7 @@ fn identity_header(bytes: &[u8]) -> Option<&[u8]> {
         || header[76..V2_FIXED_BYTES]
             .as_chunks::<32>()
             .0
-            .iter()
-            .any(|digest| *digest == [0; 32])
+            .contains(&[0; 32])
         || !checksum_valid(header)
     {
         return None;
