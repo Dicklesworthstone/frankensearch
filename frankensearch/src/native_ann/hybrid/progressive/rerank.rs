@@ -24,7 +24,7 @@ pub(in crate::native_ann::hybrid) enum RerankTextSource<'a> {
 
 #[derive(Clone, Copy)]
 pub(in crate::native_ann::hybrid) struct RerankRequest<'a> {
-    pub reranker: &'a dyn Reranker,
+    pub reranker: Option<&'a dyn Reranker>,
     pub text: RerankTextSource<'a>,
     pub limit: usize,
 }
@@ -50,9 +50,16 @@ impl RerankRequest<'_> {
         if candidates.is_empty() {
             return Ok(None);
         }
-        if !self.reranker.is_available() {
+        let reranker = self.reranker.ok_or_else(|| {
+            invalid(
+                "rerank.configuration",
+                "missing-provider",
+                "the deferred final stage requires a bound reranker",
+            )
+        })?;
+        if !reranker.is_available() {
             return Err(SearchError::RerankerUnavailable {
-                model: self.reranker.id().to_owned(),
+                model: reranker.id().to_owned(),
             });
         }
         let mut documents = Vec::with_capacity(self.limit.min(candidates.len()));
@@ -98,7 +105,7 @@ impl RerankRequest<'_> {
             return Ok(None);
         }
         let response = with_cancellation(cx, "native_ann.rerank_response", async {
-            self.reranker.rerank(cx, query, &documents).await
+            reranker.rerank(cx, query, &documents).await
         })
         .await;
         checkpoint(cx, "native_ann.rerank_response")?;

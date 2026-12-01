@@ -805,7 +805,7 @@ impl<'a> NativeShardedProgressiveSearch<'a> {
         }
         self.budget = self.policy.budget(self.k.max(top_k))?;
         self.reranker = Some(RerankRequest {
-            reranker,
+            reranker: Some(reranker),
             text: RerankTextSource::Callback(text_fn),
             limit: top_k,
         });

@@ -1934,6 +1934,7 @@ fn authority_rerank_admission_skips_non_rerank_shapes_and_refuses_missing_provid
         let fixture = Fixture::new(&cx, Topology::Fast).await;
         for case in [
             "missing",
+            "missing_stream",
             "filter",
             "receipt",
             "empty",
@@ -1954,6 +1955,10 @@ fn authority_rerank_admission_skips_non_rerank_shapes_and_refuses_missing_provid
                 "empty" => runtime.cli_input.filter = Some("path:no-such-document".to_owned()),
                 "complement" => runtime.cli_input.query = Some("-garden".to_owned()),
                 "disabled" => runtime.cli_input.overrides.rerank = Some(false),
+                "missing_stream" => {
+                    runtime.cli_input.stream = true;
+                    runtime.cli_input.format = OutputFormat::Jsonl;
+                }
                 "missing" => {}
                 _ => unreachable!(),
             }
@@ -1979,13 +1984,30 @@ fn authority_rerank_admission_skips_non_rerank_shapes_and_refuses_missing_provid
                 }
             } else {
                 let error = result.unwrap_err();
-                if case == "missing" {
-                    assert!(matches!(error, SearchError::RerankerUnavailable { .. }));
+                if case == "missing_stream" {
+                    let frames = authority_frames(&output);
+                    assert_eq!(frames[1]["native_authority"]["phase"], "initial");
+                    assert_eq!(frames[2]["event"], "result");
+                    assert_eq!(frames.last().unwrap()["payload"]["status"], "failed");
+                    assert_eq!(
+                        frames
+                            .iter()
+                            .filter(|frame| frame["event"] == "terminal")
+                            .count(),
+                        1
+                    );
                 } else {
-                    assert!(!matches!(error, SearchError::RerankerUnavailable { .. }));
+                    assert_eq!(
+                        matches!(error, SearchError::RerankerUnavailable { .. }),
+                        case == "missing"
+                    );
+                    assert!(output.is_empty(), "{case}");
                 }
-                assert_eq!(loads, 0, "{case}");
-                assert!(output.is_empty(), "{case}");
+                assert_eq!(
+                    loads,
+                    usize::from(matches!(case, "missing" | "missing_stream")),
+                    "{case}"
+                );
             }
         }
     });
@@ -2034,7 +2056,12 @@ fn authority_rerank_uses_its_own_deadline_after_quality_is_delivered() {
         let fixture = Fixture::new(&cx, Topology::Full).await;
         let model = Arc::new(RerankProbe::new("ordinary", RerankBehavior::Pending));
         let mut runtime = fixture.runtime(Some("full"), RERANK_QUERY, 1);
-        enable_authority_rerank(&mut runtime, model.clone());
+        runtime.config.search.rerank = true;
+        // Keep cold acquisition parked until both retrieval pages are flushed.
+        let gate =
+            asupersync::sync::OwnedMutexGuard::lock(Arc::clone(&runtime.reranker_load_gate), &cx)
+                .await
+                .unwrap();
         runtime.config.search.quality_timeout_ms = 5;
         runtime.config.search.rerank_timeout_ms = 20;
         runtime.cli_input.stream = true;
@@ -2060,14 +2087,30 @@ fn authority_rerank_uses_its_own_deadline_after_quality_is_delivered() {
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending()
         );
-        assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(model.calls.load(Ordering::SeqCst), 0);
         let before = authority_frames(&flushed.lock().unwrap());
         assert_eq!(before[1]["native_authority"]["phase"], "initial");
         assert_eq!(before[3]["native_authority"]["phase"], "refined");
         assert_eq!(timer.pending_count(), 1);
 
-        // Crossing the old quality deadline must not end a running rerank.
-        clock.advance(19_000_000);
+        // Time spent waiting for the shared loader must come out of the same
+        // 20 ms budget as scoring. It does not use the old quality deadline.
+        clock.advance(14_000_000);
+        assert!(
+            runtime
+                .reranker
+                .set(crate::runtime::RerankerSlot(Some(model.clone())))
+                .is_ok()
+        );
+        drop(gate);
+        assert!(
+            query
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+        clock.advance(5_000_000);
         let _ = timer.process_timers();
         assert!(
             query

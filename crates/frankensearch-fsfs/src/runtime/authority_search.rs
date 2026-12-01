@@ -135,7 +135,8 @@ struct AuthorityPage {
 }
 
 struct AuthorityRerank {
-    model: Arc<dyn Reranker>,
+    runtime: FsfsRuntime,
+    model: std::sync::OnceLock<Arc<dyn Reranker>>,
     window: usize,
 }
 
@@ -267,18 +268,17 @@ impl FsfsRuntime {
         Ok(())
     }
 
-    async fn prepare_authority_rerank(
+    fn plan_authority_rerank(
         &self,
-        cx: &Cx,
         query: &str,
         limit: usize,
         available: usize,
-    ) -> SearchResult<Option<AuthorityRerank>> {
+    ) -> Option<AuthorityRerank> {
         if !self.authority_rerank_requested()
             || limit == 0
             || Self::is_lexical_complement_query(query)
         {
-            return Ok(None);
+            return None;
         }
         let mut runtime = self.clone();
         runtime.config.search.rerank = true;
@@ -297,26 +297,26 @@ impl FsfsRuntime {
             .rerank_depth
             .min(available);
         if window == 0 {
-            return Ok(None);
+            return None;
         }
-        // Reuse fsfs's verified local model and caller-owned worker pool. An
-        // explicitly requested native stage cannot report an unreranked page
-        // as success because the cross-encoder was absent or failed to load.
-        let model = runtime.prepared_reranker(cx).await?.ok_or_else(|| {
-            SearchError::RerankerUnavailable {
-                model: super::FSFS_RERANKER_MODEL_ID.to_owned(),
-            }
-        })?;
-        Ok(Some(AuthorityRerank { model, window }))
+        Some(AuthorityRerank {
+            runtime,
+            model: std::sync::OnceLock::new(),
+            window,
+        })
     }
 
-    async fn with_authority_rerank_deadline<F, T>(&self, cx: &Cx, work: F) -> SearchResult<T>
+    async fn with_authority_rerank_deadline<F, T>(
+        &self,
+        cx: &Cx,
+        started: Instant,
+        deadline: asupersync::types::Time,
+        work: F,
+    ) -> SearchResult<T>
     where
         F: Future<Output = SearchResult<T>>,
     {
         let budget_ms = self.config.search.rerank_timeout_ms;
-        let started = Instant::now();
-        let deadline = cx.now() + Duration::from_millis(budget_ms);
         with_cancellation(cx, "rerank", async {
             let mut timed = std::pin::pin!(asupersync::time::timeout_at(deadline, work));
             std::future::poll_fn(|task_cx| {
@@ -556,9 +556,7 @@ impl FsfsRuntime {
             requested.min(available)
         };
         let rerank_requested = self.authority_rerank_requested();
-        let rerank = self
-            .prepare_authority_rerank(cx, &query, limit, available)
-            .await?;
+        let rerank = self.plan_authority_rerank(&query, limit, available);
         let fast = if mode.needs_fast() {
             Some(load(EmbedderTierTag::Fast).await?)
         } else {
@@ -626,8 +624,8 @@ impl FsfsRuntime {
                 page.evidence["rerank_window"] =
                     rerank.as_ref().map_or(0, |plan| plan.window).into();
                 page.evidence["evaluated"] = evaluated.into();
-                if let Some(plan) = &rerank {
-                    page.evidence["reranker"] = plan.model.id().into();
+                if let Some(model) = rerank.as_ref().and_then(|plan| plan.model.get()) {
+                    page.evidence["reranker"] = model.id().into();
                 }
             }
             Ok::<_, SearchError>(page)
@@ -701,11 +699,7 @@ impl FsfsRuntime {
             )?
             .with_explanations(explain)?;
             if let Some(plan) = &rerank {
-                search = search.with_retained_reranker(
-                    plan.model.as_ref(),
-                    plan.window,
-                    max_source_bytes,
-                )?;
+                search = search.with_deferred_retained_reranker(plan.window, max_source_bytes)?;
             }
             let progressive_delivery = self.cli_input.stream && (defer_quality || rerank.is_some());
             let mut published_phase = false;
@@ -713,8 +707,25 @@ impl FsfsRuntime {
             let mut quality_started = mode.needs_quality() && !defer_quality;
             let mut reranking = false;
             loop {
-                let next = if reranking {
-                    self.with_authority_rerank_deadline(cx, search.next_phase())
+                let next = if let Some(plan) = rerank.as_ref().filter(|_| reranking) {
+                    // Loading, source hydration and scoring share the stage deadline.
+                    // Streaming has already flushed every completed retrieval page.
+                    let started = Instant::now();
+                    let deadline =
+                        cx.now() + Duration::from_millis(self.config.search.rerank_timeout_ms);
+                    let model = self
+                        .with_authority_rerank_deadline(
+                            cx,
+                            started,
+                            deadline,
+                            plan.runtime.prepared_reranker(cx),
+                        )
+                        .await?
+                        .ok_or_else(|| SearchError::RerankerUnavailable {
+                            model: super::FSFS_RERANKER_MODEL_ID.to_owned(),
+                        })?;
+                    search.bind_deferred_reranker(plan.model.get_or_init(|| model).as_ref())?;
+                    self.with_authority_rerank_deadline(cx, started, deadline, search.next_phase())
                         .await?
                 } else if quality_started {
                     quality_runtime

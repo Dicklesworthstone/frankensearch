@@ -123,9 +123,12 @@ unreranked success. The final stage uses `search.rerank_timeout_ms`
 (`FRANKENSEARCH_RERANK_TIMEOUT_MS`) independently of the quality retrieval
 deadline.
 
-With streaming enabled, retrieval pages remain visible before the final
-`reranked` page. A rerank failure or timeout emits one failed terminal frame
-and preserves the already delivered pages. Buffered requests return an error
+The planner reserves the rerank window before retrieval. Acquisition of the
+cross-encoder starts only when a nonempty candidate pool reaches its final
+stage. The same rerank deadline covers model loading, retained-source
+hydration and scoring. With streaming enabled, fsfs flushes the retrieval
+pages before starting that deadline. A missing model, load timeout or scoring
+failure emits one failed terminal frame and preserves those pages. Buffered requests return an error
 if this required stage fails. When reranking is requested, payload evidence
 includes `rerank_applied`, `rerank_window`, `evaluated`, and the acquired
 `reranker` identifier. Empty scopes, exclusion-only queries, and planner

@@ -615,7 +615,7 @@ impl<'a> NativeProgressiveSearch<'a> {
         text_fn: &'a (dyn Fn(&str) -> Option<String> + Send + Sync),
         top_k: usize,
     ) -> SearchResult<Self> {
-        self.configure_reranker(reranker, RerankTextSource::Callback(text_fn), top_k)
+        self.configure_reranker(Some(reranker), RerankTextSource::Callback(text_fn), top_k)
     }
 
     /// Rerank lazily using bounded source from this query's retained generation.
@@ -651,6 +651,59 @@ impl<'a> NativeProgressiveSearch<'a> {
         window: usize,
         max_source_bytes: usize,
     ) -> SearchResult<Self> {
+        self.configure_retained_reranker(Some(reranker), window, max_source_bytes)
+    }
+
+    /// Reserve a retained-source rerank window before retrieval, without
+    /// requiring a loaded model. The window expands each retrieval arm just
+    /// as [`Self::with_retained_reranker`] does. A caller may then deliver the
+    /// retrieval pages before acquiring the provider for the final phase.
+    ///
+    /// # Errors
+    /// Refuses invalid budgets, cancellation, missing source or a started
+    /// iterator. A runnable final phase without a bound provider fails.
+    #[cfg(feature = "quill")]
+    pub fn with_deferred_retained_reranker(
+        self,
+        window: usize,
+        max_source_bytes: usize,
+    ) -> SearchResult<Self> {
+        self.configure_retained_reranker(None, window, max_source_bytes)
+    }
+
+    /// Bind the reserved reranker after the last retrieval phase, before
+    /// polling the final stage. Abandoning retrieval does not require a model.
+    ///
+    /// # Errors
+    /// Refuses cancellation, a duplicate binding, or a query that has no
+    /// deferred final phase ready to execute.
+    #[cfg(feature = "quill")]
+    pub fn bind_deferred_reranker(&mut self, model: &'a dyn Reranker) -> SearchResult<()> {
+        checkpoint(self.cx, "native_ann.rerank_configuration")?;
+        let pending = self
+            .reranker
+            .as_mut()
+            .filter(|request| request.reranker.is_none());
+        if matches!(self.state, State::Rerank(_))
+            && let Some(request) = pending
+        {
+            request.reranker = Some(model);
+            return Ok(());
+        }
+        Err(invalid(
+            "rerank.configuration",
+            "not-awaiting-provider",
+            "bind a deferred provider once after the last retrieval phase",
+        ))
+    }
+
+    #[cfg(feature = "quill")]
+    fn configure_retained_reranker(
+        self,
+        reranker: Option<&'a dyn Reranker>,
+        window: usize,
+        max_source_bytes: usize,
+    ) -> SearchResult<Self> {
         checkpoint(self.cx, "native_ann.rerank_configuration")?;
         let source = self.retained_metadata.ok_or_else(|| {
             invalid(
@@ -671,7 +724,7 @@ impl<'a> NativeProgressiveSearch<'a> {
 
     fn configure_reranker(
         mut self,
-        reranker: &'a dyn Reranker,
+        reranker: Option<&'a dyn Reranker>,
         source: RerankTextSource<'a>,
         top_k: usize,
     ) -> SearchResult<Self> {
