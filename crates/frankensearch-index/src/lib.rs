@@ -2695,10 +2695,9 @@ impl VectorIndex {
 
     /// Replace any existing index generation with a durable empty F16 index.
     ///
-    /// Unlike calling [`Self::create`] directly, this first removes and
-    /// directory-syncs the incremental WAL sidecar. That ordering prevents a
-    /// WAL from the replaced generation from being accepted by the new empty
-    /// generation after a crash or restart.
+    /// The empty generation supersedes the destination under the publication
+    /// and map locks held by [`Self::install_replacement`]. The old WAL is
+    /// retired after the new directory entry becomes durable.
     ///
     /// # Errors
     ///
@@ -2711,12 +2710,16 @@ impl VectorIndex {
         embedder_revision: &str,
         dimension: usize,
     ) -> SearchResult<Self> {
-        let replacement_gen = if path.exists() {
-            next_generation(Self::peek_compaction_gen(path)?)
+        let path = std::path::absolute(path)?;
+        let replacement_gen = if path.try_exists()? {
+            next_generation(Self::peek_compaction_gen(&path)?)
         } else {
             1
         };
-        let replacement_path = temporary_output_path(path);
+        // This helper owns its candidate. Clean it up if a concurrent writer
+        // or a newer generation prevents installation after the build.
+        let replacement_path =
+            tempfile::NamedTempFile::new_in(snapshot_parent_or_current(&path))?.into_temp_path();
         let writer = Self::create_with_revision(
             &replacement_path,
             embedder_id,
@@ -2726,89 +2729,114 @@ impl VectorIndex {
         )?
         .with_generation(replacement_gen);
         writer.finish()?;
-        Self::install_replacement(path, &replacement_path)
+        Self::install_replacement(&path, &replacement_path)
     }
 
     /// Durably install a fully written FSVI generation over `path`.
     ///
-    /// The replacement is validated before the destination is touched. The
-    /// destination WAL is then removed and directory-synced before the main
-    /// file is atomically replaced, preventing records from the prior
-    /// generation from being replayed into the replacement after a crash.
+    /// Existing read-only mappings keep their previous generation. An active
+    /// destination writer or competing publisher prevents replacement. The
+    /// returned writer holds the replacement's exclusive lock continuously
+    /// from validation through rename and retirement of the superseded WAL.
     ///
     /// # Errors
     ///
-    /// Returns an error when the replacement is invalid, has a live WAL, is
-    /// the destination itself, or cannot be atomically installed and synced.
+    /// Returns an error for an invalid replacement, a live replacement WAL,
+    /// an orphan destination WAL, generation or lock conflicts, or I/O failure.
+    /// An error syncing or cleaning up after publication can leave the new
+    /// generation selected.
     pub fn install_replacement(path: &Path, replacement_path: &Path) -> SearchResult<Self> {
+        let base = if path.is_relative() || replacement_path.is_relative() {
+            std::env::current_dir()?
+        } else {
+            PathBuf::new()
+        };
+        let path = base.join(path);
+        let replacement_path = base.join(replacement_path);
+        let invalid_replacement = |reason: String| SearchError::InvalidConfig {
+            field: "replacement_path".to_owned(),
+            value: replacement_path.display().to_string(),
+            reason,
+        };
         if path == replacement_path {
-            return Err(SearchError::InvalidConfig {
-                field: "replacement_path".to_owned(),
-                value: replacement_path.display().to_string(),
-                reason: "replacement path must differ from destination".to_owned(),
-            });
+            return Err(invalid_replacement(
+                "replacement path must differ from destination".to_owned(),
+            ));
         }
-
-        let replacement = Self::open(replacement_path)?;
+        // Rename moves the directory entry itself. A symlink moved across
+        // directories can resolve to bytes other than the file we validated.
+        if !fs::symlink_metadata(&replacement_path)?.is_file() {
+            return Err(invalid_replacement(
+                "replacement must be a regular file".to_owned(),
+            ));
+        }
+        let lock = Self::acquire_map_lock(&replacement_path, true).map_err(|e| e.error)?;
+        // Preflight must leave both inputs intact if admission is refused.
+        let (mut replacement, _) = Self::prepare_locked(lock, false)?;
         if replacement.wal_record_count() != 0 {
-            return Err(SearchError::InvalidConfig {
-                field: "replacement_path".to_owned(),
-                value: replacement_path.display().to_string(),
-                reason: "replacement generation must not have a live WAL".to_owned(),
-            });
+            return Err(invalid_replacement(
+                "replacement generation must not have a live WAL".to_owned(),
+            ));
         }
-        let replacement_gen = replacement.metadata.compaction_gen;
-        drop(replacement);
 
-        // A two-resource commit (main file + WAL sidecar) cannot be made safe
-        // by rename ordering alone: removing the WAL before the rename opens a
-        // crash window that destroys acknowledged records of the SURVIVING
-        // generation, and removing it after opens one where the stale sidecar
-        // is adopted by the replacement. The generation byte is the authority
-        // that closes both: the replacement must carry
-        // next_generation(destination), so the rename atomically installs the
-        // new data AND invalidates the old sidecar (whose records bind to the
-        // superseded generation), letting WAL removal happen safely after.
-        if path.exists() {
-            let destination_gen = Self::peek_compaction_gen(path)?;
+        let incumbent = Self::publication_incumbent(&path)?;
+        let wal_path = wal::wal_path_for(&path);
+        if let Some(incumbent) = &incumbent {
+            let mut file = incumbent.file();
+            file.seek(SeekFrom::Start(0))?;
+            let destination_gen = read_legacy_header(&path, file)?.0.compaction_gen;
             let required = next_generation(destination_gen);
+            let replacement_gen = replacement.metadata.compaction_gen;
             if replacement_gen != required {
-                return Err(SearchError::InvalidConfig {
-                    field: "replacement_path".to_owned(),
-                    value: replacement_path.display().to_string(),
-                    reason: format!(
-                        "replacement compaction generation {replacement_gen} must be \
-                         next_generation(destination {destination_gen}) = {required}; build \
-                         the replacement with with_generation(next_generation(\
-                         VectorIndex::peek_compaction_gen(destination)?)) so the rename \
-                         atomically invalidates any surviving destination WAL"
-                    ),
-                });
+                return Err(invalid_replacement(format!(
+                    "replacement compaction generation {replacement_gen} must be \
+                     next_generation(destination {destination_gen}) = {required}; build \
+                     the replacement with with_generation(next_generation(\
+                     VectorIndex::peek_compaction_gen(destination)?)) so the rename \
+                     atomically invalidates any surviving destination WAL"
+                )));
+            }
+        } else {
+            // No predecessor binds this sidecar to a known generation. Never
+            // publish a main that might adopt it, or discard someone else's WAL.
+            match fs::symlink_metadata(&wal_path) {
+                Ok(_) => {
+                    return Err(invalid_replacement(format!(
+                        "destination has an orphan WAL at {}",
+                        wal_path.display()
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
 
-        // A failed install leaves the caller's replacement in place.
-        let temporary = tempfile::TempPath::try_from_path(replacement_path.to_path_buf())?;
-        replace_with_staged(temporary, path, false).map_err(SearchError::Io)?;
-        #[cfg(unix)]
-        sync_parent_directory(path)?;
-
-        // The stale sidecar is already invalid (generation mismatch); remove
-        // it so a healthy install leaves no residue. On failure, open() below
-        // and every future open reject and clean it anyway.
-        let wal_path = wal::wal_path_for(path);
-        if let Err(error) = wal::remove_wal(&wal_path) {
-            tracing::warn!(
-                path = %wal_path.display(),
-                error = %error,
-                "superseded WAL sidecar could not be removed after install; \
-                 open() will reject it by generation"
-            );
-        } else {
+        let Some(FsviMapLock::Exclusive {
+            path: lock_path, ..
+        }) = &mut replacement.map_lock
+        else {
+            return Err(index_corrupted(
+                &replacement_path,
+                "replacement writer lost its map lock",
+            ));
+        };
+        lock_path.clone_from(&path);
+        replacement.path.clone_from(&path);
+        let staged = tempfile::TempPath::try_from_path(replacement_path)?;
+        publish_staged_main(staged, &path, incumbent.as_ref(), false)?;
+        #[cfg(test)]
+        tests::probe_rewrite_publication(&path);
+        sync_replaced_entry(&path)?;
+        remove_durability_sidecar(&path);
+        if incumbent.is_some() {
+            // An acknowledged predecessor WAL stays available until the new
+            // directory entry is durable. The locked successor cannot acquire
+            // additional WAL records from competing writers during cleanup.
+            wal::remove_wal(&wal_path)?;
             #[cfg(unix)]
             sync_parent_directory(&wal_path)?;
         }
-        Self::open(path)
+        Ok(replacement)
     }
 
     /// Read the on-disk compaction generation of a published FSVI without
@@ -11671,6 +11699,83 @@ mod tests {
             "bd-cnby1: the deliberately dropped document must stay dropped"
         );
         drop(installed);
+    }
+
+    #[test]
+    fn install_replacement_preserves_live_writer_and_pins_the_new_owner_through_cleanup() {
+        let path = temp_index_path("install-locked-writer");
+        let staged = path.with_extension("replacement");
+        VectorIndex::create(&path, "old", 2)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let mut old = VectorIndex::open_writer(&path).unwrap();
+        old.append("acknowledged", &[1.0, 0.0]).unwrap();
+        let mut builder = VectorIndex::create(&staged, "new", 2)
+            .unwrap()
+            .with_generation(next_generation(old.metadata.compaction_gen));
+        builder.write_record("replacement", &[0.0, 1.0]).unwrap();
+        builder.finish().unwrap();
+        let main_before = fs::read(&path).unwrap();
+        let wal_path = wal::wal_path_for(&path);
+        let wal_before = fs::read(&wal_path).unwrap();
+        let staged_before = fs::read(&staged).unwrap();
+
+        let before = fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert!(VectorIndex::replace_with_empty(&path, "empty", "", 2).is_err());
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), before);
+        assert!(VectorIndex::install_replacement(&path, &staged).is_err());
+        assert_eq!(fs::read(&path).unwrap(), main_before);
+        assert_eq!(fs::read(&wal_path).unwrap(), wal_before);
+        assert_eq!(fs::read(&staged).unwrap(), staged_before);
+        old.append("still-owner", &[1.0, 0.0]).unwrap();
+        drop(old);
+
+        PROBE_REWRITE_PUBLICATION.with(|armed| armed.set(true));
+        let mut installed = VectorIndex::install_replacement(&path, &staged).unwrap();
+        assert!(!PROBE_REWRITE_PUBLICATION.with(std::cell::Cell::get));
+        assert!(!staged.exists());
+        assert!(!wal_path.exists());
+        assert_eq!(installed.path.as_path(), path.as_ref());
+        assert_eq!(installed.map_lock.as_ref().unwrap().path(), path.as_ref());
+        installed.append("after-install", &[1.0, 0.0]).unwrap();
+        assert!(wal_path.exists());
+        assert!(!wal::wal_path_for(&staged).exists());
+        drop(installed);
+        let reader = VectorIndex::open_read_only(&path).unwrap();
+        assert_eq!(
+            reader.live_doc_ids().unwrap(),
+            ["replacement", "after-install"]
+                .map(str::to_owned)
+                .into_iter()
+                .collect()
+        );
+    }
+
+    #[test]
+    fn install_replacement_preserves_orphan_wal_and_staged_input() {
+        let path = temp_index_path("install-orphan-wal");
+        let staged = path.with_extension("replacement");
+        VectorIndex::create(&staged, "candidate", 2)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let candidate = fs::read(&staged).unwrap();
+        let wal_path = wal::wal_path_for(&path);
+        fs::write(&wal_path, b"orphan data").unwrap();
+
+        assert!(matches!(
+            VectorIndex::install_replacement(&path, &staged),
+            Err(SearchError::InvalidConfig { reason, .. }) if reason.contains("orphan WAL")
+        ));
+        assert!(!path.exists());
+        assert_eq!(fs::read(&wal_path).unwrap(), b"orphan data");
+        assert_eq!(fs::read(&staged).unwrap(), candidate);
+        fs::remove_file(&wal_path).unwrap();
+        let installed = VectorIndex::install_replacement(&path, &staged).unwrap();
+        assert_eq!(installed.path.as_path(), path.as_ref());
+        assert_eq!(fs::read(&path).unwrap(), candidate);
+        assert!(!staged.exists());
     }
 
     /// A replacement whose compaction generation collides with the
