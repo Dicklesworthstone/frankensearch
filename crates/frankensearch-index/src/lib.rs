@@ -47,6 +47,7 @@
 //! ```
 
 pub mod ann_cohort;
+mod compaction;
 pub mod exact_component_adapters;
 #[cfg(unix)]
 pub mod fd_acl;
@@ -3613,85 +3614,7 @@ impl VectorIndex {
             });
         }
 
-        let deduped_sources = (|| -> SearchResult<Vec<MergeSource>> {
-            #[derive(Clone, Copy)]
-            struct SortKey<'a> {
-                doc_id_hash: u64,
-                doc_id: &'a str,
-            }
-
-            #[derive(Clone, Copy)]
-            struct KeyedSource<'a> {
-                key: SortKey<'a>,
-                source: MergeSource,
-            }
-
-            // Collect all sources with their sort keys.
-            let mut keyed_sources = Vec::with_capacity(main_before + wal_count);
-            for i in 0..main_before {
-                if !self.is_deleted(i) {
-                    let entry = self.record_at(i)?;
-                    let doc_id = self.doc_id_at(i)?;
-                    keyed_sources.push(KeyedSource {
-                        key: SortKey {
-                            doc_id_hash: entry.doc_id_hash,
-                            doc_id,
-                        },
-                        source: MergeSource::Main(i),
-                    });
-                }
-            }
-            for (idx, entry) in self.wal_entries.iter().enumerate() {
-                keyed_sources.push(KeyedSource {
-                    key: SortKey {
-                        doc_id_hash: entry.doc_id_hash,
-                        doc_id: &entry.doc_id,
-                    },
-                    source: MergeSource::Wal(idx),
-                });
-            }
-
-            // Sort to ensure binary search property.
-            keyed_sources.sort_by(|a, b| {
-                a.key
-                    .doc_id_hash
-                    .cmp(&b.key.doc_id_hash)
-                    .then(a.key.doc_id.cmp(b.key.doc_id))
-            });
-
-            // Deduplicate sources by doc_id. The stable sort places newer
-            // sources (WAL) after main records. Within main records, preserve
-            // a usable sibling instead of letting a damaged later copy erase
-            // the only searchable vector during an unrelated WAL compaction.
-            // WAL replacements still win unconditionally: they are newer
-            // source content, not redundant physical copies of a main row.
-            let mut deduped: Vec<KeyedSource<'_>> = Vec::with_capacity(keyed_sources.len());
-            for item in keyed_sources {
-                if let Some(last) = deduped.last_mut() {
-                    if item.key.doc_id_hash == last.key.doc_id_hash
-                        && item.key.doc_id == last.key.doc_id
-                    {
-                        if let (MergeSource::Main(previous), MergeSource::Main(candidate)) =
-                            (last.source, item.source)
-                        {
-                            if !self.vector_has_signal(candidate)?
-                                && self.vector_has_signal(previous)?
-                            {
-                                continue;
-                            }
-                        }
-                        *last = item;
-                        continue;
-                    }
-                }
-                deduped.push(item);
-            }
-
-            Ok(deduped
-                .into_iter()
-                .map(|item| item.source)
-                .collect::<Vec<_>>())
-        })()?;
+        let deduped_sources = self.compaction_sources()?;
 
         // Perform the rewrite.
         self.rewrite_index(
