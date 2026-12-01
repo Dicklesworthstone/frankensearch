@@ -11531,7 +11531,7 @@ mod tests {
             assert_eq!(reader.wal_record_count(), 0);
             assert_eq!(
                 reader.live_doc_ids().unwrap(),
-                ["new-version".to_owned()].into_iter().collect()
+                std::iter::once("new-version".to_owned()).collect()
             );
             assert_eq!(fs::read(&wal_path).unwrap(), wal_before);
             drop(reader);
@@ -13794,7 +13794,7 @@ mod tests {
     const REWRITE_PROBE_PATH: &str = "FRANKENSEARCH_TEST_REWRITE_PUBLISHED_PATH";
     const REWRITE_PROBE_RECEIPT: &str = "both published-map opens contended";
 
-    pub(super) fn probe_rewrite_publication(path: &Path) {
+    pub fn probe_rewrite_publication(path: &Path) {
         if PROBE_REWRITE_PUBLICATION.with(|armed| armed.replace(false)) {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
