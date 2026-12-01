@@ -193,7 +193,7 @@ pub(super) fn write_csv(
                 scored.doc_id.as_str(),
                 hit.title.as_deref().unwrap_or_default(),
                 hit.source_path.as_deref().unwrap_or_default(),
-                &scored.score.to_string(),
+                &f64::from(scored.score).to_string(),
                 &format!("{:?}", scored.source),
                 &optional_score(scored.lexical_score),
                 &optional_score(scored.fast_score),

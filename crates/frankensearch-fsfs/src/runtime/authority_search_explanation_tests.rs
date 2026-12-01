@@ -199,7 +199,18 @@ fn authority_explanations_render_in_table_and_csv_without_model_loading() {
         let (header, row) = csv.split_once('\n').unwrap();
         assert!(header.ends_with(",explanation"));
         // A JSON object is embedded in one correctly quoted CSV cell.
-        assert!(row.contains(r#","{""final_score"":"#));
+        let (columns, explanation) = row.split_once(r#","{""final_score"":"#).unwrap();
+        let (_, result_score) = columns
+            .split_once(",Lexical,")
+            .unwrap()
+            .0
+            .rsplit_once(',')
+            .unwrap();
+        let (explained_score, _) = explanation.split_once(',').unwrap();
+        assert_eq!(
+            result_score.parse::<f64>().unwrap().to_bits(),
+            explained_score.parse::<f64>().unwrap().to_bits()
+        );
         assert!(row.contains(r#"""LexicalBm25"":{""terms"":["#));
         assert!(row.contains(r#"""doc_freq"":3"#));
         assert!(row.ends_with("}\"\n"));

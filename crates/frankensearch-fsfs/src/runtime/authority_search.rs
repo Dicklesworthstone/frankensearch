@@ -22,7 +22,8 @@ use frankensearch_core::{
     with_cancellation,
 };
 use frankensearch_fusion::RrfConfig;
-use serde::Serialize;
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 
 use super::{
     FsfsRuntime, SearchFilterExpr, SearchStreamWriter, iso_timestamp_now, pressure_timestamp_ms,
@@ -114,7 +115,7 @@ impl AuthorityMode {
 
 #[derive(Serialize)]
 struct AuthoritySearchHit {
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "serialize_authority_result")]
     result: ScoredResult,
     /// Content comes from the same retained Quill image as the ranked hit.
     snippet: String,
@@ -123,6 +124,38 @@ struct AuthoritySearchHit {
     /// A path is reported only when the retained source explicitly stored one.
     #[serde(skip_serializing_if = "Option::is_none")]
     source_path: Option<String>,
+}
+
+fn serialize_authority_result<S>(result: &ScoredResult, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    let ScoredResult {
+        doc_id,
+        score,
+        source,
+        index,
+        fast_score,
+        quality_score,
+        lexical_score,
+        rerank_score,
+        explanation,
+        metadata,
+    } = result;
+    let mut fields = serializer.serialize_map(Some(10))?;
+    fields.serialize_entry("doc_id", doc_id)?;
+    // Both fields describe the same retrieval score. Widen the result score
+    // exactly, as the explanation does, so JSON readers receive the same value.
+    fields.serialize_entry("score", &f64::from(*score))?;
+    fields.serialize_entry("source", source)?;
+    fields.serialize_entry("index", index)?;
+    fields.serialize_entry("fast_score", fast_score)?;
+    fields.serialize_entry("quality_score", quality_score)?;
+    fields.serialize_entry("lexical_score", lexical_score)?;
+    fields.serialize_entry("rerank_score", rerank_score)?;
+    fields.serialize_entry("explanation", explanation)?;
+    fields.serialize_entry("metadata", metadata)?;
+    fields.end()
 }
 
 #[derive(Serialize)]

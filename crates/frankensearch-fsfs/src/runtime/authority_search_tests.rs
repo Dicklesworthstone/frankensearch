@@ -1444,6 +1444,7 @@ fn authority_stream_flushes_initial_before_loading_quality_and_never_replays_fas
                         assert_eq!(initial[2]["payload"]["item"]["doc_id"], "fast-leader");
                         let item = &initial[2]["payload"]["item"];
                         assert_eq!(item["explanation"]["phase"], "Initial");
+                        assert_eq!(item["explanation"]["final_score"], item["score"]);
                         assert!(item["explanation"]["components"].is_array());
                         assert_eq!(
                             initial[1]["native_authority"]["explanation_scope"],
@@ -1483,7 +1484,9 @@ fn authority_stream_flushes_initial_before_loading_quality_and_never_replays_fas
                         all[1]["native_authority"]["authority"]
                     );
                     assert_eq!(all[4]["event"], "result");
-                    assert_eq!(all[4]["payload"]["item"]["explanation"]["phase"], "Refined");
+                    let item = &all[4]["payload"]["item"];
+                    assert_eq!(item["explanation"]["phase"], "Refined");
+                    assert_eq!(item["explanation"]["final_score"], item["score"]);
                     assert_eq!(terminal["payload"]["status"], "completed");
                     assert_eq!(fixture.quality.calls(), 1);
                 }
