@@ -195,7 +195,7 @@ impl FsviProtector {
     /// Derive the `.fec` sidecar path for an FSVI file.
     #[must_use]
     pub fn sidecar_path(fsvi_path: &Path) -> PathBuf {
-        PathBuf::from(format!("{}.fec", fsvi_path.display()))
+        FileProtector::sidecar_path(fsvi_path)
     }
 
     /// Protect an FSVI file by generating repair symbols and writing
@@ -394,7 +394,9 @@ impl FsviProtector {
         };
 
         let backup_path = if had_source {
-            let backup_path = PathBuf::from(format!("{}.corrupted", fsvi_path.display()));
+            let mut backup_name = fsvi_path.as_os_str().to_os_string();
+            backup_name.push(".corrupted");
+            let backup_path = PathBuf::from(backup_name);
             fs::copy(fsvi_path, &backup_path).map_err(SearchError::Io)?;
             debug!(
                 backup = %backup_path.display(),
@@ -720,6 +722,42 @@ mod tests {
         let path = PathBuf::from("/tmp/index.fast.fsvi");
         let sidecar = FsviProtector::sidecar_path(&path);
         assert_eq!(sidecar, PathBuf::from("/tmp/index.fast.fsvi.fec"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_keeps_distinct_native_paths_with_the_same_display_name() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let native = temp.path().join(OsStr::from_bytes(b"index-\xff.fsvi"));
+        let sibling = temp.path().join("index-\u{fffd}.fsvi");
+        assert_eq!(native.display().to_string(), sibling.display().to_string());
+        let native_backup = temp.path().join(OsStr::from_bytes(b"index-\xff.fsvi.corrupted"));
+        let sibling_backup = sibling.with_extension("fsvi.corrupted");
+        let protector = make_protector();
+        let original = vec![0x34; 512];
+        let other = vec![0xab; 512];
+        std::fs::write(&native, &original).unwrap();
+        std::fs::write(&sibling, &other).unwrap();
+        std::fs::write(&sibling_backup, b"prior backup").unwrap();
+
+        let protected = protector.protect_atomic(&native).unwrap();
+        protector.protect_atomic(&sibling).unwrap();
+        assert_eq!(protected.sidecar_path, FsviProtector::sidecar_path(&native));
+        assert_ne!(protected.sidecar_path, FsviProtector::sidecar_path(&sibling));
+        assert_eq!(protector.verify(&native).unwrap(), FsviVerifyResult::Intact);
+        let mut damaged = original.clone();
+        damaged[0] ^= 0xff;
+        std::fs::write(&native, &damaged).unwrap();
+
+        protector.repair(&native).unwrap();
+        assert_eq!(std::fs::read(&native).unwrap(), original);
+        assert_eq!(std::fs::read(&native_backup).unwrap(), damaged);
+        assert_eq!(std::fs::read(&sibling).unwrap(), other);
+        assert_eq!(std::fs::read(&sibling_backup).unwrap(), b"prior backup");
+        assert_eq!(protector.verify(&sibling).unwrap(), FsviVerifyResult::Intact);
     }
 
     /// A real duplicated descriptor retains the open-file description used by
