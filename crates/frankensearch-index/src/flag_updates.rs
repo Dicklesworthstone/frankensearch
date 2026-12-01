@@ -31,20 +31,28 @@ impl VectorIndex {
         Ok(FlagUpdate { offset, original })
     }
 
-    pub(super) fn main_flag_updates(&self, ids: &HashSet<&str>) -> SearchResult<Vec<FlagUpdate>> {
+    pub(super) fn main_flag_updates(
+        &mut self,
+        ids: &HashSet<&str>,
+    ) -> SearchResult<Vec<FlagUpdate>> {
         let mut updates = Vec::new();
         let rows = self.record_count();
         if ids.is_empty() || rows == 0 {
             return Ok(updates);
         }
 
-        // A sequential directory pass wins on comparison count once the
-        // separate binary probes would visit at least as many entries.
+        // The first scan resolves this batch and establishes hash order for
+        // the lifetime of the mapping. Flags and WAL writes leave the hashes
+        // intact. An old out-of-order directory always needs a scan.
         let binary_depth = (usize::BITS - rows.leading_zeros()) as usize;
-        if ids.len() > rows / binary_depth {
+        if self.main_hash_ordered != Some(true) || ids.len() > rows / binary_depth {
             let hashes: HashSet<_> = ids.iter().map(|id| fnv1a_hash(id.as_bytes())).collect();
+            let mut ordered = self.main_hash_ordered.unwrap_or(true);
+            let mut previous_hash = 0;
             for row in 0..rows {
                 let entry = self.record_at(row)?;
+                ordered &= previous_hash <= entry.doc_id_hash;
+                previous_hash = entry.doc_id_hash;
                 if !is_tombstoned_flags(entry.flags)
                     && hashes.contains(&entry.doc_id_hash)
                     && ids.contains(self.doc_id_at(row)?)
@@ -52,6 +60,7 @@ impl VectorIndex {
                     updates.push(self.flag_update(row, entry.flags)?);
                 }
             }
+            self.main_hash_ordered = Some(ordered);
         } else {
             for &id in ids {
                 let Some((start, end)) = self.hash_range(fnv1a_hash(id.as_bytes()))? else {
@@ -126,7 +135,45 @@ impl VectorIndexData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RECORD_SIZE_BYTES;
     use crate::wal::{WalAppendIoStage, fail_append_after};
+
+    #[test]
+    fn sparse_delete_does_not_resurrect_a_replaced_row_in_an_unsorted_legacy_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unsorted.fsvi");
+        let mut builder = VectorIndex::create(&path, "test", 2).unwrap();
+        for id in ["alpha", "beta", "gamma"] {
+            builder.write_record(id, &[1.0, 0.0]).unwrap();
+        }
+        builder.finish().unwrap();
+        let reader = VectorIndex::open_read_only(&path).unwrap();
+        let deleted = reader.doc_id_at(0).unwrap().to_owned();
+        let directory = reader.records_offset;
+        drop(reader);
+
+        // All vectors have the same bytes, so swapping directory entries
+        // leaves every document's vector unchanged. The smallest hash now
+        // lives at the end, outside the binary search's usual range.
+        let mut bytes = std::fs::read(&path).unwrap();
+        for byte in 0..RECORD_SIZE_BYTES {
+            bytes.swap(directory + byte, directory + 2 * RECORD_SIZE_BYTES + byte);
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut writer = VectorIndex::open_writer(&path).unwrap();
+        writer.append(&deleted, &[0.0, 1.0]).unwrap();
+        assert!(writer.soft_delete(&deleted).unwrap());
+        drop(writer);
+
+        let reader = VectorIndex::open_read_only(&path).unwrap();
+        let live = reader.live_doc_ids().unwrap();
+        assert_eq!(live.len(), 2);
+        assert!(!live.contains(&deleted));
+        let hits = reader.search_top_k(&[1.0, 0.0], 3, None).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|hit| hit.doc_id != deleted));
+    }
 
     #[test]
     fn bulk_flags_flush_by_directory_band_and_rollback_across_bands() {

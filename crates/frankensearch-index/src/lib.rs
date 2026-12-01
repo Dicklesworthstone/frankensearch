@@ -958,6 +958,9 @@ pub struct VectorIndex {
     wal_config: WalConfig,
     /// A mutation with uncertain durability fences this owner until reopen.
     mutation_recovery_field: Option<&'static str>,
+    /// Whether this mapping's main record hashes are in nondecreasing order.
+    /// Legacy writers learn this during their first mutation scan.
+    main_hash_ordered: Option<bool>,
     /// Lazily-built int8 quantization of the (contiguous, F16) main vector region,
     /// for the optional int8 two-pass scan (`search_top_k_int8_two_pass`). Built on
     /// first two-pass use, so exact-only callers never pay the quantization cost or
@@ -2180,6 +2183,7 @@ impl ValidatedFsviBytes {
             wal_entries: Vec::new(),
             wal_config: WalConfig::default(),
             mutation_recovery_field: None,
+            main_hash_ordered: None,
             vectors_i8: OnceLock::new(),
             vectors_i8_building: AtomicBool::new(false),
             vectors_nibbles: OnceLock::new(),
@@ -2528,6 +2532,7 @@ impl VectorIndex {
             wal_entries: Vec::new(),
             wal_config: WalConfig::default(),
             mutation_recovery_field: None,
+            main_hash_ordered: None,
             vectors_i8: OnceLock::new(),
             vectors_i8_building: AtomicBool::new(false),
             vectors_nibbles: OnceLock::new(),
