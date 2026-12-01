@@ -322,15 +322,14 @@ fn authority_lexical_options_require_explicit_model_free_execution() {
             rejected.extend(extra);
             assert!(parse(&rejected).is_err(), "{rejected:?}");
         }
+        arguments.push("--allow-updates");
         if command == "authority-serve" {
-            arguments.push("--allow-updates");
             assert!(parse(&arguments).unwrap().unwrap().allow_updates);
             arguments.push("--allow-activation");
             let granted = parse(&arguments).unwrap().unwrap();
             assert!(granted.allow_updates);
             assert!(granted.allow_activation);
         } else {
-            arguments.push("--allow-updates");
             assert!(parse(&arguments).is_err());
         }
     }
