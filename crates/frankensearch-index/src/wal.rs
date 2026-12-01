@@ -845,25 +845,108 @@ fn inspect_complete_batches(
 
 // ─── WAL reading ────────────────────────────────────────────────────────────
 
-/// Load all valid WAL entries from disk.
-///
-/// Partially-written batches (crash recovery) are silently discarded.
-/// Returns an empty vec if the WAL file does not exist.
+/// Raw replay for fixtures that inspect a WAL independently of a selected main.
+#[cfg(test)]
 pub(crate) fn read_wal(
     path: &Path,
     expected_dimension: usize,
     quantization: Quantization,
 ) -> SearchResult<(Vec<WalEntry>, u8, u64)> {
+    read_wal_contents(path, expected_dimension, quantization, None)
+}
+
+struct LegacyWalHeader {
+    dimension: usize,
+    quantization: Quantization,
+    generation: u8,
+    reserved_zero: bool,
+}
+
+impl LegacyWalHeader {
+    fn retired_by(&self, main: u8) -> bool {
+        self.generation != 0 && self.generation == main && self.dimension != 0 && self.reserved_zero
+    }
+
+    fn check_layout(
+        &self,
+        path: &Path,
+        dimension: usize,
+        quantization: Quantization,
+    ) -> SearchResult<()> {
+        if self.dimension != dimension {
+            return Err(wal_corrupted(
+                path,
+                format!(
+                    "dimension mismatch: expected {dimension}, got {}",
+                    self.dimension
+                ),
+            ));
+        }
+        if self.quantization != quantization {
+            return Err(wal_corrupted(path, "quantization mismatch"));
+        }
+        Ok(())
+    }
+}
+
+/// Open a legacy WAL and validate its header without reading any batches.
+/// The returned descriptor is positioned at the first batch.
+fn open_legacy_wal(path: &Path) -> SearchResult<Option<(fs::File, LegacyWalHeader)>> {
     let mut file = match open_fsvi_regular_file(path, OpenOptions::new().read(true)) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), 0, 0));
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)?;
-    parse_wal_bytes(&data, expected_dimension, quantization, path)
+    let mut prefix = Vec::with_capacity(WAL_HEADER_SIZE);
+    Read::by_ref(&mut file)
+        .take(WAL_HEADER_SIZE as u64)
+        .read_to_end(&mut prefix)?;
+    if let Some(version) = other_wal_version(&prefix) {
+        return Err(wal_corrupted(
+            path,
+            format!("version mismatch: expected {WAL_VERSION}, got {version}"),
+        ));
+    }
+    let Some(header) = prefix.first_chunk::<WAL_HEADER_SIZE>() else {
+        warn!(path = %path.display(), len = prefix.len(), "WAL file too small, ignoring");
+        return Ok(None);
+    };
+    if header[..4] != WAL_MAGIC {
+        return Err(wal_corrupted(path, "bad magic bytes"));
+    }
+    if !legacy_header_crc_matches(header) {
+        return Err(wal_corrupted(path, "header CRC mismatch"));
+    }
+    let dimension = u32::from_le_bytes([header[6], header[7], header[8], header[9]]) as usize;
+    let parsed = LegacyWalHeader {
+        dimension,
+        quantization: Quantization::from_wire(header[10], path)?,
+        generation: header[11],
+        reserved_zero: header[12..16] == [0; 4],
+    };
+    Ok(Some((file, parsed)))
+}
+
+/// Check the exact header that would survive a crash between the main rename
+/// and WAL cleanup. Hold the incumbent's publication and map locks throughout.
+pub(crate) fn check_replacement_wal(
+    path: &Path,
+    successor: &crate::VectorMetadata,
+) -> SearchResult<()> {
+    let Some((_file, header)) = open_legacy_wal(path)? else {
+        return Ok(());
+    };
+    if !generation_is_stale(successor.compaction_gen, header.generation) {
+        return Err(SearchError::InvalidConfig {
+            field: "replacement_path".to_owned(),
+            value: path.display().to_string(),
+            reason: "the existing WAL would become active in the replacement generation".to_owned(),
+        });
+    }
+    if !header.retired_by(successor.compaction_gen) {
+        header.check_layout(path, successor.dimension, successor.quantization)?;
+    }
+    Ok(())
 }
 
 fn other_wal_version(bytes: &[u8]) -> Option<u16> {
@@ -876,16 +959,8 @@ fn legacy_header_crc_matches(header: &[u8; WAL_HEADER_SIZE]) -> bool {
     header[16..] == crc32_of(&header[..16]).to_le_bytes()
 }
 
-/// Load WAL entries for a WRITE-capable open, quarantining a torn header.
-///
-/// [`read_wal`] is deliberately side-effect-free because the classification
-/// path ([`crate::two_tier::observe_tier`]) shares it, so a sidecar whose
-/// header is torn at or above [`WAL_HEADER_SIZE`] makes it — and therefore
-/// every future open — fail forever, while a sidecar SHORTER than the header
-/// is ignored and a torn batch TAIL is tolerated. A writer can move a
-/// damaged legacy header aside and continue with no WAL entries.
-/// Recognizable foreign versions and checksum-valid, incompatible headers
-/// remain in place and prevent the writer from opening.
+/// Observe the WAL of a selected legacy main. Single-writer admission can
+/// quarantine a torn v1 header; read-only and group admission preserve it.
 ///
 /// The corrupt bytes are never destroyed. They are moved, whole, to a
 /// no-clobber `<sidecar>.corrupt.<n>` sibling: stage the successor name with
@@ -904,14 +979,21 @@ fn legacy_header_crc_matches(header: &[u8; WAL_HEADER_SIZE]) -> bool {
 ///
 /// Returns the underlying corruption error when the sidecar cannot be
 /// quarantined, and I/O errors from the quarantine itself.
-pub(crate) fn read_wal_recovering_torn_header(
+pub(crate) fn read_index_wal(
     path: &Path,
     expected_dimension: usize,
     quantization: Quantization,
+    main_generation: u8,
+    recover_torn_header: bool,
 ) -> SearchResult<(Vec<WalEntry>, u8, u64)> {
-    match read_wal(path, expected_dimension, quantization) {
+    match read_wal_contents(
+        path,
+        expected_dimension,
+        quantization,
+        Some(main_generation),
+    ) {
         Ok(loaded) => Ok(loaded),
-        Err(error @ SearchError::IndexCorrupted { .. }) => {
+        Err(error @ SearchError::IndexCorrupted { .. }) if recover_torn_header => {
             quarantine_torn_wal_header(path, error)?;
             Ok((Vec::new(), 0, 0))
         }
@@ -1004,46 +1086,28 @@ fn stage_quarantine_path(path: &Path) -> SearchResult<PathBuf> {
     })
 }
 
-fn parse_wal_bytes(
-    data: &[u8],
+fn read_wal_contents(
+    path: &Path,
     expected_dimension: usize,
     quantization: Quantization,
-    path: &Path,
+    main_generation: Option<u8>,
 ) -> SearchResult<(Vec<WalEntry>, u8, u64)> {
-    if let Some(version) = other_wal_version(data) {
-        return Err(wal_corrupted(
-            path,
-            format!("version mismatch: expected {WAL_VERSION}, got {version}"),
-        ));
-    }
-    let Some(header) = data.first_chunk::<WAL_HEADER_SIZE>() else {
-        warn!(path = %path.display(), len = data.len(), "WAL file too small, ignoring");
+    let Some((mut file, header)) = open_legacy_wal(path)? else {
         return Ok((Vec::new(), 0, 0));
     };
-    if header[..4] != WAL_MAGIC {
-        return Err(wal_corrupted(path, "bad magic bytes"));
+    let compaction_gen = header.generation;
+    // The predecessor's nonzero bound WAL carries the successor's main
+    // generation. Retire it even when the successor changes vector layout.
+    // An unbound legacy WAL cannot establish ownership this way.
+    if main_generation.is_some_and(|main| header.retired_by(main)) {
+        return Ok((Vec::new(), compaction_gen, WAL_HEADER_SIZE as u64));
     }
-    let dimension = u32::from_le_bytes([data[6], data[7], data[8], data[9]]) as usize;
-    if dimension != expected_dimension {
-        return Err(wal_corrupted(
-            path,
-            format!("dimension mismatch: expected {expected_dimension}, got {dimension}"),
-        ));
-    }
-    let quant_byte = data[10];
-    let wal_quant = Quantization::from_wire(quant_byte, path)?;
-    if wal_quant != quantization {
-        return Err(wal_corrupted(path, "quantization mismatch"));
-    }
-    let compaction_gen = data[11];
-    // reserved: data[12..16]
-    if !legacy_header_crc_matches(header) {
-        return Err(wal_corrupted(path, "header CRC mismatch"));
-    }
-
-    // Parse batches.
+    header.check_layout(path, expected_dimension, quantization)?;
+    let dimension = header.dimension;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
     let mut entries = Vec::new();
-    let mut cursor = WAL_HEADER_SIZE;
+    let mut cursor = 0;
     let vector_bytes = dimension * quantization.bytes_per_element();
 
     while cursor + 8 <= data.len() {
@@ -1055,7 +1119,7 @@ fn parse_wal_bytes(
         } else {
             warn!(
                 path = %path.display(),
-                offset = cursor,
+                offset = WAL_HEADER_SIZE + cursor,
                 entries_recovered = entries.len(),
                 "WAL batch corrupt or truncated, discarding remainder"
             );
@@ -1064,7 +1128,7 @@ fn parse_wal_bytes(
     }
 
     debug!(path = %path.display(), entries = entries.len(), "loaded WAL entries");
-    Ok((entries, compaction_gen, cursor as u64))
+    Ok((entries, compaction_gen, (WAL_HEADER_SIZE + cursor) as u64))
 }
 
 fn parse_batch(
@@ -1208,6 +1272,10 @@ fn wal_dimension(dimension: usize) -> SearchResult<u32> {
 enum WalAppendGeneration {
     Exact(u8),
     AfterMain(u8),
+}
+
+pub(crate) const fn generation_is_stale(main: u8, wal: u8) -> bool {
+    !WalAppendGeneration::AfterMain(main).accepts(wal)
 }
 
 impl WalAppendGeneration {
@@ -2493,7 +2561,7 @@ mod tests {
         let invalid_path = ordinary_file.path().join("index.fsvi.wal");
         for result in [
             read_wal(&invalid_path, 4, Quantization::F16),
-            read_wal_recovering_torn_header(&invalid_path, 4, Quantization::F16),
+            read_index_wal(&invalid_path, 4, Quantization::F16, 0, true),
         ] {
             assert!(matches!(result, Err(SearchError::Io(error))
                 if error.kind() == std::io::ErrorKind::NotADirectory));
@@ -2562,6 +2630,75 @@ mod tests {
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].doc_id.as_str(), "retained-row");
             assert_eq!(directory_entry_names(directory.path()), names);
+        }
+    }
+
+    #[test]
+    fn selected_wal_layout_and_generation_require_an_intact_matching_header() {
+        let path = temp_wal_path("selected-wal-header");
+        let (main_gen, active_gen) = (7, 8);
+        for generation in [0, active_gen, 19] {
+            let mut header = Vec::new();
+            write_wal_header(&mut header, 2, Quantization::F16, generation).unwrap();
+            fs::write(&path, &header).unwrap();
+            for recover in [false, true] {
+                assert!(matches!(
+                    read_index_wal(&path, 4, Quantization::F32, main_gen, recover),
+                    Err(SearchError::IndexCorrupted { .. })
+                ));
+            }
+            assert_eq!(fs::read(&path).unwrap(), header);
+        }
+        let mut header = Vec::new();
+        write_wal_header(&mut header, 2, Quantization::F16, active_gen).unwrap();
+        header[11] = main_gen; // Simulate damage that makes an active WAL look retired.
+        fs::write(&path, &header).unwrap();
+        assert!(matches!(
+            read_index_wal(&path, 4, Quantization::F32, main_gen, false),
+            Err(SearchError::IndexCorrupted { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), header);
+    }
+
+    #[test]
+    fn installation_preserves_wals_that_the_successor_cannot_retire() {
+        for wal_generation in [0, 3] {
+            let directory = tempfile::tempdir().unwrap();
+            let main = directory.path().join("index.fsvi");
+            let staged = directory.path().join("new.fsvi");
+            let index = crate::VectorIndex::create(&main, "old", 2)
+                .unwrap()
+                .with_generation(1);
+            index.finish().unwrap();
+            crate::VectorIndex::create(&staged, "new", 3)
+                .unwrap()
+                .with_generation(2)
+                .finish()
+                .unwrap();
+            let wal = wal_path_for(&main);
+            append_wal_batch(
+                &wal,
+                &[make_entry("preserve", 1.0, 2)],
+                2,
+                Quantization::F16,
+                wal_generation,
+                false,
+            )
+            .unwrap();
+            let before = [
+                fs::read(&main).unwrap(),
+                fs::read(&staged).unwrap(),
+                fs::read(&wal).unwrap(),
+            ];
+            assert!(crate::VectorIndex::install_replacement(&main, &staged).is_err());
+            assert_eq!(
+                before,
+                [
+                    fs::read(&main).unwrap(),
+                    fs::read(&staged).unwrap(),
+                    fs::read(&wal).unwrap()
+                ]
+            );
         }
     }
 
@@ -3518,7 +3655,7 @@ mod tests {
             "the side-effect-free reader must not touch the sidecar"
         );
 
-        let recovered = read_wal_recovering_torn_header(&path, dimension, quantization)
+        let recovered = read_index_wal(&path, dimension, quantization, 0, true)
             .expect("a torn header must not brick a write-capable open");
         assert!(
             recovered.0.is_empty(),

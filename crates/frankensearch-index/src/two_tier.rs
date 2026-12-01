@@ -4401,7 +4401,7 @@ fn open_tier_readonly(path: &Path) -> SearchResult<fs::File> {
 /// audits #8366/#8367): the preferred opener is the no-atime/no-follow fast
 /// path (`O_NOATIME | O_NOFOLLOW | O_CLOEXEC`), but where that open is
 /// denied or unsupported the documented fallback is an ordinary read-only
-/// `File::open` — and the v1 WAL sidecar is read via `wal::read_wal`'s
+/// `File::open` — and the v1 WAL sidecar is read via `wal::read_index_wal`'s
 /// ordinary open — either of which may update atime and follow symlinks.
 ///
 /// Contrast with the two open paths this deliberately is not:
@@ -4414,7 +4414,7 @@ fn open_tier_readonly(path: &Path) -> SearchResult<fs::File> {
 ///
 /// This function parses the SAME headers through the SAME crate parsers
 /// (`parse_header` / `parse_v2_header`), reads the v1 WAL sidecar through
-/// the same read-only `wal::read_wal`, and applies the same staleness
+/// the same read-only `wal::read_index_wal`, and applies the same staleness
 /// predicate `VectorIndex::open` uses — but performs no deletion, no
 /// truncation, and no writable mapping. v2 recognition here is HEADER-ONLY:
 /// content admission still requires [`VectorIndex::open_admitted_v2`].
@@ -4499,21 +4499,15 @@ pub fn observe_tier(path: &Path) -> SearchResult<FsviTierObservation> {
 fn observe_v1_wal(path: &Path, metadata: &VectorMetadata) -> SearchResult<FsviV1Observation> {
     let wal_path = crate::wal::wal_path_for(path);
     let wal_sidecar_present = wal_path.exists();
-    let (entries, wal_compaction_gen, valid_len) =
-        crate::wal::read_wal(&wal_path, metadata.dimension, metadata.quantization)?;
-    // Staleness predicate mirrored from `VectorIndex::open` (the single
-    // other consumer of `read_wal`'s generation output). A stale sidecar's
-    // entries belong to a dead generation: they are not counted as retained
-    // content, but the FILE is left exactly as found.
-    let is_stale = if valid_len > 0 {
-        if wal_compaction_gen == 0 {
-            metadata.compaction_gen > 0
-        } else {
-            wal_compaction_gen != crate::next_generation(metadata.compaction_gen)
-        }
-    } else {
-        false
-    };
+    let (entries, wal_compaction_gen, valid_len) = crate::wal::read_index_wal(
+        &wal_path,
+        metadata.dimension,
+        metadata.quantization,
+        metadata.compaction_gen,
+        false,
+    )?;
+    let is_stale = valid_len != 0
+        && crate::wal::generation_is_stale(metadata.compaction_gen, wal_compaction_gen);
     let active_wal_records = if is_stale { 0 } else { entries.len() };
     Ok(FsviV1Observation {
         record_count: metadata.record_count,

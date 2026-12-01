@@ -78,7 +78,9 @@ use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, SystemTime};
 
 use crc32fast::Hasher as Crc32;
 use frankensearch_core::config::ZeroSignalState;
@@ -2552,15 +2554,13 @@ impl VectorIndex {
         let wal_path = wal::wal_path_for(path);
         // Only a single writer open can recover a malformed header here.
         // Group admission and read-only opens leave the input intact.
-        let (wal_entries_raw, wal_compaction_gen, valid_len) = if recover_torn_header {
-            wal::read_wal_recovering_torn_header(
-                &wal_path,
-                metadata.dimension,
-                metadata.quantization,
-            )?
-        } else {
-            wal::read_wal(&wal_path, metadata.dimension, metadata.quantization)?
-        };
+        let (wal_entries_raw, wal_compaction_gen, valid_len) = wal::read_index_wal(
+            &wal_path,
+            metadata.dimension,
+            metadata.quantization,
+            metadata.compaction_gen,
+            recover_torn_header,
+        )?;
 
         let mut deduped_wal = Vec::with_capacity(wal_entries_raw.len());
         let mut seen_ids = std::collections::HashSet::new();
@@ -2572,16 +2572,8 @@ impl VectorIndex {
         deduped_wal.reverse();
         let mut wal_entries = deduped_wal;
 
-        let is_stale = if valid_len > 0 {
-            if wal_compaction_gen == 0 {
-                metadata.compaction_gen > 0
-            } else {
-                let expected = next_generation(metadata.compaction_gen);
-                wal_compaction_gen != expected
-            }
-        } else {
-            false
-        };
+        let is_stale =
+            valid_len != 0 && wal::generation_is_stale(metadata.compaction_gen, wal_compaction_gen);
 
         let recovery = if is_stale {
             tracing::warn!(
@@ -2796,6 +2788,7 @@ impl VectorIndex {
                      atomically invalidates any surviving destination WAL"
                 )));
             }
+            wal::check_replacement_wal(&wal_path, &replacement.metadata)?;
         } else {
             // No predecessor binds this sidecar to a known generation. Never
             // publish a main that might adopt it, or discard someone else's WAL.
@@ -6951,6 +6944,7 @@ fn align_up(value: u64, alignment: u64) -> SearchResult<u64> {
     Ok((padded / alignment) * alignment)
 }
 
+#[cfg(test)]
 fn temporary_output_path(path: &Path) -> PathBuf {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -11709,6 +11703,7 @@ mod tests {
             .unwrap()
             .finish()
             .unwrap();
+        let main_before = fs::read(&path).unwrap();
         let mut old = VectorIndex::open_writer(&path).unwrap();
         old.append("acknowledged", &[1.0, 0.0]).unwrap();
         let mut builder = VectorIndex::create(&staged, "new", 2)
@@ -11716,7 +11711,6 @@ mod tests {
             .with_generation(next_generation(old.metadata.compaction_gen));
         builder.write_record("replacement", &[0.0, 1.0]).unwrap();
         builder.finish().unwrap();
-        let main_before = fs::read(&path).unwrap();
         let wal_path = wal::wal_path_for(&path);
         let wal_before = fs::read(&wal_path).unwrap();
         let staged_before = fs::read(&staged).unwrap();
@@ -11725,11 +11719,11 @@ mod tests {
         assert!(VectorIndex::replace_with_empty(&path, "empty", "", 2).is_err());
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), before);
         assert!(VectorIndex::install_replacement(&path, &staged).is_err());
-        assert_eq!(fs::read(&path).unwrap(), main_before);
         assert_eq!(fs::read(&wal_path).unwrap(), wal_before);
         assert_eq!(fs::read(&staged).unwrap(), staged_before);
         old.append("still-owner", &[1.0, 0.0]).unwrap();
         drop(old);
+        assert_eq!(fs::read(&path).unwrap(), main_before);
 
         PROBE_REWRITE_PUBLICATION.with(|armed| armed.set(true));
         let mut installed = VectorIndex::install_replacement(&path, &staged).unwrap();
@@ -11774,8 +11768,63 @@ mod tests {
         fs::remove_file(&wal_path).unwrap();
         let installed = VectorIndex::install_replacement(&path, &staged).unwrap();
         assert_eq!(installed.path.as_path(), path.as_ref());
+        drop(installed);
         assert_eq!(fs::read(&path).unwrap(), candidate);
         assert!(!staged.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_replacement_recovers_the_retired_wal_after_a_layout_change() {
+        for (dimension, quantization) in [(3, Quantization::F16), (2, Quantization::F32)] {
+            let path = temp_index_path("install-layout-crash");
+            let staged = path.with_extension("replacement");
+            VectorIndex::create(&path, "old", 2)
+                .unwrap()
+                .finish()
+                .unwrap();
+            let mut old = VectorIndex::open_writer(&path).unwrap();
+            old.append("old-version", &[1.0, 0.0]).unwrap();
+            let generation = next_generation(old.metadata.compaction_gen);
+            drop(old);
+            let wal_path = wal::wal_path_for(&path);
+            let wal_before = fs::read(&wal_path).unwrap();
+            let mut builder =
+                VectorIndex::create_with_revision(&staged, "new", "", dimension, quantization)
+                    .unwrap()
+                    .with_generation(generation);
+            builder
+                .write_record("new-version", &vec![1.0; dimension])
+                .unwrap();
+            builder.finish().unwrap();
+            let fault = wal::fail_append_at(wal::WalAppendIoStage::ReplacementSync, None);
+            assert!(VectorIndex::install_replacement(&path, &staged).is_err());
+            drop(fault);
+            assert!(!staged.exists());
+            assert_eq!(fs::read(&wal_path).unwrap(), wal_before);
+
+            let reader = VectorIndex::open_read_only(&path).unwrap();
+            assert_eq!(reader.metadata.compaction_gen, generation);
+            assert_eq!(reader.wal_record_count(), 0);
+            assert_eq!(
+                reader.live_doc_ids().unwrap(),
+                ["new-version".to_owned()].into_iter().collect()
+            );
+            assert_eq!(fs::read(&wal_path).unwrap(), wal_before);
+            drop(reader);
+            let mut owner = VectorIndex::open_writer(&path).unwrap();
+            assert!(!wal_path.exists());
+            owner
+                .append("after-recovery", &vec![0.5; dimension])
+                .unwrap();
+            drop(owner);
+            assert_eq!(
+                VectorIndex::open_read_only(&path)
+                    .unwrap()
+                    .wal_record_count(),
+                1
+            );
+        }
     }
 
     /// A replacement whose compaction generation collides with the
