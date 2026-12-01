@@ -2297,26 +2297,26 @@ impl VectorIndex {
         cancel: impl ScanCancellation,
     ) -> SearchResult<Vec<VectorHit>> {
         cancel.checkpoint()?;
-        // Pre-build a hash set of WAL doc_id hashes for O(1) pre-screening
-        // instead of O(W) linear scan per main-index winner. On hash match,
-        // falls back to string verification for correctness.
-        let mut wal_hashes = AHashSet::with_capacity(self.wal_entries.len());
+        // One exact membership lookup per main winner, including a full-recall
+        // scan during the durable-WAL/pre-tombstone window. Borrow IDs from
+        // the retained rows so only returned hits need an owned identifier.
+        let mut wal_ids = AHashSet::with_capacity(self.wal_entries.len());
         for (offset, entry) in self.wal_entries.iter().enumerate() {
             cancel.checkpoint_at(offset)?;
-            wal_hashes.insert(entry.doc_id_hash);
+            wal_ids.insert(entry.doc_id.as_str());
         }
 
         // Classified retrieval needs the physical copies until their vectors
         // have been checked. The ordinary numeric API deduplicates here.
-        let mut seen = DEDUPLICATE.then(|| AHashSet::<String>::with_capacity(winners.len()));
+        let mut seen = DEDUPLICATE.then(|| AHashSet::<&str>::with_capacity(winners.len()));
         let mut hits = Vec::with_capacity(winners.len());
         for (offset, winner) in winners.into_iter().enumerate() {
             cancel.checkpoint_at(offset)?;
             if is_wal_index(winner.index) {
                 let wal_idx = from_wal_index(winner.index);
-                let doc_id = &self.wal_entries[wal_idx].doc_id;
+                let doc_id = self.wal_entries[wal_idx].doc_id.as_str();
                 // Skip WAL-vs-WAL duplicates (keep the first, i.e. highest-scored).
-                if seen.as_mut().is_some_and(|ids| !ids.insert(doc_id.clone())) {
+                if seen.as_mut().is_some_and(|ids| !ids.insert(doc_id)) {
                     continue;
                 }
                 hits.push(self.resolve_wal_hit(&winner)?);
@@ -2325,26 +2325,12 @@ impl VectorIndex {
                 if self.is_deleted(winner.index) {
                     continue;
                 }
-                let doc_id = self.doc_id_at(winner.index)?.to_owned();
-                // Read pre-computed hash from record table instead of recomputing.
-                let record = self.record_at(winner.index)?;
-                let doc_id_hash = record.doc_id_hash;
-                // O(1) hash pre-screen; only linear-scan on hash match.
-                if wal_hashes.contains(&doc_id_hash) {
-                    let mut has_wal_entry = false;
-                    for (wal_offset, entry) in self.wal_entries.iter().enumerate() {
-                        cancel.checkpoint_at(wal_offset)?;
-                        if entry.doc_id_hash == doc_id_hash && entry.doc_id == doc_id {
-                            has_wal_entry = true;
-                            break;
-                        }
-                    }
-                    if has_wal_entry {
-                        continue;
-                    }
+                let doc_id = self.doc_id_at(winner.index)?;
+                if !wal_ids.is_empty() && wal_ids.contains(doc_id) {
+                    continue;
                 }
                 // Skip main-vs-main duplicates (String-based for correctness).
-                if seen.as_mut().is_some_and(|ids| !ids.insert(doc_id.clone())) {
+                if seen.as_mut().is_some_and(|ids| !ids.insert(doc_id)) {
                     continue;
                 }
                 let index_u32 =

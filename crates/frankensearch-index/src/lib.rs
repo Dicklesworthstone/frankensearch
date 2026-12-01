@@ -3439,48 +3439,35 @@ impl VectorIndex {
             }
         }
 
-        // BEST-EFFORT: Tombstone the old main index entries so they don't pollute the top-K heap.
-        // If this crashes before completing, it's fine; they will be resolved out later (though they might steal a top-K slot temporarily).
+        // The durable WAL shadows every older main row with this exact ID.
+        // Retire every copy best-effort, so a main-only lookup cannot keep
+        // selecting a duplicate. Readers handle the pre-tombstone crash window.
         for slot in incoming_start..self.wal_entries.len() {
             let hash = self.wal_entries[slot].doc_id_hash;
-            if let Ok(Some(mut index)) = self.find_first_hash_match(hash) {
-                while index > 0 {
-                    if let Ok(prev) = self.record_at(index - 1) {
-                        if prev.doc_id_hash != hash {
-                            break;
-                        }
-                        index -= 1;
-                    } else {
-                        break;
-                    }
+            let Ok(Some((start, end))) = self.hash_range(hash) else {
+                continue;
+            };
+            for candidate in start..end {
+                let Ok(record) = self.record_at(candidate) else {
+                    break;
+                };
+                if is_tombstoned_flags(record.flags)
+                    || self.doc_id_at(candidate).ok()
+                        != Some(self.wal_entries[slot].doc_id.as_str())
+                {
+                    continue;
                 }
-                for candidate in index..self.record_count() {
-                    if let Ok(rec) = self.record_at(candidate) {
-                        if rec.doc_id_hash != hash {
-                            break;
-                        }
-                        if !is_tombstoned_flags(rec.flags) {
-                            if let Ok(candidate_doc_id) = self.doc_id_at(candidate) {
-                                if candidate_doc_id == self.wal_entries[slot].doc_id {
-                                    let flags = rec.flags | RECORD_FLAG_TOMBSTONE;
-                                    if let Err(err) = self.set_record_flags(candidate, flags) {
-                                        tracing::warn!(
-                                            target: "frankensearch.index",
-                                            path = %self.path.display(),
-                                            candidate_index = candidate,
-                                            doc_id = %self.wal_entries[slot].doc_id,
-                                            error = %err,
-                                            "WAL replay: failed to tombstone superseded record; \
-                                             duplicate may persist until next compaction"
-                                        );
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    } else {
-                        break;
-                    }
+                if let Err(error) =
+                    self.set_record_flags(candidate, record.flags | RECORD_FLAG_TOMBSTONE)
+                {
+                    tracing::warn!(
+                        target: "frankensearch.index",
+                        path = %self.path.display(),
+                        candidate_index = candidate,
+                        doc_id = %self.wal_entries[slot].doc_id,
+                        %error,
+                        "failed to tombstone superseded main record; resident WAL takes precedence"
+                    );
                 }
             }
         }
@@ -11945,6 +11932,35 @@ mod tests {
             "WAL shadows main — only WAL entry should appear"
         );
         assert_eq!(hits[0].doc_id, "doc-a");
+    }
+
+    #[test]
+    fn append_retires_all_older_main_rows_for_the_same_document() {
+        for precision in [Quantization::F16, Quantization::F32] {
+            let path = temp_index_path("wal-all-main-duplicates");
+            let mut writer =
+                VectorIndex::create_with_revision(&path, "test", "r1", 2, precision).unwrap();
+            writer.write_record("updated", &[1.0, 0.0]).unwrap();
+            writer.write_record("updated", &[0.75, 0.0]).unwrap();
+            writer.write_record("survivor", &[0.5, 0.0]).unwrap();
+            writer.finish().unwrap();
+            let mut index = VectorIndex::open_writer(&path).unwrap();
+            index.append("updated", &[0.0, 1.0]).unwrap();
+            let check = |index: &VectorIndex| {
+                assert!(index.find_index_by_doc_id("updated").unwrap().is_none());
+                assert_eq!(index.tombstone_count(), 2);
+                let best = index.search_top_k(&[1.0, 0.0], 1, None).unwrap();
+                assert_eq!(best[0].doc_id, "survivor");
+                let all = index.search_top_k(&[1.0, 0.0], 4, None).unwrap();
+                assert_eq!(all.len(), 2);
+                assert_eq!(all[1].doc_id, "updated");
+                assert_eq!(all[1].score.to_bits(), 0.0_f32.to_bits());
+                assert_eq!(all[1].index, 3, "winner retains its public WAL row");
+            };
+            check(&index);
+            drop(index);
+            check(&VectorIndex::open_read_only(&path).unwrap());
+        }
     }
 
     #[test]
