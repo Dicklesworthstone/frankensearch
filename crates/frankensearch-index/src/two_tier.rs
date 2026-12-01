@@ -2973,16 +2973,16 @@ fn usable_main_row_for_doc_id_controlled(
     }
 
     // Preserve a usable aligned row above; otherwise select the first live,
-    // usable copy with this exact ID. Binary hash bounds avoid an unchecked
-    // backward walk through an arbitrarily long duplicate or collision run.
+    // usable copy with this exact ID. An ordered directory can bound the
+    // candidates by hash. A legacy directory may need a scan.
     let hash = crate::fnv1a_hash(doc_id.as_bytes());
-    let Some((first, end)) = index.hash_range(hash)? else {
-        return Ok(None);
-    };
-    for candidate in first..end {
+    let rows = index.hash_candidate_rows(hash, cancel)?;
+    let first = rows.start;
+    for candidate in rows {
         cancel.checkpoint_at(candidate - first)?;
         let entry = index.record_at(candidate)?;
         if Some(candidate) != preferred
+            && entry.doc_id_hash == hash
             && !crate::is_tombstoned_flags(entry.flags)
             && index.doc_id_at(candidate)? == doc_id
             && index.vector_has_signal(candidate)?

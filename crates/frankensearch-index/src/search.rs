@@ -830,6 +830,9 @@ impl VectorIndex {
         if limit == 0 || (self.record_count() == 0 && self.wal_entries.is_empty()) {
             return Ok(Vec::new());
         }
+        if !self.main_hashes_are_ordered(UncancelledScan)? {
+            return self.bench_scan_filtered(query, limit, Some(filter));
+        }
         let mut heap = if self.record_count() > 0 {
             if let Some(ids) = filter.candidate_doc_ids() {
                 self.scan_gather_doc_ids(
@@ -1815,6 +1818,9 @@ impl VectorIndex {
         if let Some(ids) = active_filter.candidate_doc_ids()
             && ids.len().saturating_mul(GATHER_SELECTIVITY_DIVISOR) < count
         {
+            if !self.main_hashes_are_ordered(cancel)? {
+                return Ok(None);
+            }
             return self
                 .scan_gather_doc_ids(
                     ids,
@@ -1830,6 +1836,9 @@ impl VectorIndex {
             return Ok(None);
         };
         if count == 0 || allowed.len().saturating_mul(GATHER_SELECTIVITY_DIVISOR) >= count {
+            return Ok(None);
+        }
+        if !self.main_hashes_are_ordered(cancel)? {
             return Ok(None);
         }
         self.scan_gather_hashes(allowed, query, limit, parallel_chunk_size, cancel)
@@ -1908,7 +1917,45 @@ impl VectorIndex {
         Ok(positions)
     }
 
-    pub(crate) fn hash_range(&self, hash: u64) -> SearchResult<Option<(usize, usize)>> {
+    fn main_hashes_are_ordered(&self, cancel: impl ScanCancellation) -> SearchResult<bool> {
+        if let Some(&ordered) = self.main_hash_ordered.get() {
+            return Ok(ordered);
+        }
+        let mut previous = 0;
+        let mut ordered = true;
+        for row in 0..self.record_count() {
+            cancel.checkpoint_at(row)?;
+            let hash = self.record_at(row)?.doc_id_hash;
+            if previous > hash {
+                ordered = false;
+                break;
+            }
+            previous = hash;
+        }
+        cancel.checkpoint()?;
+        // Another reader may finish the same immutable-directory check. No
+        // reader waits for that work or caches an interrupted scan.
+        let _ = self.main_hash_ordered.set(ordered);
+        Ok(ordered)
+    }
+
+    /// Return possible rows for a hash. Unordered legacy mappings need every
+    /// physical row considered, so callers must still check each hash.
+    pub(crate) fn hash_candidate_rows(
+        &self,
+        hash: u64,
+        cancel: impl ScanCancellation,
+    ) -> SearchResult<std::ops::Range<usize>> {
+        if !self.main_hashes_are_ordered(cancel)? {
+            return Ok(0..self.record_count());
+        }
+        Ok(self
+            .hash_range(hash)?
+            .map_or(0..0, |(start, end)| start..end))
+    }
+
+    /// Binary bounds for a mapping whose hash order has been established.
+    pub(super) fn hash_range(&self, hash: u64) -> SearchResult<Option<(usize, usize)>> {
         let count = self.record_count();
         let start = self.lower_bound_hash(hash, 0, count)?;
         if start == count || self.record_at(start)?.doc_id_hash != hash {
@@ -3998,6 +4045,84 @@ mod tests {
             };
             assert_eq!(fingerprint(&gathered), fingerprint(&scanned));
         }
+    }
+
+    #[test]
+    fn selective_search_and_lookup_preserve_out_of_order_legacy_rows() {
+        use frankensearch_core::{BitsetFilter, IncludeDocIdsFilter};
+
+        for quantization in [Quantization::F16, Quantization::F32] {
+            let path = temp_index_path("unordered-legacy-selective");
+            let mut writer =
+                VectorIndex::create_with_revision(&path, "hash", "test", 2, quantization).unwrap();
+            for row in 0..128 {
+                writer
+                    .write_record(&format!("doc-{row:03}"), &[1.0, 0.0])
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+            let ordered = VectorIndex::open_read_only(&path).unwrap();
+            let id = ordered.doc_id_at(0).unwrap().to_owned();
+            let first = ordered.records_offset;
+            let last_row = ordered.record_count() - 1;
+            let last = first + last_row * crate::RECORD_SIZE_BYTES;
+            drop(ordered);
+
+            // Vectors are identical, so this changes directory order without
+            // changing which vector any live document owns.
+            let mut image = std::fs::read(&path).unwrap();
+            for byte in 0..crate::RECORD_SIZE_BYTES {
+                image.swap(first + byte, last + byte);
+            }
+            std::fs::write(&path, image).unwrap();
+            let index = VectorIndex::open_read_only(&path).unwrap();
+            let query = [1.0, 0.0];
+            let all = index.search_top_k(&query, 128, None).unwrap();
+            let visible = all.iter().find(|hit| hit.doc_id == id).unwrap();
+            assert_eq!(visible.index as usize, last_row);
+
+            let by_id = IncludeDocIdsFilter::new([id.as_str()]);
+            let by_hash = BitsetFilter::from_doc_ids([id.as_str()]);
+            let exact_hits = index.search_top_k(&query, 1, Some(&by_id)).unwrap();
+            let hash_hits = index.search_top_k(&query, 1, Some(&by_hash)).unwrap();
+            let hash = fnv1a_hash(id.as_bytes());
+            let embedding = index.get_embeddings(&[hash]);
+            assert_eq!(
+                (
+                    hit_ids(&exact_hits),
+                    hit_ids(&hash_hits),
+                    index.find_index_by_doc_id(&id).unwrap(),
+                    index.find_index_by_doc_hash(hash),
+                    embedding.first().is_some_and(Option::is_some),
+                ),
+                (
+                    vec![id.clone()],
+                    vec![id],
+                    Some(last_row),
+                    Some(last_row),
+                    true
+                ),
+                "{quantization:?}",
+            );
+            assert_same_hits(&exact_hits, std::slice::from_ref(visible));
+            assert_same_hits(&hash_hits, std::slice::from_ref(visible));
+        }
+    }
+
+    #[test]
+    fn cancelling_legacy_hash_order_scan_leaves_retry_unclassified() {
+        let (_path, index) = cancellation_index("cancel-legacy-hash-order", Quantization::F16, 512);
+        let cx = Cx::for_testing();
+        let visits = Mutex::new(0);
+        let cancel = CancelDuringRows {
+            cx: &cx,
+            visits: &visits,
+        };
+        let result = index.main_hashes_are_ordered(cancel);
+        assert_bounded_cancellation(&result, *visits.lock().unwrap(), 1);
+        assert!(index.main_hash_ordered.get().is_none());
+        assert!(index.main_hashes_are_ordered(UncancelledScan).unwrap());
+        assert_eq!(index.main_hash_ordered.get(), Some(&true));
     }
 
     #[test]

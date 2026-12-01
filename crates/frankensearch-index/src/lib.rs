@@ -959,8 +959,8 @@ pub struct VectorIndex {
     /// A mutation with uncertain durability fences this owner until reopen.
     mutation_recovery_field: Option<&'static str>,
     /// Whether this mapping's main record hashes are in nondecreasing order.
-    /// Legacy writers learn this during their first mutation scan.
-    main_hash_ordered: Option<bool>,
+    /// Legacy readers and writers establish this lazily on first use.
+    main_hash_ordered: OnceLock<bool>,
     /// Lazily-built int8 quantization of the (contiguous, F16) main vector region,
     /// for the optional int8 two-pass scan (`search_top_k_int8_two_pass`). Built on
     /// first two-pass use, so exact-only callers never pay the quantization cost or
@@ -2183,7 +2183,7 @@ impl ValidatedFsviBytes {
             wal_entries: Vec::new(),
             wal_config: WalConfig::default(),
             mutation_recovery_field: None,
-            main_hash_ordered: None,
+            main_hash_ordered: OnceLock::from(true),
             vectors_i8: OnceLock::new(),
             vectors_i8_building: AtomicBool::new(false),
             vectors_nibbles: OnceLock::new(),
@@ -2532,7 +2532,7 @@ impl VectorIndex {
             wal_entries: Vec::new(),
             wal_config: WalConfig::default(),
             mutation_recovery_field: None,
-            main_hash_ordered: None,
+            main_hash_ordered: OnceLock::new(),
             vectors_i8: OnceLock::new(),
             vectors_i8_building: AtomicBool::new(false),
             vectors_nibbles: OnceLock::new(),
@@ -3954,37 +3954,16 @@ impl VectorIndex {
         Ok(())
     }
 
-    /// Binary-search the sorted record table by document hash.
+    /// Find the first live main-file row with the requested document hash.
     #[must_use]
     pub fn find_index_by_doc_hash(&self, doc_id_hash: u64) -> Option<usize> {
-        let mut low = 0usize;
-        let mut high = self.record_count();
-        while low < high {
-            let mid = low + (high - low) / 2;
-            let entry = self.record_at(mid).ok()?;
-            match entry.doc_id_hash.cmp(&doc_id_hash) {
-                std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Greater => high = mid,
-                std::cmp::Ordering::Equal => {
-                    let mut first = mid;
-                    while first > 0 {
-                        let prev = self.record_at(first - 1).ok()?;
-                        if prev.doc_id_hash != doc_id_hash {
-                            break;
-                        }
-                        first -= 1;
-                    }
-                    for index in first..self.record_count() {
-                        let entry = self.record_at(index).ok()?;
-                        if entry.doc_id_hash != doc_id_hash {
-                            break;
-                        }
-                        if !is_tombstoned_flags(entry.flags) {
-                            return Some(index);
-                        }
-                    }
-                    return None;
-                }
+        for row in self
+            .hash_candidate_rows(doc_id_hash, search::UncancelledScan)
+            .ok()?
+        {
+            let entry = self.record_at(row).ok()?;
+            if entry.doc_id_hash == doc_id_hash && !is_tombstoned_flags(entry.flags) {
+                return Some(row);
             }
         }
         None
@@ -4036,42 +4015,13 @@ impl VectorIndex {
 
     pub(crate) fn find_index_by_doc_id(&self, doc_id: &str) -> SearchResult<Option<usize>> {
         let doc_id_hash = fnv1a_hash(doc_id.as_bytes());
-        let Some(mut index) = self.find_first_hash_match(doc_id_hash)? else {
-            return Ok(None);
-        };
-        while index > 0 {
-            let prev = self.record_at(index - 1)?;
-            if prev.doc_id_hash != doc_id_hash {
-                break;
-            }
-            index -= 1;
-        }
-
-        for candidate in index..self.record_count() {
+        for candidate in self.hash_candidate_rows(doc_id_hash, search::UncancelledScan)? {
             let entry = self.record_at(candidate)?;
-            if entry.doc_id_hash != doc_id_hash {
-                break;
-            }
-            if !is_tombstoned_flags(entry.flags) {
-                let candidate_doc_id = self.doc_id_at(candidate)?;
-                if candidate_doc_id == doc_id {
-                    return Ok(Some(candidate));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    fn find_first_hash_match(&self, doc_id_hash: u64) -> SearchResult<Option<usize>> {
-        let mut low = 0usize;
-        let mut high = self.record_count();
-        while low < high {
-            let mid = low + (high - low) / 2;
-            let entry = self.record_at(mid)?;
-            match entry.doc_id_hash.cmp(&doc_id_hash) {
-                std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Greater => high = mid,
-                std::cmp::Ordering::Equal => return Ok(Some(mid)),
+            if entry.doc_id_hash == doc_id_hash
+                && !is_tombstoned_flags(entry.flags)
+                && self.doc_id_at(candidate)? == doc_id
+            {
+                return Ok(Some(candidate));
             }
         }
         Ok(None)

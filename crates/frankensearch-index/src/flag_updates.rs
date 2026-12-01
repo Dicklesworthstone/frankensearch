@@ -31,10 +31,7 @@ impl VectorIndex {
         Ok(FlagUpdate { offset, original })
     }
 
-    pub(super) fn main_flag_updates(
-        &mut self,
-        ids: &HashSet<&str>,
-    ) -> SearchResult<Vec<FlagUpdate>> {
+    pub(super) fn main_flag_updates(&self, ids: &HashSet<&str>) -> SearchResult<Vec<FlagUpdate>> {
         let mut updates = Vec::new();
         let rows = self.record_count();
         if ids.is_empty() || rows == 0 {
@@ -45,9 +42,9 @@ impl VectorIndex {
         // the lifetime of the mapping. Flags and WAL writes leave the hashes
         // intact. An old out-of-order directory always needs a scan.
         let binary_depth = rows.ilog2() as usize + 1;
-        if self.main_hash_ordered != Some(true) || ids.len() > rows / binary_depth {
+        if self.main_hash_ordered.get() != Some(&true) || ids.len() > rows / binary_depth {
             let hashes: HashSet<_> = ids.iter().map(|id| fnv1a_hash(id.as_bytes())).collect();
-            let mut ordered = self.main_hash_ordered.unwrap_or(true);
+            let mut ordered = self.main_hash_ordered.get().copied().unwrap_or(true);
             let mut previous_hash = 0;
             for row in 0..rows {
                 let entry = self.record_at(row)?;
@@ -60,7 +57,7 @@ impl VectorIndex {
                     updates.push(self.flag_update(row, entry.flags)?);
                 }
             }
-            self.main_hash_ordered = Some(ordered);
+            let _ = self.main_hash_ordered.set(ordered);
         } else {
             for &id in ids {
                 let Some((start, end)) = self.hash_range(fnv1a_hash(id.as_bytes()))? else {
