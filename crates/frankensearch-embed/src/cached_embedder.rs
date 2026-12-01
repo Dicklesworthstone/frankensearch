@@ -8,7 +8,7 @@
 //! Raw entries retain one observed producer contract: changing that contract
 //! invalidates them and fences outstanding fills without disturbing bound data.
 //!
-//! The cache uses FIFO eviction with a bounded capacity (default 128 entries).
+//! The cache uses S3-FIFO eviction with a bounded capacity (default 128 entries).
 //! Cache hits return a cloned `Vec<f32>`, which is cheap (~1.5 KiB for 384-dim).
 //!
 //! # Thread Safety
@@ -208,6 +208,9 @@ impl CacheState {
         // A key seen recently (in Ghost) re-enters straight into Main; a fresh key
         // starts in Small so a scan of one-hit-wonders can't displace the hot set.
         if self.ghost_set.remove(&key) {
+            // Remove the consumed entry from the FIFO as well. Otherwise that
+            // stale key takes one slot from the remaining recent evictions.
+            self.ghost.retain(|recent| recent != &key);
             self.main.push_back(key);
         } else {
             self.small.push_back(key);
@@ -1237,6 +1240,34 @@ mod tests {
                 after_hot + 6,
                 "S3-FIFO must keep the reused 'hot' key through the cold scan"
             );
+        });
+    }
+
+    #[test]
+    fn ghost_readmission_preserves_other_recent_evictions() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            for bound in [false, true] {
+                let (cached, inner) = make_cached(2);
+                // After c returns from Ghost, b's older eviction is still
+                // recent: d and b are the two keys that remain in Ghost.
+                for text in ["a", "a", "b", "c", "d", "c", "b"] {
+                    if bound {
+                        cached.embed_bound(&cx, text).await.unwrap();
+                    } else {
+                        cached.embed(&cx, text).await.unwrap();
+                    }
+                }
+                assert_eq!(inner.call_count(), 6);
+                // b's return must have gone into Main. Losing b's Ghost
+                // membership would send it to Small and evict it immediately.
+                if bound {
+                    cached.embed_bound(&cx, "b").await.unwrap();
+                } else {
+                    cached.embed(&cx, "b").await.unwrap();
+                }
+                assert_eq!(inner.call_count(), 6, "bound={bound}");
+                assert_eq!(cached.cache_stats().hits, 2);
+            }
         });
     }
 
