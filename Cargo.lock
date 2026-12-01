@@ -1781,7 +1781,10 @@ version = "0.5.0"
 dependencies = [
  "asupersync",
  "compact_str 0.10.0",
+ "crc32fast",
  "criterion",
+ "fs-id",
+ "libc",
  "proptest",
  "serde",
  "serde_json",
@@ -1922,7 +1925,6 @@ dependencies = [
  "criterion",
  "frankenhnsw",
  "frankensearch-core",
- "fs-id",
  "half",
  "hnsw_rs",
  "libc",

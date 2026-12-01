@@ -26,6 +26,8 @@ pub mod error;
 pub mod explanation;
 pub mod filter;
 pub mod fingerprint;
+#[cfg(feature = "fsvi")]
+pub mod fsvi;
 pub mod generation;
 pub mod graph;
 pub mod host_adapter;

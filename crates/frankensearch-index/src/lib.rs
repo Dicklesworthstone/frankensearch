@@ -85,6 +85,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crc32fast::Hasher as Crc32;
 use frankensearch_core::config::ZeroSignalState;
+use frankensearch_core::fsvi::{locked_file_is_selected, map_lock_error, open_regular_file as open_fsvi_regular_file};
 use frankensearch_core::generation::{
     ArtifactGenerationIdentityV1, EMBEDDING_SPACE_IDENTITY_SCHEMA_V1, EmbeddingArtifactIdentityV1,
     EmbeddingProjectionV1, EmbeddingSpaceIdentityV1, EmbeddingSpaceKindV1,
@@ -99,6 +100,7 @@ use sha2::{Digest, Sha256};
 use tracing::debug;
 
 pub use frankensearch_core::config::{ZERO_SIGNAL_SCHEMA_VERSION, ZeroSignalReason};
+pub use frankensearch_core::fsvi::{FsviPublicationGuard, ensure_selected_fsvi_file, validate_fsvi_repair_candidate};
 #[cfg(feature = "ann")]
 pub use hnsw::{
     AnnFallbackReason, AnnSearchStats, HNSW_DEFAULT_EF_CONSTRUCTION, HNSW_DEFAULT_EF_SEARCH,
@@ -4839,116 +4841,8 @@ fn parse_header(path: &Path, data: &[u8]) -> SearchResult<(VectorMetadata, usize
     ))
 }
 
-#[cfg(unix)]
-fn locked_file_is_selected(file: &File, path: &Path) -> std::io::Result<bool> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    let opened = file.metadata()?;
-    let selected = fs::metadata(path)?;
-    Ok((opened.dev(), opened.ino()) == (selected.dev(), selected.ino()))
-}
-
-#[cfg(windows)]
-fn locked_file_is_selected(file: &File, path: &Path) -> std::io::Result<bool> {
-    // Keep both handles live. ReFS can use all 128 bits of FILE_ID_INFO;
-    // a truncated file index, timestamps or matching lengths cannot fence it.
-    let selected = open_fsvi_main_file(path, false)?;
-    let opened_id = fs_id::FileID::new(file)?;
-    Ok(opened_id.internal_file_id() != 0 && opened_id == fs_id::FileID::new(&selected)?)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn locked_file_is_selected(_file: &File, _path: &Path) -> std::io::Result<bool> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "FSVI map lock admission requires descriptor identity on this target",
-    ))
-}
-
-/// Reject a stale main-file descriptor after acquiring its mapping lock.
-///
-/// # Errors
-/// Returns an error if the pathname no longer selects the descriptor or its identity cannot be read.
-pub fn ensure_selected_fsvi_file(file: &File, path: &Path) -> SearchResult<()> {
-    if !locked_file_is_selected(file, path)? {
-        return Err(SearchError::InvalidConfig {
-            field: "fsvi.map_identity".to_owned(),
-            value: path.display().to_string(),
-            reason: "FSVI changed during admission; reopen the selected file".to_owned(),
-        });
-    }
-    Ok(())
-}
-
-/// Check a prospective repair against a surviving, checksum-valid FSVI header.
-/// An intact header can distinguish different generations even when a stale
-/// repair trailer and all of its encoded symbols agree with one another.
-///
-/// # Errors
-/// Refuses to overwrite a valid different header or an unsupported future FSVI.
-pub fn validate_fsvi_repair_candidate(path: &Path, current: &[u8], recovered: &[u8]) -> SearchResult<()> {
-    if !current.starts_with(&FSVI_MAGIC) || current.len() < 6 {
-        return Ok(());
-    }
-    let version = u16::from_le_bytes([current[4], current[5]]);
-    let parsed = match version {
-        FSVI_VERSION => parse_header(path, current),
-        FSVI_V2_VERSION => parse_v2_header(path, current),
-        found if found > FSVI_V2_VERSION => return Err(SearchError::IndexVersionMismatch {
-            expected: FSVI_V2_VERSION,
-            found,
-        }),
-        _ => return Ok(()),
-    };
-    let Ok((metadata, len)) = parsed else {
-        // Damage to the header is itself repairable.
-        return Ok(());
-    };
-    let conflict = |reason: &str| SearchError::InvalidConfig {
-        field: "fsvi.repair_generation".to_owned(),
-        value: path.display().to_string(),
-        reason: reason.to_owned(),
-    };
-    if !recovered.starts_with(&current[..len]) {
-        return Err(conflict("repair image would replace a different checksum-valid FSVI header"));
-    }
-    if version == FSVI_VERSION {
-        // A legacy in-place delete does not change the header. A matching row
-        // with a surviving tombstone may reflect an acknowledged delete; its
-        // resurrection cannot be authorized by a historical sidecar.
-        let current_rows = current[len..].chunks_exact(RECORD_SIZE_BYTES).take(metadata.record_count);
-        let recovered_rows = recovered[len..].chunks_exact(RECORD_SIZE_BYTES);
-        for (row, repair) in current_rows.zip(recovered_rows) {
-            if row[..14] == repair[..14]
-                && is_tombstoned_flags(u16::from_le_bytes([row[14], row[15]]))
-                && !is_tombstoned_flags(u16::from_le_bytes([repair[14], repair[15]]))
-            {
-                return Err(conflict("repair image would resurrect a tombstoned legacy row"));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn open_fsvi_main_file(path: &Path, writable: bool) -> std::io::Result<File> {
     open_fsvi_regular_file(path, File::options().read(true).write(writable))
-}
-
-fn open_fsvi_regular_file(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // A FIFO can block in open itself, before we can check its type.
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "FSVI artifact must be a regular file",
-        ));
-    }
-    Ok(file)
 }
 
 fn fsvi_open_error(path: &Path, error: std::io::Error) -> SearchError {
@@ -6941,111 +6835,6 @@ const fn sync_replaced_entry(_path: &Path) -> SearchResult<()> {
     Ok(())
 }
 
-// A regular file at this reserved sibling path is only ours when it contains
-// the complete marker. Publish it already initialized and locked so a killed
-// process can never strand an ambiguous empty file at the selected name.
-const PUBLICATION_LOCK_MARKER: &[u8] = b"FSVI publication lock v1\n";
-
-/// Serializes publication of an FSVI and its repair image at the same destination.
-/// Also hold the applicable main-file mapping lock while the operation reads or changes bytes.
-#[derive(Debug)]
-#[must_use = "retain the guard until publication is complete"]
-pub struct FsviPublicationGuard {
-    path: PathBuf,
-    file: File,
-    creator_pid: u32,
-}
-
-impl FsviPublicationGuard {
-    fn path_for(destination: &Path) -> PathBuf {
-        let mut name = destination.as_os_str().to_owned();
-        name.push(".publish-lock");
-        PathBuf::from(name)
-    }
-
-    /// Acquire the per-destination permit without waiting for another publisher.
-    ///
-    /// # Errors
-    /// Returns an error for contention, a foreign marker, or filesystem failure.
-    pub fn acquire(destination: &Path) -> SearchResult<Self> {
-        Self::try_acquire(destination)?.ok_or_else(|| map_lock_error(destination, "publisher", &fs::TryLockError::WouldBlock))
-    }
-
-    /// Acquire the permit or report contention without conflating it with an I/O failure.
-    ///
-    /// # Errors
-    /// Returns an error when the marker cannot be created, identified, or locked.
-    pub fn try_acquire(destination: &Path) -> SearchResult<Option<Self>> {
-        let path = Self::path_for(&std::path::absolute(destination)?);
-        let mut staged = tempfile::NamedTempFile::new_in(snapshot_parent_or_current(&path))?;
-        staged.write_all(PUBLICATION_LOCK_MARKER)?;
-        staged.as_file().sync_all()?;
-        staged
-            .as_file()
-            .try_lock()
-            .map_err(|error| map_lock_error(&path, "publisher", &error))?;
-        let file = match staged.persist_noclobber(&path) {
-            Ok(file) => file,
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                // An earlier publisher may have died. Its kernel lock has
-                // expired; validate its marker before ever removing this name.
-                let invalid = || {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("invalid publication lock at {}", path.display()),
-                    )
-                };
-                if !fs::symlink_metadata(&path)?.is_file() {
-                    return Err(invalid().into());
-                }
-                let mut file = open_fsvi_main_file(&path, true)?;
-                match file.try_lock() {
-                    Ok(()) => {}
-                    Err(fs::TryLockError::WouldBlock) => return Ok(None),
-                    Err(fs::TryLockError::Error(error)) => return Err(error.into()),
-                }
-                if !locked_file_is_selected(&file, &path)? {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "publication lock changed during admission",
-                    )
-                    .into());
-                }
-                let mut marker = [0; PUBLICATION_LOCK_MARKER.len()];
-                if file.metadata()?.len() != marker.len() as u64 {
-                    return Err(invalid().into());
-                }
-                file.read_exact(&mut marker)?;
-                if marker != PUBLICATION_LOCK_MARKER {
-                    return Err(invalid().into());
-                }
-                file
-            }
-            Err(error) => return Err(error.error.into()),
-        };
-        Ok(Some(Self {
-            path,
-            file,
-            creator_pid: std::process::id(),
-        }))
-    }
-}
-
-impl Drop for FsviPublicationGuard {
-    fn drop(&mut self) {
-        if self.creator_pid == std::process::id() {
-            // Unlink while still locked. Anyone who opened this inode before
-            // unlink must verify that it is still selected after locking it.
-            if matches!(locked_file_is_selected(&self.file, &self.path), Ok(true)) {
-                if let Err(error) = fs::remove_file(&self.path) {
-                    tracing::warn!(path = %self.path.display(), %error, "publication lock cleanup failed");
-                }
-            }
-            let _ = self.file.unlock();
-        }
-    }
-}
-
 struct PublicationIncumbent {
     main: FsviMapLock,
     _publication: FsviPublicationGuard,
@@ -7145,20 +6934,6 @@ fn invalidate_durability_sidecar(path: &Path) -> SearchResult<()> {
     #[cfg(unix)]
     sync_parent_directory(path)?;
     Ok(())
-}
-
-fn map_lock_error(
-    path: &Path,
-    requested_access: &str,
-    error: &dyn std::fmt::Display,
-) -> SearchError {
-    SearchError::InvalidConfig {
-        field: "fsvi.map_lock".to_owned(),
-        value: path.display().to_string(),
-        reason: format!(
-            "cannot acquire {requested_access} lock before mapping this FSVI: {error}; drop live readers/writers before retrying"
-        ),
-    }
 }
 
 fn f16_destination_allocation_error(dimension: usize) -> SearchError {
@@ -7624,6 +7399,25 @@ mod tests {
             .expect("write alpha");
         writer.finish().expect("finish v2 fixture");
         (path, expected)
+    }
+
+    #[test]
+    fn repair_witness_uses_the_header_emitted_by_the_v2_writer() {
+        let (old, _) = write_v2_fixture(
+            "repair-v2-old", fsvi_v2_binding("repair-model", 4, Quantization::F16, 1, 0x11),
+        );
+        let (new, _) = write_v2_fixture(
+            "repair-v2-new", fsvi_v2_binding("repair-model", 4, Quantization::F16, 2, 0x22),
+        );
+        let protected = fs::read(&old).unwrap();
+        let successor = fs::read(&new).unwrap();
+        assert!(matches!(
+            validate_fsvi_repair_candidate(&new, &successor, &protected),
+            Err(SearchError::InvalidConfig { field, .. }) if field == "fsvi.repair_generation"
+        ));
+        let mut damaged = protected.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        validate_fsvi_repair_candidate(&old, &damaged, &protected).unwrap();
     }
 
     #[test]
@@ -11609,7 +11403,7 @@ mod tests {
         fs::remove_file(&marker_path).unwrap();
 
         // A killed publisher leaves a fully initialized marker with no kernel lock.
-        fs::write(&marker_path, PUBLICATION_LOCK_MARKER).unwrap();
+        fs::write(&marker_path, b"FSVI publication lock v1\n").unwrap();
         let admission = VectorIndex::publication_incumbent(&path).unwrap().unwrap();
         assert!(matches!(VectorIndex::publication_incumbent(&path),
             Err(SearchError::InvalidConfig { field, .. }) if field == "fsvi.map_lock"));

@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use frankensearch_core::{SearchError, SearchResult};
-use frankensearch_index::{FsviPublicationGuard, ensure_selected_fsvi_file, validate_fsvi_repair_candidate};
+use frankensearch_core::fsvi::{
+    FsviPublicationGuard, ensure_selected_fsvi_file, open_regular_file, validate_fsvi_repair_candidate,
+};
 use fsqlite_core::raptorq_integration::SymbolCodec;
 use memmap2::Mmap;
 use tracing::{info, warn};
@@ -250,7 +252,7 @@ impl FsviProtector {
         let absolute = std::path::absolute(fsvi_path)?;
         let fsvi_path = absolute.as_path();
         let _publication = FsviPublicationGuard::acquire(fsvi_path)?;
-        let source_lock = fs::File::open(fsvi_path).map_err(SearchError::Io)?;
+        let source_lock = open_regular_file(fsvi_path, fs::File::options().read(true))?;
         let _source_guard = acquire_shared_fsvi_map_lock(&source_lock, fsvi_path)?;
         ensure_selected_fsvi_file(&source_lock, fsvi_path)?;
 
@@ -305,7 +307,7 @@ impl FsviProtector {
         if !sidecar.try_exists()? {
             return Ok(FsviVerifyResult::NoSidecar);
         }
-        let file = match fs::File::open(path) {
+        let file = match open_regular_file(path, fs::File::options().read(true)) {
             Ok(file) => Some(file),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
@@ -391,7 +393,7 @@ impl FsviProtector {
                 path: path.to_owned(), detail: "no .fec sidecar available for repair".to_owned(),
             }.into());
         }
-        let file = match fs::File::options().read(true).write(true).open(path) {
+        let file = match open_regular_file(path, fs::File::options().read(true).write(true)) {
             Ok(file) => Some(file),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(SearchError::Io(error).into()),
