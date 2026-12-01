@@ -693,7 +693,9 @@ impl FsfsRuntime {
                 let (mut results, evaluated) = self
                     .with_authority_rerank_deadline(cx, started, deadline, async {
                         let model = plan.load(cx).await?;
-                        window.rerank(cx, model, plan.window, max_source_bytes).await
+                        window
+                            .rerank(cx, model, plan.window, max_source_bytes)
+                            .await
                     })
                     .await?;
                 results.truncate(limit);
@@ -877,8 +879,13 @@ fn authority_payload(
     if explain {
         explain_authority_results(cx, snapshot, &lexical_query, mode, &mut results)?;
     }
-    let sources =
-        snapshot.source_snippets_for_hits(cx, &lexical_query, &results, SNIPPET_CHARS, max_source_bytes)?;
+    let sources = snapshot.source_snippets_for_hits(
+        cx,
+        &lexical_query,
+        &results,
+        SNIPPET_CHARS,
+        max_source_bytes,
+    )?;
     if sources.len() != results.len() {
         return Err(refused(
             "source",

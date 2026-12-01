@@ -247,7 +247,14 @@ impl NativeLexicalRerankWindow<'_> {
             return Ok((self.results, 0));
         }
         self.source
-            .rerank_lexical_candidates(cx, model, &self.query, self.results, depth, max_source_bytes)
+            .rerank_lexical_candidates(
+                cx,
+                model,
+                &self.query,
+                self.results,
+                depth,
+                max_source_bytes,
+            )
             .await
     }
 }
@@ -1035,7 +1042,9 @@ impl NativeGenerationSnapshot {
     ) -> SearchResult<Vec<Option<NativeSourceSnippet>>> {
         self.source_display_fields(
             cx,
-            doc_ids.iter().map(|&id| (id, SourceContent::Prefix(max_chars))),
+            doc_ids
+                .iter()
+                .map(|&id| (id, SourceContent::Prefix(max_chars))),
             &mut max_source_bytes,
         )
     }
@@ -1104,17 +1113,15 @@ impl NativeGenerationSnapshot {
         selection: impl ExactSizeIterator<Item = (&'a str, SourceContent)>,
         remaining_bytes: &mut usize,
     ) -> SearchResult<Vec<Option<NativeSourceSnippet>>> {
-        self.readers.read_selected_sources(
-            cx,
-            selection,
-            remaining_bytes,
-            |document| NativeSourceSnippet {
-                id: document.id,
-                snippet: document.content,
-                title: document.title,
-                metadata: document.metadata,
-            },
-        )
+        self.readers
+            .read_selected_sources(cx, selection, remaining_bytes, |document| {
+                NativeSourceSnippet {
+                    id: document.id,
+                    snippet: document.content,
+                    title: document.title,
+                    metadata: document.metadata,
+                }
+            })
     }
 
     /// Prepare deletions from this exact retained generation without loading models.
@@ -2747,12 +2754,14 @@ impl CompositeReaders {
             checkpoint(cx, "native_ann.generation.source_field")?;
             let bytes = match content {
                 SourceContent::DeferredExcerpt if field_id == field_ids[1] => continue,
-                SourceContent::Prefix(chars) if field_id == field_ids[1] => self.lexical.stored_text_prefix_bounded(
-                    field_id,
-                    resolved.global_docid,
-                    chars,
-                    *remaining_bytes,
-                ),
+                SourceContent::Prefix(chars) if field_id == field_ids[1] => {
+                    self.lexical.stored_text_prefix_bounded(
+                        field_id,
+                        resolved.global_docid,
+                        chars,
+                        *remaining_bytes,
+                    )
+                }
                 _ => self.lexical.stored_field_value_bounded(
                     field_id,
                     resolved.global_docid,

@@ -203,7 +203,8 @@ impl SnippetGenerator {
     /// Keep short bodies intact and use the original prefix if no body term matches.
     pub(crate) fn plain_excerpt<'s>(&mut self, source: &'s str, char_limit: usize) -> &'s str {
         let fits = source.len() <= char_limit
-            || (source.len() <= char_limit.saturating_mul(4) && source.chars().count() <= char_limit);
+            || (source.len() <= char_limit.saturating_mul(4)
+                && source.chars().count() <= char_limit);
         let selected = if fits || char_limit == 0 || self.term_weights.is_empty() {
             source
         } else {
@@ -423,7 +424,10 @@ mod tests {
         let mut generator = generator(Analyzer::FrankensearchDefault, &[("needle", 1)], 32);
         let prefix = "🦀".repeat(40);
         let source = format!("{prefix} code <needle> & text, end");
-        assert_eq!(generator.plain_excerpt(&source, 32), "code <needle> & text, end");
+        assert_eq!(
+            generator.plain_excerpt(&source, 32),
+            "code <needle> & text, end"
+        );
         assert_eq!(generator.plain_excerpt(&prefix, 3), "🦀🦀🦀");
         assert_eq!(generator.plain_excerpt(&source, 0), "");
         let short = "🦀🦀🦀🦀🦀 <needle>.";

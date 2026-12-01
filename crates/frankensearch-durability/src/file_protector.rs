@@ -462,7 +462,10 @@ impl FileProtector {
 
     #[allow(unsafe_code)] // The FSVI caller retains the source mapping lock.
     pub(crate) fn protect_from_open_file(
-        &self, path: &Path, file: &fs::File, witness: Option<FileSourceWitness>,
+        &self,
+        path: &Path,
+        file: &fs::File,
+        witness: Option<FileSourceWitness>,
     ) -> SearchResult<FileProtectionResult> {
         let len = file.metadata()?.len();
         if let Some(witness) = witness
@@ -793,7 +796,13 @@ impl FileProtector {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        self.recover_from_open_file(logical_path, source_path, sidecar_path, verified_decode, source_file.as_ref())
+        self.recover_from_open_file(
+            logical_path,
+            source_path,
+            sidecar_path,
+            verified_decode,
+            source_file.as_ref(),
+        )
     }
 
     #[allow(clippy::too_many_lines, unsafe_code)]
@@ -1105,8 +1114,7 @@ impl FileProtector {
 
         let repair_start = Instant::now();
         let source_path_to_read = if had_source { &backup_path } else { path };
-        let outcome =
-            self.repair_file_from(path, source_path_to_read, &sidecar, verified_decode);
+        let outcome = self.repair_file_from(path, source_path_to_read, &sidecar, verified_decode);
         let repair_time = repair_start.elapsed();
 
         self.finalize_repair(
@@ -1892,12 +1900,7 @@ mod tests {
         std::fs::create_dir(&blocked_destination).expect("occupy publication destination");
 
         protector
-            .repair_file_from(
-                &blocked_destination,
-                &source,
-                &protected.sidecar_path,
-                None,
-            )
+            .repair_file_from(&blocked_destination, &source, &protected.sidecar_path, None)
             .expect_err("publishing over a directory must fail");
         let metrics = protector.metrics_snapshot();
         assert_eq!(metrics.repair_attempts, 1);

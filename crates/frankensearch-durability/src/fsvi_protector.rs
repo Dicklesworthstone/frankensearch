@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use frankensearch_core::{SearchError, SearchResult};
 use frankensearch_core::fsvi::{
-    FsviPublicationGuard, ensure_selected_fsvi_file, open_regular_file, validate_fsvi_repair_candidate,
+    FsviPublicationGuard, ensure_selected_fsvi_file, open_regular_file,
+    validate_fsvi_repair_candidate,
 };
+use frankensearch_core::{SearchError, SearchResult};
 use fsqlite_core::raptorq_integration::SymbolCodec;
 use memmap2::Mmap;
 use tracing::{info, warn};
@@ -102,13 +103,23 @@ fn map_locked_source(file: Option<&fs::File>) -> SearchResult<Option<Mmap>> {
     }
 }
 
-fn publish_repaired_main(path: &Path, predecessor: Option<&fs::File>, bytes: &[u8]) -> SearchResult<()> {
+fn publish_repaired_main(
+    path: &Path,
+    predecessor: Option<&fs::File>,
+    bytes: &[u8],
+) -> SearchResult<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut staged = tempfile::Builder::new().make_in(parent, |p| {
-        fs::File::options().read(true).write(true).create_new(true).open(p)
+        fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(p)
     })?;
     if let Some(file) = predecessor {
-        staged.as_file().set_permissions(file.metadata()?.permissions())?;
+        staged
+            .as_file()
+            .set_permissions(file.metadata()?.permissions())?;
     }
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
@@ -122,7 +133,9 @@ fn publish_repaired_main(path: &Path, predecessor: Option<&fs::File>, bytes: &[u
         fs::rename(&staged, path)?;
         staged.disable_cleanup(true);
     } else {
-        staged.persist_noclobber(path).map_err(|error| error.error)?;
+        staged
+            .persist_noclobber(path)
+            .map_err(|error| error.error)?;
     }
     #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
@@ -257,7 +270,9 @@ impl FsviProtector {
         ensure_selected_fsvi_file(&source_lock, fsvi_path)?;
 
         // Generate repair symbols via the inner protector.
-        let protection = self.protector.protect_from_open_file(fsvi_path, &source_lock, None)?;
+        let protection = self
+            .protector
+            .protect_from_open_file(fsvi_path, &source_lock, None)?;
         let source_size = protection.source_len;
         let source_hash = protection.source_xxh3;
         let sidecar_path = protection.sidecar_path;
@@ -312,7 +327,10 @@ impl FsviProtector {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        let _guard = file.as_ref().map(|file| acquire_shared_fsvi_map_lock(file, path)).transpose()?;
+        let _guard = file
+            .as_ref()
+            .map(|file| acquire_shared_fsvi_map_lock(file, path))
+            .transpose()?;
         if let Some(file) = &file {
             ensure_selected_fsvi_file(file, path)?;
         }
@@ -340,7 +358,11 @@ impl FsviProtector {
             return Ok(FsviVerifyResult::Intact);
         }
         let recovered = self.protector.recover_from_open_file(
-            path, path, &sidecar, Some((header, symbols)), file.as_ref(),
+            path,
+            path,
+            &sidecar,
+            Some((header, symbols)),
+            file.as_ref(),
         )?;
         let repairable = match recovered {
             FileRecoveryOutcome::Recovered { bytes, .. } => {
@@ -383,22 +405,28 @@ impl FsviProtector {
         let path = absolute.as_path();
         let _publication = FsviPublicationGuard::try_acquire(path)?.ok_or_else(|| {
             FsviRepairError::Contended(SearchError::InvalidConfig {
-                field: "fsvi.map_lock".to_owned(), value: path.display().to_string(),
+                field: "fsvi.map_lock".to_owned(),
+                value: path.display().to_string(),
                 reason: "an FSVI publisher owns this destination".to_owned(),
             })
         })?;
         let sidecar = Self::sidecar_path(path);
         if !sidecar.try_exists().map_err(SearchError::Io)? {
             return Err(SearchError::IndexCorrupted {
-                path: path.to_owned(), detail: "no .fec sidecar available for repair".to_owned(),
-            }.into());
+                path: path.to_owned(),
+                detail: "no .fec sidecar available for repair".to_owned(),
+            }
+            .into());
         }
         let file = match open_regular_file(path, fs::File::options().read(true).write(true)) {
             Ok(file) => Some(file),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(SearchError::Io(error).into()),
         };
-        let _guard = file.as_ref().map(|file| acquire_exclusive_fsvi_writer_lock(file, path)).transpose()?;
+        let _guard = file
+            .as_ref()
+            .map(|file| acquire_exclusive_fsvi_writer_lock(file, path))
+            .transpose()?;
         if let Some(file) = &file {
             ensure_selected_fsvi_file(file, path)?;
         }
@@ -407,17 +435,31 @@ impl FsviProtector {
             let mapping = map_locked_source(file.as_ref())?;
             let current = mapping.as_deref().unwrap_or_default();
             let hash_before = if file.is_some() { xxh3_64(current) } else { 0 };
-            let recovered = self.protector.recover_from_open_file(path, path, &sidecar, None, file.as_ref())?;
+            let recovered =
+                self.protector
+                    .recover_from_open_file(path, path, &sidecar, None, file.as_ref())?;
             match recovered {
                 FileRecoveryOutcome::NotNeeded => Ok(FsviRepairResult {
-                    bytes_written: current.len(), symbols_used: 0, decode_time: start.elapsed(),
-                    source_hash_before: hash_before, source_hash_after: hash_before,
+                    bytes_written: current.len(),
+                    symbols_used: 0,
+                    decode_time: start.elapsed(),
+                    source_hash_before: hash_before,
+                    source_hash_after: hash_before,
                 }),
-                FileRecoveryOutcome::Unrecoverable { reason, symbols_received, k_required } =>
-                    Err(SearchError::IndexCorrupted {
-                        path: path.to_owned(), detail: format!("repair failed: {reason:?} (received {symbols_received}/{k_required} symbols)"),
-                    }),
-                FileRecoveryOutcome::Recovered { bytes, symbols_used } => {
+                FileRecoveryOutcome::Unrecoverable {
+                    reason,
+                    symbols_received,
+                    k_required,
+                } => Err(SearchError::IndexCorrupted {
+                    path: path.to_owned(),
+                    detail: format!(
+                        "repair failed: {reason:?} (received {symbols_received}/{k_required} symbols)"
+                    ),
+                }),
+                FileRecoveryOutcome::Recovered {
+                    bytes,
+                    symbols_used,
+                } => {
                     validate_fsvi_repair_candidate(path, current, &bytes)?;
                     if let Some(file) = &file {
                         let mut backup = path.as_os_str().to_owned();
@@ -430,8 +472,11 @@ impl FsviProtector {
                     publish_repaired_main(path, file.as_ref(), &bytes)?;
                     self.metrics.record_repair_success();
                     Ok(FsviRepairResult {
-                        bytes_written: bytes.len(), symbols_used, decode_time: start.elapsed(),
-                        source_hash_before: hash_before, source_hash_after: xxh3_64(&bytes),
+                        bytes_written: bytes.len(),
+                        symbols_used,
+                        decode_time: start.elapsed(),
+                        source_hash_before: hash_before,
+                        source_hash_after: xxh3_64(&bytes),
                     })
                 }
             }
@@ -497,8 +542,12 @@ mod tests {
         ) -> fsqlite_error::Result<CodecEncodeResult> {
             PROBE_REBUILD.with(|slot| {
                 if let Some(path) = slot.take() {
-                    assert!(frankensearch_index::VectorIndex::create(&path, "new", 2)
-                        .unwrap().finish().is_err());
+                    assert!(
+                        frankensearch_index::VectorIndex::create(&path, "new", 2)
+                            .unwrap()
+                            .finish()
+                            .is_err()
+                    );
                 }
             });
             let symbol_size_usize = usize::try_from(symbol_size).unwrap_or(1);
@@ -683,7 +732,10 @@ mod tests {
     #[test]
     fn protection_excludes_rebuilds_but_allows_existing_readers() {
         let path = temp_path("protect-publish-contention");
-        frankensearch_index::VectorIndex::create(&path, "old", 2).unwrap().finish().unwrap();
+        frankensearch_index::VectorIndex::create(&path, "old", 2)
+            .unwrap()
+            .finish()
+            .unwrap();
         let _reader = frankensearch_index::VectorIndex::open_read_only(&path).unwrap();
         PROBE_REBUILD.with(|slot| *slot.borrow_mut() = Some(path.to_owned()));
         let protector = make_protector();
@@ -697,16 +749,23 @@ mod tests {
         let path = temp_path("wrong-generation-sidecar");
         let protector = make_protector();
         for generation in [1, 2] {
-            let mut builder = frankensearch_index::VectorIndex::create(&path, "test", 2).unwrap()
+            let mut builder = frankensearch_index::VectorIndex::create(&path, "test", 2)
+                .unwrap()
                 .with_generation(generation);
-            builder.write_record("doc", &[f32::from(generation), 1.0]).unwrap();
+            builder
+                .write_record("doc", &[f32::from(generation), 1.0])
+                .unwrap();
             builder.finish().unwrap();
             if generation == 1 {
                 let result = protector.protect_atomic(&path).unwrap();
                 std::fs::copy(result.sidecar_path, path.with_extension("saved")).unwrap();
             }
         }
-        std::fs::copy(path.with_extension("saved"), FsviProtector::sidecar_path(&path)).unwrap();
+        std::fs::copy(
+            path.with_extension("saved"),
+            FsviProtector::sidecar_path(&path),
+        )
+        .unwrap();
         let before = std::fs::read(&path).unwrap();
         assert!(matches!(protector.verify(&path),
             Err(frankensearch_core::SearchError::InvalidConfig { field, .. }) if field == "fsvi.repair_generation"));

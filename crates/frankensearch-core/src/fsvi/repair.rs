@@ -225,7 +225,10 @@ mod tests {
         }
         assert!(matches!(
             validate_fsvi_repair_candidate(path, b"FSVI\x03\x00", b""),
-            Err(SearchError::IndexVersionMismatch { expected: 2, found: 3 })
+            Err(SearchError::IndexVersionMismatch {
+                expected: 2,
+                found: 3
+            })
         ));
     }
 }

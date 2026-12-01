@@ -38,9 +38,8 @@ impl FsviPublicationGuard {
     /// # Errors
     /// Returns an error for contention, a foreign marker, or filesystem failure.
     pub fn acquire(destination: &Path) -> SearchResult<Self> {
-        Self::try_acquire(destination)?.ok_or_else(|| {
-            map_lock_error(destination, "publisher", &fs::TryLockError::WouldBlock)
-        })
+        Self::try_acquire(destination)?
+            .ok_or_else(|| map_lock_error(destination, "publisher", &fs::TryLockError::WouldBlock))
     }
 
     /// Acquire the permit or report contention without conflating it with an I/O failure.
@@ -49,7 +48,8 @@ impl FsviPublicationGuard {
     /// Returns an error when the marker cannot be created, identified, or locked.
     pub fn try_acquire(destination: &Path) -> SearchResult<Option<Self>> {
         let path = Self::path_for(&std::path::absolute(destination)?);
-        let mut staged = tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        let mut staged =
+            tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
         staged.write_all(PUBLICATION_LOCK_MARKER)?;
         staged.as_file().sync_all()?;
         staged

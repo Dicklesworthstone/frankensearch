@@ -86,8 +86,7 @@ mod tests {
     fn append_keeps_acknowledged_replacement_but_fences_unsynced_wal_binding() {
         let path = temp_index_path("append-after-rewrite");
         let mut index = mixed_index(&path, true);
-        let fault =
-            crate::wal::fail_append_at(crate::wal::WalAppendIoStage::ReplacementSync, None);
+        let fault = crate::wal::fail_append_at(crate::wal::WalAppendIoStage::ReplacementSync, None);
         index.append("wal", &[-1.0, 0.0]).unwrap();
         drop(fault);
         let check = |reader: &VectorIndex| {

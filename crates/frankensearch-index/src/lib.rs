@@ -48,11 +48,11 @@
 
 pub mod ann_cohort;
 mod compaction;
-mod flag_updates;
 pub mod exact_component_adapters;
 #[cfg(unix)]
 pub mod fd_acl;
 pub mod file_identity;
+mod flag_updates;
 pub mod generation_root;
 #[cfg(feature = "ann")]
 pub mod hnsw;
@@ -86,7 +86,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crc32fast::Hasher as Crc32;
 use frankensearch_core::config::ZeroSignalState;
-use frankensearch_core::fsvi::{locked_file_is_selected, map_lock_error, open_regular_file as open_fsvi_regular_file};
+use frankensearch_core::fsvi::{
+    locked_file_is_selected, map_lock_error, open_regular_file as open_fsvi_regular_file,
+};
 use frankensearch_core::generation::{
     ArtifactGenerationIdentityV1, EMBEDDING_SPACE_IDENTITY_SCHEMA_V1, EmbeddingArtifactIdentityV1,
     EmbeddingProjectionV1, EmbeddingSpaceIdentityV1, EmbeddingSpaceKindV1,
@@ -101,7 +103,9 @@ use sha2::{Digest, Sha256};
 use tracing::debug;
 
 pub use frankensearch_core::config::{ZERO_SIGNAL_SCHEMA_VERSION, ZeroSignalReason};
-pub use frankensearch_core::fsvi::{FsviPublicationGuard, ensure_selected_fsvi_file, validate_fsvi_repair_candidate};
+pub use frankensearch_core::fsvi::{
+    FsviPublicationGuard, ensure_selected_fsvi_file, validate_fsvi_repair_candidate,
+};
 #[cfg(feature = "ann")]
 pub use hnsw::{
     AnnFallbackReason, AnnSearchStats, HNSW_DEFAULT_EF_CONSTRUCTION, HNSW_DEFAULT_EF_SEARCH,
@@ -2427,7 +2431,11 @@ impl VectorIndex {
         Self::lock_current_file(path, file, writer)
     }
 
-    fn lock_current_file(path: &Path, file: File, writer: bool) -> Result<FsviMapLock, FsviOpenError> {
+    fn lock_current_file(
+        path: &Path,
+        file: File,
+        writer: bool,
+    ) -> Result<FsviMapLock, FsviOpenError> {
         let guard = Self::lock_file(path, file, writer)?;
         // A contender can open the predecessor, pause, then acquire that
         // obsolete inode's lock after a completed rewrite. Check the binding
@@ -6713,8 +6721,15 @@ fn publish_staged_main(
         // that orphan, or the FEC of a racing winner, until no-clobber wins.
         let fec = durability_sidecar_path(destination);
         match fs::symlink_metadata(&fec) {
-            Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
-                format!("orphan repair sidecar {}; recover or remove it before creating an index", fec.display()))),
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "orphan repair sidecar {}; recover or remove it before creating an index",
+                        fec.display()
+                    ),
+                ));
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
@@ -7250,10 +7265,12 @@ mod tests {
     #[test]
     fn repair_witness_uses_the_header_emitted_by_the_v2_writer() {
         let (old, _) = write_v2_fixture(
-            "repair-v2-old", fsvi_v2_binding("repair-model", 4, Quantization::F16, 1, 0x11),
+            "repair-v2-old",
+            fsvi_v2_binding("repair-model", 4, Quantization::F16, 1, 0x11),
         );
         let (new, _) = write_v2_fixture(
-            "repair-v2-new", fsvi_v2_binding("repair-model", 4, Quantization::F16, 2, 0x22),
+            "repair-v2-new",
+            fsvi_v2_binding("repair-model", 4, Quantization::F16, 2, 0x22),
         );
         let protected = fs::read(&old).unwrap();
         let successor = fs::read(&new).unwrap();
@@ -11390,7 +11407,10 @@ mod tests {
 
         let before = fs::read_dir(path.parent().unwrap()).unwrap().count();
         assert!(VectorIndex::replace_with_empty(&path, "empty", "", 2).is_err());
-        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), before);
+        assert_eq!(
+            fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            before
+        );
         assert!(VectorIndex::install_replacement(&path, &staged).is_err());
         assert_eq!(fs::read(&wal_path).unwrap(), wal_before);
         assert_eq!(fs::read(&staged).unwrap(), staged_before);
@@ -12338,7 +12358,12 @@ mod tests {
         let original = fs::read(&path).unwrap();
         let fec = durability_sidecar_path(&path);
         fs::create_dir(&fec).unwrap();
-        assert!(VectorIndex::create(&path, "new", 2).unwrap().finish().is_err());
+        assert!(
+            VectorIndex::create(&path, "new", 2)
+                .unwrap()
+                .finish()
+                .is_err()
+        );
         let mut owner = VectorIndex::open_writer(&path).unwrap();
         assert!(owner.soft_delete("live").is_err());
         owner.append("live", &[0.0, 1.0]).unwrap();
@@ -12347,7 +12372,12 @@ mod tests {
         assert!(owner.compact().is_err());
         drop(owner);
         assert_eq!(fs::read(&path).unwrap(), original);
-        assert_eq!(VectorIndex::open_read_only(&path).unwrap().wal_record_count(), 1);
+        assert_eq!(
+            VectorIndex::open_read_only(&path)
+                .unwrap()
+                .wal_record_count(),
+            1
+        );
     }
 
     #[test]
@@ -12355,7 +12385,12 @@ mod tests {
         let path = temp_index_path("orphan-protected");
         let fec = durability_sidecar_path(&path);
         fs::write(&fec, b"last remaining recovery data").unwrap();
-        assert!(VectorIndex::create(&path, "new", 2).unwrap().finish().is_err());
+        assert!(
+            VectorIndex::create(&path, "new", 2)
+                .unwrap()
+                .finish()
+                .is_err()
+        );
         assert!(!path.exists());
         assert_eq!(fs::read(&fec).unwrap(), b"last remaining recovery data");
     }
@@ -12373,7 +12408,10 @@ mod tests {
         writer
             .write_record("main-1", &sample_vector(0.5, dim))
             .expect("write");
-        VectorIndex::create(&path, "predecessor", dim).unwrap().finish().unwrap();
+        VectorIndex::create(&path, "predecessor", dim)
+            .unwrap()
+            .finish()
+            .unwrap();
         std::fs::write(&sidecar, b"stale sidecar from before finish").expect("plant sidecar");
         writer.finish().expect("finish");
         assert!(
@@ -13814,7 +13852,10 @@ mod tests {
             let reader = VectorIndex::open_read_only(&path).unwrap();
             assert_eq!(
                 reader.live_doc_ids().unwrap(),
-                ["live", "pending", "next"].map(str::to_owned).into_iter().collect()
+                ["live", "pending", "next"]
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect()
             );
         }
     }

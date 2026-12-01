@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
 #[cfg(feature = "ann")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
 
 use frankensearch_core::config::ZeroSignalReason;
 use frankensearch_core::filter::{IncludeDocIdsFilter, SearchFilter};

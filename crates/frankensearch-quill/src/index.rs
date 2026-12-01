@@ -100,10 +100,9 @@ use crate::query::{
     canonicalize_query, classify_query, validate_index_capabilities,
 };
 use crate::quiver::{
-    BlockMaxError, DocLenCodecError, DocLenField, DocLenSection,
-    NumericField, NumericSection, NumericValue,
-    PositionCodecError, PositionList, Posting, PostingCodecError, PostingList, SnapshotFieldStats,
-    StoredMetaCodecError,
+    BlockMaxError, DocLenCodecError, DocLenField, DocLenSection, NumericField, NumericSection,
+    NumericValue, PositionCodecError, PositionList, Posting, PostingCodecError, PostingList,
+    SnapshotFieldStats, StoredMetaCodecError,
 };
 use crate::schema::{Analyzer, DEFAULT_SCHEMA, FieldKind, SchemaDescriptor};
 use crate::scribe::{
@@ -13866,7 +13865,11 @@ impl QuillReader {
         document_ids: &[&str],
         snippet_config: &SnippetConfig,
         snapshot: &QuillSearchSnapshot,
-        mut render: impl FnMut(u16, &mut SnippetGenerator, &str) -> Result<Option<String>, QuillIndexError>,
+        mut render: impl FnMut(
+            u16,
+            &mut SnippetGenerator,
+            &str,
+        ) -> Result<Option<String>, QuillIndexError>,
     ) -> Result<Vec<Option<String>>, QuillIndexError> {
         check_cancel(cx, "snippets")?;
         if document_ids.is_empty() || classify_query(query) == QueryExplanation::Empty {
@@ -17735,7 +17738,11 @@ fn query_work_upper_bound(
 
     Ok(segment_count
         .saturating_add(all_blocks)
-        .saturating_add(shape.delta_numeric_scans.saturating_mul(delta_numeric_blocks))
+        .saturating_add(
+            shape
+                .delta_numeric_scans
+                .saturating_mul(delta_numeric_blocks),
+        )
         .saturating_add(posting_blocks)
         .saturating_add(scanned_dictionary_blocks)
         .saturating_add(indexed_dictionary_blocks)
@@ -20046,13 +20053,20 @@ fn lower_leaf_numeric_range<'a>(
         QueryLeaf::Delta(delta) => {
             let bounds = (lower.map(numeric_order_key), upper.map(numeric_order_key));
             let mut matches = Vec::new();
-            let present = visit_delta_numeric_column(checkpoint, delta, field_ord, |docid, value| {
-                if bounds.contains(&numeric_order_key(value)) {
-                    push_numeric_docid(&mut matches, docid)?;
-                }
-                Ok(())
-            })?;
-            delta_numeric_scorer(field_ord, matches, present, leaf.live_document_count()?, score)
+            let present =
+                visit_delta_numeric_column(checkpoint, delta, field_ord, |docid, value| {
+                    if bounds.contains(&numeric_order_key(value)) {
+                        push_numeric_docid(&mut matches, docid)?;
+                    }
+                    Ok(())
+                })?;
+            delta_numeric_scorer(
+                field_ord,
+                matches,
+                present,
+                leaf.live_document_count()?,
+                score,
+            )
         }
     }
 }
@@ -20373,7 +20387,9 @@ fn visit_delta_numeric_column(
     mut visit: impl FnMut(u32, NumericValue) -> Result<(), QuillIndexError>,
 ) -> Result<usize, QuillIndexError> {
     let mut rows = delta.numeric_column_rows(field_ord).ok_or_else(|| {
-        invalid_state(format!("Delta has no indexed-or-fast numeric field {field_ord}"))
+        invalid_state(format!(
+            "Delta has no indexed-or-fast numeric field {field_ord}"
+        ))
     })?;
     let mut present = 0;
     while rows.len() != 0 {
@@ -20572,14 +20588,15 @@ fn lower_leaf_numeric_set<'a>(
                 .try_reserve_exact(values.len())
                 .map_err(|_| invalid_state("could not allocate numeric set buckets"))?;
             buckets.resize_with(values.len(), Vec::new);
-            let present = visit_delta_numeric_column(checkpoint, delta, field_ord, |docid, value| {
-                if let Ok(i) = values
-                    .binary_search_by_key(&numeric_order_key(value), |v| numeric_order_key(*v))
-                {
-                    push_numeric_docid(&mut buckets[i], docid)?;
-                }
-                Ok(())
-            })?;
+            let present =
+                visit_delta_numeric_column(checkpoint, delta, field_ord, |docid, value| {
+                    if let Ok(i) = values
+                        .binary_search_by_key(&numeric_order_key(value), |v| numeric_order_key(*v))
+                    {
+                        push_numeric_docid(&mut buckets[i], docid)?;
+                    }
+                    Ok(())
+                })?;
             let live = leaf.live_document_count()?;
             let mut clauses = Vec::new();
             clauses
@@ -40127,28 +40144,49 @@ mod tests {
             ];
             let documents = rows.map(|(id, value)| SchemaDocument {
                 id: id.to_owned(),
-                numeric: value.into_iter().map(|value| (5, NumericValue::I64(value))).collect(),
+                numeric: value
+                    .into_iter()
+                    .map(|value| (5, NumericValue::I64(value)))
+                    .collect(),
                 ..SchemaDocument::default()
             });
-            index.index_schema_documents_visible(&cx, &documents).await.unwrap();
+            index
+                .index_schema_documents_visible(&cx, &documents)
+                .await
+                .unwrap();
             let pinned = index.pin_search(&cx).unwrap();
             index.commit(&cx).await.unwrap();
             let sealed = index.pin_search(&cx).unwrap();
             for (query, expected) in [
                 (
-                    Query::range(5, Bound::Excluded(QueryValue::I64(i64::MIN)), Bound::Excluded(QueryValue::I64(i64::MAX))),
+                    Query::range(
+                        5,
+                        Bound::Excluded(QueryValue::I64(i64::MIN)),
+                        Bound::Excluded(QueryValue::I64(i64::MAX)),
+                    ),
                     ["negative", "zero"],
                 ),
                 (
-                    Query::set(5, vec![QueryValue::I64(i64::MAX), QueryValue::I64(i64::MIN)]),
+                    Query::set(
+                        5,
+                        vec![QueryValue::I64(i64::MAX), QueryValue::I64(i64::MIN)],
+                    ),
                     ["minimum", "maximum"],
                 ),
             ] {
-                let delta_page = pinned.search_preparsed_paginated(&cx, &query, 10, 0, true).unwrap();
-                let sealed_page = sealed.search_preparsed_paginated(&cx, &query, 10, 0, true).unwrap();
+                let delta_page = pinned
+                    .search_preparsed_paginated(&cx, &query, 10, 0, true)
+                    .unwrap();
+                let sealed_page = sealed
+                    .search_preparsed_paginated(&cx, &query, 10, 0, true)
+                    .unwrap();
                 assert_eq!(delta_page.total_count, Some(2));
                 assert_eq!(delta_page, sealed_page);
-                let mut ids = delta_page.hits.iter().map(|hit| hit.document_id.as_str()).collect::<Vec<_>>();
+                let mut ids = delta_page
+                    .hits
+                    .iter()
+                    .map(|hit| hit.document_id.as_str())
+                    .collect::<Vec<_>>();
                 ids.sort_unstable();
                 let mut expected = expected;
                 expected.sort_unstable();
@@ -40179,18 +40217,33 @@ mod tests {
             let pinned = index.pin_search(&cx).unwrap();
             let queries = [
                 Query::range(2, Bound::Excluded(QueryValue::U64(254)), Bound::Unbounded),
-                Query::set(5, vec![QueryValue::U64(256), QueryValue::U64(255), QueryValue::U64(256)]),
+                Query::set(
+                    5,
+                    vec![
+                        QueryValue::U64(256),
+                        QueryValue::U64(255),
+                        QueryValue::U64(256),
+                    ],
+                ),
             ];
             for query in &queries {
                 // One segment plus three physical blocks, despite only two live rows.
                 assert!(matches!(
                     limited.collect_preparsed_docids(&cx, query),
                     Err(QuillIndexError::QueryFuelExhausted {
-                        consumed: 3, segments_touched: 1, posting_blocks: 2, ..
+                        consumed: 3,
+                        segments_touched: 1,
+                        posting_blocks: 2,
+                        ..
                     })
                 ));
-                assert_eq!(pinned.collect_preparsed_docids(&cx, query).unwrap(), [255, 256]);
-                let page = pinned.search_preparsed_paginated(&cx, query, 1, 1, true).unwrap();
+                assert_eq!(
+                    pinned.collect_preparsed_docids(&cx, query).unwrap(),
+                    [255, 256]
+                );
+                let page = pinned
+                    .search_preparsed_paginated(&cx, query, 1, 1, true)
+                    .unwrap();
                 assert_eq!(page.total_count, Some(2));
                 assert_eq!(page.hits.len(), 1);
                 assert_eq!(page.hits[0].global_docid, 256);
@@ -40738,7 +40791,9 @@ mod tests {
                 .first()
                 .expect("committed fast-only segment");
             let checkpoint: QueryCheckpointHandle<'_> =
-                index.reader.query_checkpoint(&cancelled, "numeric range", u64::MAX, 0);
+                index
+                    .reader
+                    .query_checkpoint(&cancelled, "numeric range", u64::MAX, 0);
             assert!(matches!(
                 lower_leaf_numeric_range(
                     &cancelled,

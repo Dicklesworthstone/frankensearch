@@ -26,7 +26,10 @@ impl VectorIndex {
     fn flag_update(&self, row: usize, original: u16) -> SearchResult<FlagUpdate> {
         let offset = self.record_flags_offset(row)?;
         if self.data.get(offset..).is_none_or(|tail| tail.len() < 2) {
-            return Err(index_corrupted(&self.path, "flags offset points beyond mapped data"));
+            return Err(index_corrupted(
+                &self.path,
+                "flags offset points beyond mapped data",
+            ));
         }
         Ok(FlagUpdate { offset, original })
     }
@@ -102,7 +105,11 @@ impl VectorIndexData {
     // Offsets were checked against this mapping and sorted before the first
     // mutation. A zero mask restores the exact previous flags, including
     // any non-tombstone bits.
-    pub(super) fn write_flag_span(&mut self, span: &[FlagUpdate], set_bits: u16) -> SearchResult<()> {
+    pub(super) fn write_flag_span(
+        &mut self,
+        span: &[FlagUpdate],
+        set_bits: u16,
+    ) -> SearchResult<()> {
         let Some((first, last)) = span.first().zip(span.last()) else {
             return Ok(());
         };
@@ -195,7 +202,10 @@ mod tests {
         // Fail the second of three main flushes, then fail WAL publication
         // after every main flush. Both paths must restore the original state.
         let before = writer.data.to_vec();
-        for (stage, skip) in [(WalAppendIoStage::FlagFlush, 1), (WalAppendIoStage::Header, 0)] {
+        for (stage, skip) in [
+            (WalAppendIoStage::FlagFlush, 1),
+            (WalAppendIoStage::Header, 0),
+        ] {
             let fault = fail_append_after(stage, skip, None);
             assert!(writer.soft_delete_batch(&wanted).is_err());
             drop(fault);
@@ -207,8 +217,12 @@ mod tests {
 
         // Replacing the surviving main rows exercises the same grouped
         // flushes after a durable WAL batch with distinct vector values.
-        let replacements: Vec<_> = ids.iter().skip(1).step_by(2)
-            .map(|id| (id.clone(), vec![0.0, 1.0])).collect();
+        let replacements: Vec<_> = ids
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|id| (id.clone(), vec![0.0, 1.0]))
+            .collect();
         writer.append_batch(&replacements).unwrap();
         drop(writer);
         let reader = VectorIndex::open_read_only(&path).unwrap();

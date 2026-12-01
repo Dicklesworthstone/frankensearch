@@ -29,7 +29,8 @@ impl VectorIndex {
             }
             if ordered && let Some((hash, ordinal)) = previous {
                 ordered = entry.doc_id_hash > hash
-                    || (entry.doc_id_hash == hash && self.doc_id_at(ordinal)? <= self.doc_id_at(i)?);
+                    || (entry.doc_id_hash == hash
+                        && self.doc_id_at(ordinal)? <= self.doc_id_at(i)?);
             }
             previous = Some((entry.doc_id_hash, i));
             live += 1;
@@ -42,7 +43,9 @@ impl VectorIndex {
 
         // Older images can be out of order. Sort borrowed keys for those
         // files only, then apply exactly the same main/WAL precedence.
-        let mut legacy = self.live_compaction_rows().collect::<SearchResult<Vec<_>>>()?;
+        let mut legacy = self
+            .live_compaction_rows()
+            .collect::<SearchResult<Vec<_>>>()?;
         legacy.sort_unstable();
         self.merge_compaction_rows(legacy.into_iter().map(Ok), &wal_rows, capacity)
     }
@@ -64,7 +67,9 @@ impl VectorIndex {
         let mut result = Vec::with_capacity(capacity);
         let mut previous = None;
         let mut emit = |key: (u64, &'a str), source: MergeSource| -> SearchResult<()> {
-            if previous == Some(key) && let Some(last) = result.last_mut() {
+            if previous == Some(key)
+                && let Some(last) = result.last_mut()
+            {
                 if let (MergeSource::Main(old), MergeSource::Main(new)) = (*last, source)
                     && !self.vector_has_signal(new)?
                     && self.vector_has_signal(old)?
@@ -106,8 +111,13 @@ mod tests {
         for precision in [Quantization::F16, Quantization::F32] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("index.fsvi");
-            let mut writer = VectorIndex::create_with_revision(&path, "model", "", 2, precision).unwrap();
-            let docs = [("alpha", [1.0, 2.0]), ("beta", [-3.0, 4.0]), ("gamma", [5.0, -6.0])];
+            let mut writer =
+                VectorIndex::create_with_revision(&path, "model", "", 2, precision).unwrap();
+            let docs = [
+                ("alpha", [1.0, 2.0]),
+                ("beta", [-3.0, 4.0]),
+                ("gamma", [5.0, -6.0]),
+            ];
             for (id, vector) in &docs {
                 writer.write_record(id, vector).unwrap();
             }
