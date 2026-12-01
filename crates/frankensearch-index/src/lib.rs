@@ -2397,6 +2397,23 @@ impl VectorIndex {
         Ok(Self::open_locked(map_lock)?)
     }
 
+    fn publication_incumbent(path: &Path) -> SearchResult<Option<PublicationIncumbent>> {
+        let path = std::path::absolute(path)?;
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        // Readers may keep their snapshot. A shared lock excludes ordinary writers
+        // and compactors, but only the publication guard excludes another installer.
+        let publication = PublicationLock::acquire(&path)?;
+        let main = Self::acquire_map_lock(&path, false).map_err(|error| error.error)?;
+        Ok(Some(PublicationIncumbent {
+            main,
+            _publication: publication,
+        }))
+    }
+
     fn acquire_map_lock(path: &Path, writer: bool) -> Result<FsviMapLock, FsviOpenError> {
         // The map, its lock, and all later WAL and compaction operations
         // must refer to the directory selected at admission.
@@ -4660,13 +4677,18 @@ impl VectorIndexWriter {
             .as_ref()
             .map(|_| ordered_docset_digest(&self.records));
 
-        let tmp_path = temporary_output_path(&self.path);
-        let result = (|| -> SearchResult<()> {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp_path)?;
+        {
+            // Use the same permissions as a normal newly-created output file,
+            // and open a unique sibling without ever truncating another stage.
+            let (mut file, staged) = tempfile::Builder::new()
+                .make_in(snapshot_parent_or_current(&self.path), |path| {
+                    File::options()
+                        .create_new(true)
+                        .read(true)
+                        .write(true)
+                        .open(path)
+                })?
+                .into_parts();
             let vector_content_digest;
             {
                 let mut writer = BufWriter::with_capacity(256 * 1024, &mut file);
@@ -4737,6 +4759,9 @@ impl VectorIndexWriter {
                 file.write_all(&header)?;
             }
             file.sync_all()?;
+            let _successor =
+                VectorIndex::lock_file(&self.path, file, true).map_err(|error| error.error)?;
+            let incumbent = VectorIndex::publication_incumbent(&self.path)?;
             // Publication over an existing WAL sidecar is refused for EVERY
             // format version, not just v2. A fresh v1 generation restarts at
             // compaction_gen 1, so next_generation(1) collides with the
@@ -4779,24 +4804,11 @@ impl VectorIndexWriter {
                     Err(error) => return Err(SearchError::Io(error)),
                 }
             }
-            fs::rename(&tmp_path, &self.path)?;
+            publish_staged_main(staged, &self.path, incumbent.as_ref(), true)?;
             #[cfg(unix)]
             sync_parent_directory(&self.path)?;
             remove_durability_sidecar(&self.path);
-            Ok(())
-        })();
-
-        if result.is_err() {
-            if tmp_path.exists() {
-                if let Err(cleanup_err) = fs::remove_file(&tmp_path) {
-                    tracing::warn!(
-                        "failed to clean up temp file {} after write error: {cleanup_err}",
-                        tmp_path.display()
-                    );
-                }
-            }
         }
-        result?;
 
         debug!(
             target: "frankensearch.index",
@@ -6942,6 +6954,127 @@ fn sync_replaced_entry(path: &Path) -> SearchResult<()> {
 #[allow(clippy::unnecessary_wraps)]
 const fn sync_replaced_entry(_path: &Path) -> SearchResult<()> {
     Ok(())
+}
+
+// A regular file at this reserved sibling path is only ours when it contains
+// the complete marker. Publish it already initialized and locked so a killed
+// process can never strand an ambiguous empty file at the selected name.
+const PUBLICATION_LOCK_MARKER: &[u8] = b"FSVI publication lock v1\n";
+
+struct PublicationLock {
+    path: PathBuf,
+    file: File,
+    creator_pid: u32,
+}
+
+impl PublicationLock {
+    fn path_for(destination: &Path) -> PathBuf {
+        let mut name = destination.as_os_str().to_owned();
+        name.push(".publish-lock");
+        PathBuf::from(name)
+    }
+
+    fn acquire(destination: &Path) -> SearchResult<Self> {
+        let path = Self::path_for(destination);
+        let mut staged = tempfile::NamedTempFile::new_in(snapshot_parent_or_current(&path))?;
+        staged.write_all(PUBLICATION_LOCK_MARKER)?;
+        staged.as_file().sync_all()?;
+        staged
+            .as_file()
+            .try_lock()
+            .map_err(|error| map_lock_error(&path, "publisher", &error))?;
+        let file = match staged.persist_noclobber(&path) {
+            Ok(file) => file,
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // An earlier publisher may have died. Its kernel lock has
+                // expired; validate its marker before ever removing this name.
+                let invalid = || {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("invalid publication lock at {}", path.display()),
+                    )
+                };
+                if !fs::symlink_metadata(&path)?.is_file() {
+                    return Err(invalid().into());
+                }
+                let mut file = open_fsvi_main_file(&path, true)?;
+                file.try_lock()
+                    .map_err(|error| map_lock_error(&path, "publisher", &error))?;
+                if !locked_file_is_selected(&file, &path)? {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "publication lock changed during admission",
+                    )
+                    .into());
+                }
+                let mut marker = [0; PUBLICATION_LOCK_MARKER.len()];
+                if file.metadata()?.len() != marker.len() as u64 {
+                    return Err(invalid().into());
+                }
+                file.read_exact(&mut marker)?;
+                if marker != PUBLICATION_LOCK_MARKER {
+                    return Err(invalid().into());
+                }
+                file
+            }
+            Err(error) => return Err(error.error.into()),
+        };
+        Ok(Self {
+            path,
+            file,
+            creator_pid: std::process::id(),
+        })
+    }
+}
+
+impl Drop for PublicationLock {
+    fn drop(&mut self) {
+        if self.creator_pid == std::process::id() {
+            // Unlink while still locked. Anyone who opened this inode before
+            // unlink must verify that it is still selected after locking it.
+            if matches!(locked_file_is_selected(&self.file, &self.path), Ok(true)) {
+                if let Err(error) = fs::remove_file(&self.path) {
+                    tracing::warn!(path = %self.path.display(), %error, "publication lock cleanup failed");
+                }
+            }
+            let _ = self.file.unlock();
+        }
+    }
+}
+
+struct PublicationIncumbent {
+    main: FsviMapLock,
+    _publication: PublicationLock,
+}
+
+impl PublicationIncumbent {
+    fn file(&self) -> &File {
+        self.main.file()
+    }
+}
+
+fn publish_staged_main(
+    mut staged: tempfile::TempPath,
+    destination: &Path,
+    incumbent: Option<&PublicationIncumbent>,
+    remove_on_failure: bool,
+) -> std::io::Result<()> {
+    staged.disable_cleanup(!remove_on_failure);
+    if let Some(incumbent) = incumbent {
+        if !locked_file_is_selected(incumbent.file(), destination)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "publication destination changed before installation",
+            ));
+        }
+        replace_with_staged(staged, destination, remove_on_failure)
+    } else {
+        // A creator that observed an absent destination cannot overwrite a
+        // generation that appeared while it was staging or checking sidecars.
+        staged
+            .persist_noclobber(destination)
+            .map_err(|error| error.error)
+    }
 }
 
 /// Atomically replace `destination` with the fully written file at `staged`.
@@ -11373,6 +11506,92 @@ mod tests {
             .expect("search");
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].doc_id, "wal-0", "WAL entry should rank first");
+    }
+
+    #[test]
+    fn rebuild_preserves_a_live_writer_and_allows_a_read_only_snapshot() {
+        let path = temp_index_path("rebuild-live-writer");
+        let mut initial = VectorIndex::create(&path, "test", 2).unwrap();
+        initial.write_record("original", &[1.0, 0.0]).unwrap();
+        initial.finish().unwrap();
+
+        let mut owner = VectorIndex::open_writer(&path).unwrap();
+        assert!(!wal::wal_path_for(&path).exists());
+        let rebuild = VectorIndex::create(&path, "replacement", 2).unwrap();
+        assert!(matches!(rebuild.finish(),
+            Err(SearchError::InvalidConfig { field, .. }) if field == "fsvi.map_lock"));
+        owner.append("acknowledged", &[0.0, 1.0]).unwrap();
+        drop(owner);
+        {
+            let mut reopened = VectorIndex::open_writer(&path).unwrap();
+            assert_eq!(reopened.wal_record_count(), 1);
+            reopened.compact().unwrap();
+        }
+        let snapshot = VectorIndex::open_read_only(&path).unwrap();
+        VectorIndex::create(&path, "replacement", 2)
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert!(snapshot.live_doc_ids().unwrap().contains("acknowledged"));
+        assert_eq!(
+            VectorIndex::open_read_only(&path).unwrap().record_count(),
+            0
+        );
+        assert!(!PublicationLock::path_for(&path).exists());
+    }
+
+    #[test]
+    fn publishers_serialize_and_recover_only_their_own_abandoned_marker() {
+        let path = temp_index_path("rebuild-publisher-gate");
+        VectorIndex::create(&path, "original", 2)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let marker_path = PublicationLock::path_for(&path);
+        fs::write(&marker_path, b"unrelated user file").unwrap();
+        assert!(VectorIndex::publication_incumbent(&path).is_err());
+        assert_eq!(fs::read(&marker_path).unwrap(), b"unrelated user file");
+        fs::remove_file(&marker_path).unwrap();
+
+        // A killed publisher leaves a fully initialized marker with no kernel lock.
+        fs::write(&marker_path, PUBLICATION_LOCK_MARKER).unwrap();
+        let admission = VectorIndex::publication_incumbent(&path).unwrap().unwrap();
+        assert!(matches!(VectorIndex::publication_incumbent(&path),
+            Err(SearchError::InvalidConfig { field, .. }) if field == "fsvi.map_lock"));
+        assert!(VectorIndex::open_read_only(&path).is_ok());
+        assert!(VectorIndex::try_open_writer(&path).unwrap().is_none());
+        drop(admission);
+        assert!(!marker_path.exists());
+        VectorIndex::create(&path, "next", 2)
+            .unwrap()
+            .finish()
+            .unwrap();
+    }
+
+    #[test]
+    fn two_creators_cannot_clobber_a_newly_selected_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("index");
+        let incumbent = VectorIndex::publication_incumbent(&destination).unwrap();
+        assert!(incumbent.is_none());
+        let mut losing = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        losing.write_all(b"loser").unwrap();
+        let losing_name = losing.path().to_owned();
+        VectorIndex::create(&destination, "winner", 2)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let selected = fs::read(&destination).unwrap();
+        let error = publish_staged_main(
+            losing.into_temp_path(),
+            &destination,
+            incumbent.as_ref(),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&losing_name).unwrap(), b"loser");
+        assert_eq!(fs::read(&destination).unwrap(), selected);
     }
 
     /// bd-cnby1: a v1 rebuild via bare create+finish over an existing index
