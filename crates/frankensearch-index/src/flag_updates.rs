@@ -9,7 +9,7 @@ use super::{
 };
 
 #[derive(Clone, Copy)]
-pub(super) struct FlagUpdate {
+pub struct FlagUpdate {
     offset: usize,
     original: u16,
 }
@@ -18,7 +18,7 @@ pub(super) struct FlagUpdate {
 // changes never force a flush through the rest of a large record directory.
 const FLUSH_BAND_BYTES: usize = 64 * 1024;
 
-pub(super) fn flag_spans(updates: &[FlagUpdate]) -> impl DoubleEndedIterator<Item = &[FlagUpdate]> {
+pub fn flag_spans(updates: &[FlagUpdate]) -> impl DoubleEndedIterator<Item = &[FlagUpdate]> {
     updates.chunk_by(|a, b| a.offset / FLUSH_BAND_BYTES == b.offset / FLUSH_BAND_BYTES)
 }
 
@@ -44,7 +44,7 @@ impl VectorIndex {
         // The first scan resolves this batch and establishes hash order for
         // the lifetime of the mapping. Flags and WAL writes leave the hashes
         // intact. An old out-of-order directory always needs a scan.
-        let binary_depth = (usize::BITS - rows.leading_zeros()) as usize;
+        let binary_depth = rows.ilog2() as usize + 1;
         if self.main_hash_ordered != Some(true) || ids.len() > rows / binary_depth {
             let hashes: HashSet<_> = ids.iter().map(|id| fnv1a_hash(id.as_bytes())).collect();
             let mut ordered = self.main_hash_ordered.unwrap_or(true);

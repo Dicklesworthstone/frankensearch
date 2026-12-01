@@ -2313,8 +2313,8 @@ impl VectorIndex {
         for (offset, winner) in winners.into_iter().enumerate() {
             cancel.checkpoint_at(offset)?;
             if is_wal_index(winner.index) {
-                let wal_idx = from_wal_index(winner.index);
-                let doc_id = self.wal_entries[wal_idx].doc_id.as_str();
+                let entry_index = from_wal_index(winner.index);
+                let doc_id = self.wal_entries[entry_index].doc_id.as_str();
                 // Skip WAL-vs-WAL duplicates (keep the first, i.e. highest-scored).
                 if seen.as_mut().is_some_and(|ids| !ids.insert(doc_id)) {
                     continue;
