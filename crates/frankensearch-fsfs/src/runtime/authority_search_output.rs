@@ -169,7 +169,8 @@ pub(super) fn write_csv(
     let text = |key: &str| page.evidence[key].as_str().unwrap_or_default();
     for (index, hit) in page.results.iter().enumerate() {
         let scored = &hit.result;
-        let optional_score = |score: Option<f32>| score.map(|s| s.to_string()).unwrap_or_default();
+        let optional_score =
+            |score: Option<f32>| score.map(|s| f64::from(s).to_string()).unwrap_or_default();
         let explanation = scored
             .explanation
             .as_ref()

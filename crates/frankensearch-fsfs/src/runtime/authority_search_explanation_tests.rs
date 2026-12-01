@@ -8,7 +8,7 @@ use super::*;
 fn assert_score_evidence(hit: &serde_json::Value, lexical_only: bool, refined: bool) {
     let explanation: HitExplanation = serde_json::from_value(hit["explanation"].clone()).unwrap();
     let score = hit["score"].as_f64().unwrap();
-    assert!((explanation.final_score - score).abs() < 1e-6);
+    assert_eq!(hit["explanation"]["final_score"], hit["score"]);
     assert_eq!(
         explanation.phase,
         if refined {
@@ -18,6 +18,7 @@ fn assert_score_evidence(hit: &serde_json::Value, lexical_only: bool, refined: b
         }
     );
     if lexical_only {
+        assert_eq!(hit["lexical_score"], hit["score"]);
         assert_eq!(explanation.components.len(), 1);
         assert_eq!(
             explanation.total_rrf_contribution().to_bits(),
@@ -35,7 +36,7 @@ fn assert_score_evidence(hit: &serde_json::Value, lexical_only: bool, refined: b
     });
     if let Some(lexical_score) = hit["lexical_score"].as_f64() {
         let (component, terms) = lexical.expect("a lexical hit retains its BM25 component");
-        assert!((component.raw_score - lexical_score).abs() < 1e-6);
+        assert_eq!(component.raw_score.to_bits(), lexical_score.to_bits());
         assert!(!terms.is_empty());
         let sum: f64 = terms.iter().map(|term| term.score).sum();
         assert!((sum - lexical_score).abs() <= lexical_score.abs() * 1e-5);

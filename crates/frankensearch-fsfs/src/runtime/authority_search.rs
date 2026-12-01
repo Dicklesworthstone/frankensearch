@@ -144,15 +144,15 @@ where
     } = result;
     let mut fields = serializer.serialize_map(Some(10))?;
     fields.serialize_entry("doc_id", doc_id)?;
-    // Both fields describe the same retrieval score. Widen the result score
-    // exactly, as the explanation does, so JSON readers receive the same value.
+    // Match the explanation's exact widening of the retrieval scores so
+    // a score retains its value wherever it appears in the same result.
     fields.serialize_entry("score", &f64::from(*score))?;
     fields.serialize_entry("source", source)?;
     fields.serialize_entry("index", index)?;
-    fields.serialize_entry("fast_score", fast_score)?;
-    fields.serialize_entry("quality_score", quality_score)?;
-    fields.serialize_entry("lexical_score", lexical_score)?;
-    fields.serialize_entry("rerank_score", rerank_score)?;
+    fields.serialize_entry("fast_score", &fast_score.map(f64::from))?;
+    fields.serialize_entry("quality_score", &quality_score.map(f64::from))?;
+    fields.serialize_entry("lexical_score", &lexical_score.map(f64::from))?;
+    fields.serialize_entry("rerank_score", &rerank_score.map(f64::from))?;
     fields.serialize_entry("explanation", explanation)?;
     fields.serialize_entry("metadata", metadata)?;
     fields.end()
