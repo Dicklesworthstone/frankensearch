@@ -1043,6 +1043,28 @@ impl DeltaSnapshot {
         self.segment.numeric_value(field_ord, global_docid)
     }
 
+    /// Physical rows in ascending docid order for one numeric column. Missing
+    /// values and tombstones occupy a row, so callers can bound work even when
+    /// most of a frozen generation has been deleted.
+    pub(crate) fn numeric_column_rows(
+        &self,
+        field_ord: u16,
+    ) -> Option<impl ExactSizeIterator<Item = (u32, Option<NumericValue>)> + '_> {
+        let segment = &self.segment;
+        let column = &segment.numeric_fields[segment.numeric_field_index(field_ord)?];
+        debug_assert_eq!(segment.document_docids.len(), column.values.len());
+        Some(
+            segment
+                .document_docids
+                .iter()
+                .copied()
+                .zip(column.values.iter().copied())
+                .map(move |(docid, value)| {
+                    (docid, value.filter(|_| !segment.is_tombstoned(docid)))
+                }),
+        )
+    }
+
     /// Physical stored bytes, including a tombstoned row.
     #[must_use]
     pub fn stored_value(&self, field_ord: u16, global_docid: u32) -> Option<&[u8]> {

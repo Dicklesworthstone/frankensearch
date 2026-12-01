@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroUsize;
-use std::ops::{Bound, Deref};
+use std::ops::{Bound, Deref, RangeBounds};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 // Unconditional: `ParallelBatchObservation` (shared-nothing ingest telemetry)
@@ -100,8 +100,8 @@ use crate::query::{
     canonicalize_query, classify_query, validate_index_capabilities,
 };
 use crate::quiver::{
-    BlockMaxError, DocLenCodecError, DocLenField, DocLenSection, EncodedNumericSection,
-    NumericEntry, NumericField, NumericFieldInput, NumericSection, NumericValue,
+    BlockMaxError, DocLenCodecError, DocLenField, DocLenSection,
+    NumericField, NumericSection, NumericValue,
     PositionCodecError, PositionList, Posting, PostingCodecError, PostingList, SnapshotFieldStats,
     StoredMetaCodecError,
 };
@@ -5164,6 +5164,7 @@ struct QueryWorkShape {
     wildcard_glob_scans: u64,
     exact_glob_scans: u64,
     string_range_expansions: u64,
+    delta_numeric_scans: u64,
     phrase_streams: u64,
     phrase_fields: u64,
 }
@@ -5267,6 +5268,8 @@ impl QueryWorkShape {
                         self.dictionary_scans = self.dictionary_scans.saturating_add(1);
                         self.string_range_expansions =
                             self.string_range_expansions.saturating_add(1);
+                    } else {
+                        self.delta_numeric_scans = self.delta_numeric_scans.saturating_add(1);
                     }
                 }
                 QueryNode::Glob { field_ids, pattern } => {
@@ -5281,7 +5284,12 @@ impl QueryWorkShape {
                             u64::try_from(glob_expansion_limit).unwrap_or(u64::MAX),
                         ));
                 }
-                QueryNode::Set { values, .. } => {
+                QueryNode::Set { field_id, values } => {
+                    if !values.is_empty()
+                        && query_field_kind(schema, *field_id)?.has_numeric_column()
+                    {
+                        self.delta_numeric_scans = self.delta_numeric_scans.saturating_add(1);
+                    }
                     let strings = values
                         .iter()
                         .filter(|value| matches!(value, QueryValue::Str(_)))
@@ -17593,6 +17601,7 @@ fn query_work_upper_bound(
     let mut posting_blocks_per_stream = 0_u64;
     let mut dictionary_blocks = 0_u64;
     let mut delta_dictionary_blocks = 0_u64;
+    let mut delta_numeric_blocks = 0_u64;
     let mut string_range_term_ceiling = 0_u64;
     for segment in keeper.segments() {
         // Sealed cursors still visit tombstoned physical postings and phrase
@@ -17640,6 +17649,8 @@ fn query_work_upper_bound(
                 .div_ceil(ALL_LOGICAL_BLOCK_DOCIDS),
         );
         posting_blocks_per_stream = posting_blocks_per_stream.saturating_add(docs.div_ceil(128));
+        delta_numeric_blocks =
+            delta_numeric_blocks.saturating_add(docs.div_ceil(u64::from(DELTA_NUMERIC_BLOCK_ROWS)));
         let terms = u64::try_from(delta.segment().term_count()).unwrap_or(u64::MAX);
         dictionary_blocks = dictionary_blocks.saturating_add(terms.div_ceil(16));
         delta_dictionary_blocks = delta_dictionary_blocks.saturating_add(terms.div_ceil(16));
@@ -17724,6 +17735,7 @@ fn query_work_upper_bound(
 
     Ok(segment_count
         .saturating_add(all_blocks)
+        .saturating_add(shape.delta_numeric_scans.saturating_mul(delta_numeric_blocks))
         .saturating_add(posting_blocks)
         .saturating_add(scanned_dictionary_blocks)
         .saturating_add(indexed_dictionary_blocks)
@@ -19949,7 +19961,9 @@ fn lower_leaf_range<'a>(
         | FieldKind::U64 {
             indexed: false,
             fast: true,
-        } => lower_leaf_numeric_range(cx, leaf, schema, field_ord, lower, upper, boost, mode),
+        } => lower_leaf_numeric_range(
+            cx, checkpoint, leaf, schema, field_ord, lower, upper, boost, mode,
+        ),
         FieldKind::Keyword | FieldKind::Text { .. } => {
             let (lower, upper) = string_query_bounds(field_ord, lower, upper)?;
             let terms =
@@ -19982,8 +19996,10 @@ fn lower_leaf_range<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_leaf_numeric_range<'a>(
     cx: &Cx,
+    checkpoint: &QueryCheckpointHandle<'a>,
     leaf: QueryLeaf<'a>,
     schema: SchemaDescriptor,
     field_ord: u16,
@@ -20028,27 +20044,15 @@ fn lower_leaf_numeric_range<'a>(
             )
         }
         QueryLeaf::Delta(delta) => {
-            let encoded = encode_live_delta_numeric(delta, schema)?;
-            let (docid_lo, docid_hi) = leaf.docid_range();
-            let section = NumericSection::parse(encoded.as_bytes(), schema, docid_lo, docid_hi)
-                .map_err(ArgusError::from)?;
-            let field = section.field(field_ord).ok_or_else(|| {
-                invalid_state(format!(
-                    "Delta NUMERIC has no indexed-or-fast field {field_ord}"
-                ))
+            let bounds = (lower.map(numeric_order_key), upper.map(numeric_order_key));
+            let mut matches = Vec::new();
+            let present = visit_delta_numeric_column(checkpoint, delta, field_ord, |docid, value| {
+                if bounds.contains(&numeric_order_key(value)) {
+                    push_numeric_docid(&mut matches, docid)?;
+                }
+                Ok(())
             })?;
-            materialize_live_numeric_range(
-                cx,
-                leaf,
-                field,
-                lower,
-                upper,
-                // A Delta's encoded column is built from its live rows, so
-                // both domains are the same count here.
-                leaf.live_document_count()?,
-                leaf.live_document_count()?,
-                score,
-            )
+            delta_numeric_scorer(field_ord, matches, present, leaf.live_document_count()?, score)
         }
     }
 }
@@ -20351,36 +20355,59 @@ fn validate_string_query_field(
     }
 }
 
-fn encode_live_delta_numeric(
-    delta: &DeltaSnapshot,
-    schema: SchemaDescriptor,
-) -> Result<EncodedNumericSection, QuillIndexError> {
-    let mut owned_fields = Vec::<(u16, Vec<NumericEntry>)>::new();
-    for field in schema
-        .fields
-        .iter()
-        .filter(|field| field.kind.has_numeric_column())
-    {
-        let mut entries = Vec::new();
-        for (global_docid, _) in delta.live_documents() {
-            let Some(value) = delta.numeric_value(field.id, global_docid) else {
-                continue;
-            };
-            entries.push(match value {
-                NumericValue::I64(value) => NumericEntry::i64(value, global_docid),
-                NumericValue::U64(value) => NumericEntry::u64(value, global_docid),
-            });
-        }
-        owned_fields.push((field.id, entries));
+// Comparisons are within one schema-typed column. Flip the sign bit for i64
+// so a key comparison preserves natural order on both sides of zero.
+const fn numeric_order_key(value: NumericValue) -> u64 {
+    match value {
+        NumericValue::I64(_) => value.value_bits() ^ (1_u64 << 63),
+        NumericValue::U64(value) => value,
     }
-    let inputs = owned_fields
-        .iter()
-        .map(|(field_ord, entries)| NumericFieldInput::new(*field_ord, entries))
-        .collect::<Vec<_>>();
-    let (docid_lo, docid_hi) = QueryLeaf::Delta(delta).docid_range();
-    EncodedNumericSection::encode(schema, docid_lo, docid_hi, &inputs)
-        .map_err(ArgusError::from)
-        .map_err(QuillIndexError::from)
+}
+
+const DELTA_NUMERIC_BLOCK_ROWS: u8 = 128;
+
+fn visit_delta_numeric_column(
+    checkpoint: &QueryCheckpointHandle<'_>,
+    delta: &DeltaSnapshot,
+    field_ord: u16,
+    mut visit: impl FnMut(u32, NumericValue) -> Result<(), QuillIndexError>,
+) -> Result<usize, QuillIndexError> {
+    let mut rows = delta.numeric_column_rows(field_ord).ok_or_else(|| {
+        invalid_state(format!("Delta has no indexed-or-fast numeric field {field_ord}"))
+    })?;
+    let mut present = 0;
+    while rows.len() != 0 {
+        checkpoint.admit(QueryWorkKind::PostingBlock, 1)?;
+        for (docid, value) in rows.by_ref().take(usize::from(DELTA_NUMERIC_BLOCK_ROWS)) {
+            if let Some(value) = value {
+                present += 1;
+                visit(docid, value)?;
+            }
+        }
+    }
+    Ok(present)
+}
+
+fn push_numeric_docid(matches: &mut Vec<u32>, docid: u32) -> Result<(), QuillIndexError> {
+    matches
+        .try_reserve(1)
+        .map_err(|_| invalid_state("could not allocate live numeric docids"))?;
+    matches.push(docid);
+    Ok(())
+}
+
+fn delta_numeric_scorer<'a>(
+    field_ord: u16,
+    matches: Vec<u32>,
+    present: usize,
+    live: u32,
+    boost: f32,
+) -> Result<ReferenceScorer<'a>, QuillIndexError> {
+    let covers_all = matches.len() == present && u32::try_from(present) == Ok(live);
+    ReferenceScorer::materialized_numeric_range(
+        field_ord, matches, present, live, live, covers_all, boost,
+    )
+    .map_err(Into::into)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -20429,7 +20456,7 @@ fn lower_leaf_set<'a>(
             fast: true,
         } => {
             let values = numeric_query_values(schema, field_ord, values)?;
-            lower_leaf_numeric_set(leaf, schema, field_ord, &values, boost, mode)
+            lower_leaf_numeric_set(checkpoint, leaf, schema, field_ord, &values, boost, mode)
         }
         FieldKind::I64 {
             indexed: false,
@@ -20502,6 +20529,7 @@ fn numeric_query_values(
 }
 
 fn lower_leaf_numeric_set<'a>(
+    checkpoint: &QueryCheckpointHandle<'a>,
     leaf: QueryLeaf<'a>,
     schema: SchemaDescriptor,
     field_ord: u16,
@@ -20534,17 +20562,35 @@ fn lower_leaf_numeric_set<'a>(
             )
         }
         QueryLeaf::Delta(delta) => {
-            let encoded = encode_live_delta_numeric(delta, schema)?;
-            let (docid_lo, docid_hi) = leaf.docid_range();
-            let section = NumericSection::parse(encoded.as_bytes(), schema, docid_lo, docid_hi)
-                .map_err(ArgusError::from)?;
-            let field = section.field(field_ord).ok_or_else(|| {
-                invalid_state(format!("Delta NUMERIC has no indexed field {field_ord}"))
+            if values.is_empty() {
+                return Ok(ReferenceScorer::empty());
+            }
+            // Keep the same equality clauses and their cost/order as sealed
+            // lowering, but assign all matches in one docid-ordered pass.
+            let mut buckets = Vec::new();
+            buckets
+                .try_reserve_exact(values.len())
+                .map_err(|_| invalid_state("could not allocate numeric set buckets"))?;
+            buckets.resize_with(values.len(), Vec::new);
+            let present = visit_delta_numeric_column(checkpoint, delta, field_ord, |docid, value| {
+                if let Ok(i) = values
+                    .binary_search_by_key(&numeric_order_key(value), |v| numeric_order_key(*v))
+                {
+                    push_numeric_docid(&mut buckets[i], docid)?;
+                }
+                Ok(())
             })?;
-            // A Delta's encoded column is built from its live rows, so both
-            // domains are the same count here.
-            let live_num_docs = leaf.live_document_count()?;
-            lower_numeric_field_set(field, values, live_num_docs, live_num_docs, boost, mode)
+            let live = leaf.live_document_count()?;
+            let mut clauses = Vec::new();
+            clauses
+                .try_reserve_exact(values.len())
+                .map_err(|_| invalid_state("could not allocate numeric set clauses"))?;
+            for bucket in buckets {
+                clauses.push(ScorerClause::should(delta_numeric_scorer(
+                    field_ord, bucket, present, live, 1.0,
+                )?));
+            }
+            finish_numeric_set(clauses, boost, mode)
         }
     }
 }
@@ -20570,6 +20616,14 @@ fn lower_numeric_field_set<'a>(
             live_num_docs,
         )?));
     }
+    finish_numeric_set(clauses, boost, mode)
+}
+
+fn finish_numeric_set<'a>(
+    clauses: Vec<ScorerClause<'a>>,
+    boost: f32,
+    mode: QueryLoweringMode,
+) -> Result<ReferenceScorer<'a>, QuillIndexError> {
     let matching = lower_boolean(
         clauses,
         QueryLoweringMode::Unscored,
@@ -40053,6 +40107,99 @@ mod tests {
     }
 
     #[test]
+    fn visible_cass_numeric_filters_match_sealed_signed_and_sparse_columns() {
+        run_with_cx(|cx| async move {
+            let directory = tempfile::tempdir().unwrap();
+            let index = QuillIndex::create_with_schema(
+                &cx,
+                directory.path(),
+                crate::schema::CASS_SEMANTIC_SCHEMA,
+                deterministic_config(),
+            )
+            .await
+            .unwrap();
+            let rows = [
+                ("minimum", Some(i64::MIN)),
+                ("negative", Some(-1)),
+                ("missing", None),
+                ("zero", Some(0)),
+                ("maximum", Some(i64::MAX)),
+            ];
+            let documents = rows.map(|(id, value)| SchemaDocument {
+                id: id.to_owned(),
+                numeric: value.into_iter().map(|value| (5, NumericValue::I64(value))).collect(),
+                ..SchemaDocument::default()
+            });
+            index.index_schema_documents_visible(&cx, &documents).await.unwrap();
+            let pinned = index.pin_search(&cx).unwrap();
+            index.commit(&cx).await.unwrap();
+            let sealed = index.pin_search(&cx).unwrap();
+            for (query, expected) in [
+                (
+                    Query::range(5, Bound::Excluded(QueryValue::I64(i64::MIN)), Bound::Excluded(QueryValue::I64(i64::MAX))),
+                    ["negative", "zero"],
+                ),
+                (
+                    Query::set(5, vec![QueryValue::I64(i64::MAX), QueryValue::I64(i64::MIN)]),
+                    ["minimum", "maximum"],
+                ),
+            ] {
+                let delta_page = pinned.search_preparsed_paginated(&cx, &query, 10, 0, true).unwrap();
+                let sealed_page = sealed.search_preparsed_paginated(&cx, &query, 10, 0, true).unwrap();
+                assert_eq!(delta_page.total_count, Some(2));
+                assert_eq!(delta_page, sealed_page);
+                let mut ids = delta_page.hits.iter().map(|hit| hit.document_id.as_str()).collect::<Vec<_>>();
+                ids.sort_unstable();
+                let mut expected = expected;
+                expected.sort_unstable();
+                assert_eq!(ids, expected);
+            }
+        });
+    }
+
+    #[test]
+    fn visible_numeric_filters_meter_physical_rows_and_preserve_pinned_results() {
+        run_with_cx(|cx| async move {
+            let mut delta = DeltaSegment::new(DELTA_PARITY_SCHEMA, 0, usize::MAX).unwrap();
+            for docid in 0..257_u32 {
+                let id = format!("row-{docid}");
+                apply_typed_delta_document(&mut delta, docid, &id, "present", u64::from(docid));
+                if docid < 255 {
+                    assert_eq!(delta.delete_delta_id(&id), Some(docid));
+                }
+            }
+            let delta = Arc::new(delta.freeze(0));
+            let restricted = QuillConfig {
+                query_fuel_budget: 3,
+                ..deterministic_config()
+            };
+            let limited = typed_residency_index(&[], std::slice::from_ref(&delta), restricted);
+            let limited = limited.pin_search(&cx).unwrap();
+            let index = typed_residency_index(&[], &[delta], deterministic_config());
+            let pinned = index.pin_search(&cx).unwrap();
+            let queries = [
+                Query::range(2, Bound::Excluded(QueryValue::U64(254)), Bound::Unbounded),
+                Query::set(5, vec![QueryValue::U64(256), QueryValue::U64(255), QueryValue::U64(256)]),
+            ];
+            for query in &queries {
+                // One segment plus three physical blocks, despite only two live rows.
+                assert!(matches!(
+                    limited.collect_preparsed_docids(&cx, query),
+                    Err(QuillIndexError::QueryFuelExhausted {
+                        consumed: 3, segments_touched: 1, posting_blocks: 2, ..
+                    })
+                ));
+                assert_eq!(pinned.collect_preparsed_docids(&cx, query).unwrap(), [255, 256]);
+                let page = pinned.search_preparsed_paginated(&cx, query, 1, 1, true).unwrap();
+                assert_eq!(page.total_count, Some(2));
+                assert_eq!(page.hits.len(), 1);
+                assert_eq!(page.hits[0].global_docid, 256);
+                assert_eq!(page.hits[0].score.to_bits(), 1.0_f32.to_bits());
+            }
+        });
+    }
+
+    #[test]
     fn range_set_and_glob_lowering_is_identical_across_residency() {
         run_with_cx(|cx| async move {
             let second_base = u64::from(DOC_ORDS_PER_LEASE);
@@ -40590,9 +40737,12 @@ mod tests {
                 .segments()
                 .first()
                 .expect("committed fast-only segment");
+            let checkpoint: QueryCheckpointHandle<'_> =
+                index.reader.query_checkpoint(&cancelled, "numeric range", u64::MAX, 0);
             assert!(matches!(
                 lower_leaf_numeric_range(
                     &cancelled,
+                    &checkpoint,
                     QueryLeaf::Sealed(segment),
                     DEFAULT_SCHEMA,
                     ORD_FIELD,
