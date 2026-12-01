@@ -214,6 +214,44 @@ pub struct NativeGenerationSnapshot {
     readers: CompositeReaders,
 }
 
+/// Ranked keyword candidates and the immutable source that produced them.
+/// The caller can deliver the lexical page before loading a cross-encoder.
+pub struct NativeLexicalRerankWindow<'a> {
+    source: &'a CompositeReaders,
+    query: String,
+    results: Vec<ScoredResult>,
+}
+
+impl NativeLexicalRerankWindow<'_> {
+    /// The retained BM25 order, including candidates beyond a displayed page.
+    #[must_use]
+    pub fn results(&self) -> &[ScoredResult] {
+        &self.results
+    }
+
+    /// Score at most `depth` winners using their original stored bodies.
+    /// Returns the new order and number of documents scored. Retrieval scores
+    /// stay attached to their documents. Pure exclusions have no scoring text.
+    ///
+    /// # Errors
+    /// Propagates cancellation, source-budget, model and response admission errors.
+    pub async fn rerank(
+        self,
+        cx: &Cx,
+        model: &dyn crate::Reranker,
+        depth: usize,
+        max_source_bytes: usize,
+    ) -> SearchResult<(Vec<ScoredResult>, usize)> {
+        checkpoint(cx, "native_ann.lexical_rerank")?;
+        if depth == 0 || self.results.is_empty() || self.query.trim().is_empty() {
+            return Ok((self.results, 0));
+        }
+        self.source
+            .rerank_lexical_candidates(cx, model, &self.query, self.results, depth, max_source_bytes)
+            .await
+    }
+}
+
 /// Queryable, immutable components of one exact unpublished candidate.
 ///
 /// Only the source-owned complete generation builder can create this handle.
@@ -1909,6 +1947,41 @@ impl NativeGenerationSnapshot {
         self.readers
             .search_lexical_with_reader(cx, &self.readers.lexical, text, k)
             .await
+    }
+
+    /// Retrieve a bounded BM25 window that can later be cross-encoder reranked
+    /// using this same generation, without loading a vector-query producer.
+    ///
+    /// # Errors
+    /// Has the retrieval and cancellation errors of [`Self::search_lexical_text`].
+    pub async fn lexical_rerank_window<'a>(
+        &'a self,
+        cx: &Cx,
+        text: &str,
+        k: usize,
+    ) -> SearchResult<NativeLexicalRerankWindow<'a>> {
+        self.scoped_lexical_rerank_window(cx, &self.readers.lexical, text, k)
+            .await
+    }
+
+    pub(in crate::native_ann) async fn scoped_lexical_rerank_window<'a>(
+        &'a self,
+        cx: &Cx,
+        lexical: &dyn LexicalRead,
+        text: &str,
+        k: usize,
+    ) -> SearchResult<NativeLexicalRerankWindow<'a>> {
+        let results = self.scoped_lexical_text(cx, lexical, text, k).await?;
+        let parsed = ParsedQuery::parse(text);
+        Ok(NativeLexicalRerankWindow {
+            source: &self.readers,
+            query: if parsed.has_negations() {
+                parsed.positive
+            } else {
+                text.to_owned()
+            },
+            results,
+        })
     }
 
     /// Explain lexical scoring within this generation's retained Quill image.

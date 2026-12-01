@@ -163,6 +163,35 @@ impl RerankRequest<'_> {
     }
 }
 
+#[cfg(feature = "quill")]
+impl crate::native_ann::generation::CompositeReaders {
+    pub(in crate::native_ann) async fn rerank_lexical_candidates(
+        &self,
+        cx: &Cx,
+        model: &dyn Reranker,
+        query: &str,
+        candidates: Vec<ScoredResult>,
+        depth: usize,
+        max_source_bytes: usize,
+    ) -> SearchResult<(Vec<ScoredResult>, usize)> {
+        let request = RerankRequest {
+            reranker: Some(model),
+            text: RerankTextSource::Retained {
+                source: self,
+                max_source_bytes,
+            },
+            limit: depth,
+        };
+        let Some(plan) = request.plan(cx, query, &candidates).await? else {
+            return Ok((candidates, 0));
+        };
+        let evaluated = plan.evaluated;
+        let ordered = plan.apply(candidates, |hit| hit);
+        checkpoint(cx, "native_ann.lexical_rerank_complete")?;
+        Ok((ordered, evaluated))
+    }
+}
+
 impl RerankPlan {
     /// Move the complete candidate envelope, including any per-tier shard rows.
     /// Retrieval scores/explanations remain retrieval evidence; only the separate

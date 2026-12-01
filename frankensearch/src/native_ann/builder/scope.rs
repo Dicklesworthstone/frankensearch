@@ -795,6 +795,22 @@ impl NativeGenerationQueryScope {
         self.lexical.allowed.is_empty()
     }
 
+    /// Retrieve keyword candidates within this scope for retained-source reranking.
+    /// Membership is enforced before the window limit.
+    ///
+    /// # Errors
+    /// Has the retrieval and cancellation errors of [`Self::search_lexical_text`].
+    pub async fn lexical_rerank_window<'a>(
+        &'a self,
+        cx: &Cx,
+        text: &str,
+        k: usize,
+    ) -> SearchResult<crate::native_ann::NativeLexicalRerankWindow<'a>> {
+        self.snapshot
+            .scoped_lexical_rerank_window(cx, &self.lexical, text, k.min(self.len()))
+            .await
+    }
+
     /// Search this frozen source scope using only retained lexical scores.
     ///
     /// Membership is applied before the result limit, including when excluded

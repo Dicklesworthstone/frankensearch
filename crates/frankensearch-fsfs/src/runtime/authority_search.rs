@@ -140,6 +140,17 @@ struct AuthorityRerank {
     window: usize,
 }
 
+impl AuthorityRerank {
+    async fn load(&self, cx: &Cx) -> SearchResult<&dyn Reranker> {
+        let model = self.runtime.prepared_reranker(cx).await?.ok_or_else(|| {
+            SearchError::RerankerUnavailable {
+                model: super::FSFS_RERANKER_MODEL_ID.to_owned(),
+            }
+        })?;
+        Ok(self.model.get_or_init(|| model).as_ref())
+    }
+}
+
 fn refused(field: &str, reason: &str) -> SearchError {
     SearchError::InvalidConfig {
         field: format!("search.authority_{field}"),
@@ -204,12 +215,6 @@ impl FsfsRuntime {
             ));
         }
         let rerank = self.authority_rerank_requested();
-        if rerank && mode == AuthorityMode::Lexical {
-            return Err(refused(
-                "rerank",
-                "native receipt reranking requires fast, quality, full, or partial mode",
-            ));
-        }
         if self
             .cli_input
             .overrides
@@ -620,6 +625,7 @@ impl FsfsRuntime {
                 )
             }?;
             if rerank_requested {
+                page.evidence["rerank_requested"] = true.into();
                 page.evidence["rerank_applied"] = (phase == "reranked").into();
                 page.evidence["rerank_window"] =
                     rerank.as_ref().map_or(0, |plan| plan.window).into();
@@ -630,7 +636,37 @@ impl FsfsRuntime {
             }
             Ok::<_, SearchError>(page)
         };
-        let (phase, results, candidates, evaluated) = if mode == AuthorityMode::Lexical {
+        let (phase, results, candidates, evaluated) = if mode == AuthorityMode::Lexical
+            && let Some(plan) = &rerank
+        {
+            let depth = limit.max(plan.window);
+            let window = match &scope {
+                Some(scope) => scope.lexical_rerank_window(cx, &query, depth).await?,
+                None => snapshot.lexical_rerank_window(cx, &query, depth).await?,
+            };
+            if window.results().is_empty() {
+                ("initial", Vec::new(), None, 0)
+            } else {
+                if self.cli_input.stream {
+                    let initial = window.results().iter().take(limit).cloned().collect();
+                    let payload = hydrate("initial", initial, None, 0).await?;
+                    retained_search_checkpoint(cx)?;
+                    publish(payload, &snapshot)?;
+                    retained_search_checkpoint(cx)?;
+                }
+                let started = Instant::now();
+                let deadline =
+                    cx.now() + Duration::from_millis(self.config.search.rerank_timeout_ms);
+                let (mut results, evaluated) = self
+                    .with_authority_rerank_deadline(cx, started, deadline, async {
+                        let model = plan.load(cx).await?;
+                        window.rerank(cx, model, plan.window, max_source_bytes).await
+                    })
+                    .await?;
+                results.truncate(limit);
+                ("reranked", results, None, evaluated)
+            }
+        } else if mode == AuthorityMode::Lexical {
             (
                 "initial",
                 match &scope {
@@ -714,17 +750,9 @@ impl FsfsRuntime {
                     let deadline =
                         cx.now() + Duration::from_millis(self.config.search.rerank_timeout_ms);
                     let model = self
-                        .with_authority_rerank_deadline(
-                            cx,
-                            started,
-                            deadline,
-                            plan.runtime.prepared_reranker(cx),
-                        )
-                        .await?
-                        .ok_or_else(|| SearchError::RerankerUnavailable {
-                            model: super::FSFS_RERANKER_MODEL_ID.to_owned(),
-                        })?;
-                    search.bind_deferred_reranker(plan.model.get_or_init(|| model).as_ref())?;
+                        .with_authority_rerank_deadline(cx, started, deadline, plan.load(cx))
+                        .await?;
+                    search.bind_deferred_reranker(model)?;
                     self.with_authority_rerank_deadline(cx, started, deadline, search.next_phase())
                         .await?
                 } else if quality_started {

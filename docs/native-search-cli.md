@@ -46,7 +46,7 @@ fsfs search "retry timeout" --authority-mode lexical --format json \
 
 | Authority mode | Required topology and work |
 |---|---|
-| `lexical` | Any admitted topology; searches retained Quill data without loading an embedding model. |
+| `lexical` | Any admitted topology. Quill supplies the BM25 candidates. Optional `--rerank` scores them with a cross-encoder without loading either embedding model. |
 | `fast` | A fast primary tier; invokes only the fast provider. |
 | `quality` | A standalone quality tier or complete progressive generation; invokes only the quality provider. |
 | `full` | Complete progressive coverage; retrieves both independently bound tiers. |
@@ -59,7 +59,7 @@ coverage remains explicit in the result evidence and cannot satisfy a full or
 quality-only request. Use `--authority-mode` to select a tier on this route;
 the ordinary `--fast-only` and `--quality-only` aliases are refused. If a
 configuration file enables `search.fast_only`, `--no-fast-only` allows an
-explicit quality, full, or partial request to override that policy.
+explicit quality, full, partial, or reranked request to override that policy.
 
 Semantic requests use the independently configured fsfs fast and quality models.
 Each selected model must match the generation's frozen producer identity;
@@ -97,13 +97,15 @@ and any partial coverage. Ranked result frames follow in page order. Loader
 failure, identity disagreement or deadline expiry after Initial preserves those
 delivered results and emits a failed terminal frame.
 
-Add `--rerank` (or enable `search.rerank`) to rerank fast, quality, full or
-partial results with fsfs's registered local cross-encoder:
+Add `--rerank` (or enable `search.rerank`) in lexical, fast, quality, full or
+partial mode to use fsfs's registered local cross-encoder. For example, a
+lexical search can retrieve candidates with BM25 and order them by relevance
+to a natural-language question.
 
 ```sh
 fsfs search "retry failed network requests" \
   --authority-receipt /absolute/path/to/native-receipts/g1.json \
-  --authority-mode full --rerank --stream --format jsonl
+  --authority-mode lexical --rerank --stream --format jsonl
 ```
 
 The query planner selects a rerank window independently of the displayed
@@ -130,10 +132,13 @@ hydration and scoring. With streaming enabled, fsfs flushes the retrieval
 pages before starting that deadline. A missing model, load timeout or scoring
 failure emits one failed terminal frame and preserves those pages. Buffered requests return an error
 if this required stage fails. When reranking is requested, payload evidence
-includes `rerank_applied`, `rerank_window`, `evaluated`, and the acquired
-`reranker` identifier. Empty scopes, exclusion-only queries, and planner
-decisions with a zero rerank budget skip model preparation and do not fabricate
-a reranked phase.
+includes `rerank_requested: true`, `rerank_applied`, `rerank_window`,
+`evaluated`, and the `reranker` identifier once acquired. A lexical stream
+delivers its Initial BM25 page before model acquisition. On success, the
+Reranked page carries both the original lexical scores and the cross-encoder
+scores. A lexical query with no matches emits an empty Initial progress frame
+and a completed terminal frame. Empty scopes, exclusion-only queries and
+zero rerank budgets also skip model preparation.
 
 Receipt-backed searches also accept the ordinary fsfs filesystem filter. For
 example, this streams results from Rust files whose indexed document IDs contain
@@ -183,8 +188,8 @@ The standalone `fsfs explain` command still refuses authority receipts.
 
 Native publication, updates and recovery remain available through
 `frankensearch-native`. Unsupported ordinary fsfs options are refused before
-model work, including daemon transport, query
-expansion, lexical-mode reranking, ranking priors and shadow observations.
+model work, including daemon transport, query expansion, ranking priors and
+shadow observations.
 JSON, JSONL and TOON return the native result payload
 inside the normal fsfs envelope. The default table shows ranked hits, scores,
 snippets and the selected generation. CSV emits one row per hit, with the

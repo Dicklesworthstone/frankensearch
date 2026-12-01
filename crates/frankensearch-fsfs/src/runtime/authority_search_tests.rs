@@ -1299,7 +1299,6 @@ fn authority_search_rejects_unsupported_runtime_policy_and_honors_quality_overri
         let fixture = Fixture::new(&cx, Topology::Full).await;
         for policy in [
             "stream",
-            "lexical_rerank",
             "priors",
             "shadow",
             "fast_only",
@@ -1313,10 +1312,6 @@ fn authority_search_rejects_unsupported_runtime_policy_and_honors_quality_overri
             let mut runtime = fixture.runtime(Some("full"), "semantic-query", 1);
             match policy {
                 "stream" => runtime.cli_input.stream = true,
-                "lexical_rerank" => {
-                    runtime.config.search.rerank = true;
-                    runtime.cli_input.authority_mode = Some("lexical".to_owned());
-                }
                 "priors" => runtime.config.search.ranking_priors = true,
                 "shadow" => runtime.config.search.shadow_mode = true,
                 "fast_only" => runtime.config.search.fast_only = true,
@@ -1734,6 +1729,111 @@ impl std::io::Write for RerankTransport {
         self.flushed.lock().unwrap().append(&mut self.pending);
         Ok(())
     }
+}
+
+#[test]
+fn lexical_authority_reranks_a_filtered_window_without_embedding_models() {
+    run_test_with_cx(|cx| async move {
+        let docs = ["allowed-a", "allowed-b", "outside"]
+            .into_iter()
+            .map(|id| IndexableDocument::new(id, RERANK_QUERY).with_metadata("version", "original"))
+            .collect();
+        let fixture = Fixture::with_documents(&cx, Topology::Fast, docs).await;
+        let mut runtime = fixture.runtime(Some("lexical"), RERANK_QUERY, 2);
+        runtime.cli_input.filter = Some("path:allowed".to_owned());
+        runtime.cli_input.overrides.explain = Some(true);
+        let no_embeddings = |_| -> std::future::Ready<SearchResult<Arc<dyn Embedder>>> {
+            panic!("lexical reranking loaded an embedding model")
+        };
+
+        let mut control = Vec::new();
+        runtime
+            .run_authority_search_with_writer_and_loader(&cx, &mut control, no_embeddings)
+            .await
+            .unwrap();
+        let control = payload(&control);
+        let previous = &control["results"][1];
+        let preferred = match previous["doc_id"].as_str().unwrap() {
+            "allowed-a" => "allowed-a",
+            "allowed-b" => "allowed-b",
+            other => panic!("unexpected scoped result {other}"),
+        };
+        let model = Arc::new(RerankProbe::new(preferred, RerankBehavior::Succeed));
+        enable_authority_rerank(&mut runtime, model.clone());
+        runtime.cli_input.overrides.limit = Some(1);
+        let mut output = Vec::new();
+        runtime
+            .run_authority_search_with_writer_and_loader(&cx, &mut output, no_embeddings)
+            .await
+            .unwrap();
+        let final_page = payload(&output);
+        assert_eq!(final_page["mode"], "lexical");
+        assert_eq!(final_page["phase"], "reranked");
+        assert_eq!(final_page["rerank_requested"], true);
+        assert_eq!(final_page["evaluated"], 2);
+        assert_eq!(final_page["returned_hits"], 1);
+        assert_eq!(final_page["authority"], control["authority"]);
+        let hit = &final_page["results"][0];
+        assert_eq!(hit["doc_id"], preferred);
+        assert_eq!(hit["rerank_score"], 1.0);
+        for key in ["score", "lexical_score", "explanation", "metadata", "snippet"] {
+            assert_eq!(hit[key], previous[key], "{key}");
+        }
+        {
+            let documents = model.documents.lock().unwrap();
+            assert_eq!(documents[0].len(), 2);
+            assert!(documents[0].iter().all(|doc| {
+                doc.doc_id.starts_with("allowed-") && doc.text.contains(RERANK_QUERY)
+            }));
+        }
+
+        let mut wire = RerankTransport::default();
+        let mut failing = RerankProbe::new(preferred, RerankBehavior::Malformed);
+        failing.flushed = Some(Arc::clone(&wire.flushed));
+        enable_authority_rerank(&mut runtime, Arc::new(failing));
+        runtime.cli_input.stream = true;
+        runtime.cli_input.format = OutputFormat::Jsonl;
+        assert!(
+            runtime
+                .run_authority_search_with_writer_and_loader(&cx, &mut wire, no_embeddings)
+                .await
+                .is_err()
+        );
+        let frames = authority_frames(&wire.flushed.lock().unwrap());
+        assert_eq!(frames.last().unwrap()["payload"]["status"], "failed");
+        assert!(
+            frames.iter().all(|frame| frame["native_authority"]["phase"] != "reranked")
+        );
+
+        runtime.cli_input.stream = false;
+        runtime.cli_input.format = OutputFormat::Json;
+        runtime.reranker = Arc::new(std::sync::OnceLock::from(crate::runtime::RerankerSlot(None)));
+        for query in ["-absent", "zephyrium keplerite xenolith dubnium strontium yttrium erbium"] {
+            runtime.cli_input.query = Some(query.to_owned());
+            let mut output = Vec::new();
+            runtime
+                .run_authority_search_with_writer_and_loader(&cx, &mut output, no_embeddings)
+                .await
+                .unwrap();
+            assert_eq!(payload(&output)["phase"], "initial");
+        }
+        runtime.cli_input.stream = true;
+        runtime.cli_input.format = OutputFormat::Jsonl;
+        let mut empty = Vec::new();
+        runtime
+            .run_authority_search_with_writer_and_loader(&cx, &mut empty, no_embeddings)
+            .await
+            .unwrap();
+        let frames = authority_frames(&empty);
+        let events: Vec<_> = frames.iter().map(|frame| frame["event"].as_str().unwrap()).collect();
+        assert_eq!(events, ["started", "progress", "terminal"]);
+        let evidence = &frames[1]["native_authority"];
+        assert_eq!(evidence["phase"], "initial");
+        assert_eq!(evidence["rerank_requested"], true);
+        assert_eq!(evidence["rerank_applied"], false);
+        assert_eq!(evidence["evaluated"], 0);
+        assert_eq!(frames[2]["payload"]["status"], "completed");
+    });
 }
 
 #[test]
