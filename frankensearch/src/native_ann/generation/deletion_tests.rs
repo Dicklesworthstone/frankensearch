@@ -283,6 +283,17 @@ fn deletion_of_every_live_row_reopens_quality_and_full_hnsw_authorities() {
                 .unwrap();
             assert_eq!(empty.metadata().total_documents, 0);
             assert_eq!(
+                empty.metadata().vector_artifacts.len(),
+                if full { 2 } else { 1 }
+            );
+            assert!(
+                empty
+                    .metadata()
+                    .vector_artifacts
+                    .iter()
+                    .all(|artifact| artifact.vector_count == 0)
+            );
+            assert_eq!(
                 empty.binding().frozen_identity(),
                 initial.binding().frozen_identity()
             );

@@ -1259,12 +1259,13 @@ Omit `--input` to read bounded JSONL from standard input. Both source checkpoint
 boundaries are required and must be at least their selected predecessor values.
 An empty delta can advance the checkpoint with zero document inference. For
 single-tier and full generations, a delta that deletes the entire cohort
-publishes a complete empty generation. Its
-vector images with no live rows, empty Quill source, metadata and optional
-graph are admitted and committed together. Deletion preserves stored vector
-bytes and marks removed rows as tombstones in the successor image. Searches return no hits, source fetches report
-the requested documents as unavailable, and later upserts repopulate the same
-root. Full generations retain both independently bound tiers when empty.
+publishes a complete empty generation. The zero-row vector images, empty Quill
+source, metadata and any graphs are admitted and committed together. When
+documents remain, deletion preserves stored vector bytes and marks removed rows
+as tombstones in the successor image. Searches of an empty generation return no
+hits, source fetches report the requested documents as unavailable, and later
+upserts repopulate the same root. Full generations retain both independently
+bound tiers when empty.
 
 Single-tier and full builds also support empty input through `authority-index`
 and `authority-rebuild`, including `--retained-source` rebuilds of an empty

@@ -40,16 +40,18 @@ use crate::{Cx, IndexableDocument, SearchResult};
 ///
 /// Only an authenticated retained snapshot can create this plan. No provider,
 /// replacement vector, storage override or source upsert can be supplied. Each
-/// tier preserves its complete frozen identity and all stored vector bytes;
-/// deletions tombstone that tier's matching live rows. The new Quill image
-/// contains only surviving source records, including their titles and metadata.
+/// tier preserves its complete frozen identity. When source documents remain,
+/// deletions tombstone matching live rows without rewriting stored vectors.
+/// An empty source instead has a zero-row vector image per required tier. The
+/// new Quill image contains only surviving source records, including titles and
+/// metadata.
 /// Each exact/HNSW policy is inherited independently from the selected owner.
 ///
 /// Preparation exports the retained source within the caller's payload budget
 /// and pins the original authority. Build writes only a fresh private directory.
 /// The result still requires ordinary candidate admission and expected-authority
 /// publication; preparing or building it never changes the selected generation.
-/// Physical tombstones remain in the vector images and are not secure erasure.
+/// Retained predecessors still contain their original rows.
 pub struct NativeGenerationDeletion {
     authority: Arc<OpenedGenerationSnapshotV1>,
     directory: PathBuf,
@@ -482,39 +484,32 @@ impl NativeGenerationDeletion {
         checkpoint(cx, "native_ann.deletion.finalize_vectors")?;
         let component_budget =
             remaining_budget(max_image_bytes, GENERATION_ACTIVATION_MANIFEST_MAX_BYTES_V2)?;
-        let primary_bytes = self.primary.owned_byte_len();
-        let quality_budget = if let Some(owner) = &self.quality {
-            let remaining = remaining_budget(
-                remaining_budget(component_budget, primary_bytes)?,
-                VECTOR_COHORT_HEADER_BYTES_V1,
-            )?;
-            if owner.owned_byte_len() > remaining {
-                return Err(image_budget_error());
+        let rebind = |owner: &ValidatedFsviBytes, budget| {
+            if self.documents.is_empty() {
+                owner.empty_successor(cx, self.generation, budget)
+            } else {
+                owner.rebind_generation_with_deletions(cx, self.generation, &self.deleted, budget)
             }
-            remaining
+        };
+        let primary_budget = if self.quality.is_some() {
+            remaining_budget(component_budget, VECTOR_COHORT_HEADER_BYTES_V1)?
         } else {
             component_budget
         };
-        // These owners retain the exact vector slab, IDs and physical rows.
-        // Only the successor header and matching live flags can change.
-        let primary = Arc::new(self.primary.rebind_generation_with_deletions(
-            cx,
-            self.generation,
-            &self.deleted,
-            component_budget,
-        )?);
+        if let Some(quality) = &self.quality
+            && !self.documents.is_empty()
+            && quality.owned_byte_len()
+                > remaining_budget(primary_budget, self.primary.owned_byte_len())?
+        {
+            return Err(image_budget_error());
+        }
+        let primary = Arc::new(rebind(&self.primary, primary_budget)?);
         let quality = self
             .quality
             .as_ref()
             .map(|owner| {
-                owner
-                    .rebind_generation_with_deletions(
-                        cx,
-                        self.generation,
-                        &self.deleted,
-                        quality_budget,
-                    )
-                    .map(Arc::new)
+                let budget = remaining_budget(primary_budget, primary.owned_byte_len())?;
+                rebind(owner, budget).map(Arc::new)
             })
             .transpose()?;
         let cohort = quality

@@ -1622,6 +1622,82 @@ impl ValidatedFsviBytes {
         self.rebind_generation_inner(cx, generation, Some(deleted), max_image_bytes)
     }
 
+    /// Create a strictly newer, zero-row image with this owner's frozen identity.
+    ///
+    /// The successor retains the storage contract and publication nonce. It owns
+    /// only a canonical header and alignment padding. The predecessor remains
+    /// readable through its existing owner. No files are opened or changed.
+    ///
+    /// # Errors
+    /// Returns cancellation, invalid-generation, budget or image-admission errors.
+    pub fn empty_successor(
+        &self,
+        cx: &frankensearch_core::Cx,
+        generation: ArtifactGenerationIdentityV1,
+        max_image_bytes: usize,
+    ) -> SearchResult<Self> {
+        Self::rebind_checkpoint(cx)?;
+        self.require_newer_generation(generation)?;
+        let binding =
+            FsviV2IdentityBinding::new(generation, self.identity_binding.frozen_identity.clone())?;
+        let header_len = u64::try_from(fsvi_v2_header_len(&binding)?)
+            .map_err(|_| fsvi_v2_config_error("header_size", "must fit in u64"))?;
+        let vectors_offset = align_up(header_len, VECTOR_ALIGN_BYTES)?;
+        let len = usize::try_from(vectors_offset)
+            .ok()
+            .filter(|&len| len <= max_image_bytes)
+            .ok_or_else(|| {
+                fsvi_v2_config_error(
+                    "rebind_generation.max_image_bytes",
+                    "empty vector image exceeds the encoded output budget",
+                )
+            })?;
+        let mut bytes = build_v2_header(
+            &binding,
+            self.metadata().publication_nonce,
+            0,
+            vectors_offset,
+            ordered_docset_digest(&[]),
+            vector_content_digest_from_bytes(0, binding.dimension, binding.quantization, &[])?,
+        )?;
+        bytes.resize(len, 0);
+        Self::rebind_checkpoint(cx)?;
+        let owner = Self::admit_rebound_image(bytes, &binding)?;
+        Self::rebind_checkpoint(cx)?;
+        Ok(owner)
+    }
+
+    fn rebind_checkpoint(cx: &frankensearch_core::Cx) -> SearchResult<()> {
+        if cx.checkpoint().is_err() || cx.is_cancel_requested() {
+            Err(SearchError::Cancelled {
+                phase: "fsvi_v2.rebind_generation".to_owned(),
+                reason: "operation cancelled".to_owned(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn require_newer_generation(
+        &self,
+        generation: ArtifactGenerationIdentityV1,
+    ) -> SearchResult<()> {
+        if generation.sequence <= self.identity_binding.generation.sequence {
+            return Err(fsvi_v2_config_error(
+                "rebind_generation.generation",
+                "replacement generation sequence must strictly increase",
+            ));
+        }
+        Ok(())
+    }
+
+    fn admit_rebound_image(bytes: Vec<u8>, binding: &FsviV2IdentityBinding) -> SearchResult<Self> {
+        Self::from_arc(Arc::from(bytes), binding).map_err(|error| match error {
+            FsviAdmissionError::Index(error) => error,
+            other => fsvi_v2_config_error("rebind_generation.admission", &other.to_string()),
+        })
+    }
+
     fn rebind_generation_inner(
         &self,
         cx: &frankensearch_core::Cx,
@@ -1629,23 +1705,9 @@ impl ValidatedFsviBytes {
         deleted: Option<&BTreeSet<String>>,
         max_image_bytes: usize,
     ) -> SearchResult<Self> {
-        let checkpoint = || {
-            if cx.checkpoint().is_err() || cx.is_cancel_requested() {
-                Err(SearchError::Cancelled {
-                    phase: "fsvi_v2.rebind_generation".to_owned(),
-                    reason: "operation cancelled".to_owned(),
-                })
-            } else {
-                Ok(())
-            }
-        };
+        let checkpoint = || Self::rebind_checkpoint(cx);
         checkpoint()?;
-        if generation.sequence <= self.identity_binding.generation.sequence {
-            return Err(fsvi_v2_config_error(
-                "rebind_generation.generation",
-                "replacement generation sequence must strictly increase",
-            ));
-        }
+        self.require_newer_generation(generation)?;
         let retained = self.image_bytes();
         if retained.len() > max_image_bytes {
             return Err(fsvi_v2_config_error(
@@ -1689,10 +1751,7 @@ impl ValidatedFsviBytes {
         }
         bytes[..header.len()].copy_from_slice(&header);
         checkpoint()?;
-        let rebound = Self::from_arc(Arc::from(bytes), &binding).map_err(|error| match error {
-            FsviAdmissionError::Index(error) => error,
-            other => fsvi_v2_config_error("rebind_generation.admission", &other.to_string()),
-        })?;
+        let rebound = Self::admit_rebound_image(bytes, &binding)?;
         checkpoint()?;
         let mut expected = self.witness.clone();
         expected.generation = generation;
@@ -7872,12 +7931,11 @@ mod tests {
         assert_eq!((source.live_count(), source.tombstone_count()), (2, 0));
 
         let empty_path = temp_index_path("generation-deletion-empty");
-        let empty_binding = fsvi_v2_binding("deletion-empty", 4, Quantization::F16, 90, 0x90);
-        VectorIndex::create_v2(&empty_path, empty_binding.clone())
+        VectorIndex::create_v2(&empty_path, binding.clone())
             .unwrap()
             .finish()
             .unwrap();
-        let empty = admit_owned_v2_fixture(&empty_path, &empty_binding).unwrap();
+        let empty = admit_owned_v2_fixture(&empty_path, &binding).unwrap();
         let rebound = empty
             .rebind_generation_with_deletions(&cx, next, &all, usize::MAX)
             .expect("empty owner");
@@ -7887,6 +7945,11 @@ mod tests {
             deleted.witness().ordered_live_docset_digest,
             "an all-tombstoned image has the canonical empty live-docset digest"
         );
+        let budget = rebound.owned_byte_len();
+        let successor = source.empty_successor(&cx, next, budget).unwrap();
+        assert_eq!(successor.owned_bytes(), rebound.owned_bytes());
+        assert!(source.empty_successor(&cx, next, budget - 1).is_err());
+        assert_eq!(source.live_count(), 2);
     }
 
     #[test]
