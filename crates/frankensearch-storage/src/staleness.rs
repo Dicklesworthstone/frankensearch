@@ -90,7 +90,7 @@ pub struct StalenessStats {
     pub pending_documents: usize,
     /// Number of documents that failed embedding.
     pub failed_documents: usize,
-    /// Documents changed since last build (modified + new).
+    /// Documents changed since last build (edited, added, or inferred removed).
     pub docs_changed_since_build: usize,
     /// Age of the current index since its last build.
     pub index_age: Duration,
@@ -137,8 +137,8 @@ impl StorageBackedStaleness {
     }
 
     /// Quick O(1) check: count pending embeddings for an embedder.
-    /// Use this on every refresh-worker iteration. Only falls through to
-    /// the full `check()` when this returns `is_stale = true`.
+    /// This checks for embedding work. Use [`Self::check`] to detect catalog
+    /// removals, model changes, and other reasons to rebuild a search index.
     pub fn quick_check(&self, embedder_id: &str) -> SearchResult<QuickStalenessCheck> {
         let counts = self.storage.count_by_status(embedder_id)?;
         let pending = counts.pending;
@@ -308,6 +308,7 @@ fn compute_level(
         || reasons.contains(&StalenessReason::EmbedderChanged)
         || reasons.contains(&StalenessReason::AgeExceeded)
         || reasons.contains(&StalenessReason::SchemaChanged)
+        || reasons.contains(&StalenessReason::DocumentsRemoved)
     {
         return StalenessLevel::Critical;
     }
@@ -354,6 +355,13 @@ fn compute_action(
     if reasons.contains(&StalenessReason::SchemaChanged) {
         return RecommendedAction::FullRebuild {
             reason: "storage schema version changed".to_owned(),
+        };
+    }
+    if reasons.contains(&StalenessReason::DocumentsRemoved) {
+        // The census establishes a loss of membership, but cannot enumerate
+        // vanished IDs for the incremental embedding worker to delete.
+        return RecommendedAction::FullRebuild {
+            reason: "indexed documents were removed from the source catalog".to_owned(),
         };
     }
 
@@ -509,6 +517,40 @@ mod tests {
         assert!(matches!(
             report.recommended_action,
             RecommendedAction::IncrementalUpdate { doc_count: 15 }
+        ));
+    }
+
+    #[test]
+    fn replacement_at_constant_catalog_size_requires_removing_stale_index_members() {
+        let storage = test_storage();
+        for i in 0..20 {
+            insert_doc(&storage, &format!("old-{i}"), 1, 1);
+        }
+        let mut params = sample_build_params("idx");
+        params.source_doc_count = 20;
+        storage.record_index_build(&params).unwrap();
+        let built_at = storage
+            .get_index_metadata("idx")
+            .unwrap()
+            .unwrap()
+            .built_at
+            .unwrap();
+        assert!(storage.delete_document("old-0").unwrap());
+        insert_doc(&storage, "replacement", built_at + 1, built_at + 1);
+        insert_doc(&storage, "old-1", 1, built_at + 1);
+
+        let base = storage.check_index_staleness("idx", None).unwrap();
+        assert_eq!(base.docs_added, 1);
+        assert_eq!(base.docs_modified, 2, "one edit and one missing member");
+        let detector = StorageBackedStaleness::with_defaults(storage);
+        let report = detector.check("idx", None).unwrap();
+        assert_eq!(report.stats.total_documents, 20);
+        assert_eq!(report.stats.docs_changed_since_build, 3);
+        assert!(report.reasons.contains(&StalenessReason::DocumentsRemoved));
+        assert_eq!(report.level, StalenessLevel::Critical);
+        assert!(matches!(
+            report.recommended_action,
+            RecommendedAction::FullRebuild { .. }
         ));
     }
 

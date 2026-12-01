@@ -66,6 +66,8 @@ pub enum StalenessReason {
     ContentChanged,
     /// New documents were added since last build.
     NewDocuments,
+    /// Fewer pre-build documents survive than the index was built from.
+    DocumentsRemoved,
     /// Index has never been built.
     NeverBuilt,
     /// Embedder revision changed since last build.
@@ -82,7 +84,7 @@ pub struct StalenessCheck {
     pub index_name: String,
     pub is_stale: bool,
     pub reasons: Vec<StalenessReason>,
-    /// Number of documents modified since last build.
+    /// Number of modified surviving documents plus inferred removals since the build.
     pub docs_modified: i64,
     /// Number of new documents since last build.
     pub docs_added: i64,
@@ -270,20 +272,19 @@ impl Storage {
         let built_at = meta.built_at.unwrap_or(0);
 
         // Check for modified documents since last build.
-        let current_docs = count_total_documents(self.connection())?;
-        let docs_removed = if current_docs < meta.source_doc_count {
-            meta.source_doc_count - current_docs
-        } else {
-            0
-        };
-        let docs_modified =
-            count_modified_since(self.connection(), built_at)?.saturating_add(docs_removed);
+        let (surviving, edited, docs_added) = count_document_changes(self.connection(), built_at)?;
+        // A new document cannot stand in for a missing member of the build.
+        // Net catalog size would hide removals whenever enough new IDs arrive.
+        let docs_removed = meta.source_doc_count.saturating_sub(surviving).max(0);
+        let docs_modified = edited.saturating_add(docs_removed);
         if docs_modified > 0 {
             reasons.push(StalenessReason::ContentChanged);
         }
+        if docs_removed > 0 {
+            reasons.push(StalenessReason::DocumentsRemoved);
+        }
 
         // Check for new documents since last build.
-        let docs_added = count_added_since(self.connection(), built_at)?;
         if docs_added > 0 {
             reasons.push(StalenessReason::NewDocuments);
         }
@@ -638,49 +639,20 @@ fn prune_build_history(conn: &AsyncConnection, index_name: &str, keep: i64) -> S
     Ok(())
 }
 
-fn count_modified_since(conn: &AsyncConnection, since: i64) -> SearchResult<i64> {
-    let params = [SqliteValue::Integer(since), SqliteValue::Integer(since)];
+/// Count surviving members of the build, edits to those members, and additions
+/// in one statement so all three counts describe the same catalog snapshot.
+fn count_document_changes(conn: &AsyncConnection, since: i64) -> SearchResult<(i64, i64, i64)> {
     let rows = retry_transient_storage(
         || {
             conn.query_with_params_sync(
-                "SELECT COUNT(*) FROM documents WHERE updated_at > ?1 AND created_at <= ?2;",
-                &params,
+                "SELECT COUNT(CASE WHEN created_at <= ?1 THEN 1 END), \
+                        COUNT(CASE WHEN created_at <= ?1 AND updated_at > ?1 THEN 1 END), \
+                        COUNT(CASE WHEN created_at > ?1 THEN 1 END) FROM documents;",
+                &[SqliteValue::Integer(since)],
             )
             .map_err(map_storage_error)
         },
-        "index staleness modified count",
-    )?;
-    let Some(row) = rows.first() else {
-        return Ok(0);
-    };
-    row_i64(row, 0, "count_modified")
-}
-
-fn count_added_since(conn: &AsyncConnection, since: i64) -> SearchResult<i64> {
-    let params = [SqliteValue::Integer(since)];
-    let rows = retry_transient_storage(
-        || {
-            conn.query_with_params_sync(
-                "SELECT COUNT(*) FROM documents WHERE created_at > ?1;",
-                &params,
-            )
-            .map_err(map_storage_error)
-        },
-        "index staleness added count",
-    )?;
-    let Some(row) = rows.first() else {
-        return Ok(0);
-    };
-    row_i64(row, 0, "count_added")
-}
-
-fn count_total_documents(conn: &AsyncConnection) -> SearchResult<i64> {
-    let rows = retry_transient_storage(
-        || {
-            conn.query_sync("SELECT COUNT(*) FROM documents;")
-                .map_err(map_storage_error)
-        },
-        "index staleness document count",
+        "index staleness document changes",
     )?;
     let row = rows.first().ok_or_else(|| SearchError::SubsystemError {
         subsystem: "storage",
@@ -688,7 +660,11 @@ fn count_total_documents(conn: &AsyncConnection) -> SearchResult<i64> {
             "documents count query returned no row",
         )),
     })?;
-    row_i64(row, 0, "documents.count")
+    Ok((
+        row_i64(row, 0, "documents.surviving")?,
+        row_i64(row, 1, "documents.edited")?,
+        row_i64(row, 2, "documents.added")?,
+    ))
 }
 
 fn parse_index_metadata(row: &Row) -> SearchResult<IndexMetadata> {
