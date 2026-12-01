@@ -1800,6 +1800,7 @@ dependencies = [
  "crc32fast",
  "criterion",
  "frankensearch-core",
+ "frankensearch-index",
  "fsqlite-core",
  "fsqlite-error",
  "fsqlite-types",

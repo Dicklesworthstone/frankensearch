@@ -457,6 +457,13 @@ impl FileProtector {
         witness: Option<FileSourceWitness>,
     ) -> SearchResult<FileProtectionResult> {
         let file = fs::File::open(path)?;
+        self.protect_from_open_file(path, &file, witness)
+    }
+
+    #[allow(unsafe_code)] // The FSVI caller retains the source mapping lock.
+    pub(crate) fn protect_from_open_file(
+        &self, path: &Path, file: &fs::File, witness: Option<FileSourceWitness>,
+    ) -> SearchResult<FileProtectionResult> {
         let len = file.metadata()?.len();
         if let Some(witness) = witness
             && witness.source_len != len
@@ -477,7 +484,7 @@ impl FileProtector {
             } else {
                 // SAFETY: The mapping is read-only. Copying it immediately
                 // binds the hash and repair symbols to the same bytes.
-                unsafe { Mmap::map(&file).map_err(SearchError::Io)? }.to_vec()
+                unsafe { Mmap::map(file).map_err(SearchError::Io)? }.to_vec()
             };
             let source_xxh3 = xxh3_64(&snapshot);
             if source_xxh3 != witness.source_xxh3 {
@@ -496,7 +503,7 @@ impl FileProtector {
         } else {
             // SAFETY: We assume the file is not modified concurrently (advisory).
             // This is a standard assumption for CLI tools operating on files.
-            let mmap = unsafe { Mmap::map(&file).map_err(SearchError::Io)? };
+            let mmap = unsafe { Mmap::map(file).map_err(SearchError::Io)? };
             (self.codec.encode(&mmap)?, xxh3_64(&mmap))
         };
 
@@ -676,75 +683,10 @@ impl FileProtector {
         Ok((result, decoded))
     }
 
-    #[allow(unsafe_code)] // Mmap::map requires unsafe for memory-mapped I/O.
-    pub(crate) fn is_repairable(&self, path: &Path, sidecar_path: &Path) -> SearchResult<bool> {
-        let source_file = match fs::File::open(path) {
-            Ok(file) => Some(file),
-            Err(err) if err.kind() == ErrorKind::NotFound => None,
-            Err(err) => return Err(SearchError::Io(err)),
-        };
-
-        let trailer_bytes = self.read_sidecar_bounded(sidecar_path)?;
-        let (header, trailer_symbols) = deserialize_repair_trailer(&trailer_bytes)?;
-
-        if header.source_len == 0 {
-            return Ok(true);
-        }
-
-        let repair_symbols: Vec<(u32, Vec<u8>)> = trailer_symbols
-            .into_iter()
-            .map(|symbol| (symbol.esi, symbol.data))
-            .collect();
-
-        let mut symbols = if let Some(ref file) = source_file {
-            let len = file.metadata()?.len();
-            if len > 0 {
-                if len == header.source_len {
-                    // Bit-rot case: avoid feeding corrupted symbols, rely on repair symbols.
-                    Vec::new()
-                } else {
-                    // SAFETY: `Mmap::map` is unsafe because the kernel lets any other
-                    // process truncate or rewrite the file while this mapping is
-                    // live, which would mutate bytes behind a live `&[u8]`. Rust
-                    // cannot express that invariant: it is an OS-level property
-                    // spanning processes, which is why no crate offers a safe
-                    // wrapper. Here it is upheld by the repair contract rather
-                    // than by exclusion — every byte read through this mapping is
-                    // re-validated against the trailer's CRC32 and xxh3 witnesses
-                    // before anything is published, so a concurrent writer causes
-                    // a verification failure, never a silent bad repair.
-                    let mmap = unsafe { Mmap::map(file).map_err(SearchError::Io)? };
-                    source_symbols_from_bytes(&mmap, header.symbol_size, header.k_source)?
-                }
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-        symbols.extend(repair_symbols);
-
-        let decoded =
-            self.codec
-                .decode_for_symbol_size(&symbols, header.k_source, header.symbol_size)?;
-        Ok(matches!(decoded, DecodedPayload::Success { .. }))
-    }
-
     #[allow(clippy::too_many_lines)]
     #[allow(unsafe_code)] // Mmap::map requires unsafe for memory-mapped I/O.
     pub fn repair_file(&self, path: &Path, sidecar_path: &Path) -> SearchResult<FileRepairOutcome> {
-        self.repair_file_with_backup(path, sidecar_path, None)
-    }
-
-    /// Preserve the pinned source before publishing a proven repair. Healthy
-    /// and unrecoverable inputs leave both the source and any prior backup alone.
-    pub(crate) fn repair_file_with_backup(
-        &self,
-        path: &Path,
-        sidecar_path: &Path,
-        backup: Option<(&fs::File, &Path)>,
-    ) -> SearchResult<FileRepairOutcome> {
-        self.repair_file_from(path, path, sidecar_path, None, backup)
+        self.repair_file_from(path, path, sidecar_path, None)
     }
 
     /// Reconstruct a protected source into owned bytes without publishing a
@@ -791,7 +733,6 @@ impl FileProtector {
         source_path: &Path,
         sidecar_path: &Path,
         verified_decode: Option<(RepairTrailerHeader, Vec<RepairSymbol>)>,
-        backup: Option<(&fs::File, &Path)>,
     ) -> SearchResult<FileRepairOutcome> {
         self.metrics.record_repair_attempt();
         let recovered =
@@ -809,17 +750,7 @@ impl FileProtector {
                 bytes,
                 symbols_used,
             } => {
-                let publish = || -> std::io::Result<()> {
-                    if let Some((mut source, backup_path)) = backup {
-                        publish_durable(backup_path, |out| {
-                            out.set_permissions(source.metadata()?.permissions())?;
-                            std::io::copy(&mut source, out)?;
-                            Ok(())
-                        })?;
-                    }
-                    write_durable(dest_path, &bytes)
-                };
-                if let Err(error) = publish() {
+                if let Err(error) = write_durable(dest_path, &bytes) {
                     self.metrics.record_repair_failure();
                     return Err(error.into());
                 }
@@ -862,6 +793,18 @@ impl FileProtector {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
+        self.recover_from_open_file(logical_path, source_path, sidecar_path, verified_decode, source_file.as_ref())
+    }
+
+    #[allow(clippy::too_many_lines, unsafe_code)]
+    pub(crate) fn recover_from_open_file(
+        &self,
+        logical_path: &Path,
+        source_path: &Path,
+        sidecar_path: &Path,
+        verified_decode: Option<(RepairTrailerHeader, Vec<RepairSymbol>)>,
+        source_file: Option<&fs::File>,
+    ) -> SearchResult<FileRecoveryOutcome> {
         // When the caller (verify_and_repair_file) already detected corruption and decoded the
         // trailer, reuse that decode: skip the redundant second mmap + source CRC32 + trailer
         // deserialize this function would otherwise repeat. Standalone repair (`verified_decode
@@ -870,7 +813,7 @@ impl FileProtector {
         let (header, trailer_symbols) = if let Some(decoded) = verified_decode {
             decoded
         } else {
-            let decoded_trailer = if let Some(ref file) = source_file {
+            let decoded_trailer = if let Some(file) = source_file {
                 // Verify first - using mmap
                 let len = file.metadata()?.len();
                 let (healthy, decoded_trailer) = if len == 0 {
@@ -936,8 +879,6 @@ impl FileProtector {
                 });
             }
 
-            // Ensure no source handle is kept while rewriting the destination file.
-            drop(source_file);
             return Ok(FileRecoveryOutcome::Recovered {
                 bytes: Vec::new(),
                 symbols_used: 0,
@@ -950,7 +891,7 @@ impl FileProtector {
             .collect();
 
         // Load source symbols from file (via mmap) if available
-        let mut symbols = if let Some(ref file) = source_file {
+        let mut symbols = if let Some(file) = source_file {
             let len = file.metadata()?.len();
             if len > 0 {
                 if len == header.source_len {
@@ -1000,8 +941,6 @@ impl FileProtector {
             Vec::new()
         };
         symbols.extend(repair_symbols);
-        // Avoid holding a read handle on the source path while writing repaired content.
-        drop(source_file);
 
         match self
             .codec
@@ -1167,7 +1106,7 @@ impl FileProtector {
         let repair_start = Instant::now();
         let source_path_to_read = if had_source { &backup_path } else { path };
         let outcome =
-            self.repair_file_from(path, source_path_to_read, &sidecar, verified_decode, None);
+            self.repair_file_from(path, source_path_to_read, &sidecar, verified_decode);
         let repair_time = repair_start.elapsed();
 
         self.finalize_repair(
@@ -1692,7 +1631,7 @@ fn write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
     publish_durable(path, |out| out.write_all(data))
 }
 
-fn publish_durable(
+pub(crate) fn publish_durable(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
@@ -1957,7 +1896,6 @@ mod tests {
                 &blocked_destination,
                 &source,
                 &protected.sidecar_path,
-                None,
                 None,
             )
             .expect_err("publishing over a directory must fail");
