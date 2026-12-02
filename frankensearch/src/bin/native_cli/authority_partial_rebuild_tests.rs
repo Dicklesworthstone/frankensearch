@@ -18,6 +18,465 @@ fn options(parent: &Path, predecessor: &Path, label: &str) -> Options {
     options
 }
 
+fn fresh_options(parent: &Path, predecessor: &Path, label: &str, input: &Path) -> Options {
+    let mut arguments = rebuild_arguments();
+    arguments.extend(["--max-source-bytes", "4096"]);
+    let mut options = parse(&arguments).unwrap().unwrap();
+    options.from_receipt = Some(predecessor.to_path_buf());
+    options.work = Some(parent.join(format!("{label}-work")));
+    options.receipt = parent.join(format!("{label}.json"));
+    options.input = Some(input.to_path_buf());
+    options.source_low = Some(2);
+    options.source_high = Some(8);
+    options
+}
+
+#[test]
+fn partial_fresh_source_rebuild_preserves_independent_persisted_precision() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let parent = private_parent();
+        let root_path = parent.join("root");
+        let root = create_root(&root_path).unwrap();
+        let fast = provider(false);
+        let quality = provider(true);
+        let built = NativeIndexBuilder::new(
+            parent.join("initial-work"),
+            new_generation(1).unwrap(),
+            fast.clone(),
+        )
+        .unwrap()
+        .with_fast_storage(NativeBuildPrecision::F16, NativeBuildRetrieval::Exact)
+        .with_quality_embedder(quality.clone())
+        .unwrap()
+        .with_quality_storage(NativeBuildPrecision::F32, NativeBuildRetrieval::Exact)
+        .unwrap()
+        .add_documents([
+            IndexableDocument::new("quality", "retry covered"),
+            IndexableDocument::new("old", "retry old"),
+        ])
+        .build_partial_quality_generation(
+            &cx,
+            CommitRange { low: 2, high: 7 },
+            ["quality".to_owned()],
+            DEFAULT_IMAGE_BYTES,
+        )
+        .await
+        .unwrap();
+        let receipt_path = parent.join("initial.json");
+        let selected = stage_and_publish(
+            &cx,
+            &root,
+            &root_path,
+            &receipt_path,
+            &built,
+            None,
+            PublicationOptions::unscoped(DEFAULT_IMAGE_BYTES),
+        )
+        .unwrap()
+        .receipt;
+        let input = parent.join("fresh.jsonl");
+        fs::write(
+            &input,
+            concat!(
+                "{\"id\":\"quality\",\"content\":\"retry covered\"}\n",
+                "{\"id\":\"new\",\"content\":\"retry new\"}\n",
+            ),
+        )
+        .unwrap();
+        let rebuild = fresh_options(&parent, &receipt_path, "replaced", &input);
+        let before = calls(&fast, &quality);
+        rebuild_with_loader(&cx, &rebuild, &mut Vec::new(), |_| {
+            Ok(models(&fast, &quality))
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls(&fast, &quality), (before.0 + 1, before.1));
+        let current = Receipt::read(&rebuild.receipt).unwrap();
+        assert_eq!(current.identity, selected.identity);
+        assert_eq!(current.quality_identity, selected.quality_identity);
+        assert_eq!(
+            current.identity.identity.storage.quantization,
+            QuantizationFormat::F16
+        );
+        assert_eq!(
+            current
+                .quality_identity
+                .as_ref()
+                .unwrap()
+                .identity
+                .storage
+                .quantization,
+            QuantizationFormat::F32
+        );
+        let reopened = current.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+        assert_eq!(
+            reopened.partial_quality_document_ids(&cx).unwrap(),
+            ["quality"]
+        );
+    });
+}
+
+#[test]
+fn partial_fresh_source_rebuild_preserves_membership_and_independent_inference() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        for ann in [false, true] {
+            for (change_content, change_fast, change_quality) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+                (false, true, true),
+            ] {
+                let parent = private_parent();
+                let fast = provider(false);
+                let quality = provider(true);
+                let mut initial = partial_index_options(&parent, ann);
+                initial.quality_ids = Some(vec!["garden".to_owned(), "quality".to_owned()]);
+                index_with_loader(&cx, &initial, &mut Vec::new(), |_| {
+                    Ok(models(&fast, &quality))
+                })
+                .await
+                .unwrap();
+                let selected = Receipt::read(&initial.receipt).unwrap();
+                let retained = selected.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+                assert_eq!(calls(&fast, &quality), (3, 2));
+                let old_receipt = fs::read(&initial.receipt).unwrap();
+                let old_source = retained.source_documents(&cx, MAX_INPUT_BYTES).unwrap();
+                let content = if change_content {
+                    "retry changed quality content"
+                } else {
+                    "retry network with quality coverage"
+                };
+                let input = parent.join("replacement.jsonl");
+                let records = [
+                    serde_json::json!({"id":"new", "content":"retry newly discovered source"}),
+                    serde_json::json!({
+                        "id":"quality", "content":content, "title":"Rebuilt covered document",
+                        "metadata":{"tenant":"A"},
+                    }),
+                    serde_json::json!({"id":"fast-only", "content":"retry fallback remains searchable"}),
+                ];
+                fs::write(
+                    &input,
+                    records
+                        .iter()
+                        .map(serde_json::Value::to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+                .unwrap();
+                let next_fast = if change_fast {
+                    replacement(&fast, "fresh-partial-fast")
+                } else {
+                    Arc::clone(&fast)
+                };
+                let next_quality = if change_quality {
+                    replacement(&quality, "fresh-partial-quality")
+                } else {
+                    Arc::clone(&quality)
+                };
+                let mut rebuild = fresh_options(&parent, &initial.receipt, "replaced", &input);
+                rebuild.migrate_model = change_fast || change_quality;
+                // A source replacement can change one graph policy without
+                // changing the other tier or adding quality membership.
+                rebuild.quality_retrieval = Some(if ann {
+                    NativeBuildRetrieval::Exact
+                } else {
+                    NativeBuildRetrieval::Hnsw {
+                        params: HnswParams::default(),
+                        seed: 42,
+                    }
+                });
+                let before = calls(&next_fast, &next_quality);
+                let mut output = Vec::new();
+                rebuild_with_loader(&cx, &rebuild, &mut output, |mode| {
+                    assert_eq!(mode, QueryMode::Full);
+                    Ok(models(&next_fast, &next_quality))
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    calls(&next_fast, &next_quality),
+                    (
+                        before.0
+                            + if change_fast {
+                                3
+                            } else {
+                                1 + usize::from(change_content)
+                            },
+                        before.1 + usize::from(change_quality || change_content),
+                    ),
+                );
+                let current = Receipt::read(&rebuild.receipt).unwrap();
+                let reopened = current.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+                assert_eq!(current.schema, PARTIAL_QUALITY_RECEIPT_SCHEMA);
+                assert_eq!(current.documents, 3);
+                assert_eq!(current.quality_documents, Some(1));
+                assert_eq!(current.identity == selected.identity, !change_fast);
+                assert_eq!(
+                    current.quality_identity == selected.quality_identity,
+                    !change_quality
+                );
+                assert_eq!(
+                    reopened.partial_quality_document_ids(&cx).unwrap(),
+                    ["quality"]
+                );
+                assert_eq!(
+                    reopened.metadata().commit_range,
+                    CommitRange { low: 2, high: 8 }
+                );
+                assert_eq!(
+                    reopened.retrieval_configuration(),
+                    retained.retrieval_configuration()
+                );
+                assert_eq!(
+                    reopened.quality_retrieval_configuration(),
+                    rebuild.quality_retrieval
+                );
+                let actual = reopened.source_documents(&cx, MAX_INPUT_BYTES).unwrap();
+                assert_eq!(
+                    actual
+                        .iter()
+                        .map(|document| document.id.as_str())
+                        .collect::<BTreeSet<_>>(),
+                    BTreeSet::from(["fast-only", "new", "quality"]),
+                );
+                let covered = actual
+                    .iter()
+                    .find(|document| document.id == "quality")
+                    .unwrap();
+                assert_eq!(covered.content, content);
+                assert_eq!(covered.title.as_deref(), Some("Rebuilt covered document"));
+                assert_eq!(
+                    covered.metadata.get("tenant").map(String::as_str),
+                    Some("A")
+                );
+                assert_eq!(fs::read(&initial.receipt).unwrap(), old_receipt);
+                assert_eq!(
+                    serde_json::to_value(retained.source_documents(&cx, MAX_INPUT_BYTES).unwrap())
+                        .unwrap(),
+                    serde_json::to_value(old_source).unwrap(),
+                );
+                let report = &frames(&output)[0];
+                assert_eq!(report["source"], "input");
+                assert_eq!(report["event"], "rebuilt");
+                assert_eq!(report["model_migrated"], change_fast || change_quality);
+                output.clear();
+                let search = partial_search_options(&rebuild.receipt, Some(QueryMode::Partial));
+                search_with_loader(&cx, &search, &mut output, |tier| {
+                    Ok(if tier == EmbedderTierTag::Fast {
+                        next_fast.clone()
+                    } else {
+                        next_quality.clone()
+                    })
+                })
+                .await
+                .unwrap();
+                let phases = frames(&output);
+                assert_eq!(phases[1]["phase"], "refined");
+                assert_eq!(phases[1]["quality_coverage"]["quality_documents"], 1);
+                let hits = phases[1]["results"].as_array().unwrap();
+                assert_eq!(hits.len(), 3);
+                assert!(hits.iter().all(|hit| hit["doc_id"] != "garden"));
+                assert!(
+                    !retained
+                        .search_text(&cx, fast.as_ref(), "retry", 3)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn partial_fresh_source_rebuild_refuses_invalid_source_coverage_and_identity_before_inference() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let parent = private_parent();
+        let fast = provider(false);
+        let quality = provider(true);
+        let (initial, selected) = publish_partial_cli(&cx, &parent, &fast, &quality, false).await;
+        let authority = fs::read(selected.root.join("AUTHORITY")).unwrap();
+        for (label, text) in [
+            ("empty", ""),
+            ("complete", "{\"id\":\"quality\",\"content\":\"retry\"}\n"),
+            ("no-quality", "{\"id\":\"new\",\"content\":\"retry\"}\n"),
+            (
+                "duplicate",
+                "{\"id\":\"quality\",\"content\":\"retry\"}\n{\"id\":\"quality\",\"content\":\"retry changed\"}\n",
+            ),
+            ("malformed", "{\"id\":\"quality\"}\n"),
+        ] {
+            let input = parent.join(format!("{label}-input.jsonl"));
+            fs::write(&input, text).unwrap();
+            let rebuild = fresh_options(&parent, &initial.receipt, label, &input);
+            let mut output = Vec::new();
+            assert!(
+                rebuild_with_loader(&cx, &rebuild, &mut output, |_| {
+                    panic!("invalid replacement inventory must refuse before loading models")
+                })
+                .await
+                .is_err(),
+                "{label}"
+            );
+            assert!(output.is_empty());
+            assert!(!rebuild.work.as_ref().unwrap().exists());
+            assert!(!rebuild.receipt.exists());
+        }
+        let input = parent.join("valid-input.jsonl");
+        fs::write(
+            &input,
+            concat!(
+                "{\"id\":\"quality\",\"content\":\"retry\"}\n",
+                "{\"id\":\"new\",\"content\":\"retry new\"}\n",
+            ),
+        )
+        .unwrap();
+        for label in ["backward", "budget", "query"] {
+            let mut rebuild = fresh_options(&parent, &initial.receipt, label, &input);
+            match label {
+                "backward" => rebuild.source_high = Some(6),
+                "budget" => rebuild.max_source_bytes = 1,
+                "query" => {
+                    rebuild.migrate_model = true;
+                    rebuild.query = Some("retry".to_owned());
+                    rebuild.mode = Some(QueryMode::Partial);
+                    rebuild.rollback_receipt = Some(parent.join("unused-rollback.json"));
+                    rebuild.input = Some(parent.join("unread-query-input.jsonl"));
+                }
+                _ => unreachable!(),
+            }
+            let mut output = Vec::new();
+            let error = rebuild_with_loader(&cx, &rebuild, &mut output, |_| {
+                panic!("source or replay preflight must precede model loading")
+            })
+            .await
+            .unwrap_err();
+            if label == "query" {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("partial_quality_rebuild_query_requires_retained_source")
+                );
+            }
+            assert!(output.is_empty());
+            assert!(!rebuild.work.as_ref().unwrap().exists());
+            assert!(!rebuild.receipt.exists());
+        }
+        for quality_tier in [false, true] {
+            for change_input in [false, true] {
+                let label = format!("identity-{quality_tier}-{change_input}");
+                let previous = if quality_tier { &quality } else { &fast };
+                let mut identity = previous.identity.clone();
+                identity.producer.implementation_revision = label.clone();
+                if change_input {
+                    identity.input.canonicalization.push_str("-changed-input");
+                    identity.space.input_contract_fingerprint = identity.input.fingerprint();
+                    identity.producer.space_fingerprint = identity.space.fingerprint();
+                }
+                identity.validate().unwrap();
+                let changed = Arc::new(Provider {
+                    identity,
+                    calls: AtomicUsize::new(0),
+                });
+                let mut rebuild = fresh_options(&parent, &initial.receipt, &label, &input);
+                rebuild.migrate_model = change_input;
+                let mut output = Vec::new();
+                let error = rebuild_with_loader(&cx, &rebuild, &mut output, |_| {
+                    Ok(if quality_tier {
+                        models(&fast, &changed)
+                    } else {
+                        models(&changed, &quality)
+                    })
+                })
+                .await
+                .unwrap_err();
+                assert!(error.to_string().contains(if change_input {
+                    "prepared-input contract"
+                } else {
+                    "requires --migrate-model"
+                }));
+                assert_eq!(changed.calls.load(Ordering::Relaxed), 0);
+                assert!(output.is_empty());
+                assert!(!rebuild.work.as_ref().unwrap().exists());
+                assert!(!rebuild.receipt.exists());
+            }
+        }
+        assert_eq!(calls(&fast, &quality), (3, 1));
+        assert_eq!(
+            fs::read(selected.root.join("AUTHORITY")).unwrap(),
+            authority
+        );
+        selected.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+    });
+}
+
+#[test]
+fn partial_fresh_source_rebuild_authenticates_exact_source_and_quality_ids() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let parent = private_parent();
+        let fast = provider(false);
+        let quality = provider(true);
+        let (_, selected) = publish_partial_cli(&cx, &parent, &fast, &quality, false).await;
+        let retained = selected.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+        let source = vec![
+            IndexableDocument::new("quality", "retry covered"),
+            IndexableDocument::new("new", "retry new"),
+        ];
+        let expected = PartialSourceRebuild::prepare(&cx, &retained, &source).unwrap();
+        for (label, replacement_id, covered, error) in [
+            (
+                "wrong-source",
+                "foreign",
+                "quality",
+                "partial_quality_rebuild_source_mismatch",
+            ),
+            (
+                "wrong-subset",
+                "new",
+                "new",
+                "partial_quality_rebuild_coverage_mismatch",
+            ),
+        ] {
+            let built = NativeIndexBuilder::new(
+                parent.join(label),
+                new_generation(2).unwrap(),
+                fast.clone(),
+            )
+            .unwrap()
+            .with_quality_embedder(quality.clone())
+            .unwrap()
+            .add_documents([
+                IndexableDocument::new("quality", "retry covered"),
+                IndexableDocument::new(replacement_id, "retry new"),
+            ])
+            .build_partial_quality_generation(
+                &cx,
+                CommitRange { low: 2, high: 8 },
+                [covered.to_owned()],
+                DEFAULT_IMAGE_BYTES,
+            )
+            .await
+            .unwrap();
+            assert!(
+                prepare_partial_quality_source_rebuild(
+                    &cx,
+                    &built,
+                    &retained,
+                    &expected,
+                    DEFAULT_IMAGE_BYTES
+                )
+                .err()
+                .expect("unrelated source or coverage must refuse")
+                .to_string()
+                .contains(error)
+            );
+        }
+        selected.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+    });
+}
+
 #[test]
 fn mixed_retrieval_index_and_rebuild_reopen_and_search_partial_coverage() {
     asupersync::test_utils::run_test_with_cx(|cx| async move {
@@ -247,6 +706,86 @@ fn partial_retained_rebuild_migrates_each_producer_without_expanding_coverage() 
 }
 
 #[test]
+fn partial_fresh_source_rebuild_inference_failure_preserves_the_incumbent() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let parent = private_parent();
+        let fast = provider(false);
+        let quality = provider(true);
+        let (initial, selected) = publish_partial_cli(&cx, &parent, &fast, &quality, false).await;
+        let retained = selected.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+        let authority = fs::read(selected.root.join("AUTHORITY")).unwrap();
+        let old_receipt = fs::read(&initial.receipt).unwrap();
+        let old_source =
+            serde_json::to_value(retained.source_documents(&cx, MAX_INPUT_BYTES).unwrap()).unwrap();
+        let input = parent.join("replacement.jsonl");
+        fs::write(
+            &input,
+            concat!(
+                "{\"id\":\"quality\",\"content\":\"retry network with quality coverage\"}\n",
+                "{\"id\":\"new\",\"content\":\"retry newly discovered source\"}\n",
+                "{\"id\":\"fast-only\",\"content\":\"retry fallback remains searchable\"}\n",
+            ),
+        )
+        .unwrap();
+        let changed = replacement(&quality, "fresh-partial-quality-failure");
+        let failed: Arc<dyn Embedder> = Arc::new(FailingQuality {
+            inner: Arc::clone(&changed),
+        });
+        let mut rebuild = fresh_options(&parent, &initial.receipt, "inference-failure", &input);
+        rebuild.migrate_model = true;
+        let before = calls(&fast, &quality);
+        let mut output = Vec::new();
+        let error = rebuild_with_loader(&cx, &rebuild, &mut output, |_| {
+            Ok(Models {
+                fast: fast.clone(),
+                quality: Some(Arc::clone(&failed)),
+            })
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("private-quality-inference-failure"),
+            "{error}"
+        );
+        assert_eq!(
+            calls(&fast, &quality),
+            (before.0 + 1, before.1),
+            "the replacement fast document is embedded before quality inference fails"
+        );
+        assert_eq!(changed.calls.load(Ordering::Relaxed), 1);
+        assert!(output.is_empty());
+        assert!(!rebuild.receipt.exists());
+        assert_eq!(
+            fs::read(selected.root.join("AUTHORITY")).unwrap(),
+            authority
+        );
+        assert_eq!(fs::read(&initial.receipt).unwrap(), old_receipt);
+        assert_eq!(
+            serde_json::to_value(retained.source_documents(&cx, MAX_INPUT_BYTES).unwrap()).unwrap(),
+            old_source,
+        );
+        let reopened = selected.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+        assert_eq!(
+            serde_json::to_value(reopened.source_documents(&cx, MAX_INPUT_BYTES).unwrap()).unwrap(),
+            old_source,
+        );
+        assert_eq!(
+            reopened.partial_quality_document_ids(&cx).unwrap(),
+            ["quality"]
+        );
+        assert!(
+            !reopened
+                .search_text(&cx, fast.as_ref(), "retry", 3)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+#[test]
 fn partial_rebuild_preflight_and_inference_failure_leave_the_incumbent_selected() {
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         let parent = private_parent();
@@ -255,7 +794,7 @@ fn partial_rebuild_preflight_and_inference_failure_leave_the_incumbent_selected(
         let (initial, selected) = publish_partial_cli(&cx, &parent, &fast, &quality, false).await;
         let authority = fs::read(selected.root.join("AUTHORITY")).unwrap();
         for (case, expected) in [
-            ("fresh", "partial_quality_rebuild_requires_retained_source"),
+            ("fresh", "partial_quality_rebuild_requires_partial_coverage"),
             (
                 "query",
                 "partial_quality_rebuild_query_requires_partial_mode",
@@ -266,7 +805,11 @@ fn partial_rebuild_preflight_and_inference_failure_leave_the_incumbent_selected(
             match case {
                 "fresh" => {
                     rebuild.retained_source = false;
-                    rebuild.input = Some(parent.join("unread-input"));
+                    rebuild.source_low = Some(2);
+                    rebuild.source_high = Some(8);
+                    let input = parent.join("no-covered-input");
+                    fs::write(&input, "{\"id\":\"new\",\"content\":\"retry\"}\n").unwrap();
+                    rebuild.input = Some(input);
                 }
                 "query" => {
                     rebuild.query = Some("retry".to_owned());

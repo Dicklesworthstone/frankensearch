@@ -719,7 +719,9 @@ fn retained_rebuild_options_preserve_the_selected_cut_and_bound_source_export() 
     }
     let mut unselected_budget = rebuild_arguments();
     unselected_budget.extend(["--max-source-bytes", "4096"]);
-    assert!(parse(&unselected_budget).is_err());
+    let deferred_budget = parse(&unselected_budget).unwrap().unwrap();
+    assert!(deferred_budget.max_source_bytes_explicit);
+    assert_eq!(deferred_budget.max_source_bytes, 4096);
     let mut mixed_sources = rebuild_arguments();
     mixed_sources.push("--retained-source");
     assert!(parse(&mixed_sources).is_err());
@@ -1169,6 +1171,38 @@ fn rebuild_query_requires_explicit_migration_and_a_distinct_compensation_receipt
         "undo.json",
     ]);
     assert!(parse(&blank).is_err());
+}
+
+#[test]
+fn fresh_rebuild_rejects_inapplicable_retained_budget_before_root_or_model_access() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let parent = tempfile::tempdir().unwrap();
+        let previous = parent.path().join("previous.json");
+        let mut selected = receipt();
+        selected.root = parent.path().join("missing-root");
+        fs::write(&previous, serde_json::to_vec(&selected).unwrap()).unwrap();
+        let mut arguments = rebuild_arguments();
+        arguments.extend(["--max-source-bytes", "4096"]);
+        let mut options = parse(&arguments).unwrap().unwrap();
+        options.from_receipt = Some(previous);
+        options.input = Some(parent.path().join("missing-input"));
+        options.work = Some(parent.path().join("unused-work"));
+        options.receipt = parent.path().join("unused.json");
+        let mut output = Vec::new();
+        let error = rebuild_with_loader(&cx, &options, &mut output, |_| {
+            panic!("inapplicable budget must refuse before model loading")
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("--max-source-bytes requires partial quality")
+        );
+        assert!(output.is_empty());
+        assert!(!options.work.as_ref().unwrap().exists());
+        assert!(!options.receipt.exists());
+    });
 }
 
 #[test]
@@ -10345,15 +10379,15 @@ mod progressive_authority {
             assert!(output.is_empty());
             assert!(!update.work.as_ref().unwrap().exists());
             assert!(!update.receipt.exists());
-            let mut rebuild = parse(&retained_rebuild_arguments()).unwrap().unwrap();
+            let mut rebuild = parse(&rebuild_arguments()).unwrap().unwrap();
             rebuild.from_receipt = Some(options.receipt.clone());
             rebuild.work = Some(parent.join("forbidden-rebuild-work"));
             rebuild.receipt = parent.join("forbidden-rebuild.json");
-            rebuild.retained_source = false;
+            rebuild.source_low = Some(2);
             rebuild.input = Some(parent.join("unread-fresh-source.jsonl"));
             assert!(
                 rebuild_with_loader(&cx, &rebuild, &mut output, |_| {
-                    panic!("fresh-input partial rebuild must refuse before model loading")
+                    panic!("missing replacement source must refuse before model loading")
                 })
                 .await
                 .is_err()

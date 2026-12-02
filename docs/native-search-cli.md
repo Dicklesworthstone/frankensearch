@@ -480,8 +480,11 @@ or, with `--migrate-model`, either producer while preserving the source and exac
 quality subset. A granted warm `activate_model` request can adopt that partial
 successor without restarting. Adding `--query --mode partial` and a new
 `--rollback-receipt` to a retained-source model migration validates and retries
-that exact partial query, as described below. Fresh-input rebuild still refuses
-partial sources. After vector damage, `authority-repair` can preserve the exact
+that exact partial query, as described below. A fresh-input partial rebuild
+replaces the source inventory and preserves quality coverage for surviving
+covered IDs. New IDs remain fast-only, and the surviving quality subset must
+remain nonempty and smaller than the complete source inventory. After vector
+damage, `authority-repair` can preserve the exact
 quality subset recorded in authenticated metadata by newer partial generations.
 For historical metadata without that membership record, healthy vectors with
 `--reuse-vectors` or explicit `--complete-quality` remain necessary. The latter
@@ -794,8 +797,10 @@ begins. Full generations check both producers before either tier embeds source
 documents. To intentionally rebuild with another producer in either tier, add
 `--migrate-model` and select its local model using the usual model options. This
 records the new producer and re-embeds every document in each changed tier.
-Replacement JSONL rebuilds both tiers from that input. A migration using retained
-source can reuse an unchanged tier as described below. The topology stays fixed,
+For complete generations, replacement JSONL rebuilds both tiers from that input.
+Partial generations reuse eligible unchanged vectors independently in each tier;
+changed content is embedded by fast and, for a covered ID, quality. A migration
+using retained source can reuse an unchanged tier as described below. The topology stays fixed,
 including direct quality-only inference. Both producer identities must remain
 stable throughout the build; a changed tier never adopts its predecessor's vectors.
 
@@ -847,10 +852,35 @@ The source checkpoint, complete stored documents, exact lexical image, and
 covered-ID set stay fixed. Publication authenticates the candidate vector owners
 and compares their actual membership before staging; equal coverage counts are
 insufficient. The `--query` recovery executor supports this retained-source route
-only with explicit `--mode partial` and a new `--rollback-receipt`. Partial
-fresh-input rebuilds remain unsupported and refuse before model loading. Use
-explicit completion to move to full coverage, or the ordinary partial update
-operation to change source.
+only with explicit `--mode partial` and a new `--rollback-receipt`.
+
+For a partial generation, a fresh `--input` inventory can change source and
+migrate producers in one rebuild. Omitted documents disappear, surviving covered
+IDs keep quality coverage even when their content changes, and new or previously
+uncovered IDs remain fast-only. Coverage is derived from the admitted
+predecessor's actual IDs, never from a caller-supplied count. Both the complete
+successor document set and its quality membership are validated before staging.
+An input that leaves no covered IDs or only covered IDs refuses before model
+loading or work-directory creation. Use explicit quality completion or
+`authority-update --allow-coverage-transition` when a topology change is intended.
+
+```sh
+./target/release/frankensearch-native authority-rebuild \
+  --from-receipt /absolute/private/search/partial.json \
+  --work-dir /absolute/private/search/partial-refresh-work \
+  --receipt /absolute/private/search/partial-refresh.json \
+  --source-low 1 --source-high 58 \
+  --input ./replacement-documents.jsonl \
+  --model-dir /absolute/path/to/installed/models
+```
+
+Each unchanged producer reuses its unchanged document vectors. An explicitly
+migrated fast producer embeds every replacement document; a migrated quality
+producer embeds only surviving covered IDs. Both partial rebuild routes retain
+each tier's prepared-input contract and precision, and preserve its retrieval
+policy unless explicitly overridden. Fresh-input partial rebuilding does not
+support the `--query` recovery executor; that executor still requires retained
+source and exact unchanged quality membership.
 
 Retained documents are already prepared input. This route may change producers
 and vector spaces, but must preserve each tier's complete input-preparation
@@ -871,9 +901,13 @@ bytes; nonempty titles and content are preserved exactly. Embeddings consume
 document content. Missing or malformed fields refuse the whole rebuild before
 model loading, inference, or creation of the new work directory.
 
-`--max-source-bytes N` on rebuild is available with `--retained-source` or recovery
-`--query` and defaults to
-256 MiB. It bounds the sum of raw stored `id`, `content`, `title`, and
+`--max-source-bytes N` on rebuild is available with `--retained-source`, recovery
+`--query`, or a fresh-input partial rebuild and defaults to 256 MiB. On a fresh
+partial rebuild it bounds the retained predecessor source used to validate and
+reuse vectors; replacement JSONL retains the ordinary input limits. A fresh
+complete rebuild without `--query` rejects this option after reading its receipt,
+before opening the root, input or models. The retained-source budget bounds the
+sum of raw stored `id`, `content`, `title`, and
 `metadata_json` bytes, including JSON punctuation and escaping in the metadata
 field, checked before copying or decoding each field. The budget does not bound process
 RSS: retained images, field materialization, and decoded documents also use

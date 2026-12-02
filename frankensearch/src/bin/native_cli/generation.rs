@@ -31,8 +31,9 @@ use frankensearch::{
 #[cfg(test)]
 use frankensearch_core::generation::{ArtifactGenerationIdentityV1, AuthoritySlotV1};
 use frankensearch_core::generation::{
-    AuthorityRefV1, CommitRange, EmbedderTierTag, FrozenEmbeddingIdentityBundleV1,
-    GenerationAuthorityActionV1, GenerationRootSecurityProfileV1, QuantizationFormat,
+    AuthorityRefV1, CanonicalDocsetV1, CommitRange, EmbedderTierTag,
+    FrozenEmbeddingIdentityBundleV1, GenerationAuthorityActionV1, GenerationRootSecurityProfileV1,
+    QuantizationFormat,
 };
 use frankensearch_index::FsviV2IdentityBinding;
 use frankensearch_index::generation_root::authority_publisher::{
@@ -194,11 +195,15 @@ Partial generations support search, fetch, serve, attempt recovery and retained\
 rollback. Updates preserve surviving covered IDs; new/uncovered IDs stay fast-only.\n\
 Removing all covered or all uncovered IDs refuses before model loading/staging.\n\
 Graph repair with --reuse-vectors preserves the exact subset. Partial rebuilds\n\
-require --retained-source and keep the source and covered IDs; --migrate-model\n\
-permits independent producer replacement. Rebuild --query also requires explicit\n\
---mode partial and preserves the exact covered subset through preview and replay.\n\
-Source-only partial repair requires --complete-quality and rebuilds both complete\n\
-tiers. Fresh-input rebuild still refuses partial sources.\n\
+with --retained-source keep the source and covered IDs; fresh input replaces the\n\
+source inventory, keeps only surviving covered IDs, and leaves new IDs fast-only.\n\
+Empty or complete surviving quality coverage refuses before model loading.\n\
+Both partial rebuild routes retain prepared-input contracts and tier precision;\n\
+--migrate-model permits independent producer replacement. Rebuild --query requires\n\
+--retained-source and explicit --mode partial, preserving the exact covered subset\n\
+through preview and replay.\n\
+Source-only partial repair preserves authenticated subset membership; older\n\
+metadata without membership requires healthy vectors or explicit --complete-quality.\n\
 Granted warm model activation\n\
 preserves the exact partial source and covered IDs. Explicit quality\n\
 completion accepts fast-only or partial sources. --quality-ids checkpoints a\n\
@@ -221,7 +226,9 @@ Source boundaries cannot regress. A change to either producer requires --migrate
 With --retained-source, rebuild reads complete stored documents from the admitted\n\
 generation and preserves its source checkpoint, without reading JSONL or stdin.\n\
 This excludes --input and --source-low/high. --max-source-bytes bounds retained\n\
-source for this mode and updates, defaulting to 256 MiB of raw stored source bytes.\n\
+source for this mode, fresh partial rebuild reuse, and updates, defaulting to\n\
+256 MiB of raw stored source bytes. Fresh nonpartial rebuilds accept this option\n\
+only with --query, where it bounds query source reads.\n\
 The existing 100000-document and 16 MiB encoded-record limits still apply.\n\
 Rebuild inherits each tier's admitted retrieval policy, HNSW parameters and seed.\n\
 Retained-source rebuilds preserve each tier's persisted F16 or F32 precision.\n\
@@ -536,6 +543,7 @@ struct Options {
     batch_size: usize,
     max_image_bytes: usize,
     max_source_bytes: usize,
+    max_source_bytes_explicit: bool,
     cooperative_local: bool,
     migrate_model: bool,
     complete_quality: bool,
@@ -624,6 +632,7 @@ impl Options {
             batch_size: 64,
             max_image_bytes: DEFAULT_IMAGE_BYTES,
             max_source_bytes: MAX_INPUT_BYTES,
+            max_source_bytes_explicit: false,
             cooperative_local: false,
             migrate_model: false,
             complete_quality: false,
@@ -705,6 +714,7 @@ impl Options {
                     ) =>
                 {
                     options.max_source_bytes = number(&value(&mut args)?, usize::MAX)?;
+                    options.max_source_bytes_explicit = true;
                 }
                 "--filter"
                     if matches!(
@@ -1084,11 +1094,9 @@ impl Options {
                         ));
                     }
                 } else {
-                    if seen.contains("--max-source-bytes") && options.query.is_none() {
-                        return Err(bad(
-                            "--max-source-bytes requires --retained-source or --query",
-                        ));
-                    }
+                    // A partial replacement still reads retained source for
+                    // reuse. Resolve this option's applicability from the
+                    // authenticated predecessor receipt before root/input I/O.
                     options.source_cut()?;
                 }
             }
@@ -1553,6 +1561,7 @@ enum PublicationIntent {
     CompleteFast,
     BackfillQuality,
     RebuildPartialQuality,
+    ReplacePartialQualitySource,
     UpdatePartialQualityCoverage,
 }
 
@@ -1643,7 +1652,8 @@ fn prepare_publication_with_intent(
                         && built.metadata().commit_range == snapshot.metadata().commit_range
                         && built.metadata().total_documents == snapshot.metadata().total_documents
                 }
-                PublicationIntent::RebuildPartialQuality => {
+                PublicationIntent::RebuildPartialQuality
+                | PublicationIntent::ReplacePartialQualitySource => {
                     matches!(
                         snapshot.topology(),
                         NativeGenerationTopology::PartialQuality { .. }
@@ -1666,8 +1676,10 @@ fn prepare_publication_with_intent(
                                         == binding.frozen_identity().identity.input
                                 })
                         })
-                        && built.metadata().commit_range == snapshot.metadata().commit_range
-                        && built.metadata().total_documents == snapshot.metadata().total_documents
+                        && (intent == PublicationIntent::ReplacePartialQualitySource
+                            || (built.metadata().commit_range == snapshot.metadata().commit_range
+                                && built.metadata().total_documents
+                                    == snapshot.metadata().total_documents))
                 }
                 PublicationIntent::UpdatePartialQualityCoverage => {
                     matches!(
@@ -1771,6 +1783,82 @@ fn prepare_partial_quality_rebuild(
     // candidate vector owners before staging, then require the retained IDs.
     let preview = built.preview_candidate(cx, &prepared.candidate)?;
     if preview.partial_quality_document_ids(cx)? != predecessor.partial_quality_document_ids(cx)? {
+        return Err(serve_refused("partial_quality_rebuild_coverage_mismatch"));
+    }
+    checkpoint(cx)?;
+    Ok(prepared)
+}
+
+/// Admission facts derived from a complete replacement inventory, before model
+/// loading. Counts alone cannot prove that a quality subset was preserved.
+struct PartialSourceRebuild {
+    documents: CanonicalDocsetV1,
+    quality_document_ids: Vec<String>,
+}
+
+impl PartialSourceRebuild {
+    fn prepare(
+        cx: &Cx,
+        predecessor: &NativeGenerationSnapshot,
+        documents: &[IndexableDocument],
+    ) -> Result<Self> {
+        let mut ids = BTreeSet::new();
+        for document in documents {
+            checkpoint(cx)?;
+            if !ids.insert(document.id.as_str()) {
+                return Err(serve_refused("partial_quality_rebuild_duplicate_source"));
+            }
+        }
+        let quality_document_ids: Vec<_> = predecessor
+            .partial_quality_document_ids(cx)?
+            .into_iter()
+            .filter(|id| ids.contains(id.as_str()))
+            .collect();
+        if quality_document_ids.is_empty() || quality_document_ids.len() >= ids.len() {
+            return Err(serve_refused(
+                "partial_quality_rebuild_requires_partial_coverage",
+            ));
+        }
+        // Canonical generation digests preserve physical row order. FSVI orders
+        // rows by (document hash, document ID), not lexicographic source ID.
+        let mut ordered_ids = Vec::with_capacity(ids.len());
+        for id in ids {
+            checkpoint(cx)?;
+            ordered_ids.push((frankensearch_core::fnv1a_hash(id.as_bytes()), id));
+        }
+        ordered_ids.sort_unstable();
+        let documents = CanonicalDocsetV1::from_ordered_live_documents(
+            ordered_ids.into_iter().map(|(_, id)| id),
+        )?;
+        checkpoint(cx)?;
+        Ok(Self {
+            documents,
+            quality_document_ids,
+        })
+    }
+}
+
+fn prepare_partial_quality_source_rebuild(
+    cx: &Cx,
+    built: &NativeBuiltExactGeneration,
+    predecessor: &NativeGenerationSnapshot,
+    expected: &PartialSourceRebuild,
+    max_image_bytes: usize,
+) -> Result<PreparedPublication> {
+    checkpoint(cx)?;
+    let prepared = prepare_publication_with_intent(
+        built,
+        Some(predecessor),
+        max_image_bytes,
+        PublicationIntent::ReplacePartialQualitySource,
+    )?;
+    if prepared.candidate.manifest().document_set_sha256() != expected.documents.digest()
+        || built.metadata().total_documents != u64::try_from(expected.documents.len())?
+    {
+        return Err(serve_refused("partial_quality_rebuild_source_mismatch"));
+    }
+    let preview = built.preview_candidate(cx, &prepared.candidate)?;
+    if preview.partial_quality_document_ids(cx)? != expected.quality_document_ids {
         return Err(serve_refused("partial_quality_rebuild_coverage_mismatch"));
     }
     checkpoint(cx)?;
@@ -2425,7 +2513,7 @@ fn rebuild_identity(
     }
     if retained_source && frozen.identity.input != expected.identity.input {
         return Err(bad(
-            "retained source cannot migrate its prepared-input contract; supply a complete freshly prepared source cohort",
+            "retained source cannot migrate its prepared-input contract; changing that contract requires a complete generation built from freshly prepared input",
         ));
     }
     Ok(frozen)
@@ -2471,12 +2559,16 @@ where
             .ok_or_else(|| bad("missing predecessor receipt"))?,
     )?;
     let partial_quality = selected.quality_documents.is_some();
-    options.validate_quality_retrieval(selected.quality_identity.is_some())?;
-    if partial_quality && !options.retained_source {
-        return Err(serve_refused(
-            "partial_quality_rebuild_requires_retained_source",
+    if options.max_source_bytes_explicit
+        && !partial_quality
+        && !options.retained_source
+        && options.query.is_none()
+    {
+        return Err(bad(
+            "--max-source-bytes requires partial quality, --retained-source, or --query",
         ));
     }
+    options.validate_quality_retrieval(selected.quality_identity.is_some())?;
     options.quality.validate_usage(
         selected.tier == EmbedderTierTag::Quality || selected.quality_identity.is_some(),
     )?;
@@ -2521,6 +2613,15 @@ where
         .sequence
         .checked_add(1)
         .ok_or_else(|| bad("the artifact generation sequence is exhausted"))?;
+    if partial_quality && !options.retained_source {
+        // Replacement still derives reuse from the admitted old source. Admit
+        // that source budget before loading models, just as retained rebuilds do.
+        drop(retained_rebuild_documents(
+            cx,
+            &snapshot,
+            options.max_source_bytes,
+        )?);
+    }
     let documents = if options.retained_source {
         retained_rebuild_documents(cx, &snapshot, options.max_source_bytes)?
     } else {
@@ -2528,6 +2629,11 @@ where
             Some(path) => read_documents(&mut BufReader::new(File::open(path)?))?,
             None => read_documents(&mut io::stdin().lock())?,
         }
+    };
+    let replacement = if partial_quality && !options.retained_source {
+        Some(PartialSourceRebuild::prepare(cx, &snapshot, &documents)?)
+    } else {
+        None
     };
     let loaded = load_models(if partial_quality {
         QueryMode::Full
@@ -2538,14 +2644,14 @@ where
         &selected.identity,
         loaded.fast.as_ref(),
         options.migrate_model,
-        options.retained_source,
+        options.retained_source || partial_quality,
     )?;
     let expected_quality = match (&selected.quality_identity, &loaded.quality) {
         (Some(identity), Some(model)) => Some(rebuild_identity(
             identity,
             model.as_ref(),
             options.migrate_model,
-            options.retained_source,
+            options.retained_source || partial_quality,
         )?),
         (None, None) => None,
         _ => {
@@ -2567,9 +2673,9 @@ where
     }
     let generation = new_generation(sequence)?;
     let built = if partial_quality {
-        // No mutation or caller-supplied subset is accepted here. The restricted
-        // plan retains the source and membership from this exact predecessor.
-        drop(documents);
+        // Both routes retain independent producer/input/storage admission and
+        // predecessor membership. Fresh source replaces the complete inventory;
+        // only covered IDs still present in it retain quality membership.
         let quality = loaded.quality.as_ref().ok_or_else(|| {
             bad("partial rebuild requires its independently supplied quality provider")
         })?;
@@ -2591,6 +2697,12 @@ where
                 Arc::clone(quality),
                 options.max_source_bytes,
             )?
+        };
+        let migration = if replacement.is_some() {
+            migration.replace_documents(cx, documents)?
+        } else {
+            drop(documents);
+            migration
         };
         let migration = migration
             .with_batch_size(options.batch_size)?
@@ -2686,8 +2798,17 @@ where
         .await;
     }
     let PublishedGeneration { receipt, .. } = if partial_quality {
-        let prepared =
-            prepare_partial_quality_rebuild(cx, &built, &snapshot, options.max_image_bytes)?;
+        let prepared = if let Some(replacement) = &replacement {
+            prepare_partial_quality_source_rebuild(
+                cx,
+                &built,
+                &snapshot,
+                replacement,
+                options.max_image_bytes,
+            )?
+        } else {
+            prepare_partial_quality_rebuild(cx, &built, &snapshot, options.max_image_bytes)?
+        };
         stage_prepared_and_publish(
             cx,
             &root,
