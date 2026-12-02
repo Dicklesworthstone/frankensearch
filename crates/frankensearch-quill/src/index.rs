@@ -13992,23 +13992,19 @@ impl QuillReader {
         let Some(global_docid) = snapshot.resolve_document_id(document_id)? else {
             return Ok(None);
         };
-        let leaf = if let Some(delta) = snapshot.delta_for_docid(global_docid) {
-            QueryLeaf::Delta(delta)
-        } else {
-            snapshot
-                .keeper_snapshot()
-                .segments()
-                .iter()
-                .map(QueryLeaf::Sealed)
-                .find(|leaf| {
-                    let (lo, hi) = leaf.docid_range();
-                    (lo..hi).contains(&u64::from(global_docid))
-                })
-                .ok_or_else(|| invalid_state("explanation document has no owning leaf"))?
-        };
-        if !leaf.is_live_document(global_docid) {
-            return Ok(None);
-        }
+        // Visible ingestion can append within a lease that also covers earlier
+        // sealed docids. The lease lookup identifies a possible Delta owner.
+        let leaf = snapshot
+            .delta_for_docid(global_docid)
+            .filter(|delta| delta.is_live_document(global_docid))
+            .map(QueryLeaf::Delta)
+            .or_else(|| {
+                snapshot
+                    .keeper_snapshot()
+                    .live_segment_for_docid(global_docid)
+                    .map(QueryLeaf::Sealed)
+            })
+            .ok_or_else(|| invalid_state("explanation document has no owning leaf"))?;
         // Explanation lowers overlapping subqueries on demand: the work bound
         // of any one lowering cannot bound the whole request. Always meter
         // this one shared checkpoint instead of granting each branch and field
