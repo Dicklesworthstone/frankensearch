@@ -297,6 +297,8 @@ fn partial_fresh_source_rebuild_refuses_invalid_source_coverage_and_identity_bef
         let fast = provider(false);
         let quality = provider(true);
         let (initial, selected) = publish_partial_cli(&cx, &parent, &fast, &quality, false).await;
+        let incumbent = selected.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+        let incumbent_cut = &incumbent.metadata().commit_range;
         let authority = fs::read(selected.root.join("AUTHORITY")).unwrap();
         for (label, text) in [
             ("empty", ""),
@@ -333,10 +335,23 @@ fn partial_fresh_source_rebuild_refuses_invalid_source_coverage_and_identity_bef
             ),
         )
         .unwrap();
-        for label in ["backward", "budget", "query"] {
+        let backward_error = "a successor cannot move either source checkpoint boundary backward";
+        for (label, expected_error) in [
+            ("backward-low", backward_error),
+            ("backward-high", backward_error),
+            ("budget", "stored-payload-limit"),
+            ("query", "partial_quality_rebuild_query_requires_retained_source"),
+        ] {
             let mut rebuild = fresh_options(&parent, &initial.receipt, label, &input);
             match label {
-                "backward" => rebuild.source_high = Some(6),
+                "backward-low" => {
+                    rebuild.source_low = Some(incumbent_cut.low.checked_sub(1).unwrap());
+                    rebuild.source_high = Some(incumbent_cut.high);
+                }
+                "backward-high" => {
+                    rebuild.source_low = Some(incumbent_cut.low);
+                    rebuild.source_high = Some(incumbent_cut.high.checked_sub(1).unwrap());
+                }
                 "budget" => rebuild.max_source_bytes = 1,
                 "query" => {
                     rebuild.migrate_model = true;
@@ -349,17 +364,11 @@ fn partial_fresh_source_rebuild_refuses_invalid_source_coverage_and_identity_bef
             }
             let mut output = Vec::new();
             let error = rebuild_with_loader(&cx, &rebuild, &mut output, |_| {
-                panic!("source or replay preflight must precede model loading")
+                panic!("{label}: source or replay preflight must precede model loading")
             })
             .await
             .unwrap_err();
-            if label == "query" {
-                assert!(
-                    error
-                        .to_string()
-                        .contains("partial_quality_rebuild_query_requires_retained_source")
-                );
-            }
+            assert!(error.to_string().contains(expected_error), "{label}: {error}");
             assert!(output.is_empty());
             assert!(!rebuild.work.as_ref().unwrap().exists());
             assert!(!rebuild.receipt.exists());
