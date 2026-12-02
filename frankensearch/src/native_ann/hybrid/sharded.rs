@@ -130,6 +130,8 @@ impl NativeShardSet {
     /// The query is embedded once using the admitted first owner, then the bound
     /// embedding moves through the complete shard-set worker and global winner heap.
     /// Lexical scoring/hydration keep the original pinned reader.
+    /// An all-empty or fully tombstoned vector tier starts no inference or
+    /// traversal; its admitted absence of candidates still allows lexical hits.
     ///
     /// # Errors
     ///
@@ -150,6 +152,21 @@ impl NativeShardSet {
         let budget = candidate_budget(k)?;
         if k == 0 {
             return Ok(Vec::new());
+        }
+        if self.live_count() == 0 {
+            // Match the synchronous and progressive paths: the retained owners
+            // already prove there is no vector work. Calling the provider here
+            // would let unavailable inference suppress valid lexical results.
+            let batch = checked_lexical(cx, lexical, text, budget).await?;
+            return finish(
+                cx,
+                lexical,
+                &batch,
+                &[],
+                &[],
+                QueryPolicy::default().fusion(k, is_hash, false),
+            )
+            .await;
         }
         let owner = self.shard(0).ok_or_else(|| {
             invalid(
@@ -2206,6 +2223,136 @@ mod tests {
             );
             assert_eq!(fast.calls.load(Ordering::SeqCst), 0);
             assert_eq!(quality.calls.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn pooled_hybrid_empty_shards_preserve_lexical_results_without_inference() {
+        use asupersync::runtime::blocking_pool::BlockingPool;
+
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let pool = BlockingPool::new(0, 1);
+            for tombstoned in [false, true] {
+                for quality_primary in [false, true] {
+                    let mut provider = Provider::new("empty-tier", 2, true);
+                    provider.reply = Reply::Failed;
+                    let deleted: &[(&str, &[f32], bool)] = if tombstoned {
+                        &[("deleted", &[1.0, 0.0], false)]
+                    } else {
+                        &[]
+                    };
+                    let shards = set(
+                        &cx,
+                        vec![
+                            partition_states(&cx, &provider, deleted.iter().copied(), 1, false),
+                            partition(&cx, &provider, &[], 1, true),
+                        ],
+                    );
+                    assert_eq!(shards.live_count(), 0);
+                    let lexical = Lexical::new(&["lexical-only", "other"]);
+                    let baseline = if quality_primary {
+                        shards
+                            .search_hybrid_quality_text(&cx, &provider, &lexical, "query", 1)
+                            .await
+                    } else {
+                        shards
+                            .search_hybrid_text(&cx, &provider, &lexical, "query", 1)
+                            .await
+                    }
+                    .unwrap();
+                    let actual = if quality_primary {
+                        shards
+                            .search_hybrid_quality_text_with_pool(
+                                &cx,
+                                &provider,
+                                &lexical,
+                                "query",
+                                1,
+                                pool.handle(),
+                            )
+                            .await
+                    } else {
+                        shards
+                            .search_hybrid_text_with_pool(
+                                &cx,
+                                &provider,
+                                &lexical,
+                                "query",
+                                1,
+                                pool.handle(),
+                            )
+                            .await
+                    }
+                    .unwrap();
+                    assert_eq!(actual.len(), 1);
+                    assert_eq!(actual[0].result.doc_id, "lexical-only");
+                    assert_eq!(actual[0].result.source, ScoreSource::Lexical);
+                    assert_eq!(
+                        actual[0].result.score.to_bits(),
+                        baseline[0].result.score.to_bits()
+                    );
+                    assert!(actual[0].fast_row.is_none() && actual[0].quality_row.is_none());
+                    assert!(actual[0].result.fast_score.is_none());
+                    assert!(actual[0].result.quality_score.is_none());
+                    assert_eq!(actual[0].result.lexical_score, Some(10.0));
+                    assert_eq!(
+                        actual[0].result.metadata.as_deref().unwrap()["generation"],
+                        7
+                    );
+                    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+                    assert_eq!(lexical.calls.load(Ordering::SeqCst), 2);
+                    assert_eq!(lexical.hydrations.load(Ordering::SeqCst), 2);
+                }
+            }
+            assert!(pool.shutdown_and_wait(std::time::Duration::from_secs(10)));
+        });
+    }
+
+    #[test]
+    fn pooled_hybrid_empty_tier_keeps_identity_admission_and_live_provider_failures() {
+        use asupersync::runtime::blocking_pool::BlockingPool;
+
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let pool = BlockingPool::new(0, 1);
+            let mut provider = Provider::new("expected", 2, true);
+            provider.reply = Reply::Failed;
+            let empty = set(&cx, vec![partition(&cx, &provider, &[], 1, false)]);
+            let foreign = Provider::new("foreign", 2, true);
+            let lexical = Lexical::new(&["lexical-only"]);
+            assert!(
+                empty
+                    .search_hybrid_text_with_pool(
+                        &cx,
+                        &foreign,
+                        &lexical,
+                        "query",
+                        1,
+                        pool.handle(),
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(foreign.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(lexical.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(lexical.hydrations.load(Ordering::SeqCst), 0);
+
+            let live = fast_set(&cx, &provider);
+            assert!(matches!(
+                live.search_hybrid_text_with_pool(
+                    &cx,
+                    &provider,
+                    &lexical,
+                    "query",
+                    1,
+                    pool.handle(),
+                )
+                .await,
+                Err(SearchError::InvalidConfig { field, .. })
+                    if field == "native_ann.test.sharded_provider"
+            ));
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(lexical.hydrations.load(Ordering::SeqCst), 0);
+            assert!(pool.shutdown_and_wait(std::time::Duration::from_secs(10)));
         });
     }
 
