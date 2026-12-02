@@ -39,6 +39,7 @@
 //!   column.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::ops::Range;
 
@@ -375,6 +376,25 @@ const SWAR_HIGH: u64 = 0x8080_8080_8080_8080;
 /// Bytes classified by the portable SIMD tokenizer in one pass.
 const SIMD_TOKENIZER_LANES: usize = 32;
 
+/// Maximum source-byte progress between cancellable analyzer checkpoints.
+///
+/// A tokenizer must also poll while finding a boundary: an oversized token,
+/// CJK run, or delimiter-only source might never reach a token callback.
+pub(crate) const ANALYSIS_CHECKPOINT_BYTES: usize = 4 * 1024;
+
+#[inline]
+pub(crate) fn analysis_checkpoint<E>(
+    offset: usize,
+    next: &mut usize,
+    checkpoint: &impl Fn() -> Result<(), E>,
+) -> Result<(), E> {
+    if offset >= *next {
+        checkpoint()?;
+        *next = offset.saturating_add(ANALYSIS_CHECKPOINT_BYTES);
+    }
+    Ok(())
+}
+
 /// Return bit `lane` for ASCII alphanumeric and non-ASCII bytes in one chunk.
 ///
 /// The caller guarantees that the complete 32-byte chunk is in bounds. A local
@@ -570,32 +590,55 @@ impl TokenAnalyzer for BoundaryMaskTokenizer {
 }
 
 #[inline]
-fn emit_normalized_token(
+fn emit_normalized_token<E>(
     scratch: &mut String,
     source: &str,
     all_ascii: bool,
     position: u32,
     offset_from: usize,
     offset_to: usize,
-    sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>),
-) {
-    if all_ascii && !source.as_bytes().iter().any(u8::is_ascii_uppercase) {
-        sink(AnalyzedTokenRef {
+    checkpoint: &impl Fn() -> Result<(), E>,
+    sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut unchanged_ascii = all_ascii;
+    if all_ascii {
+        for chunk in source.as_bytes().chunks(ANALYSIS_CHECKPOINT_BYTES) {
+            if source.len() > ANALYSIS_CHECKPOINT_BYTES {
+                checkpoint()?;
+            }
+            if chunk.iter().any(u8::is_ascii_uppercase) {
+                unchanged_ascii = false;
+                break;
+            }
+        }
+    }
+    if unchanged_ascii {
+        return sink(AnalyzedTokenRef {
             text: source,
             position,
             offset_from,
             offset_to,
             position_length: 1,
         });
-        return;
     }
 
     scratch.clear();
     if all_ascii {
-        scratch.push_str(source);
-        scratch.make_ascii_lowercase();
+        for start in (0..source.len()).step_by(ANALYSIS_CHECKPOINT_BYTES) {
+            if source.len() > ANALYSIS_CHECKPOINT_BYTES {
+                checkpoint()?;
+            }
+            let end = start
+                .saturating_add(ANALYSIS_CHECKPOINT_BYTES)
+                .min(source.len());
+            let scratch_start = scratch.len();
+            scratch.push_str(&source[start..end]);
+            scratch[scratch_start..].make_ascii_lowercase();
+        }
     } else {
-        for source_char in source.chars() {
+        let mut next_checkpoint = ANALYSIS_CHECKPOINT_BYTES;
+        for (offset, source_char) in source.char_indices() {
+            analysis_checkpoint(offset, &mut next_checkpoint, checkpoint)?;
             scratch.extend(source_char.to_lowercase());
         }
     }
@@ -605,15 +648,16 @@ fn emit_normalized_token(
         offset_from,
         offset_to,
         position_length: 1,
-    });
+    })
 }
 
 impl FrankensearchTokenizer {
-    fn analyze_default_borrowed(
+    fn analyze_default_borrowed_with_checkpoint<E>(
         &mut self,
         text: &str,
-        sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>),
-    ) {
+        checkpoint: &impl Fn() -> Result<(), E>,
+        sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>) -> Result<(), E>,
+    ) -> Result<(), E> {
         const NO_TOKEN: usize = usize::MAX;
         let bytes = text.as_bytes();
         let len = text.len();
@@ -621,8 +665,10 @@ impl FrankensearchTokenizer {
         let mut position = 0_u32;
         let mut offset_from = NO_TOKEN;
         let mut all_ascii = true;
+        let mut next_checkpoint = 0;
 
         while cursor < len {
+            analysis_checkpoint(cursor, &mut next_checkpoint, checkpoint)?;
             if cursor + SIMD_TOKENIZER_LANES <= len {
                 let (alphanumeric, non_ascii) = simd_tokenizer_masks(bytes, cursor);
                 let ascii_lanes = if non_ascii == 0 {
@@ -660,8 +706,9 @@ impl FrankensearchTokenizer {
                                 position,
                                 offset_from,
                                 at,
+                                checkpoint,
                                 sink,
-                            );
+                            )?;
 
                             position = next_token_position(position);
                             offset_from = NO_TOKEN;
@@ -693,8 +740,9 @@ impl FrankensearchTokenizer {
                     position,
                     offset_from,
                     cursor,
+                    checkpoint,
                     sink,
-                );
+                )?;
 
                 position = next_token_position(position);
                 offset_from = NO_TOKEN;
@@ -711,9 +759,82 @@ impl FrankensearchTokenizer {
                 position,
                 offset_from,
                 len,
+                checkpoint,
                 sink,
-            );
+            )?;
         }
+        checkpoint()
+    }
+
+    /// Analyze with bounded cancellation points while preserving the ordinary
+    /// borrowed stream, including normalization and CJK expansion.
+    pub(crate) fn analyze_borrowed_with_checkpoint<E>(
+        &mut self,
+        analyzer: AnalyzerKind,
+        text: &str,
+        checkpoint: &impl Fn() -> Result<(), E>,
+        sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        debug_assert!(self.supports(analyzer));
+        if analyzer == AnalyzerKind::FrankensearchDefault {
+            return self.analyze_default_borrowed_with_checkpoint(text, checkpoint, sink);
+        }
+        let mut delta = 0_u32;
+        self.analyze_default_borrowed_with_checkpoint(text, checkpoint, &mut |token| {
+            let mut is_cjk = !token.text.is_empty();
+            let mut next_checkpoint = ANALYSIS_CHECKPOINT_BYTES;
+            for (offset, character) in token.text.char_indices() {
+                analysis_checkpoint(offset, &mut next_checkpoint, checkpoint)?;
+                if !is_cass_cjk(character) {
+                    is_cjk = false;
+                    break;
+                }
+            }
+            if !is_cjk {
+                let mut out = token;
+                out.position = out
+                    .position
+                    .checked_add(delta)
+                    .expect("analyzed token position exceeds the u32 contract");
+                return sink(out);
+            }
+            let mut bounds = Vec::new();
+            let mut next_checkpoint = ANALYSIS_CHECKPOINT_BYTES;
+            for (offset, _) in token.text.char_indices() {
+                analysis_checkpoint(offset, &mut next_checkpoint, checkpoint)?;
+                bounds.push(offset);
+            }
+            bounds.push(token.text.len());
+            if bounds.len() <= 2 {
+                let mut out = token;
+                out.position = out
+                    .position
+                    .checked_add(delta)
+                    .expect("analyzed token position exceeds the u32 contract");
+                return sink(out);
+            }
+            let pairs = bounds.len() - 2;
+            let mut next_checkpoint = ANALYSIS_CHECKPOINT_BYTES;
+            for pair in 0..pairs {
+                analysis_checkpoint(bounds[pair], &mut next_checkpoint, checkpoint)?;
+                let pos = token
+                    .position
+                    .checked_add(delta)
+                    .and_then(|v| v.checked_add(u32::try_from(pair).ok()?))
+                    .expect("analyzed token position exceeds the u32 contract");
+                sink(AnalyzedTokenRef {
+                    text: &token.text[bounds[pair]..bounds[pair + 2]],
+                    position: pos,
+                    offset_from: token.offset_from + bounds[pair],
+                    offset_to: token.offset_from + bounds[pair + 2],
+                    position_length: 1,
+                })?;
+            }
+            delta = delta
+                .checked_add(u32::try_from(pairs - 1).expect("CJK run exceeds u32"))
+                .expect("analyzed token position exceeds the u32 contract");
+            Ok(())
+        })
     }
 }
 
@@ -753,56 +874,19 @@ impl TokenAnalyzer for FrankensearchTokenizer {
         text: &str,
         sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>),
     ) {
-        debug_assert!(self.supports(analyzer));
-        if analyzer == AnalyzerKind::FrankensearchDefault {
-            self.analyze_default_borrowed(text, sink);
-            return;
+        let result = self.analyze_borrowed_with_checkpoint(
+            analyzer,
+            text,
+            &|| Ok::<(), Infallible>(()),
+            &mut |token| {
+                sink(token);
+                Ok(())
+            },
+        );
+        match result {
+            Ok(()) => {}
+            Err(never) => match never {},
         }
-        let mut delta = 0_u32;
-        self.analyze_default_borrowed(text, &mut |token| {
-            if token.text.is_empty() || !token.text.chars().all(is_cass_cjk) {
-                let mut out = token;
-                out.position = out
-                    .position
-                    .checked_add(delta)
-                    .expect("analyzed token position exceeds the u32 contract");
-                sink(out);
-                return;
-            }
-            let bounds = token
-                .text
-                .char_indices()
-                .map(|(i, _)| i)
-                .chain(std::iter::once(token.text.len()))
-                .collect::<Vec<_>>();
-            if bounds.len() <= 2 {
-                let mut out = token;
-                out.position = out
-                    .position
-                    .checked_add(delta)
-                    .expect("analyzed token position exceeds the u32 contract");
-                sink(out);
-                return;
-            }
-            let pairs = bounds.len() - 2;
-            for pair in 0..pairs {
-                let pos = token
-                    .position
-                    .checked_add(delta)
-                    .and_then(|v| v.checked_add(u32::try_from(pair).ok()?))
-                    .expect("analyzed token position exceeds the u32 contract");
-                sink(AnalyzedTokenRef {
-                    text: &token.text[bounds[pair]..bounds[pair + 2]],
-                    position: pos,
-                    offset_from: token.offset_from + bounds[pair],
-                    offset_to: token.offset_from + bounds[pair + 2],
-                    position_length: 1,
-                });
-            }
-            delta = delta
-                .checked_add(u32::try_from(pairs - 1).expect("CJK run exceeds u32"))
-                .expect("analyzed token position exceeds the u32 contract");
-        });
     }
 
     fn bytes_reserved(&self) -> usize {
@@ -1050,12 +1134,18 @@ fn cass_cjk_token_end(text: &str, mut cursor: usize) -> usize {
 /// A byte at or above `0x80` starts or continues a non-ASCII scalar, which is
 /// neither ASCII alphanumeric nor `-`, so it ends the token exactly where the
 /// char walk does.
-fn cass_ascii_token_end_bytes(bytes: &[u8], start: usize) -> (usize, bool) {
+fn cass_ascii_token_end_bytes<E>(
+    bytes: &[u8],
+    start: usize,
+    checkpoint: &impl Fn() -> Result<(), E>,
+) -> Result<(usize, bool), E> {
     let mut cursor = start;
     let mut end = start;
     let mut last_was_ascii_alphanumeric = false;
     let mut has_ascii_uppercase = false;
+    let mut next_checkpoint = start.saturating_add(ANALYSIS_CHECKPOINT_BYTES);
     while let Some(&byte) = bytes.get(cursor) {
+        analysis_checkpoint(cursor, &mut next_checkpoint, checkpoint)?;
         if byte.is_ascii_alphanumeric() {
             has_ascii_uppercase |= byte.is_ascii_uppercase();
             cursor += 1;
@@ -1074,7 +1164,7 @@ fn cass_ascii_token_end_bytes(bytes: &[u8], start: usize) -> (usize, bool) {
         }
         break;
     }
-    (end, has_ascii_uppercase)
+    Ok((end, has_ascii_uppercase))
 }
 
 /// Borrowed [`CassAnalyzer::emit_normalized`]: drop a source longer than
@@ -1083,17 +1173,17 @@ fn cass_ascii_token_end_bytes(bytes: &[u8], start: usize) -> (usize, bool) {
 /// copy in `scratch` otherwise. `has_ascii_uppercase` may over-report; it must
 /// never under-report.
 #[inline]
-fn emit_cass_normalized_borrowed(
+fn emit_cass_normalized_borrowed<E>(
     scratch: &mut String,
     source: &str,
     has_ascii_uppercase: bool,
     position: u32,
     offset_from: usize,
     offset_to: usize,
-    sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>),
-) {
+    sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>) -> Result<(), E>,
+) -> Result<(), E> {
     if source.len() > CASS_MAX_TOKEN_BYTES {
-        return;
+        return Ok(());
     }
     let text = if has_ascii_uppercase {
         scratch.clear();
@@ -1109,7 +1199,7 @@ fn emit_cass_normalized_borrowed(
         offset_from,
         offset_to,
         position_length: 1,
-    });
+    })
 }
 
 impl CassAnalyzer {
@@ -1117,19 +1207,24 @@ impl CassAnalyzer {
     /// stream (text, positions, offsets, drops) with each token borrowed from
     /// `text` unless ASCII lowercasing changes it. The owned
     /// [`TokenAnalyzer::analyze`] remains the char-walk reference.
-    fn analyze_cass_borrowed(
+    pub(crate) fn analyze_borrowed_with_checkpoint<E>(
         &mut self,
         analyzer: AnalyzerKind,
         text: &str,
-        sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>),
-    ) {
+        checkpoint: &impl Fn() -> Result<(), E>,
+        sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        debug_assert!(self.supports(analyzer));
         let bytes = text.as_bytes();
         let mut cursor = 0;
         let mut position = 0_u32;
+        let mut next_checkpoint = 0;
 
         while let Some(&byte) = bytes.get(cursor) {
+            analysis_checkpoint(cursor, &mut next_checkpoint, checkpoint)?;
             let offset_to = if byte.is_ascii_alphanumeric() {
-                let (offset_to, has_ascii_uppercase) = cass_ascii_token_end_bytes(bytes, cursor);
+                let (offset_to, has_ascii_uppercase) =
+                    cass_ascii_token_end_bytes(bytes, cursor, checkpoint)?;
                 self.emit_ascii_borrowed(
                     analyzer,
                     &text[cursor..offset_to],
@@ -1137,8 +1232,9 @@ impl CassAnalyzer {
                     position,
                     cursor,
                     offset_to,
+                    checkpoint,
                     sink,
-                );
+                )?;
                 offset_to
             } else if byte.is_ascii() {
                 cursor += 1;
@@ -1151,18 +1247,34 @@ impl CassAnalyzer {
                     cursor = next_cursor;
                     continue;
                 }
-                let offset_to = cass_cjk_token_end(text, next_cursor);
-                self.emit_cjk_borrowed(&text[cursor..offset_to], position, cursor, offset_to, sink);
+                let mut offset_to = next_cursor;
+                let mut next_cjk_checkpoint = cursor.saturating_add(ANALYSIS_CHECKPOINT_BYTES);
+                while let Some((next_character, end)) = tokenizer_next_char(text, offset_to) {
+                    analysis_checkpoint(offset_to, &mut next_cjk_checkpoint, checkpoint)?;
+                    if !is_cass_cjk(next_character) {
+                        break;
+                    }
+                    offset_to = end;
+                }
+                self.emit_cjk_borrowed(
+                    &text[cursor..offset_to],
+                    position,
+                    cursor,
+                    offset_to,
+                    checkpoint,
+                    sink,
+                )?;
                 offset_to
             };
             position = next_token_position(position);
             cursor = offset_to;
         }
+        checkpoint()
     }
 
     /// Borrowed [`Self::emit_ascii`]. A part's uppercase flag is the whole
     /// compound's, which can only over-report.
-    fn emit_ascii_borrowed(
+    fn emit_ascii_borrowed<E>(
         &mut self,
         analyzer: AnalyzerKind,
         source: &str,
@@ -1170,8 +1282,9 @@ impl CassAnalyzer {
         position: u32,
         offset_from: usize,
         offset_to: usize,
-        sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>),
-    ) {
+        checkpoint: &impl Fn() -> Result<(), E>,
+        sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>) -> Result<(), E>,
+    ) -> Result<(), E> {
         emit_cass_normalized_borrowed(
             &mut self.token.text,
             source,
@@ -1180,11 +1293,25 @@ impl CassAnalyzer {
             offset_from,
             offset_to,
             sink,
-        );
-        if analyzer != AnalyzerKind::CassHyphenNormalize || !source.contains('-') {
-            return;
+        )?;
+        if analyzer != AnalyzerKind::CassHyphenNormalize {
+            return Ok(());
         }
-        for part in source.split('-').filter(|part| !part.is_empty()) {
+        // A huge compound or part must not hide cancellation while `split`
+        // searches for its next hyphen. The compound is emitted first, and
+        // parts retain its position and complete source range as before.
+        let mut part_start = 0;
+        let mut next_checkpoint = ANALYSIS_CHECKPOINT_BYTES;
+        for (offset, byte) in source.bytes().enumerate() {
+            analysis_checkpoint(offset, &mut next_checkpoint, checkpoint)?;
+            if byte != b'-' {
+                continue;
+            }
+            let part = &source[part_start..offset];
+            part_start = offset + 1;
+            if part.is_empty() {
+                continue;
+            }
             emit_cass_normalized_borrowed(
                 &mut self.token.text,
                 part,
@@ -1193,27 +1320,40 @@ impl CassAnalyzer {
                 offset_from,
                 offset_to,
                 sink,
-            );
+            )?;
         }
+        if part_start != 0 && part_start < source.len() {
+            emit_cass_normalized_borrowed(
+                &mut self.token.text,
+                &source[part_start..],
+                has_ascii_uppercase,
+                position,
+                offset_from,
+                offset_to,
+                sink,
+            )?;
+        }
+        Ok(())
     }
 
     /// Borrowed [`Self::emit_cjk`]. Adjacent scalars are adjacent in `source`,
     /// so every bigram is a source slice; a run holds no ASCII byte, so ASCII
     /// lowercasing never changes it.
-    fn emit_cjk_borrowed(
+    fn emit_cjk_borrowed<E>(
         &mut self,
         source: &str,
         position: u32,
         offset_from: usize,
         offset_to: usize,
-        sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>),
-    ) {
+        checkpoint: &impl Fn() -> Result<(), E>,
+        sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut scalars = source.char_indices();
         let Some((mut left_at, _)) = scalars.next() else {
-            return;
+            return Ok(());
         };
         let Some((mut right_at, mut right)) = scalars.next() else {
-            emit_cass_normalized_borrowed(
+            return emit_cass_normalized_borrowed(
                 &mut self.token.text,
                 source,
                 false,
@@ -1222,17 +1362,18 @@ impl CassAnalyzer {
                 offset_to,
                 sink,
             );
-            return;
         };
 
+        let mut next_checkpoint = ANALYSIS_CHECKPOINT_BYTES;
         loop {
+            analysis_checkpoint(left_at, &mut next_checkpoint, checkpoint)?;
             sink(AnalyzedTokenRef {
                 text: &source[left_at..right_at + right.len_utf8()],
                 position,
                 offset_from,
                 offset_to,
                 position_length: 1,
-            });
+            })?;
 
             left_at = right_at;
             let Some((next_at, next)) = scalars.next() else {
@@ -1241,6 +1382,7 @@ impl CassAnalyzer {
             right_at = next_at;
             right = next;
         }
+        Ok(())
     }
 
     fn emit_normalized(
@@ -1362,8 +1504,19 @@ impl TokenAnalyzer for CassAnalyzer {
         text: &str,
         sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>),
     ) {
-        debug_assert!(self.supports(analyzer));
-        self.analyze_cass_borrowed(analyzer, text, sink);
+        let result = self.analyze_borrowed_with_checkpoint(
+            analyzer,
+            text,
+            &|| Ok::<(), Infallible>(()),
+            &mut |token| {
+                sink(token);
+                Ok(())
+            },
+        );
+        match result {
+            Ok(()) => {}
+            Err(never) => match never {},
+        }
     }
 
     fn bytes_reserved(&self) -> usize {
@@ -6686,6 +6839,116 @@ mod tests {
                 ("über".to_owned(), 19, 24, false),
             ]
         );
+    }
+
+    fn checkpointed_analysis_stream(
+        kind: AnalyzerKind,
+        source: &str,
+        checkpoint: &impl Fn() -> Result<(), &'static str>,
+    ) -> Result<Vec<AnalyzedToken>, &'static str> {
+        let mut tokens = Vec::new();
+        let mut sink = |token: AnalyzedTokenRef<'_>| {
+            tokens.push(owned_analyzed_token(token));
+            Ok(())
+        };
+        match kind {
+            AnalyzerKind::FrankensearchDefault | AnalyzerKind::FrankensearchCjkBigrams => {
+                FrankensearchTokenizer::default()
+                    .analyze_borrowed_with_checkpoint(kind, source, checkpoint, &mut sink)?;
+            }
+            AnalyzerKind::CassHyphenNormalize | AnalyzerKind::CassPrefixNormalize => {
+                CassAnalyzer::default()
+                    .analyze_borrowed_with_checkpoint(kind, source, checkpoint, &mut sink)?;
+            }
+        }
+        Ok(tokens)
+    }
+
+    #[test]
+    fn checkpointed_analysis_matches_independent_scalar_and_cass_streams() {
+        let source = format!(
+            "{} {} {} {} {} final",
+            "MiXeD".repeat(2_000),
+            "ÄİΣ".repeat(1_500),
+            "error-HANDLING-".repeat(1_000),
+            "検索日本語".repeat(600),
+            "! \t".repeat(2_000),
+        );
+        for kind in [
+            AnalyzerKind::FrankensearchDefault,
+            AnalyzerKind::CassHyphenNormalize,
+            AnalyzerKind::CassPrefixNormalize,
+        ] {
+            let mut expected = Vec::new();
+            if kind == AnalyzerKind::FrankensearchDefault {
+                analyze_default_scalar_reference(&source, &mut |token| {
+                    expected.push(token.clone())
+                });
+            } else {
+                // The owned CASS implementation retains its independent
+                // char-walk and decomposition reference.
+                CassAnalyzer::default().analyze(kind, &source, &mut |token| {
+                    expected.push(token.clone());
+                });
+            }
+            let polls = std::cell::Cell::new(0);
+            let observed = checkpointed_analysis_stream(kind, &source, &|| {
+                polls.set(polls.get() + 1);
+                Ok(())
+            })
+            .expect("uninterrupted checked analysis");
+            assert!(polls.get() > 8, "the fixture must cross source chunks");
+            assert_eq!(observed, expected, "analyzer {kind:?}");
+        }
+    }
+
+    #[test]
+    fn checkpointed_analysis_cjk_positions_survive_long_runs() {
+        let source = format!("head {} tail", "搜".repeat(5_000));
+        let tokens = checkpointed_analysis_stream(
+            AnalyzerKind::FrankensearchCjkBigrams,
+            &source,
+            &|| Ok(()),
+        )
+        .expect("checked CJK analysis");
+        assert_eq!(tokens.len(), 5_001);
+        assert_eq!(tokens[0].text, "head");
+        for (pair, token) in tokens[1..5_000].iter().enumerate() {
+            assert_eq!(token.text, "搜搜");
+            assert_eq!(token.position, u32::try_from(pair + 1).unwrap());
+            assert_eq!(token.offset_from, 5 + pair * 3);
+            assert_eq!(token.offset_to, 5 + (pair + 2) * 3);
+            assert_eq!(token.position_length, 1);
+        }
+        assert_eq!(tokens[5_000].text, "tail");
+        assert_eq!(tokens[5_000].position, 5_000);
+        assert_eq!(tokens[5_000].offset_from, 15_006);
+    }
+
+    #[test]
+    fn checkpointed_analysis_interrupts_inside_tokens_and_ignored_source() {
+        for kind in [
+            AnalyzerKind::FrankensearchDefault,
+            AnalyzerKind::FrankensearchCjkBigrams,
+            AnalyzerKind::CassHyphenNormalize,
+            AnalyzerKind::CassPrefixNormalize,
+        ] {
+            for unit in ["lower", "UPPER", "ÄİΣ", "搜", "! ", "left-RIGHT-"] {
+                let source = unit.repeat(16_384);
+                let polls = std::cell::Cell::new(0);
+                let result = checkpointed_analysis_stream(kind, &source, &|| {
+                    let ordinal = polls.get() + 1;
+                    polls.set(ordinal);
+                    if ordinal == 3 {
+                        Err("cancelled")
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert_eq!(result, Err("cancelled"), "{kind:?} {unit:?}");
+                assert_eq!(polls.get(), 3, "must stop at the failed checkpoint");
+            }
+        }
     }
 
     fn boundary_mask_tokens(text: &str) -> Vec<AnalyzedToken> {

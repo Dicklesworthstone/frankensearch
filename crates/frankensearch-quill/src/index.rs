@@ -4312,6 +4312,8 @@ pub enum ConformanceCancellationStage {
     FusionHydrationCompletion = 10,
     /// The complete ranked or selected-document snippet batch before return.
     SnippetTailCompletion = 11,
+    /// A cancellation-only checkpoint inside one stored snippet source.
+    SnippetSourceAnalysis = 12,
 }
 
 /// Fixed-size conformance receipt for the complete retained scalar writer
@@ -4442,6 +4444,7 @@ impl ConformanceCancellationStage {
             Self::ResultMaterialization => 9,
             Self::FusionHydrationCompletion => 10,
             Self::SnippetTailCompletion => 11,
+            Self::SnippetSourceAnalysis => 12,
         }
     }
 }
@@ -6403,8 +6406,11 @@ impl QuillSnapshotIndex {
             document_ids,
             &config,
             &snapshot,
-            |field_ord, generator, content| {
-                let excerpt = generator.plain_excerpt(content, char_limit);
+            |field_ord, generator, content, checkpoint| {
+                let excerpt =
+                    generator.plain_excerpt_with_checkpoint(content, char_limit, &|| {
+                        self.reader.snippet_analysis_checkpoint(cx, checkpoint)
+                    })?;
                 remaining_bytes = remaining_bytes.checked_sub(excerpt.len()).ok_or(
                     QuillIndexError::StoredFieldBudgetExceeded {
                         field_ord,
@@ -13713,6 +13719,23 @@ impl QuillReader {
         Ok((field.id, analyzer))
     }
 
+    fn snippet_analysis_checkpoint(
+        &self,
+        cx: &Cx,
+        checkpoint: &QueryCheckpointHandle<'_>,
+    ) -> Result<(), QuillIndexError> {
+        #[cfg(feature = "conformance-internals")]
+        self.conformance_controller
+            .checkpoint(ConformanceCancellationStage::SnippetSourceAnalysis, cx);
+        #[cfg(not(feature = "conformance-internals"))]
+        let _ = cx;
+        // Source scans can outlive a request even when they emit no token.
+        // Cancellation polls share the query context without changing the
+        // established one-PositionDocument-unit enrichment fuel contract.
+        checkpoint.admit(QueryWorkKind::PositionDocument, 0)?;
+        Ok(())
+    }
+
     /// Generate snippets against the exact caller-pinned composite snapshot.
     fn search_with_snippets_on(
         &self,
@@ -13793,7 +13816,13 @@ impl QuillReader {
                         .map_err(|_| invalid_state("stored content contains non-UTF-8 bytes"))
                 })
                 .transpose()?
-                .and_then(|content| generator.snippet(content));
+                .map(|content| {
+                    generator.snippet_with_checkpoint(content, &|| {
+                        self.snippet_analysis_checkpoint(cx, &checkpoint)
+                    })
+                })
+                .transpose()?
+                .flatten();
             results.push(QuillSnippetHit {
                 document_id: hit.document_id.clone(),
                 score: hit.score,
@@ -13848,12 +13877,14 @@ impl QuillReader {
             document_ids,
             snippet_config,
             snapshot,
-            |_, generator, content| {
+            |_, generator, content, checkpoint| {
                 let mut end = content.len().min(max_source_bytes);
                 while !content.is_char_boundary(end) {
                     end -= 1;
                 }
-                Ok(generator.snippet_or_prefix(&content[..end]))
+                generator.snippet_or_prefix_with_checkpoint(&content[..end], &|| {
+                    self.snippet_analysis_checkpoint(cx, checkpoint)
+                })
             },
         )
     }
@@ -13869,6 +13900,7 @@ impl QuillReader {
             u16,
             &mut SnippetGenerator,
             &str,
+            &QueryCheckpointHandle<'_>,
         ) -> Result<Option<String>, QuillIndexError>,
     ) -> Result<Vec<Option<String>>, QuillIndexError> {
         check_cancel(cx, "snippets")?;
@@ -13923,7 +13955,7 @@ impl QuillReader {
                 })
                 .transpose()?;
             snippets.push(match content {
-                Some(content) => render(content_field, &mut generator, content)?,
+                Some(content) => render(content_field, &mut generator, content, &checkpoint)?,
                 None => None,
             });
         }
@@ -23946,6 +23978,95 @@ mod tests {
                 "the real invocation Cx must be cancelled there"
             );
             controller.disarm();
+        });
+    }
+
+    #[cfg(feature = "conformance-internals")]
+    #[test]
+    fn public_snippet_source_cancellation_is_atomic_for_ranked_and_retained_reads() {
+        run_with_cx(|cx| async move {
+            let index = QuillIndex::in_memory(deterministic_config())
+                .expect("create source cancellation index");
+            let source = format!("{} alpha", "X".repeat(80_000));
+            index
+                .index_document(&cx, &IndexableDocument::new("long-source", source))
+                .await
+                .expect("index source longer than the tokenizer chunk and term limit");
+            index.commit(&cx).await.expect("publish source");
+            let snapshot = index.search_snapshot().expect("retain source publication");
+            let session = index.pin_search(&cx).expect("pin lexical request");
+            let controller = index.conformance_cancellation_controller();
+            let config = crate::SnippetConfig::default();
+
+            for retained in [false, true] {
+                let ranked = || {
+                    let hits = if retained {
+                        session.search_with_snippets(&cx, "alpha", 10, &config)
+                    } else {
+                        index.search_with_snippets(&cx, "alpha", 10, &config)
+                    }?;
+                    Ok::<_, QuillIndexError>(
+                        hits.into_iter()
+                            .map(|hit| {
+                                (hit.document_id, hit.score.to_bits(), hit.rank, hit.snippet)
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                let expected = ranked().expect("uninterrupted enriched ranking");
+                assert_eq!(expected.len(), 1);
+                assert_eq!(expected[0].3.as_deref(), Some("<b>alpha</b>"));
+                controller
+                    .arm(ConformanceCancellationStage::SnippetSourceAnalysis, 8)
+                    .expect("cancel inside the first source before its first token");
+                assert!(matches!(
+                    ranked(),
+                    Err(QuillIndexError::Cancelled { phase }) if phase == "search"
+                ));
+                assert!(controller.fired());
+                assert_eq!(controller.observed_checkpoints(), 8);
+                assert!(cx.is_cancel_requested());
+                assert!(Arc::ptr_eq(&snapshot, &index.search_snapshot().unwrap()));
+                controller.disarm();
+                cx.set_cancel_requested(false);
+                assert_eq!(ranked().expect("ranked retry"), expected);
+
+                let selected = || {
+                    if retained {
+                        session.snippets_for_documents(
+                            &cx,
+                            "alpha",
+                            &["long-source"],
+                            &config,
+                            usize::MAX,
+                        )
+                    } else {
+                        index.snippets_for_documents(
+                            &cx,
+                            "alpha",
+                            &["long-source"],
+                            &config,
+                            usize::MAX,
+                        )
+                    }
+                };
+                let expected = selected().expect("uninterrupted selected source");
+                assert_eq!(expected, vec![Some("<b>alpha</b>".to_owned())]);
+                controller
+                    .arm(ConformanceCancellationStage::SnippetSourceAnalysis, 8)
+                    .expect("cancel selected source analysis");
+                assert!(matches!(
+                    selected(),
+                    Err(QuillIndexError::Cancelled { phase }) if phase == "snippets"
+                ));
+                assert!(controller.fired());
+                assert_eq!(controller.observed_checkpoints(), 8);
+                assert!(cx.is_cancel_requested());
+                assert!(Arc::ptr_eq(&snapshot, &index.search_snapshot().unwrap()));
+                controller.disarm();
+                cx.set_cancel_requested(false);
+                assert_eq!(selected().expect("selected retry"), expected);
+            }
         });
     }
 

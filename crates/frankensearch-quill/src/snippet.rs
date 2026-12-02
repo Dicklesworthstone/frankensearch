@@ -12,11 +12,15 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::ops::Range;
 
 use crate::grimoire::MAX_TERM_BYTES;
 use crate::schema::Analyzer;
-use crate::scribe::{AnalyzedToken, CassAnalyzer, FrankensearchTokenizer, TokenAnalyzer};
+use crate::scribe::{
+    ANALYSIS_CHECKPOINT_BYTES, AnalyzedTokenRef, CassAnalyzer, FrankensearchTokenizer,
+    analysis_checkpoint,
+};
 
 /// Incumbent `search_with_snippets` window default.
 pub const DEFAULT_SNIPPET_MAX_CHARS: usize = 200;
@@ -91,20 +95,37 @@ impl BuiltInAnalyzer {
         }
     }
 
-    fn analyze(&mut self, text: &str, sink: &mut dyn FnMut(&AnalyzedToken)) {
+    fn analyze_with_checkpoint<E>(
+        &mut self,
+        text: &str,
+        checkpoint: &impl Fn() -> Result<(), E>,
+        sink: &mut dyn for<'token> FnMut(AnalyzedTokenRef<'token>) -> Result<(), E>,
+    ) -> Result<(), E> {
         match self {
-            Self::FrankensearchDefault(analyzer) => {
-                analyzer.analyze(Analyzer::FrankensearchDefault, text, sink);
-            }
-            Self::FrankensearchCjkBigrams(analyzer) => {
-                analyzer.analyze(Analyzer::FrankensearchCjkBigrams, text, sink);
-            }
-            Self::CassHyphenNormalize(analyzer) => {
-                analyzer.analyze(Analyzer::CassHyphenNormalize, text, sink);
-            }
-            Self::CassPrefixNormalize(analyzer) => {
-                analyzer.analyze(Analyzer::CassPrefixNormalize, text, sink);
-            }
+            Self::FrankensearchDefault(analyzer) => analyzer.analyze_borrowed_with_checkpoint(
+                Analyzer::FrankensearchDefault,
+                text,
+                checkpoint,
+                sink,
+            ),
+            Self::FrankensearchCjkBigrams(analyzer) => analyzer.analyze_borrowed_with_checkpoint(
+                Analyzer::FrankensearchCjkBigrams,
+                text,
+                checkpoint,
+                sink,
+            ),
+            Self::CassHyphenNormalize(analyzer) => analyzer.analyze_borrowed_with_checkpoint(
+                Analyzer::CassHyphenNormalize,
+                text,
+                checkpoint,
+                sink,
+            ),
+            Self::CassPrefixNormalize(analyzer) => analyzer.analyze_borrowed_with_checkpoint(
+                Analyzer::CassPrefixNormalize,
+                text,
+                checkpoint,
+                sink,
+            ),
         }
     }
 }
@@ -157,7 +178,7 @@ impl SnippetGenerator {
     /// occurs in the source field. This is the behavior used by the incumbent
     /// `search_with_snippets` wrapper.
     pub fn snippet(&mut self, source: &str) -> Option<String> {
-        self.generate(source, MissingMatch::None)
+        infallible(self.snippet_with_checkpoint(source, &|| Ok::<(), Infallible>(())))
     }
 
     /// Generate a highlighted snippet, falling back to an escaped prefix.
@@ -166,22 +187,45 @@ impl SnippetGenerator {
     /// a document matched another field. Keeping the fallback out of
     /// [`Self::snippet`] preserves exact incumbent search behavior.
     pub fn snippet_or_prefix(&mut self, source: &str) -> Option<String> {
-        self.generate(source, MissingMatch::Prefix)
+        infallible(self.snippet_or_prefix_with_checkpoint(source, &|| Ok::<(), Infallible>(())))
     }
 
-    fn generate(&mut self, source: &str, missing_match: MissingMatch) -> Option<String> {
-        let source = source.trim();
+    /// Request-scoped generation shares the exact standalone snippet kernel.
+    /// A failed checkpoint drops every partially selected or rendered fragment.
+    pub(crate) fn snippet_with_checkpoint<E>(
+        &mut self,
+        source: &str,
+        checkpoint: &impl Fn() -> Result<(), E>,
+    ) -> Result<Option<String>, E> {
+        self.generate_with_checkpoint(source, MissingMatch::None, checkpoint)
+    }
+
+    pub(crate) fn snippet_or_prefix_with_checkpoint<E>(
+        &mut self,
+        source: &str,
+        checkpoint: &impl Fn() -> Result<(), E>,
+    ) -> Result<Option<String>, E> {
+        self.generate_with_checkpoint(source, MissingMatch::Prefix, checkpoint)
+    }
+
+    fn generate_with_checkpoint<E>(
+        &mut self,
+        source: &str,
+        missing_match: MissingMatch,
+        checkpoint: &impl Fn() -> Result<(), E>,
+    ) -> Result<Option<String>, E> {
+        let source = trim_with_checkpoint(source, checkpoint)?;
         if source.is_empty() {
-            return None;
+            return Ok(None);
         }
 
-        let (best, fallback_stop) = self.best_fragment(source);
+        let (best, fallback_stop) = self.best_fragment_with_checkpoint(source, checkpoint)?;
         let max_chars = self.config.max_chars;
         if let Some(fragment) = best {
-            return Some(render_fragment(source, &fragment, &self.config));
+            return render_fragment(source, &fragment, &self.config, checkpoint).map(Some);
         }
         if missing_match == MissingMatch::None {
-            return None;
+            return Ok(None);
         }
 
         let stop = if source.len() <= max_chars {
@@ -192,61 +236,83 @@ impl SnippetGenerator {
             fallback_stop
         };
         if stop == 0 {
-            return None;
+            return Ok(None);
         }
         let mut escaped = String::new();
-        push_escaped_html(&mut escaped, &source[..stop]);
-        Some(escaped)
+        push_escaped_html(&mut escaped, &source[..stop], checkpoint)?;
+        checkpoint()?;
+        Ok(Some(escaped))
     }
 
     /// Select a plain source slice for consumers that handle their own escaping.
     /// Keep short bodies intact and use the original prefix if no body term matches.
-    pub(crate) fn plain_excerpt<'s>(&mut self, source: &'s str, char_limit: usize) -> &'s str {
+    #[cfg(test)]
+    fn plain_excerpt<'s>(&mut self, source: &'s str, char_limit: usize) -> &'s str {
+        infallible(
+            self.plain_excerpt_with_checkpoint(source, char_limit, &|| Ok::<(), Infallible>(())),
+        )
+    }
+
+    pub(crate) fn plain_excerpt_with_checkpoint<'s, E>(
+        &mut self,
+        source: &'s str,
+        char_limit: usize,
+        checkpoint: &impl Fn() -> Result<(), E>,
+    ) -> Result<&'s str, E> {
+        checkpoint()?;
         let fits = source.len() <= char_limit
             || (source.len() <= char_limit.saturating_mul(4)
-                && source.chars().count() <= char_limit);
+                && prefix_chars_with_checkpoint(source, char_limit, checkpoint)? == source.len());
         let selected = if fits || char_limit == 0 || self.term_weights.is_empty() {
             source
         } else {
-            // Cap one uninterrupted analyzer pass on stored source. The
-            // caller's per-document query checkpoint runs before the next body.
+            // Preserve the existing source window while polling within it.
             const SCAN_BYTES: usize = 64 * 1024;
-            let trimmed = source[..prefix_char_boundary(source, SCAN_BYTES)].trim();
-            self.best_fragment(trimmed).0.map_or(source, |fragment| {
-                &trimmed[fragment.start_offset..fragment.stop_offset]
-            })
+            let trimmed = trim_with_checkpoint(
+                &source[..prefix_char_boundary(source, SCAN_BYTES)],
+                checkpoint,
+            )?;
+            self.best_fragment_with_checkpoint(trimmed, checkpoint)?
+                .0
+                .map_or(source, |fragment| {
+                    &trimmed[fragment.start_offset..fragment.stop_offset]
+                })
         };
-        let end = selected
-            .char_indices()
-            .nth(char_limit)
-            .map_or(selected.len(), |(offset, _)| offset);
-        &selected[..end]
+        let end = prefix_chars_with_checkpoint(selected, char_limit, checkpoint)?;
+        checkpoint()?;
+        Ok(&selected[..end])
     }
 
-    fn best_fragment(&mut self, source: &str) -> (Option<FragmentCandidate>, usize) {
+    fn best_fragment_with_checkpoint<E>(
+        &mut self,
+        source: &str,
+        checkpoint: &impl Fn() -> Result<(), E>,
+    ) -> Result<(Option<FragmentCandidate>, usize), E> {
         let mut current = FragmentCandidate::new(0);
         let mut best = None;
         let mut fallback_stop = 0;
         let max_chars = self.config.max_chars;
         let term_weights = &self.term_weights;
 
-        self.analyzer.analyze(source, &mut |token| {
-            debug_assert!(token.offset_from <= token.offset_to);
-            debug_assert!(source.is_char_boundary(token.offset_from));
-            debug_assert!(source.is_char_boundary(token.offset_to));
+        self.analyzer
+            .analyze_with_checkpoint(source, checkpoint, &mut |token| {
+                debug_assert!(token.offset_from <= token.offset_to);
+                debug_assert!(source.is_char_boundary(token.offset_from));
+                debug_assert!(source.is_char_boundary(token.offset_to));
 
-            if token.offset_to <= max_chars {
-                fallback_stop = token.offset_to;
-            }
-            if token.offset_to.saturating_sub(current.start_offset) > max_chars {
-                let completed =
-                    std::mem::replace(&mut current, FragmentCandidate::new(token.offset_from));
-                retain_better_candidate(&mut best, completed);
-            }
-            current.add_token(token, term_weights, token.text.len() <= MAX_TERM_BYTES);
-        });
+                if token.offset_to <= max_chars {
+                    fallback_stop = token.offset_to;
+                }
+                if token.offset_to.saturating_sub(current.start_offset) > max_chars {
+                    let completed =
+                        std::mem::replace(&mut current, FragmentCandidate::new(token.offset_from));
+                    retain_better_candidate(&mut best, completed);
+                }
+                current.add_token(token, term_weights, token.text.len() <= MAX_TERM_BYTES);
+                Ok(())
+            })?;
         retain_better_candidate(&mut best, current);
-        (best, fallback_stop)
+        Ok((best, fallback_stop))
     }
 }
 
@@ -276,12 +342,12 @@ impl FragmentCandidate {
 
     fn add_token(
         &mut self,
-        token: &AnalyzedToken,
+        token: AnalyzedTokenRef<'_>,
         terms: &BTreeMap<String, f32>,
         score_eligible: bool,
     ) {
         self.stop_offset = token.offset_to;
-        if score_eligible && let Some(score) = terms.get(token.text.as_str()) {
+        if score_eligible && let Some(score) = terms.get(token.text) {
             self.score += score;
             self.highlighted.push(token.offset_from..token.offset_to);
         }
@@ -307,7 +373,13 @@ fn compare_candidates(left: &FragmentCandidate, right: &FragmentCandidate) -> Or
         .then_with(|| right.stop_offset.cmp(&left.stop_offset))
 }
 
-fn render_fragment(source: &str, fragment: &FragmentCandidate, config: &SnippetConfig) -> String {
+fn render_fragment<E>(
+    source: &str,
+    fragment: &FragmentCandidate,
+    config: &SnippetConfig,
+    checkpoint: &impl Fn() -> Result<(), E>,
+) -> Result<String, E> {
+    checkpoint()?;
     let text = &source[fragment.start_offset..fragment.stop_offset];
     let relative = fragment
         .highlighted
@@ -317,15 +389,17 @@ fn render_fragment(source: &str, fragment: &FragmentCandidate, config: &SnippetC
     let mut output = String::new();
     let mut cursor = 0;
     for range in highlighted {
+        checkpoint()?;
         let (start, end) = (range.start, range.end);
-        push_escaped_html(&mut output, &text[cursor..start]);
+        push_escaped_html(&mut output, &text[cursor..start], checkpoint)?;
         output.push_str(&config.highlight_prefix);
-        push_escaped_html(&mut output, &text[start..end]);
+        push_escaped_html(&mut output, &text[start..end], checkpoint)?;
         output.push_str(&config.highlight_postfix);
         cursor = end;
     }
-    push_escaped_html(&mut output, &text[cursor..]);
-    output
+    push_escaped_html(&mut output, &text[cursor..], checkpoint)?;
+    checkpoint()?;
+    Ok(output)
 }
 
 fn collapse_overlapping_ranges(
@@ -356,8 +430,14 @@ fn prefix_char_boundary(text: &str, max_bytes: usize) -> usize {
     boundary
 }
 
-fn push_escaped_html(output: &mut String, text: &str) {
-    for character in text.chars() {
+fn push_escaped_html<E>(
+    output: &mut String,
+    text: &str,
+    checkpoint: &impl Fn() -> Result<(), E>,
+) -> Result<(), E> {
+    let mut next_checkpoint = ANALYSIS_CHECKPOINT_BYTES;
+    for (offset, character) in text.char_indices() {
+        analysis_checkpoint(offset, &mut next_checkpoint, checkpoint)?;
         match character {
             '"' => output.push_str("&quot;"),
             '&' => output.push_str("&amp;"),
@@ -367,6 +447,59 @@ fn push_escaped_html(output: &mut String, text: &str) {
             _ => output.push(character),
         }
     }
+    Ok(())
+}
+
+fn infallible<T>(result: Result<T, Infallible>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(never) => match never {},
+    }
+}
+
+fn trim_with_checkpoint<'s, E>(
+    source: &'s str,
+    checkpoint: &impl Fn() -> Result<(), E>,
+) -> Result<&'s str, E> {
+    checkpoint()?;
+    let mut start = 0;
+    let mut next_checkpoint = ANALYSIS_CHECKPOINT_BYTES;
+    for (offset, character) in source.char_indices() {
+        analysis_checkpoint(offset, &mut next_checkpoint, checkpoint)?;
+        if !character.is_whitespace() {
+            break;
+        }
+        start = offset + character.len_utf8();
+    }
+    let mut end = source.len();
+    let mut next_checkpoint = ANALYSIS_CHECKPOINT_BYTES;
+    for (offset, character) in source[start..].char_indices().rev() {
+        analysis_checkpoint(
+            source.len() - start - offset,
+            &mut next_checkpoint,
+            checkpoint,
+        )?;
+        if !character.is_whitespace() {
+            break;
+        }
+        end = start + offset;
+    }
+    Ok(&source[start..end])
+}
+
+fn prefix_chars_with_checkpoint<E>(
+    source: &str,
+    char_limit: usize,
+    checkpoint: &impl Fn() -> Result<(), E>,
+) -> Result<usize, E> {
+    let mut next_checkpoint = ANALYSIS_CHECKPOINT_BYTES;
+    for (ordinal, (offset, _)) in source.char_indices().enumerate() {
+        analysis_checkpoint(offset, &mut next_checkpoint, checkpoint)?;
+        if ordinal == char_limit {
+            return Ok(offset);
+        }
+    }
+    Ok(source.len())
 }
 
 #[cfg(test)]
@@ -612,6 +745,103 @@ mod tests {
             generator.snippet("gamma rust").as_deref(),
             Some("<b>rust</b>")
         );
+    }
+
+    #[test]
+    fn checked_snippets_preserve_late_matches_without_truncating_source() {
+        let source = format!("{} target", "X".repeat(80_000));
+        for analyzer in [
+            Analyzer::FrankensearchDefault,
+            Analyzer::FrankensearchCjkBigrams,
+            Analyzer::CassHyphenNormalize,
+            Analyzer::CassPrefixNormalize,
+        ] {
+            let mut generator = generator(analyzer, &[("target", 1)], 200);
+            let polls = std::cell::Cell::new(0);
+            let snippet = generator
+                .snippet_with_checkpoint(&source, &|| {
+                    polls.set(polls.get() + 1);
+                    Ok::<(), &'static str>(())
+                })
+                .expect("checked late match");
+            assert_eq!(snippet.as_deref(), Some("<b>target</b>"), "{analyzer:?}");
+            assert!(polls.get() > 16, "a long token must poll before emission");
+        }
+    }
+
+    #[test]
+    fn checked_snippets_cancel_inside_one_source_and_remain_reusable() {
+        let sources = [
+            format!("{} target", "X".repeat(80_000)),
+            format!("{} target", "搜".repeat(30_000)),
+            format!("{}target", "\u{2003}".repeat(30_000)),
+            format!("target{}", "\u{2003}".repeat(30_000)),
+            "! ".repeat(40_000),
+            "\u{2003}".repeat(30_000),
+        ];
+        for analyzer in [
+            Analyzer::FrankensearchDefault,
+            Analyzer::FrankensearchCjkBigrams,
+            Analyzer::CassHyphenNormalize,
+            Analyzer::CassPrefixNormalize,
+        ] {
+            let mut generator = generator(analyzer, &[("target", 1)], 200);
+            for source in &sources {
+                let expected = generator.snippet(source);
+                let polls = std::cell::Cell::new(0);
+                let cancelled = generator.snippet_with_checkpoint(source, &|| {
+                    let ordinal = polls.get() + 1;
+                    polls.set(ordinal);
+                    if ordinal == 3 {
+                        Err("cancelled")
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert_eq!(cancelled, Err("cancelled"), "{analyzer:?}");
+                assert_eq!(polls.get(), 3);
+                assert_eq!(
+                    generator.snippet(source),
+                    expected,
+                    "retry after cancellation"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn checked_snippets_discard_a_cancelled_rendered_fragment() {
+        let source = "target & <tag> ".repeat(1_000);
+        let mut generator = generator(
+            Analyzer::FrankensearchDefault,
+            &[("target", 1)],
+            source.len(),
+        );
+        let polls = std::cell::Cell::new(0_u64);
+        let expected = generator
+            .snippet_with_checkpoint(&source, &|| {
+                polls.set(polls.get() + 1);
+                Ok::<(), &'static str>(())
+            })
+            .expect("complete checked render");
+        assert!(
+            polls.get() > 1_000,
+            "the complete render visits every highlight"
+        );
+        let fail_at = polls.get() - 1;
+        polls.set(0);
+        let cancelled = generator.snippet_with_checkpoint(&source, &|| {
+            let ordinal = polls.get() + 1;
+            polls.set(ordinal);
+            if ordinal == fail_at {
+                Err("render cancelled")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(cancelled, Err("render cancelled"));
+        assert_eq!(polls.get(), fail_at);
+        assert_eq!(generator.snippet(&source), expected);
     }
 
     #[cfg(feature = "tantivy-oracle")]
