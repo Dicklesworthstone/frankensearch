@@ -100,9 +100,9 @@ use crate::query::{
     canonicalize_query, classify_query, validate_index_capabilities,
 };
 use crate::quiver::{
-    BlockMaxError, DocLenCodecError, DocLenField, DocLenSection, NumericField, NumericSection,
-    NumericValue, PositionCodecError, PositionList, Posting, PostingCodecError, PostingList,
-    SnapshotFieldStats, StoredMetaCodecError,
+    BlockMaxError, DocLenCodecError, DocLenField, DocLenSection, NumericEntries, NumericField,
+    NumericSection, NumericValue, PositionCodecError, PositionList, Posting, PostingCodecError,
+    PostingList, SnapshotFieldStats, StoredMetaCodecError,
 };
 use crate::schema::{Analyzer, DEFAULT_SCHEMA, FieldKind, SchemaDescriptor};
 use crate::scribe::{
@@ -5166,7 +5166,7 @@ struct QueryWorkShape {
     wildcard_glob_scans: u64,
     exact_glob_scans: u64,
     string_range_expansions: u64,
-    delta_numeric_scans: u64,
+    numeric_scans: u64,
     phrase_streams: u64,
     phrase_fields: u64,
 }
@@ -5271,7 +5271,7 @@ impl QueryWorkShape {
                         self.string_range_expansions =
                             self.string_range_expansions.saturating_add(1);
                     } else {
-                        self.delta_numeric_scans = self.delta_numeric_scans.saturating_add(1);
+                        self.numeric_scans = self.numeric_scans.saturating_add(1);
                     }
                 }
                 QueryNode::Glob { field_ids, pattern } => {
@@ -5290,7 +5290,7 @@ impl QueryWorkShape {
                     if !values.is_empty()
                         && query_field_kind(schema, *field_id)?.has_numeric_column()
                     {
-                        self.delta_numeric_scans = self.delta_numeric_scans.saturating_add(1);
+                        self.numeric_scans = self.numeric_scans.saturating_add(1);
                     }
                     let strings = values
                         .iter()
@@ -17632,7 +17632,7 @@ fn query_work_upper_bound(
     let mut posting_blocks_per_stream = 0_u64;
     let mut dictionary_blocks = 0_u64;
     let mut delta_dictionary_blocks = 0_u64;
-    let mut delta_numeric_blocks = 0_u64;
+    let mut numeric_blocks = 0_u64;
     let mut string_range_term_ceiling = 0_u64;
     for segment in keeper.segments() {
         // Sealed cursors still visit tombstoned physical postings and phrase
@@ -17642,6 +17642,8 @@ fn query_work_upper_bound(
         // dictionary admission retains a wire-derived per-term block bound.
         let docs = u64::from(segment.at_seal_doc_count());
         physical_docs = physical_docs.saturating_add(docs);
+        numeric_blocks =
+            numeric_blocks.saturating_add(docs.div_ceil(u64::from(NUMERIC_BLOCK_ROWS)));
         let (docid_lo, docid_hi) = QueryLeaf::Sealed(segment).docid_range();
         all_blocks_per_stream = all_blocks_per_stream.saturating_add(
             docid_hi
@@ -17680,8 +17682,8 @@ fn query_work_upper_bound(
                 .div_ceil(ALL_LOGICAL_BLOCK_DOCIDS),
         );
         posting_blocks_per_stream = posting_blocks_per_stream.saturating_add(docs.div_ceil(128));
-        delta_numeric_blocks =
-            delta_numeric_blocks.saturating_add(docs.div_ceil(u64::from(DELTA_NUMERIC_BLOCK_ROWS)));
+        numeric_blocks =
+            numeric_blocks.saturating_add(docs.div_ceil(u64::from(NUMERIC_BLOCK_ROWS)));
         let terms = u64::try_from(delta.segment().term_count()).unwrap_or(u64::MAX);
         dictionary_blocks = dictionary_blocks.saturating_add(terms.div_ceil(16));
         delta_dictionary_blocks = delta_dictionary_blocks.saturating_add(terms.div_ceil(16));
@@ -17766,11 +17768,7 @@ fn query_work_upper_bound(
 
     Ok(segment_count
         .saturating_add(all_blocks)
-        .saturating_add(
-            shape
-                .delta_numeric_scans
-                .saturating_mul(delta_numeric_blocks),
-        )
+        .saturating_add(shape.numeric_scans.saturating_mul(numeric_blocks))
         .saturating_add(posting_blocks)
         .saturating_add(scanned_dictionary_blocks)
         .saturating_add(indexed_dictionary_blocks)
@@ -20069,6 +20067,7 @@ fn lower_leaf_numeric_range<'a>(
             // both made a tombstoned segment fail a valid query (#49).
             materialize_live_numeric_range(
                 cx,
+                checkpoint,
                 leaf,
                 field,
                 lower,
@@ -20099,8 +20098,10 @@ fn lower_leaf_numeric_range<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialize_live_numeric_range<'a>(
     cx: &Cx,
+    checkpoint: &QueryCheckpointHandle<'_>,
     leaf: QueryLeaf<'a>,
     field: NumericField<'_>,
     lower: Bound<NumericValue>,
@@ -20109,8 +20110,6 @@ fn materialize_live_numeric_range<'a>(
     live_num_docs: u32,
     score: f32,
 ) -> Result<ReferenceScorer<'a>, QuillIndexError> {
-    const CANCEL_CHECK_MASK: usize = 1_023;
-
     check_cancel(cx, "numeric range")?;
     let entries = field
         .range_entries(lower, upper)
@@ -20124,21 +20123,12 @@ fn materialize_live_numeric_range<'a>(
     let covers_every_document = value_count
         == usize::try_from(column_num_docs).unwrap_or(usize::MAX)
         && entries.len() == value_count;
-    let mut docids = Vec::new();
-    docids
-        .try_reserve_exact(entries.len())
-        .map_err(|_| invalid_state("could not allocate live numeric range docids"))?;
-    for (index, entry) in entries.enumerate() {
-        if index & CANCEL_CHECK_MASK == 0 {
-            check_cancel(cx, "numeric range")?;
-        }
-        if leaf.is_live_document(entry.docid()) {
-            docids.push(entry.docid());
-        }
-    }
+    let mut remaining_in_block = 0;
+    let docids =
+        collect_numeric_range_docids(checkpoint, entries, &mut remaining_in_block, |docid| {
+            leaf.is_live_document(docid)
+        })?;
     check_cancel(cx, "numeric range")?;
-    docids.sort_unstable();
-    docids.dedup();
     ReferenceScorer::materialized_numeric_range(
         field.field_ord(),
         docids,
@@ -20406,7 +20396,49 @@ const fn numeric_order_key(value: NumericValue) -> u64 {
     }
 }
 
-const DELTA_NUMERIC_BLOCK_ROWS: u8 = 128;
+const NUMERIC_BLOCK_ROWS: u8 = 128;
+
+/// Admit a numeric predicate's physical entries before materializing them.
+///
+/// Equality ranges in one set share their final partial block: the values are
+/// deduplicated before lowering, so their disjoint entry runs visit at most the
+/// column's physical row count. A range uses its own counter. Tombstoned rows
+/// still consume work even when the caller excludes them from the result.
+fn collect_numeric_range_docids(
+    checkpoint: &QueryCheckpointHandle<'_>,
+    mut entries: NumericEntries<'_>,
+    remaining_in_block: &mut u8,
+    mut include: impl FnMut(u32) -> bool,
+) -> Result<Vec<u32>, QuillIndexError> {
+    checkpoint.admit(QueryWorkKind::PostingBlock, 0)?;
+    let mut docids = Vec::new();
+    while entries.len() != 0 {
+        if *remaining_in_block == 0 {
+            checkpoint.admit(QueryWorkKind::PostingBlock, 1)?;
+            *remaining_in_block = NUMERIC_BLOCK_ROWS;
+        } else {
+            checkpoint.admit(QueryWorkKind::PostingBlock, 0)?;
+        }
+        // Reserve only work that this request has admitted. Reserving the
+        // entire matching run first lets a tiny fuel budget allocate a full
+        // corpus-sized result before refusing its first numeric block.
+        let rows = usize::from(*remaining_in_block).min(entries.len());
+        docids
+            .try_reserve(rows)
+            .map_err(|_| invalid_state("could not allocate admitted numeric docids"))?;
+        for entry in entries.by_ref().take(rows) {
+            *remaining_in_block -= 1;
+            if include(entry.docid()) {
+                docids.push(entry.docid());
+            }
+        }
+    }
+    checkpoint.admit(QueryWorkKind::PostingBlock, 0)?;
+    docids.sort_unstable();
+    docids.dedup();
+    checkpoint.admit(QueryWorkKind::PostingBlock, 0)?;
+    Ok(docids)
+}
 
 fn visit_delta_numeric_column(
     checkpoint: &QueryCheckpointHandle<'_>,
@@ -20422,7 +20454,7 @@ fn visit_delta_numeric_column(
     let mut present = 0;
     while rows.len() != 0 {
         checkpoint.admit(QueryWorkKind::PostingBlock, 1)?;
-        for (docid, value) in rows.by_ref().take(usize::from(DELTA_NUMERIC_BLOCK_ROWS)) {
+        for (docid, value) in rows.by_ref().take(usize::from(NUMERIC_BLOCK_ROWS)) {
             if let Some(value) = value {
                 present += 1;
                 visit(docid, value)?;
@@ -20597,6 +20629,7 @@ fn lower_leaf_numeric_set<'a>(
             // Same split as the range path: validate the persisted column
             // against its at-seal domain, score in the live one (#49).
             lower_numeric_field_set(
+                checkpoint,
                 field,
                 values,
                 segment.at_seal_doc_count(),
@@ -20641,6 +20674,7 @@ fn lower_leaf_numeric_set<'a>(
 }
 
 fn lower_numeric_field_set<'a>(
+    checkpoint: &QueryCheckpointHandle<'_>,
     field: NumericField<'_>,
     values: &[NumericValue],
     column_num_docs: u32,
@@ -20652,14 +20686,30 @@ fn lower_numeric_field_set<'a>(
     clauses
         .try_reserve_exact(values.len())
         .map_err(|_| invalid_state("could not allocate numeric set clauses"))?;
+    let mut remaining_in_block = 0;
     for &value in values {
-        clauses.push(ScorerClause::should(ReferenceScorer::numeric_range(
-            field,
-            Bound::Included(value),
-            Bound::Included(value),
-            column_num_docs,
-            live_num_docs,
-        )?));
+        let entries = field
+            .range_entries(Bound::Included(value), Bound::Included(value))
+            .map_err(ArgusError::from)?;
+        let docids =
+            collect_numeric_range_docids(checkpoint, entries, &mut remaining_in_block, |_| true)?;
+        // Preserve the existing equality scorer's physical matches and
+        // planning classification. The owning collector applies liveness;
+        // changing a set's child cost here can change Boolean score order.
+        let covers_every_document = field.len()
+            == usize::try_from(live_num_docs).unwrap_or(usize::MAX)
+            && u32::try_from(docids.len()).unwrap_or(u32::MAX) == live_num_docs;
+        clauses.push(ScorerClause::should(
+            ReferenceScorer::materialized_numeric_range(
+                field.field_ord(),
+                docids,
+                field.len(),
+                column_num_docs,
+                live_num_docs,
+                covers_every_document,
+                1.0,
+            )?,
+        ));
     }
     finish_numeric_set(clauses, boost, mode)
 }
@@ -40367,6 +40417,225 @@ mod tests {
                 assert_eq!(page.hits[0].score.to_bits(), 1.0_f32.to_bits());
             }
         });
+    }
+
+    fn sealed_numeric_filter_index(row_count: u32, budget: u64) -> QuillIndex {
+        let mut delta = DeltaSegment::new(DELTA_PARITY_SCHEMA, 0, usize::MAX).unwrap();
+        for docid in 0..row_count {
+            apply_typed_delta_document(
+                &mut delta,
+                docid,
+                &format!("numeric-{docid}"),
+                "present",
+                u64::from(docid),
+            );
+        }
+        typed_residency_index(
+            &[Arc::new(delta.freeze(0))],
+            &[],
+            QuillConfig {
+                query_fuel_budget: budget,
+                ..deterministic_config()
+            },
+        )
+    }
+
+    #[test]
+    fn sealed_numeric_filters_enforce_shared_work_budget() {
+        run_with_cx(|cx| async move {
+            for row_count in [128_u32, 129, 257] {
+                let blocks = u64::from(row_count).div_ceil(128);
+                let limited_index = sealed_numeric_filter_index(row_count, blocks);
+                let limited = limited_index.pin_search(&cx).unwrap();
+                let admitted_index = sealed_numeric_filter_index(row_count, blocks + 1);
+                let admitted = admitted_index.pin_search(&cx).unwrap();
+                let expected = (0..row_count).collect::<Vec<_>>();
+                for field in [2, 5] {
+                    let mut values = (0..row_count)
+                        .rev()
+                        .map(|value| QueryValue::U64(u64::from(value)))
+                        .collect::<Vec<_>>();
+                    values.push(QueryValue::U64(0));
+                    let queries = [
+                        Query::range(field, Bound::Unbounded, Bound::Unbounded),
+                        Query::set(field, values),
+                    ];
+                    for query in queries {
+                        let query = Query::boost(query, 2.5);
+                        let error = limited
+                            .collect_preparsed_docids(&cx, &query)
+                            .expect_err("sealed numeric rows must consume posting-block fuel");
+                        assert_eq!(
+                            fuel_diagnostics(&error),
+                            (blocks, blocks, 1, 0, blocks - 1, 0)
+                        );
+                        for exact_count in [false, true] {
+                            let error = limited
+                                .search_preparsed_paginated(&cx, &query, 2, 0, exact_count)
+                                .expect_err("ranked lowering shares the numeric work budget");
+                            assert_eq!(
+                                fuel_diagnostics(&error),
+                                (blocks, blocks, 1, 0, blocks - 1, 0)
+                            );
+                        }
+                        assert_eq!(
+                            admitted.collect_preparsed_docids(&cx, &query).unwrap(),
+                            expected
+                        );
+                        let offset = usize::try_from(row_count - 2).unwrap();
+                        let page = admitted
+                            .search_preparsed_paginated(&cx, &query, 2, offset, true)
+                            .unwrap();
+                        assert_eq!(page.total_count, Some(u64::from(row_count)));
+                        assert_eq!(
+                            page.hits
+                                .iter()
+                                .map(|hit| (hit.global_docid, hit.score.to_bits()))
+                                .collect::<Vec<_>>(),
+                            vec![
+                                (row_count - 2, 2.5_f32.to_bits()),
+                                (row_count - 1, 2.5_f32.to_bits()),
+                            ]
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn sealed_numeric_filters_charge_selected_entries_and_share_partial_blocks() {
+        run_with_cx(|cx| async move {
+            // One segment and one numeric block suffice for 128 matches,
+            // even when a set reaches them through 128 separate equalities.
+            let index = sealed_numeric_filter_index(257, 2);
+            let session = index.pin_search(&cx).unwrap();
+            let expected = (129..257_u32).collect::<Vec<_>>();
+            for field in [2, 5] {
+                let mut values = expected
+                    .iter()
+                    .rev()
+                    .map(|value| QueryValue::U64(u64::from(*value)))
+                    .collect::<Vec<_>>();
+                values.extend([QueryValue::U64(129), QueryValue::U64(256)]);
+                for query in [
+                    Query::range(
+                        field,
+                        Bound::Included(QueryValue::U64(129)),
+                        Bound::Unbounded,
+                    ),
+                    Query::set(field, values),
+                ] {
+                    assert_eq!(
+                        session.collect_preparsed_docids(&cx, &query).unwrap(),
+                        expected
+                    );
+                }
+            }
+
+            let empty_index = sealed_numeric_filter_index(257, 1);
+            let empty_session = empty_index.pin_search(&cx).unwrap();
+            for field in [2, 5] {
+                for query in [
+                    Query::range(
+                        field,
+                        Bound::Included(QueryValue::U64(257)),
+                        Bound::Unbounded,
+                    ),
+                    Query::set(field, vec![QueryValue::U64(257)]),
+                    Query::set(field, Vec::new()),
+                ] {
+                    assert!(
+                        empty_session
+                            .collect_preparsed_docids(&cx, &query)
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn sealed_numeric_materialization_observes_admission_and_cancellation() {
+        let index = sealed_numeric_filter_index(257, u64::MAX);
+        let snapshot = index.search_snapshot().unwrap();
+        let segment = snapshot.keeper_snapshot().segments().first().unwrap();
+        let manifest = segment.manifest();
+        let section = NumericSection::parse(
+            required_section(segment, SectionKind::NUMERIC).unwrap(),
+            DELTA_PARITY_SCHEMA,
+            manifest.docid_lo,
+            manifest.docid_hi,
+        )
+        .unwrap();
+        let field = section.field(2).unwrap();
+        let cx = Cx::for_testing();
+        let checkpoint: QueryCheckpointHandle<'_> =
+            index
+                .reader
+                .query_checkpoint(&cx, "sealed numeric materialization", 0, u64::MAX);
+        let mut visited = 0;
+        let mut remaining_in_block = 0;
+        let error = collect_numeric_range_docids(
+            &checkpoint,
+            field
+                .range_entries(Bound::Unbounded, Bound::Unbounded)
+                .unwrap(),
+            &mut remaining_in_block,
+            |_| {
+                visited += 1;
+                true
+            },
+        )
+        .expect_err("no numeric row may be collected before block admission");
+        assert_eq!(visited, 0);
+        assert_eq!(fuel_diagnostics(&error), (0, 0, 0, 0, 0, 0));
+
+        let cancelled = Cx::for_testing();
+        let checkpoint: QueryCheckpointHandle<'_> = index.reader.query_checkpoint(
+            &cancelled,
+            "sealed numeric materialization",
+            u64::MAX,
+            0,
+        );
+        let mut visited = 0;
+        let mut remaining_in_block = 0;
+        let error = collect_numeric_range_docids(
+            &checkpoint,
+            field
+                .range_entries(Bound::Unbounded, Bound::Unbounded)
+                .unwrap(),
+            &mut remaining_in_block,
+            |_| {
+                visited += 1;
+                if visited == 128 {
+                    cancelled.set_cancel_requested(true);
+                }
+                true
+            },
+        )
+        .expect_err("cancellation must be observed between admitted numeric blocks");
+        assert_eq!(visited, 128);
+        assert!(matches!(
+            error,
+            QuillIndexError::Cancelled {
+                phase: "sealed numeric materialization"
+            }
+        ));
+        assert!(matches!(
+            collect_numeric_range_docids(
+                &checkpoint,
+                field
+                    .range_entries(Bound::Included(NumericValue::U64(257)), Bound::Unbounded,)
+                    .unwrap(),
+                &mut remaining_in_block,
+                |_| true,
+            ),
+            Err(QuillIndexError::Cancelled {
+                phase: "sealed numeric materialization"
+            })
+        ));
     }
 
     #[test]
