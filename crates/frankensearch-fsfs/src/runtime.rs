@@ -1032,6 +1032,8 @@ enum DashboardSearchStage {
     Idle,
     Lexical,
     SemanticFast,
+    SemanticQuality,
+    QualitySearchFailed,
     HashControl,
     QualitySkipped,
     QualityRefined,
@@ -1045,6 +1047,8 @@ impl DashboardSearchStage {
             Self::Idle => "idle",
             Self::Lexical => "lexical",
             Self::SemanticFast => "semantic_fast",
+            Self::SemanticQuality => "semantic_quality",
+            Self::QualitySearchFailed => "quality_search_failed",
             Self::HashControl => "hash_control",
             Self::QualitySkipped => "quality_skipped",
             Self::QualityRefined => "quality_refined",
@@ -9835,7 +9839,7 @@ impl FsfsRuntime {
 
         #[cfg(feature = "semantic-support")]
         {
-            let models = self.collect_model_statuses()?;
+            let models = self.collect_model_statuses_for(self.requested_search_mode())?;
             let fast_cached = models
                 .iter()
                 .any(|model| model.tier == "fast" && model.cached);
@@ -9843,6 +9847,28 @@ impl FsfsRuntime {
                 .iter()
                 .any(|model| model.tier == "quality" && model.cached);
 
+            if self.cli_input.quality_only {
+                if self.quality_disabled_by_policy() {
+                    return Ok(Some((
+                        "Search readiness: quality-only search requires a policy that permits quality work. Disable search.fast_only with --no-fast-only and select a quality-capable pressure profile; no fast or lexical fallback is used."
+                            .to_owned(),
+                        true,
+                    )));
+                }
+                return Ok(Some(if quality_cached {
+                    (
+                        "Search readiness: the quality model cache passed its registered manifest. Run `fsfs doctor --quality-only` to exercise its compiled loader; quality-only search uses the independent quality generation without a fast model."
+                            .to_owned(),
+                        false,
+                    )
+                } else {
+                    (
+                        "Search readiness: the required quality model cache did not pass its registered manifest. Install the configured quality model with `fsfs download-models`, then run `fsfs doctor --quality-only`; a fast model is not required."
+                            .to_owned(),
+                        true,
+                    )
+                }));
+            }
             if fast_cached && quality_cached && !self.quality_disabled_by_policy() {
                 return Ok(Some((
                     "Search readiness: fast and quality model caches passed their registered manifests. Run `fsfs doctor` to exercise both compiled loaders before indexing. Full search fails before Initial if the fast lane is unavailable; a generation that carries a quality tier (`vector/quality.fsvi`) emits INITIAL then REFINED, and one without it serves INITIAL only. A quality-only failure preserves Initial and emits an actionable RefinementFailed phase."
@@ -9874,10 +9900,20 @@ impl FsfsRuntime {
 
     fn published_generation_search_hint(&self) -> SearchResult<Option<String>> {
         let index_root = self.resolve_status_index_root()?;
-        if let Some(published) = Self::inspect_published_vector_generation(&index_root) {
+        let published = if self.cli_input.quality_only {
+            Self::inspect_published_quality_generation(&index_root)
+        } else {
+            Self::inspect_published_vector_generation(&index_root)
+        };
+        let tier = if self.cli_input.quality_only {
+            "quality "
+        } else {
+            ""
+        };
+        if let Some(published) = published {
             if published.is_hash_control {
                 return Ok(Some(format!(
-                    "Search readiness: published vector generation `{}` is a hash control artifact, not semantic search. Rebuild with a verified semantic embedder; installing a model alone cannot repair hash vectors.",
+                    "Search readiness: published {tier}vector generation `{}` is a hash control artifact, not semantic search. Rebuild with a verified semantic embedder; installing a model alone cannot repair hash vectors.",
                     published.id
                 )));
             }
@@ -9885,13 +9921,18 @@ impl FsfsRuntime {
         }
         let looks_like_index = index_root.join(FSFS_SENTINEL_FILE).exists()
             || index_root.join(FSFS_VECTOR_MANIFEST_FILE).exists()
+            || index_root.join(FSFS_VECTOR_QUALITY_INDEX_FILE).exists()
             || index_root.join(FSFS_LEXICAL_MANIFEST_FILE).exists()
             || index_root.join("lexical").exists();
         if looks_like_index {
-            return Ok(Some(
-                "Search readiness: this index has no readable vector generation. Run `fsfs index <dir>` to publish a semantic FSVI; model cache status alone is not a searchable semantic index."
-                    .to_owned(),
-            ));
+            let quality_flag = if self.cli_input.quality_only {
+                " --quality-only"
+            } else {
+                ""
+            };
+            return Ok(Some(format!(
+                "Search readiness: this index has no readable {tier}vector generation. Run `fsfs index <dir>{quality_flag}` to publish a semantic FSVI; model cache status alone is not a searchable semantic index."
+            )));
         }
         Ok(None)
     }
@@ -29652,7 +29693,7 @@ impl FsfsRuntime {
     async fn run_search_dashboard_tui(&self, cx: &Cx) -> SearchResult<()> {
         let mode = degraded_search_mode(
             self.config.pressure.degradation_override,
-            SearchExecutionMode::Full,
+            self.requested_search_mode(),
         )?;
         let no_color = self.cli_input.no_color || std::env::var_os("NO_COLOR").is_some();
         let status_payload = self.collect_status_payload()?;
@@ -30067,6 +30108,14 @@ impl FsfsRuntime {
             return;
         }
 
+        // An explicit quality-only request must never publish a lexical
+        // answer while waiting for inference. The ordinary idle gates still
+        // debounce typing; the quality tier is the only retrieval stage.
+        if self.cli_input.quality_only {
+            state.clear_search_results();
+            return;
+        }
+
         let lexical_limit = state.lexical_stage_result_limit();
         if let Ok(payloads) = self
             .refresh_search_dashboard_mode_with_limit(
@@ -30100,6 +30149,13 @@ impl FsfsRuntime {
         let query = state.query_input.value().trim().to_owned();
         if query.is_empty() {
             state.clear_pending_quality_refresh();
+            return;
+        }
+        if self.cli_input.quality_only {
+            // Quality is required here, not an optional refinement of fast
+            // hits. Do not demand a fast model, a lexical match or a model-cache
+            // heuristic before admitting the independently selected producer.
+            state.schedule_quality_refresh();
             return;
         }
         // Interactive search-as-you-type keeps single-token queries in a lexical-only
@@ -30196,6 +30252,32 @@ impl FsfsRuntime {
         normalized.split_whitespace().count() == 1
     }
 
+    async fn refresh_search_dashboard_quality_only(
+        &self,
+        cx: &Cx,
+        state: &mut SearchDashboardState,
+        resources: &mut SearchExecutionResources,
+    ) {
+        state.clear_pending_quality_refresh();
+        match self
+            .refresh_search_dashboard_mode(cx, state, SearchExecutionMode::QualityOnly, resources)
+            .await
+        {
+            Ok(payloads) => {
+                state.set_phase_payloads(payloads, vec![DashboardSearchStage::SemanticQuality]);
+                state.clamp_active_hit();
+            }
+            Err(_) => {
+                // Required-quality failure cannot leave a previous query's
+                // matches looking like this query's successful fallback.
+                state.phase_payloads.clear();
+                state.stage_chain = vec![DashboardSearchStage::QualitySearchFailed];
+                state.active_hit_index = 0;
+                state.context_scroll = 0;
+            }
+        }
+    }
+
     async fn refresh_search_dashboard_quality(
         &self,
         cx: &Cx,
@@ -30205,6 +30287,11 @@ impl FsfsRuntime {
         state.clear_pending_quality_refresh();
         let query = state.query_input.value().trim().to_owned();
         if query.is_empty() {
+            return;
+        }
+        if self.cli_input.quality_only {
+            self.refresh_search_dashboard_quality_only(cx, state, resources)
+                .await;
             return;
         }
         // Single-token interactive lane runs lexical-only for ranking, then hydrates
@@ -30282,6 +30369,13 @@ impl FsfsRuntime {
     ) {
         if state.query_input.value().trim().is_empty() {
             state.clear_search_results();
+            return;
+        }
+        if self.cli_input.quality_only {
+            state.pending_lexical_refresh = false;
+            state.pending_semantic_refresh = false;
+            self.refresh_search_dashboard_quality_only(cx, state, resources)
+                .await;
             return;
         }
         // Dashboard entry already refused a paused or metadata-only override.
@@ -30897,6 +30991,7 @@ Commands:
   download-models [model]   Download/verify embedding models
                             --verify-loader checks files and opens the exact model offline
   doctor                    Run local health checks
+  tui [--quality-only]      Search interactively; quality-only uses its independent tier
   recover [options]         Inspect, prepare, restore or repair a receipted generation (see recover --help)
   update [--check]          Check/apply binary updates
   completions <shell>       Generate shell completions
@@ -68329,6 +68424,59 @@ mod tests {
         assert_eq!(ready["semantic_admitted"], false);
         assert_eq!(ready["vector_generation_is_hash"], false);
         assert!(ready["vector_generation_id"].is_null());
+    }
+
+    #[test]
+    fn quality_only_search_hint_requires_its_own_vector_generation() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let index_root = temp.path().join("index");
+        fs::create_dir_all(index_root.join("lexical")).expect("lexical marker");
+        let fast_path = index_root.join(super::FSFS_VECTOR_INDEX_FILE);
+        fs::create_dir_all(fast_path.parent().unwrap()).unwrap();
+        VectorIndex::create(&fast_path, "fnv1a-256", 256)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let mut runtime = FsfsRuntime::new(FsfsConfig::default()).with_cli_input(CliInput {
+            command: CliCommand::Tui,
+            quality_only: true,
+            index_dir: Some(index_root.clone()),
+            ..CliInput::default()
+        });
+        let missing = runtime.published_generation_search_hint().unwrap().unwrap();
+        assert!(missing.contains("no readable quality vector generation"));
+        assert!(missing.contains("fsfs index <dir> --quality-only"));
+        assert!(
+            !missing.contains("hash control"),
+            "unrequested fast tier: {missing}"
+        );
+
+        VectorIndex::create(
+            &index_root.join(super::FSFS_VECTOR_QUALITY_INDEX_FILE),
+            "independent-quality",
+            3,
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        assert!(
+            runtime
+                .published_generation_search_hint()
+                .unwrap()
+                .is_none()
+        );
+
+        let hash_root = temp.path().join("hash-quality");
+        let quality_path = hash_root.join(super::FSFS_VECTOR_QUALITY_INDEX_FILE);
+        fs::create_dir_all(quality_path.parent().unwrap()).unwrap();
+        VectorIndex::create(&quality_path, "fnv1a-256", 256)
+            .unwrap()
+            .finish()
+            .unwrap();
+        runtime.cli_input.index_dir = Some(hash_root);
+        let hash = runtime.published_generation_search_hint().unwrap().unwrap();
+        assert!(hash.contains("published quality vector generation"));
+        assert!(hash.contains("hash control"));
     }
 
     #[test]

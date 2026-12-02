@@ -731,6 +731,7 @@ the configuration and run:
 fsfs index ~/projects --quality-only --no-fast-only --index-dir ./quality-store
 fsfs search "structured concurrency" --quality-only --no-fast-only --index-dir ./quality-store
 fsfs watch ~/projects --quality-only --no-fast-only --index-dir ./quality-store
+fsfs tui --quality-only --no-fast-only --index-dir ./quality-store
 ```
 
 An online `index` or `watch` command in an interactive table terminal offers
@@ -749,6 +750,13 @@ publish complete successors while existing readers keep their original snapshot.
 Bounded text edits embed only the changed quality documents. `append-batch`,
 `delete`, and `compact` preserve the stored topology. Use `--quality-only` when
 searching this store, since ordinary hybrid search requires a fast tier.
+
+The quality-only dashboard searches the independent quality tier after its
+typing debounce, including for single-word queries. It does not load the fast
+model or display interim lexical results. Filters and snippets use the same
+retained generation as the quality results; new queries adopt completed watch
+publications. Required-model or query failures clear the previous hits and
+report the error without substituting another retrieval mode.
 
 Quality-only indexing requires a pressure profile that permits quality and a
 complete-generation store on Linux or macOS. It refuses forced embedding deferral,

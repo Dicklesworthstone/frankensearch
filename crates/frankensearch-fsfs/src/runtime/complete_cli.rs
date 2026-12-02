@@ -2848,6 +2848,222 @@ mod tests {
     }
 
     #[cfg(feature = "semantic-support")]
+    fn quality_dashboard_fixture(parent: &Path) -> (FsfsRuntime, PathBuf, PathBuf) {
+        let (mut runtime, source, root) = fixture(parent);
+        runtime.config.search.fast_only = false;
+        runtime.config.search.quality_timeout_ms = 5_000;
+        runtime.config.indexing.model_dir = parent.join("missing-models").display().to_string();
+        "unused-invalid-fast-producer".clone_into(&mut runtime.config.indexing.fast_model);
+        "all-minilm-l6-v2".clone_into(&mut runtime.config.indexing.quality_model);
+        let mut input = runtime.cli_input.clone();
+        input.quality_only = true;
+        (runtime.with_cli_input(input), source, root)
+    }
+
+    #[cfg(feature = "semantic-support")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn complete_quality_only_tui_retains_independent_quality_across_publication() {
+        let scheduler = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 2)
+            .build()
+            .unwrap();
+        scheduler.block_on(async move {
+            let cx = Cx::current().expect("current-thread root installs a spawn-capable context");
+            let _embedders = RestoreDashboardEmbedders::install();
+            let fast_inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let quality_inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+            set_test_fast_embedder(Some(Arc::new(DashboardEmbedder {
+                identity: EmbeddingIdentityBundleV1::explicit_test_model("dashboard-fast", 3),
+                category: ModelCategory::StaticEmbedder,
+                recorded_texts: Some(Arc::clone(&fast_inputs)),
+            })));
+            set_test_quality_embedder(Some(Arc::new(DashboardEmbedder {
+                identity: EmbeddingIdentityBundleV1::explicit_test_model("dashboard-quality", 3),
+                category: ModelCategory::TransformerEmbedder,
+                recorded_texts: Some(Arc::clone(&quality_inputs)),
+            })));
+            let directory = tempfile::tempdir().unwrap();
+            let (runtime, source, root) = quality_dashboard_fixture(directory.path());
+            fs::write(source.join("alpha.md"), "original retained document").unwrap();
+            fs::write(source.join("excluded.rs"), "excluded source document").unwrap();
+            publish(&runtime, &cx, &root).await;
+            let mut input = runtime.cli_input.clone();
+            input.command = CliCommand::Tui;
+            input.target_path = None;
+            input.filter = Some("ext:md".to_owned());
+            let dashboard = runtime.clone().with_cli_input(input);
+            dashboard.validate_command_inputs(CliCommand::Tui).unwrap();
+            let mut live = dashboard
+                .open_live_retained_search(&cx, &root)
+                .await
+                .unwrap();
+            assert!(live.reader.resources.vector_index.is_none());
+            assert!(live.reader.resources.quality_vector_index.is_some());
+            let predecessor = live.generation().clone();
+            let before = sealed_inventory(predecessor.path());
+            assert!(
+                live.reader
+                    .runtime
+                    .published_generation_search_hint()
+                    .unwrap()
+                    .is_none(),
+                "the required quality generation is present without a fast artifact"
+            );
+            let hint = live.reader.runtime.search_mode_hint().unwrap().unwrap();
+            assert!(hint.contains("required quality model cache"));
+            assert!(!hint.contains("no readable"));
+            let status = live.reader.runtime.collect_status_payload().unwrap();
+            let mut state = SearchDashboardState::new(status, None, 10, true);
+            // No lexical match, and a single token: neither heuristic may
+            // replace the explicitly requested independent quality search.
+            state.query_input.set_value("meaningonly");
+            state.mark_query_dirty();
+            quality_inputs.lock().unwrap().clear();
+            {
+                let mut session = SearchDashboardSession::Retained(&mut live);
+                assert!(session.begin_query(&cx, &mut state).await);
+                let (runtime, resources) = session.parts();
+                runtime
+                    .refresh_search_dashboard_lexical(&cx, &mut state, resources)
+                    .await;
+                runtime
+                    .refresh_search_dashboard_semantic_fast(&cx, &mut state, resources)
+                    .await;
+            }
+            assert!(state.latest_hits().is_empty());
+            assert!(state.pending_quality_refresh);
+            assert_eq!(state.search_invocations, 0);
+            assert!(quality_inputs.lock().unwrap().is_empty());
+
+            fs::write(source.join("alpha.md"), "rewritten successor document").unwrap();
+            fs::write(source.join("beta.md"), "additional successor document").unwrap();
+            publish(&runtime, &cx, &root).await;
+            quality_inputs.lock().unwrap().clear();
+            {
+                let mut session = SearchDashboardSession::Retained(&mut live);
+                assert!(!session.refresh_idle(&cx, &mut state, false).await);
+                let (runtime, resources) = session.parts();
+                runtime
+                    .refresh_search_dashboard_quality(&cx, &mut state, resources)
+                    .await;
+            }
+            assert!(state.last_error.is_none(), "{:?}", state.last_error);
+            assert_eq!(
+                state.stage_chain,
+                vec![DashboardSearchStage::SemanticQuality]
+            );
+            let payload = state.latest_payload().unwrap();
+            assert_eq!(payload.phase, SearchOutputPhase::Initial);
+            assert_eq!(payload.skip_reason.as_deref(), Some("quality_only"));
+            assert_eq!(payload.hits.len(), 1);
+            assert_eq!(payload.hits[0].path, "alpha.md");
+            assert!(payload.hits[0].lexical_rank.is_none());
+            assert!(payload.hits[0].semantic_rank.is_some());
+            assert!(
+                payload.hits[0]
+                    .snippet
+                    .as_ref()
+                    .unwrap()
+                    .contains("original")
+            );
+            let blend = payload.semantic_blend.as_ref().unwrap();
+            assert!(blend.fast_embedder.is_empty());
+            assert_eq!(blend.quality_embedder, "dashboard-quality");
+            assert_eq!(live.generation(), &predecessor);
+
+            // The ANSI/full-refresh route must use the same required tier,
+            // while a new query can admit the complete successor atomically.
+            state.query_input.set_value("another meaning");
+            state.mark_query_dirty();
+            {
+                let mut session = SearchDashboardSession::Retained(&mut live);
+                assert!(session.begin_query(&cx, &mut state).await);
+                let (runtime, resources) = session.parts();
+                runtime
+                    .refresh_search_dashboard_full(&cx, &mut state, resources)
+                    .await;
+            }
+            assert!(state.last_error.is_none(), "{:?}", state.last_error);
+            assert_eq!(
+                state.stage_chain,
+                vec![DashboardSearchStage::SemanticQuality]
+            );
+            assert_eq!(state.latest_hits().len(), 2);
+            assert_ne!(live.generation(), &predecessor);
+            assert!(!state.pending_lexical_refresh);
+            assert!(!state.pending_semantic_refresh);
+            assert!(!state.pending_quality_refresh);
+            assert_eq!(
+                *quality_inputs.lock().unwrap(),
+                vec!["meaningonly".to_owned(), "another meaning".to_owned()]
+            );
+            assert!(fast_inputs.lock().unwrap().is_empty());
+            assert_eq!(sealed_inventory(predecessor.path()), before);
+        });
+    }
+
+    #[cfg(feature = "semantic-support")]
+    #[test]
+    fn complete_quality_only_tui_refuses_fallback_and_clears_stale_hits() {
+        let scheduler = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 2)
+            .build()
+            .unwrap();
+        scheduler.block_on(async move {
+            let cx = Cx::current().expect("current-thread root installs a spawn-capable context");
+            let _embedders = RestoreDashboardEmbedders::install();
+            let directory = tempfile::tempdir().unwrap();
+            let (runtime, _, root) = quality_dashboard_fixture(directory.path());
+            publish(&runtime, &cx, &root).await;
+            let mut reader = runtime.open_retained_search(&cx, &root).await.unwrap();
+            let status = reader.runtime.collect_status_payload().unwrap();
+            let mut state = SearchDashboardState::new(status, None, 10, true);
+            for refusal in ["exclusion", "pressure", "cancellation"] {
+                state.query_input.set_value("independent quality meaning");
+                reader
+                    .runtime
+                    .refresh_search_dashboard_full(&cx, &mut state, &mut reader.resources)
+                    .await;
+                assert!(state.last_error.is_none(), "{:?}", state.last_error);
+                assert_eq!(state.latest_hits().len(), 1);
+                let mut rejected = reader.runtime.clone();
+                match refusal {
+                    "exclusion" => {
+                        state.query_input.set_value("-sharedtoken");
+                    }
+                    "pressure" => {
+                        rejected.config.pressure.degradation_override =
+                            crate::config::DegradationOverrideMode::ForceLexicalOnly;
+                    }
+                    _ => {
+                        cx.set_cancel_requested(true);
+                    }
+                }
+                rejected
+                    .refresh_search_dashboard_full(&cx, &mut state, &mut reader.resources)
+                    .await;
+                assert!(state.last_error.is_some(), "{refusal} must refuse");
+                assert!(state.latest_hits().is_empty(), "{refusal} kept stale hits");
+                assert_eq!(
+                    state.stage_chain,
+                    vec![DashboardSearchStage::QualitySearchFailed]
+                );
+            }
+            state.query_input.set_value("");
+            state.mark_query_dirty();
+            reader
+                .runtime
+                .refresh_search_dashboard_lexical(&cx, &mut state, &mut reader.resources)
+                .await;
+            assert!(state.last_error.is_none());
+            assert!(state.latest_hits().is_empty());
+            assert!(!state.pending_semantic_refresh);
+            assert!(!state.pending_quality_refresh);
+        });
+    }
+
+    #[cfg(feature = "semantic-support")]
     #[test]
     fn complete_tui_stages_pin_vectors_lexical_and_snippets_across_publication() {
         let scheduler = asupersync::runtime::RuntimeBuilder::current_thread()

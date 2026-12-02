@@ -432,9 +432,13 @@ impl CliInput {
         }
         let reason = if !matches!(
             self.command,
-            CliCommand::Search | CliCommand::Index | CliCommand::Watch | CliCommand::Doctor
+            CliCommand::Search
+                | CliCommand::Index
+                | CliCommand::Watch
+                | CliCommand::Doctor
+                | CliCommand::Tui
         ) {
-            Some("--quality-only is only valid for search, index, watch and doctor commands")
+            Some("--quality-only is only valid for search, index, watch, doctor and tui commands")
         } else if self.overrides.fast_only == Some(true) {
             Some("quality-only and fast-only are mutually exclusive")
         } else if self.command == CliCommand::Index && self.complete_quality {
@@ -2329,6 +2333,7 @@ mod tests {
             vec!["watch", "--quality-only", "--fast-only"],
             vec!["serve", "--quality-only"],
             vec!["doctor", "--quality-only", "--fast-only"],
+            vec!["tui", "--quality-only", "--fast-only"],
         ] {
             let error = parse_cli_args(args).expect_err("invalid quality-only request");
             assert!(matches!(error, SearchError::InvalidConfig { field, .. }
@@ -2369,6 +2374,34 @@ mod tests {
             assert!(input.quality_only);
             assert_eq!(input.target_path.as_deref(), Some(Path::new("source")));
             assert_eq!(input.index_dir.as_deref(), Some(Path::new("store")));
+        }
+    }
+
+    #[test]
+    fn quality_only_tui_preserves_scope_and_display_options() {
+        for args in [
+            vec!["tui", "--quality-only", "--index-dir", "store"],
+            vec![
+                "--quality-only",
+                "tui",
+                "--index-dir",
+                "store",
+                "--no-fast-only",
+                "--filter",
+                "ext:md",
+                "--limit",
+                "7",
+            ],
+        ] {
+            let input = parse_cli_args(args).expect("quality-only dashboard");
+            assert_eq!(input.command, CliCommand::Tui);
+            assert!(input.quality_only);
+            assert_eq!(input.index_dir.as_deref(), Some(Path::new("store")));
+            if input.filter.is_some() {
+                assert_eq!(input.filter.as_deref(), Some("ext:md"));
+                assert_eq!(input.overrides.limit, Some(7));
+                assert_eq!(input.overrides.fast_only, Some(false));
+            }
         }
     }
 
