@@ -10,8 +10,8 @@ Status: Quill is the default lexical backend everywhere. The facade flip is
 `d117ce1f` (`lexical = ['quill']`), guarded by the CI QG-10 conformance guard
 (`19fdf98a`), with runtime identity pins (`72a6ade8`, `9d145a14`) and the
 published `frankensearch 0.4.x` line. `lexical-tantivy` is the pinned Tantivy
-oracle/interop lane, never a runtime fallback. `cass-compat` is the foreign
-schema-v8 carve-out. Owner ruling 2026-09-01 (recorded on
+oracle/interop lane, never a runtime fallback. `cass-compat` serves external
+CASS Tantivy indexes. Owner ruling 2026-09-01 (recorded on
 bd-quill-e7-integration-flip-d0tx).
 
 ## Module Map

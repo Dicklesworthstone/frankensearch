@@ -1361,9 +1361,10 @@ asupersync::test_utils::run_test_with_cx(|cx| async move {
 Notes:
 - Use `EmbedderStack::auto_detect_semantic_with` (or explicit `model2vec` + `fastembed`). `auto_detect` / `auto_detect_with` still return a hash-only stack when no model is present; that is a control policy, not a working semantic engine. `IndexBuilder` without an explicit stack already refuses that hash-only fallback.
 - Enable `quill` for the native bulk-built lexical index; use `lexical-tantivy` only for the explicit Tantivy oracle/comparator lane during migration.
-- Enable `cass-compat` only when interoperating with the external CASS tool's
-  schema-v8 Tantivy index at `<base>/index/v8/`. This foreign-format adapter is
-  not a Quill fallback and remains outside default builds.
+- Enable `cass-compat` to interoperate with the external CASS tool's Tantivy
+  index at `<base>/index/v9-unicode/`. Rebuild from the original session data
+  when upgrading from `index/v8/` so existing documents receive the Unicode
+  tokenizer. This adapter is opt-in.
 - Use `search_collect_with_text` or full `search(...)` when you need negation filtering (`-term`) and rerank text access.
 - Keep `TwoTierConfig` explicit in code for reproducible behavior across environments.
 - This path is proven with the real models, not doubles: the gate's `facade` stage runs `integration.rs::real_models_two_tier_search_yields_refined_through_the_public_api` (potion fast tier + MiniLM quality tier from the registered cache; INITIAL then REFINED with the quality tier searched). Reproduce locally with `FRANKENSEARCH_REQUIRE_SEMANTIC_E2E=1 cargo test -p frankensearch --features hybrid --test integration -- real_models`.
@@ -1836,7 +1837,7 @@ These are crate feature flags from `frankensearch/Cargo.toml`:
 | Persistent local indexing | `persistent` | `hybrid + storage` for durable metadata/queues |
 | Durable + self-healing stack | `durable` | `persistent + durability` |
 | Lexical-only library build | `quill` | pure-Rust Quill BM25 engine alone; since the flip, the `lexical` feature already selects Quill |
-| Tantivy oracle/migration lane | `lexical-tantivy` | explicit Tantivy-backed lexical path; `cass-compat` aliases it for external CASS schema-v8 interop |
+| Tantivy oracle/migration lane | `lexical-tantivy` | explicit Tantivy-backed lexical path; `cass-compat` aliases it for external CASS interop |
 | Full capability surface | `full` | `durable + rerank + ann + download + graph + api` |
 | Full stack + FTS5 storage backend | `full-fts5` | `full + fts5` for advanced local SQL FTS paths |
 

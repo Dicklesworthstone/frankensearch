@@ -44,10 +44,10 @@ Consumers receive results progressively via `SearchPhase` callbacks, so UIs can 
 | `hash` (default) | FNV-1a hash embedder, zero dependencies |
 | `model2vec` | potion-128M static embedder (fast tier) |
 | `fastembed` | MiniLM-L6-v2 ONNX embedder (quality tier) |
-| `lexical` | Pre-flip Tantivy BM25 compatibility lane |
+| `lexical` | Native Quill lexical engine via `quill` |
 | `quill` | Native Quill lexical engine and `IndexBuilder` integration |
 | `lexical-tantivy` | Explicit Tantivy facade/oracle and comparator lane |
-| `cass-compat` | External CASS schema-v8 Tantivy-format interoperability; not a Quill fallback |
+| `cass-compat` | Interoperate with the external CASS tool's Tantivy index |
 | `rerank` | FlashRank cross-encoder reranking |
 | `ann` | HNSW approximate nearest-neighbor index |
 | `download` | Model auto-download from HuggingFace |

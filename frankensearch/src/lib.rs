@@ -148,7 +148,7 @@
 //! | `lexical`    | Native Quill production lexical backend                |
 //! | `quill`      | Native Quill lexical engine and builder integration     |
 //! | `lexical-tantivy` | Explicit Tantivy oracle/comparator surface       |
-//! | `cass-compat` | External CASS schema-v8 Tantivy-format interoperability |
+//! | `cass-compat` | Interoperate with the external CASS tool's Tantivy index |
 //! | `rerank`     | `FlashRank` cross-encoder reranking                    |
 //! | `ann`        | HNSW approximate nearest-neighbor index                |
 //! | `download`   | Model auto-download from `HuggingFace` via asupersync  |

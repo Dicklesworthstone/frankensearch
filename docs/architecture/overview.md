@@ -10,7 +10,7 @@ This document is the contributor-facing map of the current `frankensearch` works
 | `frankensearch-embed` | Embedder implementations (hash control, Model2Vec/potion, FastEmbed/MiniLM, native multilingual) and model discovery/cache/download glue |
 | `frankensearch-index` | FSVI vector format, brute-force search, optional `ann` via `frankenhnsw`, and opt-in in-tree `native_hnsw` routes for admitted v2 tiers; index builders |
 | `frankensearch-quill` | Native pure-Rust BM25 lexical engine (FSLX segments, delta-visible indexing); the default lexical backend behind the facade `lexical`/`quill` features and the only one `fsfs` ships |
-| `frankensearch-lexical` | Tantivy-backed lexical implementation, retained as the pinned conformance oracle (`lexical-tantivy`) and for external CASS schema-v8 interop (`cass-compat`); not in default builds |
+| `frankensearch-lexical` | Optional Tantivy-backed lexical implementation for the pinned conformance oracle (`lexical-tantivy`) and external CASS Tantivy index interoperability (`cass-compat`) |
 | `frankensearch-quill-gauntlet` | Differential conformance / metamorphic / perf gauntlet certifying Quill against the Tantivy oracle (`publish = false`) |
 | `frankensearch-fusion` | RRF fusion, blending, progressive two-tier search orchestration (`TwoTierSearcher`) |
 | `frankensearch-rerank` | Optional cross-encoder reranking: pure-Rust frankentorch `native` backend used by the library and `fsfs search --rerank`; FastEmbed/ONNX is a separate optional library backend |

@@ -176,11 +176,13 @@ requires a fresh receipt.
 
 ## CASS compatibility retirement register
 
-`cass-compat` is a foreign-format interop lane, not an incomplete Quill
-migration. The external CASS tool owns schema-v8 Tantivy indexes under
-`<base>/index/v8/`; `frankensearch-lexical::cass_compat` must continue reading
-and writing that format while the integration exists. The facade dependency
-chain is explicit:
+`cass-compat` serves the external CASS tool's Tantivy indexes.
+`frankensearch-lexical::cass_compat` reads and writes the current format under
+`<base>/index/v9-unicode/`. Moving from schema v8 requires rebuilding the
+lexical index from session data in the new directory. The adapter must continue
+to support CASS's Tantivy format while the integration exists.
+
+The facade uses the following dependency chain.
 
 ```text
 cass-compat -> lexical-tantivy -> frankensearch-lexical
@@ -188,8 +190,8 @@ cass-compat -> lexical-tantivy -> frankensearch-lexical
 
 The generic `lexical` feature is deliberately absent from this chain. Native
 Tantivy-format consumers import `frankensearch::lexical_tantivy`, so a later
-change to the facade-selected lexical backend cannot silently redirect foreign
-schema-v8 reads. The default facade feature set is only `hash`, so the
+change to the facade-selected lexical backend cannot silently redirect CASS
+Tantivy reads. The default facade feature set is only `hash`, so the
 compatibility chain must never enter a default build. CI protects both sides of
 the boundary: the dedicated `cass-compat` lane above compile-checks and
 executes its exact behavior test, while the all-features facade check prevents
@@ -198,7 +200,7 @@ the cfg-gated adapter from silently rotting.
 Delete the lane only after coordination with the CASS project confirms one of
 these external events:
 
-1. CASS migrates the integration from its schema-v8 Tantivy index to FSLX; or
+1. CASS migrates the integration from its Tantivy index to FSLX.
 2. CASS drops the frankensearch index integration.
 
 At that point, remove the facade feature and re-export, the dedicated smoke
