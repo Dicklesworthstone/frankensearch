@@ -145,6 +145,15 @@ const BUILT_IN_PROFILE_V11_CASS_SCHEMA_HASH: &str =
 // identity.
 const BUILT_IN_PROFILE_V12_QUILL_CRATE_VERSION: &str = "0.5.0";
 const BUILT_IN_PROFILE_V12_LEXICAL_CRATE_VERSION: &str = "0.5.0";
+// v13 is the CASS Unicode backport on the 0.4.0 adapters, retaining their
+// bounded edge-column ASCII prefixes. v14 binds the same analyzer on the
+// 0.5.0 adapters with v11's complete-field ASCII prefix protocol.
+const BUILT_IN_PROFILE_V13_CASS_ANALYZER_HASH: &str =
+    "ac6a0189c42663180e90ec9935c3bc7efb6ce8d1d9432f5310055d2c6ba91edd";
+const BUILT_IN_PROFILE_V13_CASS_SCHEMA_HASH: &str =
+    "fc70acd37470c3dc9a126583815b4a00af275bd59ae29140c8cc26ed1d6b0cec";
+const BUILT_IN_PROFILE_V14_CASS_SCHEMA_HASH: &str =
+    "5286a85306ab2085c2a04c1e5c205963a77389743d46cc3339b3770f0a9dc549";
 
 /// Closed engine family used by the cross-engine false-green guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -472,7 +481,9 @@ impl BuiltInEngineProfileReceipt {
     const V10_SCHEMA_VERSION: u32 = 10;
     const V11_SCHEMA_VERSION: u32 = 11;
     const V12_SCHEMA_VERSION: u32 = 12;
-    const CURRENT_SCHEMA_VERSION: u32 = Self::V12_SCHEMA_VERSION;
+    const V13_SCHEMA_VERSION: u32 = 13;
+    const V14_SCHEMA_VERSION: u32 = 14;
+    const CURRENT_SCHEMA_VERSION: u32 = Self::V14_SCHEMA_VERSION;
 
     #[cfg_attr(
         not(any(test, feature = "tantivy-oracle")),
@@ -506,7 +517,7 @@ impl BuiltInEngineProfileReceipt {
             3 => self.validate_stored_v3(engines),
             4 => self.validate_stored_v4(engines),
             5 => self.validate_stored_v5(engines),
-            6..=12 => self.validate_stored_release_profile(engines),
+            6..=14 => self.validate_stored_release_profile(engines),
             _ => Err(GauntletError::InvalidContract {
                 reason: "built-in engine profile receipt schema is unsupported".to_owned(),
             }),
@@ -625,6 +636,32 @@ impl BuiltInEngineProfileReceipt {
             BuiltInEngineProfile::Cass => crate::runner::SemanticContract {
                 analyzer_contract_hash: BUILT_IN_PROFILE_V2_CASS_ANALYZER_HASH.to_owned(),
                 schema_contract_hash: BUILT_IN_PROFILE_V11_CASS_SCHEMA_HASH.to_owned(),
+            },
+        }
+    }
+
+    /// v13's Unicode backport retains the 0.4.0 ASCII prefix protocol.
+    fn stored_semantic_contract_v5(&self) -> crate::runner::SemanticContract {
+        match self.profile {
+            BuiltInEngineProfile::ScalarShipping | BuiltInEngineProfile::ScalarG1a => {
+                self.stored_semantic_contract_v2()
+            }
+            BuiltInEngineProfile::Cass => crate::runner::SemanticContract {
+                analyzer_contract_hash: BUILT_IN_PROFILE_V13_CASS_ANALYZER_HASH.to_owned(),
+                schema_contract_hash: BUILT_IN_PROFILE_V13_CASS_SCHEMA_HASH.to_owned(),
+            },
+        }
+    }
+
+    /// v14 adds Unicode words to the 0.5.0 complete ASCII prefix protocol.
+    fn stored_semantic_contract_v6(&self) -> crate::runner::SemanticContract {
+        match self.profile {
+            BuiltInEngineProfile::ScalarShipping | BuiltInEngineProfile::ScalarG1a => {
+                self.stored_semantic_contract_v2()
+            }
+            BuiltInEngineProfile::Cass => crate::runner::SemanticContract {
+                analyzer_contract_hash: BUILT_IN_PROFILE_V13_CASS_ANALYZER_HASH.to_owned(),
+                schema_contract_hash: BUILT_IN_PROFILE_V14_CASS_SCHEMA_HASH.to_owned(),
             },
         }
     }
@@ -805,7 +842,7 @@ impl BuiltInEngineProfileReceipt {
 
     /// Release profiles, each with its own frozen adapter versions and
     /// semantic contract: v6 through v8 retain v2's, v9 and v10 carry v3's,
-    /// and v11 and v12 carry v4's.
+    /// v11 and v12 carry v4's, and v13/v14 bind distinct Unicode contracts.
     /// None admits another profile's identities.
     fn validate_stored_release_profile(
         &self,
@@ -847,10 +884,19 @@ impl BuiltInEngineProfileReceipt {
                 BUILT_IN_PROFILE_V12_LEXICAL_CRATE_VERSION,
                 self.stored_semantic_contract_v4(),
             ),
+            Self::V13_SCHEMA_VERSION => (
+                BUILT_IN_PROFILE_V10_QUILL_CRATE_VERSION,
+                BUILT_IN_PROFILE_V10_LEXICAL_CRATE_VERSION,
+                self.stored_semantic_contract_v5(),
+            ),
+            Self::V14_SCHEMA_VERSION => (
+                BUILT_IN_PROFILE_V12_QUILL_CRATE_VERSION,
+                BUILT_IN_PROFILE_V12_LEXICAL_CRATE_VERSION,
+                self.stored_semantic_contract_v6(),
+            ),
             _ => {
                 return Err(GauntletError::InvalidContract {
-                    reason: "expected built-in engine profile v6, v7, v8, v9, v10, v11 or v12"
-                        .to_owned(),
+                    reason: "expected built-in engine profile v6 through v14".to_owned(),
                 });
             }
         };
@@ -882,7 +928,7 @@ impl BuiltInEngineProfileReceipt {
             || engines.subject.source_dirty != engines.oracle.source_dirty
         {
             return Err(GauntletError::InvalidContract {
-                reason: "built-in engine profile receipt v6/v7/v8/v9/v10/v11/v12 does not match its stored adapter identities and semantic contract"
+                reason: "built-in engine profile receipt v6 through v14 does not match its stored adapter identities and semantic contract"
                     .to_owned(),
             });
         }
@@ -4858,12 +4904,14 @@ mod tests {
             | BuiltInEngineProfileReceipt::V8_SCHEMA_VERSION
             | BuiltInEngineProfileReceipt::V9_SCHEMA_VERSION
             | BuiltInEngineProfileReceipt::V10_SCHEMA_VERSION
-            | BuiltInEngineProfileReceipt::V11_SCHEMA_VERSION => BuiltInEngineProfileReceipt {
+            | BuiltInEngineProfileReceipt::V11_SCHEMA_VERSION
+            | BuiltInEngineProfileReceipt::V12_SCHEMA_VERSION
+            | BuiltInEngineProfileReceipt::V13_SCHEMA_VERSION => BuiltInEngineProfileReceipt {
                 schema_version,
                 profile,
                 subject_config: QuillConfigReceipt::from_config(config),
             },
-            BuiltInEngineProfileReceipt::V12_SCHEMA_VERSION => {
+            BuiltInEngineProfileReceipt::V14_SCHEMA_VERSION => {
                 BuiltInEngineProfileReceipt::new(profile, config)
             }
             _ => panic!("unsupported test profile schema {schema_version}"),
@@ -4887,6 +4935,12 @@ mod tests {
             BuiltInEngineProfileReceipt::V11_SCHEMA_VERSION
             | BuiltInEngineProfileReceipt::V12_SCHEMA_VERSION => {
                 receipt.stored_semantic_contract_v4()
+            }
+            BuiltInEngineProfileReceipt::V13_SCHEMA_VERSION => {
+                receipt.stored_semantic_contract_v5()
+            }
+            BuiltInEngineProfileReceipt::V14_SCHEMA_VERSION => {
+                receipt.stored_semantic_contract_v6()
             }
             _ => unreachable!("validated above"),
         };
@@ -4920,11 +4974,13 @@ mod tests {
                 BUILT_IN_PROFILE_V9_LEXICAL_CRATE_VERSION,
             ),
             BuiltInEngineProfileReceipt::V10_SCHEMA_VERSION
-            | BuiltInEngineProfileReceipt::V11_SCHEMA_VERSION => (
+            | BuiltInEngineProfileReceipt::V11_SCHEMA_VERSION
+            | BuiltInEngineProfileReceipt::V13_SCHEMA_VERSION => (
                 BUILT_IN_PROFILE_V10_QUILL_CRATE_VERSION,
                 BUILT_IN_PROFILE_V10_LEXICAL_CRATE_VERSION,
             ),
-            BuiltInEngineProfileReceipt::V12_SCHEMA_VERSION => (
+            BuiltInEngineProfileReceipt::V12_SCHEMA_VERSION
+            | BuiltInEngineProfileReceipt::V14_SCHEMA_VERSION => (
                 BUILT_IN_PROFILE_V12_QUILL_CRATE_VERSION,
                 BUILT_IN_PROFILE_V12_LEXICAL_CRATE_VERSION,
             ),
@@ -7333,7 +7389,7 @@ mod tests {
     }
 
     #[test]
-    fn built_in_profile_v12_is_current_while_v1_to_v11_remain_archive_only() {
+    fn built_in_profile_v14_is_current_while_v1_to_v13_remain_archive_only() {
         for profile in [
             BuiltInEngineProfile::ScalarShipping,
             BuiltInEngineProfile::ScalarG1a,
@@ -7351,6 +7407,8 @@ mod tests {
                 BuiltInEngineProfileReceipt::V9_SCHEMA_VERSION,
                 BuiltInEngineProfileReceipt::V10_SCHEMA_VERSION,
                 BuiltInEngineProfileReceipt::V11_SCHEMA_VERSION,
+                BuiltInEngineProfileReceipt::V12_SCHEMA_VERSION,
+                BuiltInEngineProfileReceipt::V13_SCHEMA_VERSION,
             ] {
                 let archived =
                     stored_profile_pair(profile, &QuillConfig::default(), archived_schema);
@@ -7367,14 +7425,50 @@ mod tests {
             let current = stored_profile_pair(
                 profile,
                 &QuillConfig::default(),
-                BuiltInEngineProfileReceipt::V12_SCHEMA_VERSION,
+                BuiltInEngineProfileReceipt::V14_SCHEMA_VERSION,
             );
             current
                 .validate_stored_contract()
-                .expect("v12 receipt remains independently replay-valid");
+                .expect("v14 receipt remains independently replay-valid");
             current
                 .validate_builtin_contract()
-                .expect("v12 receipt must match the current adapters");
+                .expect("v14 receipt must match the current adapters");
+            let v12 = stored_profile_pair(
+                profile,
+                &QuillConfig::default(),
+                BuiltInEngineProfileReceipt::V12_SCHEMA_VERSION,
+            );
+            let v13 = stored_profile_pair(
+                profile,
+                &QuillConfig::default(),
+                BuiltInEngineProfileReceipt::V13_SCHEMA_VERSION,
+            );
+            assert_eq!(
+                current.semantic_contract == v12.semantic_contract,
+                profile != BuiltInEngineProfile::Cass,
+                "Unicode changes exactly the CASS semantic contract"
+            );
+            assert_eq!(
+                current.semantic_contract == v13.semantic_contract,
+                profile != BuiltInEngineProfile::Cass,
+                "Unicode backport retains its distinct ASCII prefix contract"
+            );
+            let mut relabeled = current.clone();
+            relabeled.built_in_profile.as_mut().unwrap().schema_version =
+                BuiltInEngineProfileReceipt::V12_SCHEMA_VERSION;
+            assert_eq!(
+                relabeled.validate_stored_contract().is_err(),
+                profile == BuiltInEngineProfile::Cass,
+                "Unicode CASS evidence cannot be relabeled as ASCII-only"
+            );
+            let mut relabeled = v12.clone();
+            relabeled.built_in_profile.as_mut().unwrap().schema_version =
+                BuiltInEngineProfileReceipt::V14_SCHEMA_VERSION;
+            assert_eq!(
+                relabeled.validate_stored_contract().is_err(),
+                profile == BuiltInEngineProfile::Cass,
+                "ASCII-only CASS evidence cannot attest Unicode behavior"
+            );
             // The 0.5 release moves only the crate versions: every semantic
             // contract is v11's.
             let v11 = stored_profile_pair(
@@ -7382,9 +7476,9 @@ mod tests {
                 &QuillConfig::default(),
                 BuiltInEngineProfileReceipt::V11_SCHEMA_VERSION,
             );
-            assert_eq!(current.semantic_contract, v11.semantic_contract);
-            assert_ne!(current.subject.crate_version, v11.subject.crate_version);
-            assert_ne!(current.oracle.crate_version, v11.oracle.crate_version);
+            assert_eq!(v12.semantic_contract, v11.semantic_contract);
+            assert_ne!(v12.subject.crate_version, v11.subject.crate_version);
+            assert_ne!(v12.oracle.crate_version, v11.oracle.crate_version);
             let v10 = stored_profile_pair(
                 profile,
                 &QuillConfig::default(),
@@ -7445,7 +7539,7 @@ mod tests {
                 "historical CASS prefixes cannot attest the complete-field contract"
             );
 
-            let mut relabeled = current;
+            let mut relabeled = v12;
             relabeled.built_in_profile.as_mut().unwrap().schema_version =
                 BuiltInEngineProfileReceipt::V11_SCHEMA_VERSION;
             assert!(relabeled.validate_stored_contract().is_err());
@@ -7595,6 +7689,20 @@ mod tests {
     fn built_in_profile_v12_rejects_every_bound_identity_mutation() {
         assert_profile_rejects_every_bound_identity_mutation(
             BuiltInEngineProfileReceipt::V12_SCHEMA_VERSION,
+        );
+    }
+
+    #[test]
+    fn built_in_profile_v13_rejects_every_bound_identity_mutation() {
+        assert_profile_rejects_every_bound_identity_mutation(
+            BuiltInEngineProfileReceipt::V13_SCHEMA_VERSION,
+        );
+    }
+
+    #[test]
+    fn built_in_profile_v14_rejects_every_bound_identity_mutation() {
+        assert_profile_rejects_every_bound_identity_mutation(
+            BuiltInEngineProfileReceipt::V14_SCHEMA_VERSION,
         );
     }
 

@@ -82,16 +82,20 @@ pub const DEFAULT_SCHEMA_CONTRACT_PREIMAGE: &str = "v2;id=text:string+stored;con
 /// Scalar G1a subset: identical lexical semantics with snippet evidence disabled.
 pub const SCALAR_G1A_SCHEMA_CONTRACT_PREIMAGE: &str = "v1;profile=scalar-g1a;id=text:string+stored;content=text:frankensearch_default+freqs_positions+stored;title=text:frankensearch_default+freqs_positions+stored;metadata_json=text:stored;ord=u64:fast+stored;query_parser=default-fields-term-multiterm-exact-phrase-boolean;title_boost_bits=1073741824;default_operator=or;max_query_chars=10000;bm25=tantivy-0.27.0-default;pagination=offset_then_limit;counts=exact;snippets=disabled";
 /// Canonical preimage for the CASS hyphen/prefix analyzer protocol.
-pub const CASS_ANALYZER_CONTRACT_PREIMAGE: &str = "v2;tokenizer=cass_hyphen_normalize;token_runs=ascii_alphanumeric_with_interior_hyphens_or_pinned_cjk;hyphen_tokens=compound_and_parts_same_position;cjk_tokens=overlapping_bigrams_or_singleton;normalize=ascii_lowercase;max_token_bytes=inclusive-256;prefix_tokenizer=cass_prefix_normalize_without_hyphen_decomposition;prefix_source_split=unicode_alphanumeric;prefix_edge_ngrams=2..20-unicode-scalars;prefix_cjk=overlapping-bigrams";
+pub const CASS_ANALYZER_CONTRACT_PREIMAGE: &str = "v3;tokenizer=cass_hyphen_normalize;token_runs=unicode_alphanumeric_except_pinned_cjk_with_interior_hyphens_or_pinned_cjk;hyphen_tokens=compound_and_parts_same_position;cjk_tokens=overlapping_bigrams_or_singleton;normalize=unicode_str_to_lowercase;non_alphanumeric_marks=separators;max_token_bytes=source-utf8-inclusive-256;prefix_tokenizer=cass_prefix_normalize_without_hyphen_decomposition;prefix_source_split=unicode_alphanumeric;prefix_edge_ngrams=2..20-unicode-scalars;prefix_cjk=overlapping-bigrams";
 /// Canonical CASS field, parser, filtering, ranking, and pagination protocol.
 ///
+/// v8 adds Unicode word operands and globs to v6's complete ASCII prefixes.
+/// v7 is the Unicode backport contract, which retains v5's ASCII prefixes.
+/// Both bind the source-byte-limited Unicode analyzer without relabeling
+/// historical receipts as evidence for the changed lexical semantics.
 /// v6: explicit ASCII prefixes use complete title/content dictionaries with
 /// the existing 1,024-expansion complete-or-error bound, not the capped edge
 /// columns. Historical receipts must not attest these changed query semantics.
 /// v5 (GH #56): both engines parse the cass#52 grammar, so the parser and
 /// negation clauses changed; v4 (OR binds tighter, idempotent negation) is
 /// retained only as the frozen v2..v8 engine-profile hashes.
-pub const CASS_SCHEMA_CONTRACT_PREIMAGE: &str = "v6;profile=cass;schema=frankensearch-cass-semantic-v1;fields=agent:keyword+stored,workspace:keyword+stored,workspace_original:stored,source_path:stored,msg_idx:u64+indexed+stored,created_at:i64+indexed+fast+stored,title:text+positions+stored,content:text+positions,title_prefix:text+basic,content_prefix:text+basic,preview:stored,source_id:keyword+stored,origin_kind:keyword+stored,origin_host:keyword+stored,conversation_id:i64+stored;derived_title_prefix=edge_ngrams(full_title);derived_content_prefix=edge_ngrams(utf8_boundary_prefix_bytes<=4096);derived_preview=first_400_unicode_scalars_plus_ellipsis_if_truncated;document_identity=source_id#msg_idx;query_parser=cass-standard-not-then-and-then-or;groups=parenthesis-opens-at-word-start-closes-only-while-open;blank_query=match_all;bare_terms=exact_raw_or_bounded_edge-prefix;phrases=title_or_content_positions;cjk_phrases=compound-bigram-and;negation=parity-with-all-plus-must-not-complement;wildcards=exact-on-four-search-fields,ascii-prefix-complete-title-content-constant-score,ascii-prefix-limit-1024-per-field-segment-complete-or-error,suffix-substring-complex-regex-on-title-content;filters=agents-or,workspaces-or,created_at-inclusive,local=origin_kind:local,remote=origin_kind:ssh,source_id;bm25=tantivy-0.27.0-default-no-field-boosts;pagination=offset_then_limit;counts=exact;snippets=disabled";
+pub const CASS_SCHEMA_CONTRACT_PREIMAGE: &str = "v8;profile=cass;schema=frankensearch-cass-semantic-v1;fields=agent:keyword+stored,workspace:keyword+stored,workspace_original:stored,source_path:stored,msg_idx:u64+indexed+stored,created_at:i64+indexed+fast+stored,title:text+positions+stored,content:text+positions,title_prefix:text+basic,content_prefix:text+basic,preview:stored,source_id:keyword+stored,origin_kind:keyword+stored,origin_host:keyword+stored,conversation_id:i64+stored;derived_title_prefix=edge_ngrams(full_title);derived_content_prefix=edge_ngrams(utf8_boundary_prefix_bytes<=4096);derived_preview=first_400_unicode_scalars_plus_ellipsis_if_truncated;document_identity=source_id#msg_idx;query_parser=cass-standard-not-then-and-then-or;groups=parenthesis-opens-at-word-start-closes-only-while-open;blank_query=match_all;bare_terms=ascii-exact-raw-or-bounded-edge-prefix,unicode-analyzed-positional-fragments;phrases=title_or_content_positions;cjk_phrases=compound-bigram-and;negation=parity-with-all-plus-must-not-complement;wildcards=exact-on-four-search-fields,ascii-prefix-complete-title-content-constant-score,ascii-prefix-limit-1024-per-field-segment-complete-or-error,unicode-word-prefix-complete-title-content,single-unicode-word-suffix-substring-complex-globs-on-title-content;filters=agents-or,workspaces-or,created_at-inclusive,local=origin_kind:local,remote=origin_kind:ssh,source_id;bm25=tantivy-0.27.0-default-no-field-boosts;pagination=offset_then_limit;counts=exact;snippets=disabled";
 /// Default schema/query/ranking protocol implemented by the shipping Tantivy adapter.
 pub const DEFAULT_SCHEMA_CONTRACT_HASH: &str =
     "afe3ad4998181c98ee26de5c47905e3c9e0623e2e144643a02e19ce697b42c0a";
@@ -10442,12 +10446,15 @@ mod tests {
             SemanticContract::scalar_g1a().schema_contract_hash,
             "ed82305678b4145b83bd48dc605bf3e9c65736ba3c74983f2268f0f8dbf11e59"
         );
-        // GOLDEN-CHANGE: CASS schema preimage v6 records complete, bounded
-        // explicit ASCII prefixes. v5's 395b987b... remains the frozen v9/v10
-        // profile hash; v4's 11057d81... remains frozen for v2..v8.
+        // GOLDEN-CHANGE (CASS #586): analyzer v3 and schema v8 bind Unicode
+        // words and globs. Every historical profile keeps its frozen hashes.
+        assert_eq!(
+            SemanticContract::cass().analyzer_contract_hash,
+            "ac6a0189c42663180e90ec9935c3bc7efb6ce8d1d9432f5310055d2c6ba91edd"
+        );
         assert_eq!(
             SemanticContract::cass().schema_contract_hash,
-            "4618b34a6b59c4e45ef07593502df833e37516e965c43dee909badb19038aeca"
+            "5286a85306ab2085c2a04c1e5c205963a77389743d46cc3339b3770f0a9dc549"
         );
     }
 

@@ -20,9 +20,9 @@ pub enum Analyzer {
     FrankensearchDefault,
     /// Default fsfs analyzer: legacy tokenization plus overlapping CJK bigrams.
     FrankensearchCjkBigrams,
-    /// CASS hyphen/CJK normalization analyzer.
+    /// CASS Unicode alphanumeric, hyphen, and CJK normalization analyzer.
     CassHyphenNormalize,
-    /// CASS pre-expanded prefix-field analyzer.
+    /// CASS Unicode pre-expanded prefix-field analyzer.
     CassPrefixNormalize,
 }
 
@@ -30,8 +30,10 @@ impl Analyzer {
     const fn canonical_tag(self) -> u8 {
         match self {
             Self::FrankensearchDefault => 0,
-            Self::CassHyphenNormalize => 1,
-            Self::CassPrefixNormalize => 2,
+            // Tags 1 and 2 described the ASCII-only CASS tokenizers. Never
+            // reuse them: old segments lack Unicode postings and must rebuild.
+            Self::CassHyphenNormalize => 4,
+            Self::CassPrefixNormalize => 5,
             Self::FrankensearchCjkBigrams => 3,
         }
     }
@@ -495,7 +497,7 @@ const CASS_SEMANTIC_FIELDS: [FieldDescriptor; 15] = [
 
 /// CASS semantic field set, independent of CASS's legacy Tantivy disk format.
 pub const CASS_SEMANTIC_SCHEMA: SchemaDescriptor = SchemaDescriptor {
-    name: "frankensearch-cass-semantic-v1",
+    name: "frankensearch-cass-semantic-v2-unicode",
     fields: &CASS_SEMANTIC_FIELDS,
 };
 
@@ -505,7 +507,7 @@ mod tests {
 
     const PINNED_DEFAULT_SCHEMA_ID: u64 = 0x7ede_512c_b74b_df17;
     const PINNED_FSFS_CHUNK_SCHEMA_ID: u64 = 0x6372_40bb_8a8b_fd42;
-    const PINNED_CASS_SEMANTIC_SCHEMA_ID: u64 = 0xc2a2_d236_2aa9_e14f;
+    const PINNED_CASS_SEMANTIC_SCHEMA_ID: u64 = 0x2e7b_fa7a_bfba_3ece;
 
     #[test]
     fn canonical_encoding_fixture_is_pinned() {
@@ -546,6 +548,10 @@ mod tests {
         assert_ne!(ids[0], ids[1]);
         assert_ne!(ids[0], ids[2]);
         assert_ne!(ids[1], ids[2]);
+        assert_ne!(
+            ids[2], 0xc2a2_d236_2aa9_e14f,
+            "ASCII-only CASS postings must not pass the Unicode schema fence"
+        );
     }
 
     #[test]

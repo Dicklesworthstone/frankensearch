@@ -1,8 +1,8 @@
 //! External CASS Tantivy-format interoperability.
 //!
 //! NOTE: this module is intentionally not a fallback for native Quill. It
-//! reads and writes the external CASS tool's schema-v8 Tantivy indexes at
-//! `<base>/index/v8/`, so removing it before CASS migrates to FSLX (or drops
+//! reads and writes CASS's Unicode Tantivy indexes at
+//! `<base>/index/v9-unicode/`, so removing it before CASS migrates to FSLX (or drops
 //! the integration) would break a foreign-format boundary. The facade exposes
 //! it only through `cass-compat`; default builds do not include this crate.
 
@@ -52,16 +52,15 @@ impl MergePolicy for ArcMergePolicy {
 }
 
 /// Schema version namespace used for cass-compatible Tantivy indexes.
-pub const CASS_SCHEMA_VERSION: &str = "v8";
+pub const CASS_SCHEMA_VERSION: &str = "v9-unicode";
 /// Content hash used to detect schema/tokenizer changes that require rebuild.
-pub const CASS_SCHEMA_HASH: &str =
-    "tantivy-schema-v8-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external";
+pub const CASS_SCHEMA_HASH: &str = "tantivy-schema-v9-unicode-alphanumeric-lowercase-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external";
 
 /// Specialized tokenizer for cass lexical fields.
 ///
-/// This preserves the current regex tokenizer semantics for:
-/// - ASCII alphanumeric runs
-/// - hyphen-joined ASCII alphanumeric runs
+/// This recognizes:
+/// - Unicode alphanumeric runs outside the CJK ranges below
+/// - hyphen-joined alphanumeric runs
 /// - contiguous runs in the exact CJK ranges covered by the old regex
 ///
 /// A dedicated scanner avoids the regex DFA hot path that dominates rebuild
@@ -91,6 +90,11 @@ fn is_cass_tokenizer_cjk(c: char) -> bool {
             | '\u{F900}'..='\u{FAFF}'
             | '\u{20000}'..='\u{2A6DF}'
     )
+}
+
+#[inline]
+fn is_cass_tokenizer_word(c: char) -> bool {
+    c.is_alphanumeric() && !is_cass_tokenizer_cjk(c)
 }
 
 #[inline]
@@ -158,26 +162,26 @@ impl Tokenizer for CassTokenizer {
 }
 
 impl CassTokenStream<'_> {
-    fn scan_ascii_token(&self, mut cursor: usize) -> usize {
+    fn scan_word_token(&self, mut cursor: usize) -> usize {
         let mut end = cursor;
-        let mut last_was_ascii_alnum = false;
+        let mut last_was_alnum = false;
 
         while let Some((ch, next_cursor)) = next_char_from(self.text, cursor) {
-            if ch.is_ascii_alphanumeric() {
+            if is_cass_tokenizer_word(ch) {
                 end = next_cursor;
                 cursor = next_cursor;
-                last_was_ascii_alnum = true;
+                last_was_alnum = true;
                 continue;
             }
 
             if ch == '-'
-                && last_was_ascii_alnum
+                && last_was_alnum
                 && let Some((next_ch, _)) = next_char_from(self.text, next_cursor)
-                && next_ch.is_ascii_alphanumeric()
+                && is_cass_tokenizer_word(next_ch)
             {
                 end = next_cursor;
                 cursor = next_cursor;
-                last_was_ascii_alnum = false;
+                last_was_alnum = false;
                 continue;
             }
 
@@ -206,9 +210,9 @@ impl TokenStream for CassTokenStream<'_> {
         self.token.position = self.token.position.wrapping_add(1);
 
         while let Some((ch, next_cursor)) = next_char_from(self.text, self.cursor) {
-            if ch.is_ascii_alphanumeric() {
+            if is_cass_tokenizer_word(ch) {
                 let offset_from = self.cursor;
-                let offset_to = self.scan_ascii_token(self.cursor);
+                let offset_to = self.scan_word_token(self.cursor);
                 self.token.offset_from = offset_from;
                 self.token.offset_to = offset_to;
                 self.token.text.push_str(&self.text[offset_from..offset_to]);
@@ -579,9 +583,9 @@ impl<T: TokenStream> TokenStream for CjkBigramDecomposeStream<'_, T> {
 /// than the configured limit. CASS has historically retained 256-byte tokens
 /// and dropped tokens starting at 257 bytes, so that behavior is the oracle.
 ///
-/// `CassTokenizer` only emits ASCII alphanumeric runs (optionally hyphenated)
-/// plus CJK runs, so ASCII-only in-place lowercasing is behaviorally identical
-/// to Tantivy's generic lowercaser here while avoiding its broader Unicode path.
+/// Unicode words use the same full-string lowercasing on ingestion and query
+/// analysis. ASCII retains its allocation-free in-place fast path. The byte
+/// limit applies before case mapping, including mappings that expand in UTF-8.
 #[derive(Clone, Copy, Default)]
 pub struct CassNormalizeAndLimit;
 
@@ -619,7 +623,11 @@ impl<T: TokenStream> TokenStream for CassNormalizeAndLimitStream<T> {
             if token.text.len() > 256 {
                 continue;
             }
-            token.text.make_ascii_lowercase();
+            if token.text.is_ascii() {
+                token.text.make_ascii_lowercase();
+            } else {
+                token.text = token.text.to_lowercase();
+            }
             return true;
         }
 
@@ -1877,7 +1885,7 @@ pub fn cass_index_dir(base: &Path) -> SearchResult<PathBuf> {
 /// Register the tokenizers used by cass-compatible lexical fields.
 ///
 /// `hyphen_normalize` pipeline:
-///   1. `CassTokenizer` — matches ASCII alphanumeric runs (with hyphens)
+///   1. `CassTokenizer` — matches Unicode alphanumeric runs (with hyphens)
 ///      **and** CJK character runs as separate tokens.
 ///   2. `HyphenDecompose` — for each hyphenated token, emits the compound
 ///      form *and* the individual sub-parts (all at the same position) so
@@ -1885,7 +1893,7 @@ pub fn cass_index_dir(base: &Path) -> SearchResult<PathBuf> {
 ///   3. `CjkBigramDecompose` — decomposes CJK-only tokens into overlapping
 ///      character bigrams so that sub-string queries work for Chinese,
 ///      Japanese, and Korean text.
-///   4. `CassNormalizeAndLimit` — applies ASCII lowercase plus the shipping
+///   4. `CassNormalizeAndLimit` — applies Unicode lowercase plus the shipping
 ///      CASS inclusive 256-byte limit (not Tantivy's strict `< 256` predicate).
 ///
 /// `prefix_normalize` is used only for generated edge-ngram fields. Those
@@ -3048,12 +3056,21 @@ fn cass_build_compound_term_query(
                 CassWildcardPattern::Suffix(_)
                 | CassWildcardPattern::Substring(_)
                 | CassWildcardPattern::Complex(_) => {
-                    return Err(cass_normalization_error(
-                        "affected operands support only exact or trailing-prefix queries",
-                    ));
+                    if !cass_word_glob_is_admitted(part) {
+                        return Err(cass_normalization_error(
+                            "wildcards cannot span separate tokenizer runs",
+                        ));
+                    }
+                    let term_shoulds =
+                        cass_build_term_query_clauses(&pattern, fields, regex_query_factory)?;
+                    subqueries.push(Box::new(BooleanQuery::new(term_shoulds)));
+                    continue;
                 }
             } && fragments.ends_with_token
-                && fragments.terms.last().is_some_and(|term| term.is_ascii());
+                && fragments
+                    .terms
+                    .last()
+                    .is_some_and(|term| !term.chars().any(is_cass_tokenizer_cjk));
             subqueries.push(cass_build_indexed_fragments_query(
                 &fragments, prefix, fields,
             ));
@@ -3320,8 +3337,8 @@ struct CassIndexedFragments {
 
 /// Analyze original source with the complete registered prefix pipeline.
 /// It retains compound tokens and the positional fields' CJK bigrams without
-/// adding hyphen alternatives that would broaden an exact compound. No durable
-/// index bytes change. Retain positions and refuse filtered required runs
+/// adding hyphen alternatives that would broaden an exact compound. Retain
+/// positions and refuse filtered required runs
 /// instead of compacting a phrase or weakening an expression under OR/NOT.
 fn cass_analyzed_fragments(raw: &str) -> SearchResult<CassIndexedFragments> {
     let mut analyzer = cass_prefix_analyzer();
@@ -3334,8 +3351,8 @@ fn cass_analyzed_fragments(raw: &str) -> SearchResult<CassIndexedFragments> {
         let token = stream.token();
         if token.offset_from > covered_to {
             filtered |= raw[covered_to..token.offset_from]
-                .bytes()
-                .any(|byte| byte.is_ascii_alphanumeric());
+                .chars()
+                .any(char::is_alphanumeric);
         }
         covered_to = covered_to.max(token.offset_to);
         if terms.len() == CASS_MAX_QUERY_FRAGMENTS {
@@ -3346,9 +3363,7 @@ fn cass_analyzed_fragments(raw: &str) -> SearchResult<CassIndexedFragments> {
         terms.push(token.text.clone());
         positions.push(token.position);
     }
-    filtered |= raw[covered_to..]
-        .bytes()
-        .any(|byte| byte.is_ascii_alphanumeric());
+    filtered |= raw[covered_to..].chars().any(char::is_alphanumeric);
     if filtered {
         return Err(cass_normalization_error(
             "an indexed fragment exceeds 256 bytes",
@@ -3368,6 +3383,15 @@ const CASS_MAX_QUERY_NESTING: usize = 128;
 fn cass_needs_indexed_fragments(raw: &str) -> bool {
     raw.chars()
         .any(|ch| !ch.is_ascii() && !is_cass_tokenizer_cjk(ch))
+}
+
+/// A glob can address one Unicode word without crossing a CJK run or a
+/// separator. Analyze its fragments separately for the token byte limit.
+fn cass_word_glob_is_admitted(raw: &str) -> bool {
+    raw.chars().any(is_cass_tokenizer_word)
+        && raw
+            .chars()
+            .all(|ch| is_cass_tokenizer_word(ch) || matches!(ch, '-' | '*'))
 }
 
 /// A mixed operand crosses tokenizer runs even without an unsupported scalar.
@@ -4969,9 +4993,11 @@ mod cass_query_tests {
     }
 
     #[test]
-    fn cass_tokenizer_matches_legacy_regex_boundaries() {
-        let regex_pattern = r"[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*|[\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u309F\u30A0-\u30FF\uAC00-\uD7AF\u3100-\u312F\u3300-\u33FF\uF900-\uFAFF\U00020000-\U0002A6DF]+";
-        let mut regex = RegexTokenizer::new(regex_pattern).unwrap();
+    fn cass_tokenizer_matches_unicode_regex_boundaries() {
+        let cjk = r"\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u309F\u30A0-\u30FF\uAC00-\uD7AF\u3100-\u312F\u3300-\u33FF\uF900-\uFAFF\U00020000-\U0002A6DF";
+        let word = format!(r"[[\p{{Alphabetic}}\p{{Number}}]--[{cjk}]]");
+        let regex_pattern = format!(r"{word}+(?:-{word}+)*|[{cjk}]+");
+        let mut regex = RegexTokenizer::new(&regex_pattern).unwrap();
         let mut custom = CassTokenizer::default();
 
         for text in [
@@ -4982,6 +5008,9 @@ mod cass_query_tests {
             "Hello搜索World",
             "foo搜索-barあいう123",
             "caf\u{00E9} 𠀀 token",
+            "Привет-мир nginx-Сервер Ελληνικά العربية עברית ١٢٣",
+            "abcСЕРВЕР123検索大阪é東京",
+            "İ ΟΣ ǅ K ke\u{301}rlek",
             "multi---dash and trailing- hyphen",
         ] {
             let mut regex_stream = regex.token_stream(text);
@@ -5250,10 +5279,8 @@ mod cass_query_tests {
         );
     }
 
-    /// `CassTokenizer` indexes `kérlek` as `k` + `rlek`; a query for the whole
-    /// word must reach those terms, split like the tokenizer splits, before
-    /// lowercasing (`İ`) and at hyphen runs. A word with no indexable fragment
-    /// (`привет`) must still match nothing.
+    /// Accented words stay whole and use the same Unicode lowercasing during
+    /// indexing and query analysis, including the expanding dotted I mapping.
     #[test]
     fn accented_latin_index_and_search_roundtrip() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -5307,6 +5334,62 @@ mod cass_query_tests {
     }
 
     #[test]
+    fn unicode_words_index_and_search_roundtrip() {
+        let directory = tempfile::tempdir().expect("Unicode directory");
+        let mut index =
+            CassTantivyIndex::open_or_create_with_writer_parallelism(directory.path(), 1)
+                .expect("create Unicode index");
+        let documents = [
+            "Проверь сервер и перезапусти nginx",
+            "Сервер перезапущен, nginx отвечает 200.",
+            "Привет, как дела? Hello world",
+            "ПРИВІТ Україна Ελληνικά ΟΣ مرحبا שלום",
+            "сервер-клиент",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, content)| {
+            cass_prefix_fixture_document(u64::try_from(ordinal).unwrap(), "", content)
+        })
+        .collect::<Vec<_>>();
+        index.add_cass_documents(&documents).expect("index Unicode");
+        index.commit().expect("commit Unicode");
+        let reader = index.reader().expect("Unicode reader");
+        let searcher = reader.searcher();
+        let fields = index.fields();
+        for (raw, expected) in [
+            ("сервер", vec![0, 1, 4]),
+            ("СЕРВЕР", vec![0, 1, 4]),
+            ("серв*", vec![0, 1, 4]),
+            ("*рвер", vec![0, 1, 4]),
+            ("*ерв*", vec![0, 1, 4]),
+            ("се*вер", vec![0, 1, 4]),
+            ("привет", vec![2]),
+            ("nginx", vec![0, 1]),
+            ("Hello", vec![2]),
+            ("\"проверь сервер\"", vec![0]),
+            ("\"сервер проверь\"", vec![]),
+            ("сервер AND nginx", vec![0, 1]),
+            ("привет OR nginx", vec![0, 1, 2]),
+            ("сервер NOT nginx", vec![4]),
+            ("СЕРВЕР-КЛИЕНТ", vec![4]),
+            ("привіт", vec![3]),
+            ("україна", vec![3]),
+            ("ελληνικά", vec![3]),
+            ("ΟΣ", vec![3]),
+            ("ος", vec![3]),
+            ("مرحبا", vec![3]),
+            ("שלום", vec![3]),
+        ] {
+            assert_eq!(
+                cass_result_ids(&searcher, &fields, raw, &CassQueryFilters::default()),
+                expected,
+                "Unicode lexical query {raw:?}"
+            );
+        }
+    }
+
+    #[test]
     fn accented_latin_queries_preserve_fields_operators_and_phrase_order() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let mut index = CassTantivyIndex::open_or_create_with_writer_parallelism(dir.path(), 1)
@@ -5352,10 +5435,10 @@ mod cass_query_tests {
         let fields = index.fields();
 
         for (query, expected) in [
-            ("kérlek", vec![0, 11]),
-            ("KÉRLEK", vec![0, 11]),
-            ("kérl*", vec![0, 11]),
-            ("kér*", vec![0, 11]),
+            ("kérlek", vec![0]),
+            ("KÉRLEK", vec![0]),
+            ("kérl*", vec![0]),
+            ("kér*", vec![0]),
             ("kérlek--mentést", vec![0]),
             ("\"kérlek\"", vec![0]),
             ("\"kérlek nézd\"", vec![0]),
@@ -5380,15 +5463,15 @@ mod cass_query_tests {
             ("\"İstanbul\"", vec![7]),
             ("İstanbul*", vec![0, 7]),
             ("istanbul", vec![]),
-            ("\u{212A}", vec![]),
+            ("\u{212A}", vec![1, 7, 9, 10, 11]),
             ("İ", vec![]),
             ("ke\u{301}rlek", vec![8]),
             ("\"ke\u{301}rlek\"", vec![8]),
             ("kérlek AND backup", vec![]),
-            ("kérlek OR backup", vec![0, 11, 12]),
-            ("kérlek -mentést", vec![11]),
-            ("NOT NOT kérlek", vec![0, 11]),
-            ("(kérlek OR backup) AND -mentést", vec![11, 12]),
+            ("kérlek OR backup", vec![0, 12]),
+            ("kérlek -mentést", vec![]),
+            ("NOT NOT kérlek", vec![0]),
+            ("(kérlek OR backup) AND -mentést", vec![12]),
             ("backup NOT kérlek", vec![12]),
             ("backup AND 🚀", vec![]),
             ("🚀 OR backup", vec![]),
@@ -5405,9 +5488,9 @@ mod cass_query_tests {
             ("\"\"", vec![]),
             ("\" \u{2003}\"", vec![]),
             ("backup \u{2003}", vec![12]),
-            ("*érlek", vec![]),
-            ("*kérlek*", vec![]),
-            ("kér*lek", vec![]),
+            ("*érlek", vec![0]),
+            ("*kérlek*", vec![0]),
+            ("kér*lek", vec![0]),
             ("backup", vec![12]),
         ] {
             assert_eq!(
@@ -5445,7 +5528,7 @@ mod cass_query_tests {
 
         let oversized = format!("{}ébackup", "x".repeat(257));
         let terminal_oversized = format!("backupé{}", "x".repeat(257));
-        let too_many = "ké".repeat(CASS_MAX_QUERY_FRAGMENTS + 1);
+        let too_many = "ké🚀".repeat(CASS_MAX_QUERY_FRAGMENTS + 1);
         let too_long = format!("kérlek{}", " ".repeat(CASS_MAX_QUERY_LENGTH));
         for invalid in [oversized, terminal_oversized, too_many, too_long] {
             for query in [
@@ -5478,7 +5561,7 @@ mod cass_query_tests {
                 );
             }
         }
-        for (term, expected) in [("kérlek", vec![0, 11]), ("backup", vec![12])] {
+        for (term, expected) in [("kérlek", vec![0]), ("backup", vec![12])] {
             let allowed = format!(
                 "{}{term}{} AND {term}",
                 "(".repeat(CASS_MAX_QUERY_NESTING),
@@ -5507,7 +5590,7 @@ mod cass_query_tests {
             }
         }
         for (raw, expected) in [
-            (format!("kérlek{}", "(".repeat(200)), vec![0, 11]),
+            (format!("kérlek{}", "(".repeat(200)), vec![0]),
             (format!("\"kérlek {} nézd\"", "(".repeat(200)), vec![0]),
         ] {
             assert_eq!(
@@ -5564,14 +5647,14 @@ mod cass_query_tests {
         let searcher = reader.searcher();
         let fields = index.fields();
         for (raw, expected) in [
-            ("\"kérlek 日本語\"", vec![0, 4]),
-            ("\"日本語 kérlek\"", vec![0, 4]),
-            ("\"kérlek* 日本語\"", vec![0, 4]),
-            ("kérlek* 日本語", vec![0, 3]),
-            ("\"café 日本語\"", vec![0, 4]),
-            ("\"café* 日本語\"", vec![0, 4]),
+            ("\"kérlek 日本語\"", vec![0]),
+            ("\"日本語 kérlek\"", vec![0]),
+            ("\"kérlek* 日本語\"", vec![0]),
+            ("kérlek* 日本語", vec![0]),
+            ("\"café 日本語\"", vec![0]),
+            ("\"café* 日本語\"", vec![0]),
             ("\"ké*rlek 日本語\"", vec![]),
-            ("kérlek日本語", vec![0, 4]),
+            ("kérlek日本語", vec![0]),
         ] {
             assert_eq!(
                 cass_result_ids(&searcher, &fields, raw, &CassQueryFilters::default()),
@@ -5620,9 +5703,9 @@ mod cass_query_tests {
             "\" \u{2003}\"",
             "\"🚀\"",
             "🚀",
-            "привет",
-            "*érlek",
-            "kér*lek",
+            "☃",
+            "*ér🚀lek",
+            "kér*🚀lek",
             "*",
             "***",
             "\"*** \u{2003}\"",
@@ -6054,10 +6137,10 @@ mod cass_query_tests {
             ("kérlé*", vec![]),
             ("café", vec![6, 8]),
             ("café*", vec![6, 8]),
-            ("\"café*\"", vec![6, 8]),
+            ("\"café*\"", vec![]),
             ("caf*", vec![6, 7, 8]),
-            ("écho", vec![9, 14, 15]),
-            ("écho*", vec![9, 14, 15]),
+            ("écho", vec![9, 14]),
+            ("écho*", vec![9, 14]),
             ("\"écho\"", vec![]),
             ("éx", vec![13]),
             ("éx*", vec![13]),
@@ -6186,11 +6269,11 @@ mod cass_query_tests {
                 .expect("create prefix budget index");
         index.writer.set_merge_policy(Box::new(NoMergePolicy));
         let within_budget = (0..CASS_PREFIX_EXPANSION_LIMIT - 1)
-            .map(|id| format!("kéallow{id:04}"))
+            .map(|id| format!("kéallow{id:04} éallow{id:04} allow{id:04}"))
             .collect::<Vec<_>>()
             .join(" ");
         let over_budget = (0..=CASS_PREFIX_EXPANSION_LIMIT)
-            .map(|id| format!("kéoverflow{id:04}"))
+            .map(|id| format!("kéoverflow{id:04} éoverflow{id:04} overflow{id:04}"))
             .collect::<Vec<_>>()
             .join(" ");
         let title_terms = (0..600)
@@ -6210,7 +6293,10 @@ mod cass_query_tests {
                 cass_prefix_fixture_document(
                     4,
                     "",
-                    &format!("kéallow{:04}", CASS_PREFIX_EXPANSION_LIMIT - 1),
+                    &format!(
+                        "kéallow{0:04} éallow{0:04} allow{0:04}",
+                        CASS_PREFIX_EXPANSION_LIMIT - 1
+                    ),
                 ),
                 cass_prefix_fixture_document(5, &title_terms, &content_terms),
             ])
@@ -6360,13 +6446,13 @@ mod cass_query_tests {
             ("ke\u{301}rlek", vec![0, 4]),
             ("KE\u{301}RLEK", vec![0, 4]),
             ("\"ke\u{301}rlek\"", vec![0, 4]),
-            ("東京é大阪", vec![5, 9]),
-            ("\"東京é大阪\"", vec![5, 9]),
+            ("東京é大阪", vec![5]),
+            ("\"東京é大阪\"", vec![5]),
             ("東京", vec![5, 6, 7, 9]),
             ("éOR", vec![10]),
             ("éNOT", vec![10]),
-            ("foo-barébaz", vec![11, 14]),
-            ("\"foo-barébaz\"", vec![11, 14]),
+            ("foo-barébaz", vec![11]),
+            ("\"foo-barébaz\"", vec![11]),
         ] {
             assert_eq!(
                 cass_result_ids(&searcher, &fields, raw, &filters),
@@ -6529,20 +6615,20 @@ mod cass_query_tests {
     }
 
     #[test]
-    fn accented_latin_fragment_limits_and_unlowercased_token_boundaries() {
+    fn unicode_fragment_limits_and_source_token_boundaries() {
         for (raw, expected) in [
-            ("KÉRLEK", vec!["k", "rlek"]),
-            ("İstanbul", vec!["stanbul"]),
-            ("kérlek--mentést", vec!["k", "rlek", "ment", "st"]),
-            ("Straße", vec!["stra", "e"]),
-            ("\u{212A}", vec![]),
-            ("привет", vec![]),
+            ("KÉRLEK", vec!["kérlek"]),
+            ("İstanbul", vec!["i\u{307}stanbul"]),
+            ("kérlek--mentést", vec!["kérlek", "mentést"]),
+            ("Straße", vec!["straße"]),
+            ("\u{212A}", vec!["k"]),
+            ("привет", vec!["привет"]),
             ("ASCII", vec!["ascii"]),
             ("foo-bar", vec!["foo-bar"]),
             ("搜索", vec!["搜索"]),
-            ("kérlek搜索", vec!["k", "rlek", "搜索"]),
+            ("kérlek搜索", vec!["kérlek", "搜索"]),
             ("ke\u{301}rlek", vec!["ke", "rlek"]),
-            ("東京é大阪", vec!["東京", "大阪"]),
+            ("東京é大阪", vec!["東京", "é", "大阪"]),
         ] {
             assert_eq!(
                 cass_analyzed_fragments(raw)
@@ -6553,15 +6639,15 @@ mod cass_query_tests {
             );
         }
         let mixed = cass_analyzed_fragments("日本語é東京").expect("CJK run positions");
-        assert_eq!(mixed.terms, vec!["日本", "本語", "東京"]);
-        assert_eq!(mixed.positions, vec![0, 0, 1]);
+        assert_eq!(mixed.terms, vec!["日本", "本語", "é", "東京"]);
+        assert_eq!(mixed.positions, vec![0, 0, 1, 2]);
         assert!(mixed.ends_with_token);
         assert!(
-            !cass_analyzed_fragments("café")
+            cass_analyzed_fragments("café")
                 .expect("terminal accent")
                 .ends_with_token
         );
-        let at_limit = format!("{}ébackup", "A".repeat(256));
+        let at_limit = format!("{}🚀backup", "A".repeat(256));
         assert_eq!(
             cass_analyzed_fragments(&at_limit)
                 .expect("256-byte token remains valid")
@@ -6569,13 +6655,26 @@ mod cass_query_tests {
             vec!["a".repeat(256), "backup".to_owned()]
         );
         for over_limit in [
-            format!("{}ébackup", "A".repeat(257)),
-            format!("backupé{}", "A".repeat(257)),
-            "ké".repeat(CASS_MAX_QUERY_FRAGMENTS + 1),
+            format!("{}🚀backup", "A".repeat(257)),
+            format!("backup🚀{}", "A".repeat(257)),
+            "ké🚀".repeat(CASS_MAX_QUERY_FRAGMENTS + 1),
+            "Я".repeat(129),
         ] {
             assert!(cass_analyzed_fragments(&over_limit).is_err());
         }
-        let fragment_limit = "ké".repeat(CASS_MAX_QUERY_FRAGMENTS);
+        assert_eq!(
+            cass_analyzed_fragments(&"Я".repeat(128))
+                .expect("256 source bytes")
+                .terms,
+            vec!["я".repeat(128)]
+        );
+        assert_eq!(
+            cass_analyzed_fragments(&"İ".repeat(128))
+                .expect("byte limit precedes lowercase expansion")
+                .terms,
+            vec!["i\u{307}".repeat(128)]
+        );
+        let fragment_limit = "ké🚀".repeat(CASS_MAX_QUERY_FRAGMENTS);
         assert_eq!(
             cass_analyzed_fragments(&fragment_limit)
                 .expect("exact fragment limit")
