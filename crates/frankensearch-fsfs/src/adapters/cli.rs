@@ -229,7 +229,9 @@ pub struct CliInput {
     pub authority_work_dir: Option<PathBuf>,
     /// Nondecreasing source checkpoint upper bound for an authority append or deletion.
     pub authority_source_high: Option<u64>,
-    /// Explicitly permit a deletion to change partial-quality tier topology.
+    /// Treat authority append input as the complete source inventory, deleting omitted IDs.
+    pub authority_replace_source: bool,
+    /// Explicitly permit deletion or source replacement to change partial-quality tier topology.
     pub authority_allow_coverage_transition: bool,
     /// Explicitly permit rollback from intact current controls with damaged component images.
     pub authority_allow_damaged_current: bool,
@@ -357,6 +359,7 @@ impl CliInput {
             || self.authority_output_receipt.is_some()
             || self.authority_work_dir.is_some()
             || self.authority_source_high.is_some()
+            || self.authority_replace_source
             || self.authority_allow_coverage_transition
             || self.authority_allow_damaged_current
     }
@@ -394,6 +397,8 @@ impl CliInput {
             Some(
                 "--authority-receipt supports search, status, doctor, append-batch, delete, recover and rollback; explain, indexing, watch, serve and daemon commands are not supported",
             )
+        } else if self.command != CliCommand::AppendBatch && self.authority_replace_source {
+            Some("--authority-replace-source requires authority append-batch")
         } else if self.command != CliCommand::Rollback && rollback_options_requested {
             Some("authority target receipt and damaged-current consent require rollback")
         } else if self.command == CliCommand::Rollback
@@ -441,8 +446,13 @@ impl CliInput {
             Some(
                 "authority work directory and source checkpoint options require append-batch or delete",
             )
-        } else if self.command != CliCommand::Delete && self.authority_allow_coverage_transition {
-            Some("--authority-allow-coverage-transition requires delete")
+        } else if self.authority_allow_coverage_transition
+            && !(self.command == CliCommand::Delete
+                || (self.command == CliCommand::AppendBatch && self.authority_replace_source))
+        {
+            Some(
+                "--authority-allow-coverage-transition requires delete or append-batch with --authority-replace-source",
+            )
         } else if self.command == CliCommand::AppendBatch
             && (self.authority_output_receipt.is_none()
                 || self.authority_work_dir.is_none()
@@ -1398,6 +1408,23 @@ where
                 }
                 idx += 2;
             }
+            "--authority-replace-source" => {
+                if std::mem::replace(&mut input.authority_replace_source, true) {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.authority_replace_source".into(),
+                        value: flag.into(),
+                        reason: "supply --authority-replace-source only once".into(),
+                    });
+                }
+                idx += 1;
+            }
+            value if value.starts_with("--authority-replace-source=") => {
+                return Err(SearchError::InvalidConfig {
+                    field: "cli.authority_replace_source".into(),
+                    value: value.into(),
+                    reason: "--authority-replace-source takes no value; use the bare flag to replace the complete source inventory, or omit it".into(),
+                });
+            }
             "--authority-allow-coverage-transition" => {
                 if std::mem::replace(&mut input.authority_allow_coverage_transition, true) {
                     return Err(SearchError::InvalidConfig {
@@ -1835,6 +1862,7 @@ fn split_long_flag_values(tokens: Vec<String>) -> Vec<String> {
                 flag,
                 "--acquire-models"
                     | "--previous"
+                    | "--authority-replace-source"
                     | "--authority-allow-coverage-transition"
                     | "--authority-allow-damaged-current"
             )
@@ -1854,6 +1882,7 @@ fn is_known_cli_flag(token: &str) -> bool {
     // `--acquire-models=false` could become a query plus a bare authorization.
     token.starts_with("--acquire-models=")
         || token.starts_with("--previous=")
+        || token.starts_with("--authority-replace-source=")
         || token.starts_with("--authority-allow-coverage-transition=")
         || token.starts_with("--authority-allow-damaged-current=")
         || matches!(
@@ -1915,6 +1944,7 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--authority-output-receipt"
                 | "--authority-work-dir"
                 | "--authority-source-high"
+                | "--authority-replace-source"
                 | "--authority-allow-coverage-transition"
                 | "--authority-allow-damaged-current"
                 | "--generation"
@@ -2594,6 +2624,7 @@ mod tests {
                 assert_eq!(input.input_file.as_deref(), file.map(Path::new));
                 assert!(!input.daemon);
                 assert!(!input.stream);
+                assert!(!input.authority_replace_source);
                 assert!(!input.authority_allow_coverage_transition);
                 assert!(input.delete_ids.is_empty());
             }
@@ -2693,7 +2724,6 @@ mod tests {
             vec!["--acquire-models"],
             vec!["--model=selected-model"],
             vec!["--recover-source=sources"],
-            vec!["--authority-replace-source"],
             vec!["--filter=path:src"],
             vec!["--limit=10"],
             vec!["--explain"],
@@ -2749,6 +2779,149 @@ mod tests {
         let mut online = valid;
         online.overrides.offline = Some(false);
         assert!(online.validate_authority_selection().is_err());
+    }
+
+    #[test]
+    fn authority_source_replacement_accepts_file_stdin_and_explicit_coverage_consent() {
+        for format in ["table", "json", "jsonl", "toon", "csv"] {
+            for file in [None, Some("inventory.jsonl")] {
+                for allow_transition in [false, true] {
+                    let mut arguments = authority_append_arguments();
+                    arguments.extend([
+                        "--authority-replace-source",
+                        "--format",
+                        format,
+                        "--authority-max-image-bytes=1048576",
+                        "--authority-max-source-bytes=4096",
+                    ]);
+                    if let Some(file) = file {
+                        arguments.extend(["--file", file]);
+                    }
+                    if allow_transition {
+                        arguments.push("--authority-allow-coverage-transition");
+                    }
+                    let input = parse_cli_args(arguments).unwrap();
+                    assert_eq!(input.command, CliCommand::AppendBatch);
+                    assert!(input.authority_selection_requested());
+                    assert!(input.authority_replace_source);
+                    assert_eq!(input.authority_allow_coverage_transition, allow_transition);
+                    assert_eq!(input.input_file.as_deref(), file.map(Path::new));
+                    assert_eq!(input.authority_max_image_bytes, Some(1_048_576));
+                    assert_eq!(input.authority_max_source_bytes, Some(4096));
+                    assert!(!input.daemon);
+                    assert!(!input.stream);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn authority_source_replacement_requires_complete_explicit_publication_selection() {
+        for required in [
+            "--authority-receipt=",
+            "--authority-output-receipt=",
+            "--authority-work-dir=",
+            "--authority-source-high=",
+        ] {
+            let mut arguments: Vec<_> = authority_append_arguments()
+                .into_iter()
+                .filter(|argument| !argument.starts_with(required))
+                .collect();
+            arguments.push("--authority-replace-source");
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        assert!(parse_cli_args(["append-batch", "--authority-replace-source"]).is_err());
+        assert!(
+            parse_cli_args([
+                "append-batch",
+                "--file=inventory.jsonl",
+                "--authority-replace-source",
+                "--authority-allow-coverage-transition",
+            ])
+            .is_err()
+        );
+        let missing = CliInput {
+            command: CliCommand::AppendBatch,
+            authority_replace_source: true,
+            ..CliInput::default()
+        };
+        assert!(missing.authority_selection_requested());
+        assert!(missing.validate_authority_selection().is_err());
+
+        let mut valid = parse_cli_args(authority_append_arguments()).unwrap();
+        valid.authority_replace_source = true;
+        valid.authority_allow_coverage_transition = true;
+        assert!(valid.validate_authority_selection().is_ok());
+        valid.authority_replace_source = false;
+        assert!(valid.validate_authority_selection().is_err());
+    }
+
+    #[test]
+    fn authority_source_replacement_consent_is_bare_unique_and_never_a_search_query() {
+        for extra in [
+            vec!["--authority-replace-source", "--authority-replace-source"],
+            vec!["--authority-replace-source=true"],
+            vec!["--authority-replace-source=false"],
+            vec!["--authority-replace-source="],
+            vec!["--authority-replace-source", "false"],
+            vec![
+                "--authority-replace-source",
+                "--authority-allow-coverage-transition",
+                "--authority-allow-coverage-transition",
+            ],
+            vec![
+                "--authority-replace-source",
+                "--authority-allow-coverage-transition=false",
+            ],
+        ] {
+            let mut arguments = authority_append_arguments();
+            arguments.extend(extra);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        for flag in [
+            "--authority-replace-source",
+            "--authority-replace-source=true",
+            "--authority-replace-source=false",
+            "--authority-replace-source=",
+        ] {
+            assert!(parse_cli_args([flag]).is_err(), "{flag}");
+            assert!(parse_cli_args(["search", flag, "query"]).is_err(), "{flag}");
+            let literal = parse_cli_args(["search", "--", flag]).unwrap();
+            assert_eq!(literal.query.as_deref(), Some(flag));
+            assert!(!literal.authority_replace_source);
+            assert!(!literal.authority_selection_requested());
+        }
+    }
+
+    #[test]
+    fn authority_source_replacement_is_scoped_to_append_even_for_direct_inputs() {
+        for name in CliCommand::ALL_NAMES {
+            let command = parse_command(name).unwrap();
+            if command == CliCommand::AppendBatch {
+                continue;
+            }
+            let invalid = CliInput {
+                command,
+                authority_receipt: Some(PathBuf::from("current.json")),
+                authority_replace_source: true,
+                ..CliInput::default()
+            };
+            assert!(invalid.validate_authority_selection().is_err(), "{name}");
+        }
+        for mut arguments in [
+            vec!["search", "query", "--authority-receipt=current.json"],
+            vec!["status", "--authority-receipt=current.json"],
+            vec!["doctor", "--authority-receipt=current.json"],
+            vec!["recover", "--authority-receipt=current.json"],
+            authority_rollback_arguments(),
+            authority_delete_arguments(),
+        ] {
+            arguments.push("--authority-replace-source");
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        let legacy = parse_cli_args(["append-batch", "--file=inventory.jsonl"]).unwrap();
+        assert!(!legacy.authority_replace_source);
+        assert!(!legacy.authority_selection_requested());
     }
 
     fn authority_delete_arguments() -> Vec<&'static str> {

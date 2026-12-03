@@ -2,11 +2,12 @@
 //!
 //! Input is consumed once in fixed-size chunks. Only the current record and
 //! the final body for each ID survive; there is no whole-input String or Vec
-//! of lines. Every record is validated, duplicates remain last-write-wins,
+//! of lines. Every record is validated, ordinary duplicates remain last-write-wins,
 //! and ordinary append canonicalizes each final body once before publication
 //! ownership is acquired. Its lexical text preserves the whole document while
 //! embedding text follows the ordinary indexer's bounded input policy. Native
-//! append retains complete prepared source fields without canonicalization.
+//! append retains complete prepared source fields without canonicalization;
+//! complete native source inventories refuse duplicate IDs.
 //! These are payload/work limits, not a process-wide RSS cap.
 
 use std::collections::{BTreeMap, HashMap};
@@ -87,8 +88,9 @@ pub(in crate::runtime) async fn read_append_documents(
 ///
 /// Native records contain `id`, `content` (or its `text` alias), optional `title`
 /// and string-valued `metadata`. Unknown or duplicate fields are refused. The
-/// final complete record for each ID replaces all previous fields; empty content
-/// is valid for zero-signal and title/metadata-only documents. No canonicalizer,
+/// final complete record for each ID replaces all previous fields in append mode;
+/// a complete source inventory instead refuses duplicate IDs. Empty content is
+/// valid for zero-signal and title/metadata-only documents. No canonicalizer,
 /// input truncation, title concatenation, model or index is involved here.
 /// The retained limit counts the serialized complete documents, including IDs,
 /// titles, metadata and escaping. Transport and wire/record/ID limits are shared
@@ -97,13 +99,11 @@ pub(in crate::runtime) async fn read_native_append_documents(
     cx: &Cx,
     runtime: &FsfsRuntime,
 ) -> SearchResult<BTreeMap<String, IndexableDocument>> {
-    read_documents_with(
-        cx,
-        runtime,
-        AppendInput::new_native(INPUT_LIMITS),
-        AppendInput::finish_native,
-    )
-    .await
+    let input = AppendInput {
+        reject_duplicate_ids: runtime.cli_input.authority_replace_source,
+        ..AppendInput::new_native(INPUT_LIMITS)
+    };
+    read_documents_with(cx, runtime, input, AppendInput::finish_native).await
 }
 
 async fn read_documents_with<T>(
@@ -293,6 +293,7 @@ struct AppendInput {
     retained_bytes: usize,
     documents: BTreeMap<String, AppendRecord>,
     native: bool,
+    reject_duplicate_ids: bool,
 }
 
 enum AppendRecord {
@@ -345,6 +346,7 @@ impl AppendInput {
             retained_bytes: 0,
             documents: BTreeMap::new(),
             native: false,
+            reject_duplicate_ids: false,
         }
     }
 
@@ -483,6 +485,12 @@ impl AppendInput {
             ));
         }
         let previous = self.documents.get(&id);
+        if previous.is_some() && self.reject_duplicate_ids {
+            return Err(input_error(
+                location(),
+                "duplicate document IDs are not allowed in a complete native source inventory; the batch was not applied",
+            ));
+        }
         if previous.is_none() && self.documents.len() >= self.limits.documents {
             return Err(limit_error(
                 location(),
@@ -665,6 +673,151 @@ mod tests {
         let mut bytes = serde_json::to_vec(document).unwrap();
         bytes.push(b'\n');
         bytes
+    }
+
+    fn parse_native_inventory(
+        cx: &Cx,
+        bytes: &[u8],
+        chunk: usize,
+        limits: InputLimits,
+    ) -> SearchResult<BTreeMap<String, IndexableDocument>> {
+        let mut parser = AppendInput {
+            reject_duplicate_ids: true,
+            ..AppendInput::new_native(limits)
+        };
+        for part in bytes.chunks(chunk) {
+            parser.push(cx, part)?;
+        }
+        parser.finish_native(cx)
+    }
+
+    #[test]
+    fn native_inventory_rejects_duplicate_ids_before_later_replacements() {
+        run_test_with_cx(|cx| async move {
+            for repeated_content in ["private-original", "private-changed"] {
+                let mut bytes = record("private-id", "private-original");
+                bytes.extend(record("private-id", repeated_content));
+                bytes.extend(record("other", "valid"));
+                bytes.extend(record("private-id", "private-final"));
+                bytes.pop();
+                for chunk in [1, 3, 7, bytes.len()] {
+                    let error =
+                        parse_native_inventory(&cx, &bytes, chunk, INPUT_LIMITS).unwrap_err();
+                    let display = error.to_string();
+                    assert!(matches!(
+                        error,
+                        SearchError::InvalidConfig { field, value, reason }
+                            if field == "append_batch.input"
+                                && value == "line 2"
+                                && reason.contains("duplicate document IDs")
+                    ));
+                    for private in [
+                        "private-id",
+                        "private-original",
+                        "private-changed",
+                        "private-final",
+                    ] {
+                        assert!(!display.contains(private), "{display}");
+                    }
+                    let appended = parse_native(&cx, &bytes, chunk, INPUT_LIMITS).unwrap();
+                    assert_eq!(appended.len(), 2);
+                    assert_eq!(appended["private-id"].content, "private-final");
+                }
+            }
+            // Schema validation precedes duplicate-ID classification, and no
+            // later valid replacement can hide a malformed inventory record.
+            let mut invalid = record("same", "accepted");
+            invalid.extend_from_slice(b"{\"id\":\"same\",\"content\":false}\n");
+            invalid.extend(record("same", "would otherwise replace"));
+            let error = parse_native_inventory(&cx, &invalid, 1, INPUT_LIMITS).unwrap_err();
+            assert!(matches!(
+                error,
+                SearchError::InvalidConfig { value, reason, .. }
+                    if value == "line 2" && reason.contains("strict native document")
+            ));
+        });
+    }
+
+    #[test]
+    fn native_inventory_keeps_empty_input_valid_and_retains_admission_limits() {
+        run_test_with_cx(|cx| async move {
+            for empty in [b"".as_slice(), b" \t\r\n\n"] {
+                assert!(
+                    parse_native_inventory(&cx, empty, 1, INPUT_LIMITS)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            let document = IndexableDocument::new("complete", "")
+                .with_title(" Title\r\nCafe\u{301} ")
+                .with_metadata("private", "unchanged");
+            let bytes = native_record(&document);
+            let parsed = parse_native_inventory(&cx, &bytes, 1, INPUT_LIMITS).unwrap();
+            assert_eq!(
+                serde_json::to_value(&parsed["complete"]).unwrap(),
+                serde_json::to_value(&document).unwrap(),
+            );
+            assert_limit(
+                parse_native_inventory(
+                    &cx,
+                    &bytes,
+                    1,
+                    InputLimits {
+                        retained_bytes: serde_json::to_vec(&document).unwrap().len() - 1,
+                        ..INPUT_LIMITS
+                    },
+                )
+                .unwrap_err(),
+                "retained-payload-byte",
+            );
+            let mut invalid_tail = bytes;
+            invalid_tail.extend_from_slice(b"{\"id\":\"incomplete\"");
+            assert!(parse_native_inventory(&cx, &invalid_tail, 1, INPUT_LIMITS).is_err());
+        });
+    }
+
+    #[test]
+    fn native_file_input_selects_unique_inventory_policy_without_changing_append() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let path = parent.path().join("source.jsonl");
+            let root = parent.path().join("must-not-create");
+            let mut bytes = record("same", "first");
+            bytes.extend(record("same", "last"));
+            std::fs::write(&path, &bytes).unwrap();
+            let mut runtime =
+                FsfsRuntime::new(crate::FsfsConfig::default()).with_cli_input(crate::CliInput {
+                    command: crate::CliCommand::AppendBatch,
+                    input_file: Some(path.clone()),
+                    index_dir: Some(root.clone()),
+                    ..crate::CliInput::default()
+                });
+            let appended = read_native_append_documents(&cx, &runtime).await.unwrap();
+            assert_eq!(appended["same"].content, "last");
+            runtime.cli_input.authority_replace_source = true;
+            let error = read_native_append_documents(&cx, &runtime)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                SearchError::InvalidConfig { reason, .. }
+                    if reason.contains("duplicate document IDs")
+            ));
+            // Native-only inventory selection cannot alter legacy append's
+            // canonicalization or its established duplicate replacement policy.
+            let legacy = read_append_documents(&cx, &runtime).await.unwrap();
+            assert_eq!(legacy["same"].embedding_text, "last");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert!(!root.exists());
+            std::fs::write(&path, b"").unwrap();
+            assert!(
+                read_native_append_documents(&cx, &runtime)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(!root.exists());
+        });
     }
 
     #[test]

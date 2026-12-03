@@ -928,3 +928,502 @@ fn authority_append_cancels_pending_primary_and_quality_loaders_before_staging()
         assert_no_legacy_files(&fixture);
     });
 }
+
+#[test]
+fn authority_source_replacement_deletes_omitted_ids_and_reuses_each_tier_in_all_topologies() {
+    run_test_with_cx(|cx| async move {
+        for topology in [
+            Topology::Fast,
+            Topology::Quality,
+            Topology::Full,
+            Topology::Partial,
+        ] {
+            for graph in [false, true] {
+                let fixture = append_fixture(&cx, topology, graph).await;
+                let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+                let old_source = retained.source_documents(&cx, IMAGE_BUDGET).unwrap();
+                let original_bytes = fs::read(&fixture.receipt_path).unwrap();
+                let before = root_files(&fixture.root_path);
+                let input = fixture.parent.path().join("inventory.jsonl");
+                write_rows(
+                    &input,
+                    &[
+                        serde_json::json!({
+                            "id":"fast-leader", "content":"fast-anchor retry guidance",
+                            "title":"Inventory title", "metadata":{"inventory":"replacement"}
+                        }),
+                        serde_json::json!({
+                            "id":"quality-leader", "text":"quality-anchor replacement content"
+                        }),
+                        serde_json::json!({"id":"fresh", "content":"new inventory source"}),
+                    ],
+                );
+                let mut runtime = append_runtime(&fixture, "replacement", &input);
+                runtime.cli_input.authority_replace_source = true;
+                let mut output = Vec::new();
+                let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+                result.unwrap();
+                assert_eq!(
+                    loads,
+                    match topology {
+                        Topology::Fast => vec![EmbedderTierTag::Fast],
+                        Topology::Quality => vec![EmbedderTierTag::Quality],
+                        Topology::Full | Topology::Partial =>
+                            vec![EmbedderTierTag::Fast, EmbedderTierTag::Quality],
+                    }
+                );
+                assert_eq!(
+                    (fixture.fast.calls(), fixture.quality.calls()),
+                    match topology {
+                        Topology::Fast => (2, 0),
+                        Topology::Quality => (0, 2),
+                        Topology::Full => (2, 2),
+                        Topology::Partial => (2, 1),
+                    }
+                );
+                let data = payload(&output);
+                assert_eq!(data["publication"], "committed");
+                assert_eq!(data["source_replaced"], true);
+                assert_eq!(data["deleted"], 2);
+                assert_eq!(data["appended"], 1);
+                assert_eq!(data["updated"], 2);
+                assert_eq!(data["edited_ids"], 5);
+                assert_eq!(data["documents"], 3);
+                assert_eq!(data["model_execution"], "admitted");
+                let next = NativeGenerationReceipt::read(
+                    runtime.cli_input.authority_output_receipt.as_ref().unwrap(),
+                )
+                .unwrap();
+                assert_eq!(next.identity, fixture.receipt.identity);
+                assert_eq!(next.quality_identity, fixture.receipt.quality_identity);
+                assert_eq!(next.quality_documents, fixture.receipt.quality_documents);
+                assert_eq!(next.topology_name(), fixture.receipt.topology_name());
+                assert_eq!(
+                    next.recovery_attempt().unwrap().expected,
+                    retained.retained_snapshot().authority_pair()
+                );
+                let snapshot = next.open(&cx, IMAGE_BUDGET).unwrap();
+                assert_eq!(
+                    snapshot.retrieval_configuration(),
+                    retained.retrieval_configuration()
+                );
+                assert_eq!(
+                    snapshot.quality_retrieval_configuration(),
+                    retained.quality_retrieval_configuration()
+                );
+                let sources: BTreeMap<_, _> = snapshot
+                    .source_documents(&cx, IMAGE_BUDGET)
+                    .unwrap()
+                    .into_iter()
+                    .map(|document| (document.id.clone(), document))
+                    .collect();
+                assert_eq!(
+                    sources.keys().map(String::as_str).collect::<Vec<_>>(),
+                    ["fast-leader", "fresh", "quality-leader"]
+                );
+                assert_eq!(sources["fast-leader"].content, "fast-anchor retry guidance");
+                assert_eq!(
+                    sources["fast-leader"].title.as_deref(),
+                    Some("Inventory title")
+                );
+                assert_eq!(
+                    sources["fast-leader"]
+                        .metadata
+                        .get("inventory")
+                        .map(String::as_str),
+                    Some("replacement")
+                );
+                assert!(!sources["fast-leader"].metadata.contains_key("version"));
+                assert_eq!(
+                    sources["quality-leader"].content,
+                    "quality-anchor replacement content"
+                );
+                assert!(
+                    snapshot
+                        .search_lexical_text(&cx, "flower", 10)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(
+                    retained
+                        .search_lexical_text(&cx, "flower", 10)
+                        .await
+                        .unwrap()[0]
+                        .doc_id,
+                    "garden"
+                );
+                if matches!(topology, Topology::Partial) {
+                    assert_eq!(
+                        snapshot.partial_quality_document_ids(&cx).unwrap(),
+                        ["quality-leader"]
+                    );
+                    assert_eq!(data["quality_documents"], 1);
+                }
+                assert_eq!(
+                    serde_json::to_value(retained.source_documents(&cx, IMAGE_BUDGET).unwrap())
+                        .unwrap(),
+                    serde_json::to_value(old_source).unwrap()
+                );
+                assert_eq!(fs::read(&fixture.receipt_path).unwrap(), original_bytes);
+                assert_old_components(&before);
+                assert_no_legacy_files(&fixture);
+            }
+        }
+    });
+}
+
+#[test]
+fn authority_source_replacement_empty_inventory_clears_without_models_then_can_repopulate() {
+    run_test_with_cx(|cx| async move {
+        for topology in [
+            Topology::Fast,
+            Topology::Quality,
+            Topology::Full,
+            Topology::Partial,
+        ] {
+            let fixture = Fixture::new(&cx, topology).await;
+            let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+            let input = fixture.parent.path().join("empty-inventory.jsonl");
+            fs::write(&input, b"\n \t\n").unwrap();
+            let mut runtime = append_runtime(&fixture, "cleared", &input);
+            runtime.cli_input.authority_replace_source = true;
+            let before = root_files(&fixture.root_path);
+            let mut output = Vec::new();
+            if matches!(topology, Topology::Partial) {
+                let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+                assert!(result.is_err());
+                assert!(loads.is_empty());
+                assert!(output.is_empty());
+                assert_no_new_outputs(&runtime);
+                assert_eq!(root_files(&fixture.root_path), before);
+                runtime.cli_input.authority_allow_coverage_transition = true;
+            }
+            let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+            result.unwrap();
+            let data = payload(&output);
+            assert_eq!(data["publication"], "committed");
+            assert_eq!(data["source_replaced"], true);
+            assert_eq!(data["generation_changed"], true);
+            assert_eq!(data["output_receipt_written"], true);
+            assert_eq!(data["deleted"], 4);
+            assert_eq!(data["appended"], 0);
+            assert_eq!(data["updated"], 0);
+            assert_eq!(data["edited_ids"], 4);
+            assert_eq!(data["documents"], 0);
+            assert_eq!(data["model_execution"], "not_required");
+            assert!(loads.is_empty());
+            assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
+            let path = runtime.cli_input.authority_output_receipt.as_ref().unwrap();
+            let cleared = NativeGenerationReceipt::read(path).unwrap();
+            let empty = cleared.open(&cx, IMAGE_BUDGET).unwrap();
+            assert!(
+                empty
+                    .source_documents(&cx, IMAGE_BUDGET)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(cleared.identity, fixture.receipt.identity);
+            assert_eq!(
+                cleared.authority().unwrap().sequence,
+                fixture.receipt.authority().unwrap().sequence + 1
+            );
+            if matches!(topology, Topology::Partial) {
+                assert_eq!(
+                    empty.topology(),
+                    frankensearch::native_ann::NativeGenerationTopology::FastOnly
+                );
+                assert!(cleared.quality_identity.is_none());
+                assert!(cleared.quality_documents.is_none());
+            } else {
+                assert_eq!(cleared.topology_name(), fixture.receipt.topology_name());
+                assert_eq!(cleared.quality_identity, fixture.receipt.quality_identity);
+                assert_eq!(
+                    empty.quality_retrieval_configuration(),
+                    retained.quality_retrieval_configuration()
+                );
+            }
+            assert_old_components(&before);
+            let repopulate_input = fixture.parent.path().join("repopulate.jsonl");
+            write_rows(
+                &repopulate_input,
+                &[serde_json::json!({"id":"returned", "content":"new source after clearing"})],
+            );
+            let mut repopulate = append_runtime(&fixture, "repopulated", &repopulate_input);
+            repopulate.cli_input.authority_receipt = Some(path.clone());
+            repopulate.cli_input.authority_source_high = Some(21);
+            let (result, _) = run_append(&cx, &repopulate, &fixture, &mut Vec::new()).await;
+            result.unwrap();
+            let next = NativeGenerationReceipt::read(
+                repopulate
+                    .cli_input
+                    .authority_output_receipt
+                    .as_ref()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(next.identity, cleared.identity);
+            assert_eq!(next.quality_identity, cleared.quality_identity);
+            assert_eq!(
+                next.authority().unwrap().sequence,
+                cleared.authority().unwrap().sequence + 1
+            );
+            assert_eq!(next.documents, 1);
+            let resumed = next.open(&cx, IMAGE_BUDGET).unwrap();
+            assert_eq!(
+                resumed.source_documents(&cx, IMAGE_BUDGET).unwrap()[0].id,
+                "returned"
+            );
+            assert_eq!(
+                (fixture.fast.calls(), fixture.quality.calls()),
+                match topology {
+                    Topology::Fast | Topology::Partial => (1, 0),
+                    Topology::Quality => (0, 1),
+                    Topology::Full => (1, 1),
+                }
+            );
+            assert!(
+                empty
+                    .source_documents(&cx, IMAGE_BUDGET)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                retained.source_documents(&cx, IMAGE_BUDGET).unwrap().len(),
+                4
+            );
+            assert_no_legacy_files(&fixture);
+        }
+    });
+}
+
+#[test]
+fn authority_source_replacement_partial_boundaries_require_consent_and_retain_surviving_vectors() {
+    run_test_with_cx(|cx| async move {
+        for covered in [false, true] {
+            let fixture = append_fixture(&cx, Topology::Partial, true).await;
+            let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+            let (id, content) = if covered {
+                ("quality-leader", "quality-anchor retry resilience")
+            } else {
+                ("fast-leader", "fast-anchor retry guidance")
+            };
+            let input = fixture.parent.path().join("boundary.jsonl");
+            write_rows(
+                &input,
+                &[serde_json::json!({
+                    "id":id, "content":content, "title":"Replacement source"
+                })],
+            );
+            let mut runtime = append_runtime(&fixture, "boundary", &input);
+            runtime.cli_input.authority_replace_source = true;
+            let before = root_files(&fixture.root_path);
+            let mut output = Vec::new();
+            let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+            assert!(result.is_err());
+            assert!(loads.is_empty());
+            assert!(output.is_empty());
+            assert_no_new_outputs(&runtime);
+            assert_eq!(root_files(&fixture.root_path), before);
+            runtime.cli_input.authority_allow_coverage_transition = true;
+            let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+            result.unwrap();
+            assert_eq!(loads, [EmbedderTierTag::Fast, EmbedderTierTag::Quality]);
+            assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
+            let data = payload(&output);
+            assert_eq!(data["source_replaced"], true);
+            assert_eq!(data["deleted"], 3);
+            assert_eq!(data["updated"], 1);
+            assert_eq!(data["appended"], 0);
+            assert_eq!(data["edited_ids"], 4);
+            assert_eq!(data["documents"], 1);
+            assert_eq!(data["model_execution"], "admitted");
+            let next = NativeGenerationReceipt::read(
+                runtime.cli_input.authority_output_receipt.as_ref().unwrap(),
+            )
+            .unwrap();
+            let snapshot = next.open(&cx, IMAGE_BUDGET).unwrap();
+            assert_eq!(next.identity, fixture.receipt.identity);
+            assert!(next.quality_documents.is_none());
+            assert_eq!(
+                snapshot.retrieval_configuration(),
+                retained.retrieval_configuration()
+            );
+            if covered {
+                assert_eq!(
+                    snapshot.topology(),
+                    frankensearch::native_ann::NativeGenerationTopology::FullProgressive
+                );
+                assert_eq!(next.quality_identity, fixture.receipt.quality_identity);
+                assert_eq!(
+                    snapshot.quality_retrieval_configuration(),
+                    retained.quality_retrieval_configuration()
+                );
+                assert_eq!(data["quality_documents"], 1);
+            } else {
+                assert_eq!(
+                    snapshot.topology(),
+                    frankensearch::native_ann::NativeGenerationTopology::FastOnly
+                );
+                assert!(next.quality_identity.is_none());
+                assert!(snapshot.quality_retrieval_configuration().is_none());
+                assert_eq!(data["quality_documents"], 0);
+            }
+            assert_eq!(
+                snapshot.source_documents(&cx, IMAGE_BUDGET).unwrap()[0].id,
+                id
+            );
+            assert_eq!(
+                retained.source_documents(&cx, IMAGE_BUDGET).unwrap().len(),
+                4
+            );
+            assert_old_components(&before);
+            assert_no_legacy_files(&fixture);
+        }
+    });
+}
+
+#[test]
+fn authority_source_replacement_refuses_duplicate_ids_and_budgets_only_the_final_inventory() {
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Fast).await;
+        let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+        let stored = retained.source_documents(&cx, IMAGE_BUDGET).unwrap();
+        let retained_bytes: usize = stored
+            .iter()
+            .map(|document| {
+                document.id.len()
+                    + document.content.len()
+                    + document.title.as_ref().map_or(0, String::len)
+                    + serde_json::to_vec(&document.metadata).unwrap().len()
+            })
+            .sum();
+        let before = root_files(&fixture.root_path);
+        for identical in [false, true] {
+            let input = fixture
+                .parent
+                .path()
+                .join(format!("duplicate-{identical}.jsonl"));
+            write_rows(
+                &input,
+                &[
+                    serde_json::json!({"id":"fresh", "content":"first complete record"}),
+                    serde_json::json!({
+                        "id":"fresh",
+                        "content":if identical { "first complete record" } else { "last complete record" }
+                    }),
+                ],
+            );
+            let mut runtime = append_runtime(&fixture, &format!("duplicate-{identical}"), &input);
+            runtime.cli_input.authority_replace_source = true;
+            let mut output = Vec::new();
+            let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+            assert!(result.is_err());
+            assert!(loads.is_empty());
+            assert!(output.is_empty());
+            assert_no_new_outputs(&runtime);
+            assert_eq!(root_files(&fixture.root_path), before);
+        }
+        let input = fixture.parent.path().join("over-budget-inventory.jsonl");
+        write_rows(
+            &input,
+            &[serde_json::json!({"id":"fresh", "content":"x".repeat(retained_bytes * 4)})],
+        );
+        let mut refused = append_runtime(&fixture, "over-budget", &input);
+        refused.cli_input.authority_replace_source = true;
+        refused.cli_input.authority_max_source_bytes = Some(retained_bytes + 32);
+        let mut output = Vec::new();
+        let (result, loads) = run_append(&cx, &refused, &fixture, &mut output).await;
+        assert!(result.is_err());
+        assert!(loads.is_empty());
+        assert!(output.is_empty());
+        assert_no_new_outputs(&refused);
+        assert_eq!(root_files(&fixture.root_path), before);
+        assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
+        let input = fixture.parent.path().join("fits-after-deletions.jsonl");
+        let text = "x".repeat(retained_bytes);
+        write_rows(&input, &[serde_json::json!({"id":"fresh", "content":text})]);
+        let mut fits = append_runtime(&fixture, "fits-after-deletions", &input);
+        fits.cli_input.authority_replace_source = true;
+        fits.cli_input.authority_max_source_bytes = Some(retained_bytes + 32);
+        let (result, loads) = run_append(&cx, &fits, &fixture, &mut output).await;
+        result.unwrap();
+        assert_eq!(loads, [EmbedderTierTag::Fast]);
+        assert_eq!(fixture.fast.calls(), 1);
+        let data = payload(&output);
+        assert_eq!(data["deleted"], 4);
+        assert_eq!(data["appended"], 1);
+        assert_eq!(data["updated"], 0);
+        assert_eq!(data["edited_ids"], 5);
+        assert_eq!(data["documents"], 1);
+        let receipt = NativeGenerationReceipt::read(
+            fits.cli_input.authority_output_receipt.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            receipt
+                .open(&cx, IMAGE_BUDGET)
+                .unwrap()
+                .source_documents(&cx, IMAGE_BUDGET)
+                .unwrap()[0]
+                .content,
+            text
+        );
+        assert_eq!(
+            retained.source_documents(&cx, IMAGE_BUDGET).unwrap().len(),
+            4
+        );
+        assert_no_legacy_files(&fixture);
+    });
+}
+
+#[test]
+fn authority_source_replacement_empty_inventory_delivery_failure_preserves_the_committed_clear() {
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Full).await;
+        let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+        let input = fixture.parent.path().join("clear.jsonl");
+        fs::write(&input, b"").unwrap();
+        let mut runtime = append_runtime(&fixture, "committed-clear", &input);
+        runtime.cli_input.authority_replace_source = true;
+        let (result, loads) = run_append(&cx, &runtime, &fixture, &mut BrokenOutput).await;
+        let rendered = output_error_from(&result.unwrap_err());
+        let knowledge = rendered.authority_publication.as_ref().unwrap();
+        assert_eq!(knowledge["publication"], "committed");
+        assert_eq!(knowledge["serving"], "activated");
+        assert_eq!(knowledge["reason"], "result_delivery_failed");
+        assert_eq!(knowledge["source_replaced"], true);
+        assert_eq!(knowledge["deleted"], 4);
+        assert_eq!(knowledge["documents"], 0);
+        assert_eq!(knowledge["model_execution"], "not_required");
+        let path = runtime.cli_input.authority_output_receipt.as_ref().unwrap();
+        assert_eq!(knowledge["receipt"], serde_json::json!(path));
+        let cleared = NativeGenerationReceipt::read(path).unwrap();
+        assert_eq!(
+            knowledge["generation"],
+            serde_json::json!(cleared.generation)
+        );
+        assert_eq!(cleared.documents, 0);
+        assert_eq!(cleared.quality_identity, fixture.receipt.quality_identity);
+        assert!(
+            cleared
+                .open(&cx, IMAGE_BUDGET)
+                .unwrap()
+                .source_documents(&cx, IMAGE_BUDGET)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(loads.is_empty());
+        assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
+        assert_eq!(
+            retained.source_documents(&cx, IMAGE_BUDGET).unwrap().len(),
+            4
+        );
+        assert!(
+            !serde_json::to_string(&rendered)
+                .unwrap()
+                .contains("private-append-output-transport-detail")
+        );
+        assert_no_legacy_files(&fixture);
+    });
+}

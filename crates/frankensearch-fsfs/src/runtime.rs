@@ -31034,7 +31034,10 @@ Native append: append-batch [--file INPUT] --authority-receipt CURRENT --authori
                Records have id and content (text alias), optional title and string-valued metadata; the last record per ID wins.
                Content is already prepared: no hidden canonicalization or truncation. Omitted IDs remain in the generation.
                Input and the complete successor source are bounded before loading independently matching installed producers; no models are downloaded.
-               Existing tier membership and exact/HNSW policies are preserved. Partial-quality new IDs remain fast-only.
+               Ordinary upserts preserve tier membership and exact/HNSW policies. Partial-quality new IDs remain fast-only.
+               --authority-replace-source treats input as the complete inventory: omitted IDs are deleted and duplicate IDs are refused.
+               An empty replacement inventory clears all documents without loading models; the bare replacement flag must appear only once.
+               For a partial predecessor, add --authority-allow-coverage-transition if replacement leaves no covered or no uncovered IDs.
                Work/output destinations must be new and outside sealed roots; the source checkpoint cannot move backward.
                The new recovery receipt is saved before publication. A stale receipt or competing publisher refuses automatic rebasing.
 Native delete: --authority-receipt CURRENT --authority-output-receipt NEW --authority-work-dir NEW_DIR

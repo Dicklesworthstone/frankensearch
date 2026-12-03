@@ -210,7 +210,8 @@ All four native topologies retain their existing tier membership and exact/HNSW
 retrieval policies. For partial quality, previously covered IDs remain covered,
 while new and previously uncovered IDs remain fast-only. A missing or mismatched
 required producer refuses the batch. Append does not complete quality coverage,
-delete omitted documents, replace a model, or authorize a topology transition.
+replace a model, or authorize a topology transition. Ordinary upserts preserve
+omitted documents; complete inventory replacement is an explicit option below.
 The legacy catalog and mutable WAL are not involved in this receipt-backed path.
 
 Use fresh work and output paths outside sealed indexes, and a nondecreasing
@@ -218,6 +219,43 @@ source high checkpoint. The same image/source budgets and durable publication
 rules described below apply. Retain the new receipt for subsequent search,
 status, deletion, recovery, or rollback; already-open readers retain their
 original generation.
+
+### Replace the complete source inventory
+
+Add `--authority-replace-source` to make the JSONL input the complete inventory
+for the next generation. Included IDs are inserted or updated, and every
+retained ID omitted from the inventory is deleted:
+
+```bash
+fsfs append-batch --authority-replace-source --file /data/inventory.jsonl \
+  --authority-receipt /data/receipts/current.json \
+  --authority-output-receipt /data/receipts/after-replacement.json \
+  --authority-work-dir /data/replacement-work \
+  --authority-source-high "$SOURCE_HIGH" \
+  --config /path/to/fsfs.toml \
+  --format json
+```
+
+Replacement requires unique IDs; duplicate records refuse the complete input
+instead of using the last record. All input must validate before producer
+loading or creation of successor work files. The same image and source budgets,
+prepared-content contract, matching installed producers, vector reuse, and
+durable publication rules apply. Existing readers keep their original source
+and vectors after the replacement is published.
+
+An empty replacement inventory deliberately removes every retained document
+without loading models. Omitting `--file` reads the complete inventory from
+stdin, so an empty stream has the same meaning. The replacement flag takes no
+value and must appear only once; it cannot be used without an authority receipt
+or on another command.
+
+For a partial-quality predecessor, surviving covered IDs stay covered and new
+IDs stay fast-only. If replacement removes every covered ID or every uncovered
+ID, add `--authority-allow-coverage-transition` to permit the resulting fast-only
+or full coverage. Clearing a partial generation also needs this explicit
+consent and produces an empty fast-only generation. Ordinary upserts do not
+accept the coverage-transition flag, and replacement does not expand quality
+coverage or change either producer identity.
 
 ### Delete retained documents
 

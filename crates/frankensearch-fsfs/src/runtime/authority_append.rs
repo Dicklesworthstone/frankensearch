@@ -16,7 +16,8 @@ use std::time::Instant;
 use asupersync::Cx;
 use frankensearch::IndexableDocument;
 use frankensearch::native_ann::builder::{
-    NativeBuiltExactGeneration, NativeIndexUpdate, NativePartialQualityUpdate,
+    NativeBuiltExactGeneration, NativeGenerationDeletion, NativeIndexUpdate,
+    NativePartialQualityUpdate,
 };
 use frankensearch::native_ann::{
     NativeGenerationPublication, NativeGenerationReceipt, NativeGenerationSnapshot,
@@ -74,6 +75,8 @@ struct AppendBase {
     source: CommitRange,
     sequence: u64,
     authority_sequence: u64,
+    replace_source: bool,
+    allow_coverage_transition: bool,
 }
 
 struct PreparedAppend {
@@ -84,9 +87,23 @@ struct PreparedAppend {
     appended: usize,
     updated: usize,
     total: u64,
+    removed_ids: BTreeSet<String>,
+}
+
+impl PreparedAppend {
+    fn requires_models(&self) -> bool {
+        self.appended != 0 || self.updated != 0
+    }
+
+    fn remains_partial(&self) -> bool {
+        self.quality_ids.as_ref().is_some_and(|ids| {
+            !ids.is_empty() && u64::try_from(ids.len()).unwrap_or(u64::MAX) < self.total
+        })
+    }
 }
 
 enum AppendBuild {
+    Deletion(NativeGenerationDeletion),
     Complete(NativeIndexUpdate),
     Partial(NativePartialQualityUpdate),
 }
@@ -199,7 +216,9 @@ impl FsfsRuntime {
         } else {
             prepare()?
         };
-        let changed = !prepared.documents.is_empty();
+        // A replacement is an explicit complete inventory. Even an empty one
+        // publishes its source checkpoint and clears every omitted document.
+        let changed = prepared.base.replace_source || !prepared.documents.is_empty();
         let receipt_path = if changed {
             prepared.base.output_receipt.clone()
         } else {
@@ -211,17 +230,24 @@ impl FsfsRuntime {
         };
         let report = if changed {
             let mut control = IndexRunControl::new(&self.config)?;
-            control
-                .admit_work(cx, "authority_append.primary_model")
-                .await?;
-            let primary = with_cancellation(
-                cx,
-                "fsfs.authority_append.primary_model",
-                load(prepared.base.receipt.tier),
-            )
-            .await?;
+            let requires_models = prepared.requires_models();
+            let primary = if requires_models {
+                control
+                    .admit_work(cx, "authority_append.primary_model")
+                    .await?;
+                Some(
+                    with_cancellation(
+                        cx,
+                        "fsfs.authority_append.primary_model",
+                        load(prepared.base.receipt.tier),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
             retained_search_checkpoint(cx)?;
-            let quality = if prepared.base.receipt.quality_identity.is_some() {
+            let quality = if requires_models && prepared.base.receipt.quality_identity.is_some() {
                 control
                     .admit_work(cx, "authority_append.quality_model")
                     .await?;
@@ -254,11 +280,27 @@ impl FsfsRuntime {
                 plan()?
             };
             let source = prepared.base.source.clone();
-            let workload = self
-                .workload_scheduler
-                .acquire(cx, WorkloadClass::Embed)
-                .await?;
+            let workload = if requires_models {
+                Some(
+                    self.workload_scheduler
+                        .acquire(cx, WorkloadClass::Embed)
+                        .await?,
+                )
+            } else {
+                None
+            };
             let built = match build {
+                AppendBuild::Deletion(deletion) if prepared.base.allow_coverage_transition => {
+                    Box::pin(deletion.build_with_realized_coverage(cx, source, max_image_bytes))
+                        .await?
+                }
+                AppendBuild::Deletion(deletion) => {
+                    Box::pin(deletion.build(cx, source, max_image_bytes)).await?
+                }
+                AppendBuild::Partial(update) if prepared.base.allow_coverage_transition => {
+                    Box::pin(update.build_with_realized_coverage(cx, source, max_image_bytes))
+                        .await?
+                }
                 AppendBuild::Partial(update) => {
                     Box::pin(update.build(cx, source, max_image_bytes)).await?
                 }
@@ -292,9 +334,10 @@ impl FsfsRuntime {
             if self.cli_input.format == OutputFormat::Table {
                 writeln!(
                     writer,
-                    "Appended {} documents; updated {}; {} total ({})",
+                    "Appended {} documents; updated {}; deleted {}; {} total ({})",
                     report["appended"],
                     report["updated"],
+                    report["deleted"],
                     report["documents"],
                     report["topology"].as_str().unwrap_or_default()
                 )?;
@@ -359,6 +402,12 @@ fn prepare_base(cx: &Cx, input: &CliInput) -> SearchResult<AppendBase> {
             .authority_max_image_bytes
             .unwrap_or(DEFAULT_IMAGE_BYTES),
     )?;
+    if input.authority_allow_coverage_transition && receipt.quality_documents.is_none() {
+        return Err(refused(
+            "coverage",
+            "coverage transition requires a partial-quality predecessor",
+        ));
+    }
     let source = CommitRange {
         low: snapshot.metadata().commit_range.low,
         high: input
@@ -420,6 +469,8 @@ fn prepare_base(cx: &Cx, input: &CliInput) -> SearchResult<AppendBase> {
         source,
         sequence,
         authority_sequence,
+        replace_source: input.authority_replace_source,
+        allow_coverage_transition: input.authority_allow_coverage_transition,
     })
 }
 
@@ -442,13 +493,22 @@ fn prepare_documents(
         .len()
         .checked_sub(updated)
         .ok_or_else(|| refused("source", "source membership accounting overflowed"))?;
+    let removed_ids: BTreeSet<_> = if base.replace_source {
+        previous_ids
+            .iter()
+            .filter(|id| !documents.contains_key(**id))
+            .map(|id| (*id).to_owned())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     let mut ids = Vec::new();
     let mut remaining = max_source_bytes;
     // This limit is applied to the complete successor on every append. Small
     // batches cannot gradually exceed the source budget across publications.
     for document in previous
         .iter()
-        .filter(|old| !documents.contains_key(&old.id))
+        .filter(|old| !base.replace_source && !documents.contains_key(&old.id))
         .chain(documents.values())
     {
         retained_search_checkpoint(cx)?;
@@ -484,7 +544,20 @@ fn prepare_documents(
     let quality_ids = base
         .receipt
         .quality_documents
-        .map(|_| base.snapshot.partial_quality_document_ids(cx))
+        .map(|_| {
+            let covered = base.snapshot.partial_quality_document_ids(cx)?;
+            let surviving: Vec<_> = covered.into_iter()
+                .filter(|id| !removed_ids.contains(id)).collect();
+            if !base.allow_coverage_transition
+                && (surviving.is_empty() || u64::try_from(surviving.len()).unwrap_or(u64::MAX) >= total)
+            {
+                return Err(refused(
+                    "coverage",
+                    "source replacement would change partial-quality topology; explicitly allow it with --authority-allow-coverage-transition",
+                ));
+            }
+            Ok(surviving)
+        })
         .transpose()?;
     retained_search_checkpoint(cx)?;
     Ok(PreparedAppend {
@@ -495,13 +568,14 @@ fn prepare_documents(
         appended,
         updated,
         total,
+        removed_ids,
     })
 }
 
 fn prepare_build(
     cx: &Cx,
     mut prepared: PreparedAppend,
-    primary: Arc<dyn Embedder>,
+    primary: Option<Arc<dyn Embedder>>,
     quality: Option<Arc<dyn Embedder>>,
     batch_size: usize,
     max_source_bytes: usize,
@@ -509,6 +583,19 @@ fn prepare_build(
     retained_search_checkpoint(cx)?;
     let base = &prepared.base;
     let generation = new_generation(base.sequence)?;
+    if !prepared.requires_models() {
+        let deletion = base
+            .snapshot
+            .begin_deletion(cx, &base.work, generation, max_source_bytes)?
+            .delete_documents(prepared.removed_ids.iter().cloned());
+        return Ok((prepared, AppendBuild::Deletion(deletion)));
+    }
+    let primary = primary.ok_or_else(|| {
+        refused(
+            "producer",
+            "source upserts require their retained primary producer",
+        )
+    })?;
     let build = if prepared.quality_ids.is_some() {
         let quality = quality.ok_or_else(|| {
             refused(
@@ -527,8 +614,13 @@ fn prepare_build(
                 max_source_bytes,
             )?
             .with_batch_size(batch_size)?
-            .with_max_batch_input_bytes(MAX_BATCH_INPUT_BYTES)?
-            .upsert_documents(std::mem::take(&mut prepared.documents).into_values());
+            .with_max_batch_input_bytes(MAX_BATCH_INPUT_BYTES)?;
+        let documents = std::mem::take(&mut prepared.documents).into_values();
+        let update = if base.replace_source {
+            update.replace_documents(cx, documents)?
+        } else {
+            update.upsert_documents(documents)
+        };
         AppendBuild::Partial(update)
     } else {
         let update = if let Some(quality) = quality {
@@ -544,12 +636,15 @@ fn prepare_build(
             base.snapshot
                 .begin_update(cx, &base.work, generation, primary, max_source_bytes)?
         };
-        AppendBuild::Complete(
-            update
-                .with_batch_size(batch_size)?
-                .with_max_batch_input_bytes(MAX_BATCH_INPUT_BYTES)?
-                .upsert_documents(std::mem::take(&mut prepared.documents).into_values()),
-        )
+        let update = update
+            .with_batch_size(batch_size)?
+            .with_max_batch_input_bytes(MAX_BATCH_INPUT_BYTES)?;
+        let documents = std::mem::take(&mut prepared.documents).into_values();
+        AppendBuild::Complete(if base.replace_source {
+            update.replace_documents(cx, documents)?
+        } else {
+            update.upsert_documents(documents)
+        })
     };
     Ok((prepared, build))
 }
@@ -562,23 +657,28 @@ fn publish_candidate(
 ) -> SearchResult<serde_json::Value> {
     retained_search_checkpoint(cx)?;
     let base = &prepared.base;
-    let expected_coverage = if prepared.quality_ids.is_some() {
+    let expected_coverage = if prepared.remains_partial() {
         VectorCohortCoverage::PartialQuality
     } else {
         VectorCohortCoverage::Complete
+    };
+    let expected_quality = if prepared.quality_ids.as_ref().is_some_and(Vec::is_empty) {
+        None
+    } else {
+        base.receipt.quality_identity.as_ref()
     };
     if built.binding().frozen_identity() != &base.receipt.identity
         || built
             .quality_binding()
             .map(|binding| binding.frozen_identity())
-            != base.receipt.quality_identity.as_ref()
+            != expected_quality
         || built.metadata().total_documents != prepared.total
         || built.metadata().commit_range != base.source
         || built.metadata().vector_artifacts[0].embedder_tier != base.receipt.tier
         || built.coverage() != expected_coverage
         || built.retrieval_configuration() != base.snapshot.retrieval_configuration()
         || built.quality_retrieval_configuration()
-            != base.snapshot.quality_retrieval_configuration()
+            != expected_quality.and(base.snapshot.quality_retrieval_configuration())
     {
         return Err(refused(
             "successor",
@@ -606,7 +706,9 @@ fn publish_candidate(
             "the candidate changed the admitted successor document IDs",
         ));
     }
-    if let Some(expected) = &prepared.quality_ids {
+    if prepared.remains_partial()
+        && let Some(expected) = &prepared.quality_ids
+    {
         let preview = built.preview_candidate(cx, &candidate)?;
         if &preview.partial_quality_document_ids(cx)? != expected {
             return Err(refused(
@@ -664,7 +766,9 @@ fn report(
         "generation_changed": changed,
         "appended": prepared.appended,
         "updated": prepared.updated,
-        "edited_ids": prepared.appended + prepared.updated,
+        "deleted": prepared.removed_ids.len(),
+        "edited_ids": prepared.appended + prepared.updated + prepared.removed_ids.len(),
+        "source_replaced": prepared.base.replace_source,
         "documents": selected.documents,
         "topology_before": prepared.base.receipt.topology_name(),
         "topology": selected.topology_name(),
@@ -675,6 +779,6 @@ fn report(
         "source_checkpoint": if changed { &prepared.base.source } else { &prepared.base.snapshot.metadata().commit_range },
         "receipt": path,
         "output_receipt_written": changed,
-        "model_execution": if changed { "admitted" } else { "not_required" },
+        "model_execution": if prepared.requires_models() { "admitted" } else { "not_required" },
     })
 }
