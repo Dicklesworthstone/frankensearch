@@ -88,13 +88,10 @@ struct PreparedAppend {
     updated: usize,
     total: u64,
     removed_ids: BTreeSet<String>,
+    requires_models: bool,
 }
 
 impl PreparedAppend {
-    fn requires_models(&self) -> bool {
-        self.appended != 0 || self.updated != 0
-    }
-
     fn remains_partial(&self) -> bool {
         self.quality_ids.as_ref().is_some_and(|ids| {
             !ids.is_empty() && u64::try_from(ids.len()).unwrap_or(u64::MAX) < self.total
@@ -230,7 +227,7 @@ impl FsfsRuntime {
         };
         let report = if changed {
             let mut control = IndexRunControl::new(&self.config)?;
-            let requires_models = prepared.requires_models();
+            let requires_models = prepared.requires_models;
             let primary = if requires_models {
                 control
                     .admit_work(cx, "authority_append.primary_model")
@@ -481,23 +478,36 @@ fn prepare_documents(
     max_source_bytes: usize,
 ) -> SearchResult<PreparedAppend> {
     let previous = base.snapshot.source_documents(cx, max_source_bytes)?;
-    let previous_ids: BTreeSet<_> = previous
+    let previous_by_id: BTreeMap<_, _> = previous
         .iter()
-        .map(|document| document.id.as_str())
+        .map(|document| (document.id.as_str(), document))
         .collect();
-    let updated = documents
-        .keys()
-        .filter(|id| previous_ids.contains(id.as_str()))
-        .count();
+    let mut updated = 0;
+    let mut requires_models = !base.replace_source && !documents.is_empty();
+    // Exact retained records can go through the deletion builder. Comparing
+    // every stored field keeps source edits on the normal update path.
+    for (id, document) in &documents {
+        retained_search_checkpoint(cx)?;
+        if let Some(retained) = previous_by_id.get(id.as_str()) {
+            updated += 1;
+            requires_models = requires_models
+                || retained.content != document.content
+                || retained.title != document.title
+                || retained.metadata != document.metadata;
+        } else {
+            requires_models = true;
+        }
+    }
     let appended = documents
         .len()
         .checked_sub(updated)
         .ok_or_else(|| refused("source", "source membership accounting overflowed"))?;
     let removed_ids: BTreeSet<_> = if base.replace_source {
-        previous_ids
-            .iter()
-            .filter(|id| !documents.contains_key(**id))
-            .map(|id| (*id).to_owned())
+        previous_by_id
+            .keys()
+            .copied()
+            .filter(|id| !documents.contains_key(*id))
+            .map(str::to_owned)
             .collect()
     } else {
         BTreeSet::new()
@@ -569,6 +579,7 @@ fn prepare_documents(
         updated,
         total,
         removed_ids,
+        requires_models,
     })
 }
 
@@ -583,7 +594,8 @@ fn prepare_build(
     retained_search_checkpoint(cx)?;
     let base = &prepared.base;
     let generation = new_generation(base.sequence)?;
-    if !prepared.requires_models() {
+    if !prepared.requires_models {
+        prepared.documents.clear();
         let deletion = base
             .snapshot
             .begin_deletion(cx, &base.work, generation, max_source_bytes)?
@@ -779,6 +791,6 @@ fn report(
         "source_checkpoint": if changed { &prepared.base.source } else { &prepared.base.snapshot.metadata().commit_range },
         "receipt": path,
         "output_receipt_written": changed,
-        "model_execution": if prepared.requires_models() { "admitted" } else { "not_required" },
+        "model_execution": if prepared.requires_models { "admitted" } else { "not_required" },
     })
 }

@@ -1074,6 +1074,97 @@ fn authority_source_replacement_deletes_omitted_ids_and_reuses_each_tier_in_all_
 }
 
 #[test]
+fn authority_source_replacement_can_remove_omitted_documents_without_loading_models() {
+    run_test_with_cx(|cx| async move {
+        for (topology, graph) in [
+            (Topology::Fast, false),
+            (Topology::Quality, true),
+            (Topology::Full, true),
+            (Topology::Partial, true),
+        ] {
+            let fixture = append_fixture(&cx, topology, graph).await;
+            let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+            let inventory: Vec<_> = retained
+                .source_documents(&cx, IMAGE_BUDGET)
+                .unwrap()
+                .into_iter()
+                .filter(|document| matches!(document.id.as_str(), "fast-leader" | "quality-leader"))
+                .map(|document| serde_json::to_value(document).unwrap())
+                .collect();
+            assert_eq!(inventory.len(), 2);
+            let input = fixture.parent.path().join("retained-inventory.jsonl");
+            write_rows(&input, &inventory);
+            let mut runtime = append_runtime(&fixture, "retain-subset", &input);
+            runtime.cli_input.authority_replace_source = true;
+
+            let mut output = Vec::new();
+            runtime
+                .run_authority_append_with_writer_and_loader(&cx, &mut output, |_| {
+                    ready(Err(SearchError::EmbedderUnavailable {
+                        model: "uninstalled".to_owned(),
+                        reason: "the retained inventory can be reduced without a producer"
+                            .to_owned(),
+                    }))
+                })
+                .await
+                .expect("publish an unchanged subset without installed models");
+
+            let data = payload(&output);
+            assert_eq!(data["publication"], "committed");
+            assert_eq!(data["source_replaced"], true);
+            assert_eq!(data["deleted"], 2);
+            assert_eq!(data["documents"], 2);
+            assert_eq!(data["model_execution"], "not_required");
+            let next = NativeGenerationReceipt::read(
+                runtime.cli_input.authority_output_receipt.as_ref().unwrap(),
+            )
+            .unwrap();
+            let snapshot = next.open(&cx, IMAGE_BUDGET).unwrap();
+            assert_eq!(next.identity, fixture.receipt.identity);
+            assert_eq!(next.quality_identity, fixture.receipt.quality_identity);
+            let expected_topology = if matches!(topology, Topology::Partial) {
+                assert_eq!(
+                    snapshot.partial_quality_document_ids(&cx).unwrap(),
+                    ["quality-leader"]
+                );
+                frankensearch::native_ann::NativeGenerationTopology::PartialQuality {
+                    quality_documents: 1,
+                    total_documents: 2,
+                    coverage_ppm: 500_000,
+                }
+            } else {
+                retained.topology()
+            };
+            assert_eq!(snapshot.topology(), expected_topology);
+            assert_eq!(
+                snapshot.retrieval_configuration(),
+                retained.retrieval_configuration()
+            );
+            assert_eq!(
+                snapshot.quality_retrieval_configuration(),
+                retained.quality_retrieval_configuration()
+            );
+            assert_eq!(
+                snapshot.metadata().commit_range,
+                CommitRange { low: 1, high: 20 }
+            );
+            let reopened: Vec<_> = snapshot
+                .source_documents(&cx, IMAGE_BUDGET)
+                .unwrap()
+                .into_iter()
+                .map(|document| serde_json::to_value(document).unwrap())
+                .collect();
+            assert_eq!(reopened, inventory);
+            assert_eq!(
+                retained.source_documents(&cx, IMAGE_BUDGET).unwrap().len(),
+                4
+            );
+            assert_no_legacy_files(&fixture);
+        }
+    });
+}
+
+#[test]
 fn authority_source_replacement_empty_inventory_clears_without_models_then_can_repopulate() {
     run_test_with_cx(|cx| async move {
         for topology in [
@@ -1203,18 +1294,27 @@ fn authority_source_replacement_partial_boundaries_require_consent_and_retain_su
         for covered in [false, true] {
             let fixture = append_fixture(&cx, Topology::Partial, true).await;
             let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
-            let (id, content) = if covered {
-                ("quality-leader", "quality-anchor retry resilience")
+            let id = if covered {
+                "quality-leader"
             } else {
-                ("fast-leader", "fast-anchor retry guidance")
+                "fast-leader"
             };
+            let mut replacement = retained
+                .source_documents(&cx, IMAGE_BUDGET)
+                .unwrap()
+                .into_iter()
+                .find(|document| document.id == id)
+                .unwrap();
+            if covered {
+                replacement.title = Some("Replacement source".to_owned());
+            } else {
+                replacement
+                    .metadata
+                    .insert("replacement".to_owned(), "source".to_owned());
+            }
+            let replacement = serde_json::to_value(replacement).unwrap();
             let input = fixture.parent.path().join("boundary.jsonl");
-            write_rows(
-                &input,
-                &[serde_json::json!({
-                    "id":id, "content":content, "title":"Replacement source"
-                })],
-            );
+            write_rows(&input, std::slice::from_ref(&replacement));
             let mut runtime = append_runtime(&fixture, "boundary", &input);
             runtime.cli_input.authority_replace_source = true;
             let before = root_files(&fixture.root_path);
@@ -1269,10 +1369,9 @@ fn authority_source_replacement_partial_boundaries_require_consent_and_retain_su
                 assert!(snapshot.quality_retrieval_configuration().is_none());
                 assert_eq!(data["quality_documents"], 0);
             }
-            assert_eq!(
-                snapshot.source_documents(&cx, IMAGE_BUDGET).unwrap()[0].id,
-                id
-            );
+            let actual = snapshot.source_documents(&cx, IMAGE_BUDGET).unwrap();
+            assert_eq!(actual.len(), 1);
+            assert_eq!(serde_json::to_value(&actual[0]).unwrap(), replacement);
             assert_eq!(
                 retained.source_documents(&cx, IMAGE_BUDGET).unwrap().len(),
                 4

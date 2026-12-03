@@ -239,15 +239,15 @@ fsfs append-batch --authority-replace-source --file /data/inventory.jsonl \
 Replacement requires unique IDs; duplicate records refuse the complete input
 instead of using the last record. All input must validate before producer
 loading or creation of successor work files. The same image and source budgets,
-prepared-content contract, matching installed producers, vector reuse, and
-durable publication rules apply. Existing readers keep their original source
-and vectors after the replacement is published.
+prepared-content contract, vector reuse, and durable publication rules apply.
+Existing readers keep their original source and vectors after publication.
 
-An empty replacement inventory deliberately removes every retained document
-without loading models. Omitting `--file` reads the complete inventory from
-stdin, so an empty stream has the same meaning. The replacement flag takes no
-value and must appear only once; it cannot be used without an authority receipt
-or on another command.
+If every supplied record has the same ID, content, title, and metadata as a
+retained record, replacement removes the omitted IDs without loading models.
+An empty inventory removes every retained document. New and changed records
+require matching installed producers. Omitting `--file` reads the inventory
+from stdin, where an empty stream clears the inventory. Use the bare
+`--authority-replace-source` flag once with an authority receipt.
 
 For a partial-quality predecessor, surviving covered IDs stay covered and new
 IDs stay fast-only. If replacement removes every covered ID or every uncovered
