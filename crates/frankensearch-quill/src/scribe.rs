@@ -1006,25 +1006,30 @@ pub(crate) fn is_cass_cjk(ch: char) -> bool {
     )
 }
 
-fn cass_ascii_token_end(text: &str, mut cursor: usize) -> usize {
+#[inline]
+pub(crate) fn is_cass_word(ch: char) -> bool {
+    ch.is_alphanumeric() && !is_cass_cjk(ch)
+}
+
+fn cass_word_token_end(text: &str, mut cursor: usize) -> usize {
     let mut end = cursor;
-    let mut last_was_ascii_alphanumeric = false;
+    let mut last_was_alphanumeric = false;
 
     while let Some((ch, next_cursor)) = tokenizer_next_char(text, cursor) {
-        if ch.is_ascii_alphanumeric() {
+        if is_cass_word(ch) {
             end = next_cursor;
             cursor = next_cursor;
-            last_was_ascii_alphanumeric = true;
+            last_was_alphanumeric = true;
             continue;
         }
         if ch == '-'
-            && last_was_ascii_alphanumeric
+            && last_was_alphanumeric
             && let Some((next_ch, _)) = tokenizer_next_char(text, next_cursor)
-            && next_ch.is_ascii_alphanumeric()
+            && is_cass_word(next_ch)
         {
             end = next_cursor;
             cursor = next_cursor;
-            last_was_ascii_alphanumeric = false;
+            last_was_alphanumeric = false;
             continue;
         }
         break;
@@ -1044,49 +1049,59 @@ fn cass_cjk_token_end(text: &str, mut cursor: usize) -> usize {
     end
 }
 
-/// Byte-indexed [`cass_ascii_token_end`] for the borrowed ingest path, which
-/// also reports whether the token holds an ASCII uppercase byte.
+/// Byte-indexed [`cass_word_token_end`] for the borrowed ingest path, which
+/// also reports whether lowercasing can change the token.
 ///
-/// A byte at or above `0x80` starts or continues a non-ASCII scalar, which is
-/// neither ASCII alphanumeric nor `-`, so it ends the token exactly where the
-/// char walk does.
-fn cass_ascii_token_end_bytes(bytes: &[u8], start: usize) -> (usize, bool) {
+/// ASCII stays on the byte scanner; a high byte decodes one complete Unicode
+/// scalar. CJK remains a separate run so its bigram boundaries do not change.
+fn cass_word_token_end_bytes(text: &str, start: usize) -> (usize, bool) {
+    let bytes = text.as_bytes();
     let mut cursor = start;
     let mut end = start;
-    let mut last_was_ascii_alphanumeric = false;
-    let mut has_ascii_uppercase = false;
+    let mut last_was_alphanumeric = false;
+    let mut needs_lowercase = false;
     while let Some(&byte) = bytes.get(cursor) {
         if byte.is_ascii_alphanumeric() {
-            has_ascii_uppercase |= byte.is_ascii_uppercase();
+            needs_lowercase |= byte.is_ascii_uppercase();
             cursor += 1;
             end = cursor;
-            last_was_ascii_alphanumeric = true;
+            last_was_alphanumeric = true;
+            continue;
+        }
+        if !byte.is_ascii()
+            && let Some((ch, next_cursor)) = tokenizer_next_char(text, cursor)
+            && is_cass_word(ch)
+        {
+            needs_lowercase |= ch.to_lowercase().ne(std::iter::once(ch));
+            cursor = next_cursor;
+            end = cursor;
+            last_was_alphanumeric = true;
             continue;
         }
         if byte == b'-'
-            && last_was_ascii_alphanumeric
-            && bytes.get(cursor + 1).is_some_and(u8::is_ascii_alphanumeric)
+            && last_was_alphanumeric
+            && tokenizer_next_char(text, cursor + 1).is_some_and(|(ch, _)| is_cass_word(ch))
         {
             cursor += 1;
             end = cursor;
-            last_was_ascii_alphanumeric = false;
+            last_was_alphanumeric = false;
             continue;
         }
         break;
     }
-    (end, has_ascii_uppercase)
+    (end, needs_lowercase)
 }
 
 /// Borrowed [`CassAnalyzer::emit_normalized`]: drop a source longer than
-/// [`CASS_MAX_TOKEN_BYTES`], else emit `source` itself when it holds no ASCII
-/// uppercase byte (lowercasing would not change it) and its ASCII-lowercased
-/// copy in `scratch` otherwise. `has_ascii_uppercase` may over-report; it must
+/// [`CASS_MAX_TOKEN_BYTES`], else emit `source` itself when lowercasing would
+/// not change it and its lowercased copy in `scratch` otherwise.
+/// `needs_lowercase` may over-report; it must
 /// never under-report.
 #[inline]
 fn emit_cass_normalized_borrowed(
     scratch: &mut String,
     source: &str,
-    has_ascii_uppercase: bool,
+    needs_lowercase: bool,
     position: u32,
     offset_from: usize,
     offset_to: usize,
@@ -1095,10 +1110,14 @@ fn emit_cass_normalized_borrowed(
     if source.len() > CASS_MAX_TOKEN_BYTES {
         return;
     }
-    let text = if has_ascii_uppercase {
+    let text = if needs_lowercase {
         scratch.clear();
-        scratch.push_str(source);
-        scratch.make_ascii_lowercase();
+        if source.is_ascii() {
+            scratch.push_str(source);
+            scratch.make_ascii_lowercase();
+        } else {
+            scratch.push_str(&source.to_lowercase());
+        }
         scratch.as_str()
     } else {
         source
@@ -1115,7 +1134,7 @@ fn emit_cass_normalized_borrowed(
 impl CassAnalyzer {
     /// Borrowed form of [`TokenAnalyzer::analyze`] for ingest: the same token
     /// stream (text, positions, offsets, drops) with each token borrowed from
-    /// `text` unless ASCII lowercasing changes it. The owned
+    /// `text` unless Unicode lowercasing changes it. The owned
     /// [`TokenAnalyzer::analyze`] remains the char-walk reference.
     fn analyze_cass_borrowed(
         &mut self,
@@ -1128,12 +1147,15 @@ impl CassAnalyzer {
         let mut position = 0_u32;
 
         while let Some(&byte) = bytes.get(cursor) {
-            let offset_to = if byte.is_ascii_alphanumeric() {
-                let (offset_to, has_ascii_uppercase) = cass_ascii_token_end_bytes(bytes, cursor);
-                self.emit_ascii_borrowed(
+            let offset_to = if byte.is_ascii_alphanumeric()
+                || (!byte.is_ascii()
+                    && tokenizer_next_char(text, cursor).is_some_and(|(ch, _)| is_cass_word(ch)))
+            {
+                let (offset_to, needs_lowercase) = cass_word_token_end_bytes(text, cursor);
+                self.emit_word_borrowed(
                     analyzer,
                     &text[cursor..offset_to],
-                    has_ascii_uppercase,
+                    needs_lowercase,
                     position,
                     cursor,
                     offset_to,
@@ -1160,13 +1182,13 @@ impl CassAnalyzer {
         }
     }
 
-    /// Borrowed [`Self::emit_ascii`]. A part's uppercase flag is the whole
+    /// Borrowed [`Self::emit_word`]. A part's lowercase flag is the whole
     /// compound's, which can only over-report.
-    fn emit_ascii_borrowed(
+    fn emit_word_borrowed(
         &mut self,
         analyzer: AnalyzerKind,
         source: &str,
-        has_ascii_uppercase: bool,
+        needs_lowercase: bool,
         position: u32,
         offset_from: usize,
         offset_to: usize,
@@ -1175,7 +1197,7 @@ impl CassAnalyzer {
         emit_cass_normalized_borrowed(
             &mut self.token.text,
             source,
-            has_ascii_uppercase,
+            needs_lowercase,
             position,
             offset_from,
             offset_to,
@@ -1188,7 +1210,7 @@ impl CassAnalyzer {
             emit_cass_normalized_borrowed(
                 &mut self.token.text,
                 part,
-                has_ascii_uppercase,
+                needs_lowercase,
                 position,
                 offset_from,
                 offset_to,
@@ -1255,8 +1277,12 @@ impl CassAnalyzer {
             return;
         }
         self.token.text.clear();
-        self.token.text.push_str(source);
-        self.token.text.make_ascii_lowercase();
+        if source.is_ascii() {
+            self.token.text.push_str(source);
+            self.token.text.make_ascii_lowercase();
+        } else {
+            self.token.text.push_str(&source.to_lowercase());
+        }
         self.token.position = position;
         self.token.offset_from = offset_from;
         self.token.offset_to = offset_to;
@@ -1299,7 +1325,7 @@ impl CassAnalyzer {
         }
     }
 
-    fn emit_ascii(
+    fn emit_word(
         &mut self,
         analyzer: AnalyzerKind,
         source: &str,
@@ -1337,8 +1363,8 @@ impl TokenAnalyzer for CassAnalyzer {
         let mut position = 0_u32;
 
         while let Some((ch, next_cursor)) = tokenizer_next_char(text, cursor) {
-            let (offset_to, is_cjk) = if ch.is_ascii_alphanumeric() {
-                (cass_ascii_token_end(text, cursor), false)
+            let (offset_to, is_cjk) = if is_cass_word(ch) {
+                (cass_word_token_end(text, cursor), false)
             } else if is_cass_cjk(ch) {
                 (cass_cjk_token_end(text, next_cursor), true)
             } else {
@@ -1349,7 +1375,7 @@ impl TokenAnalyzer for CassAnalyzer {
             if is_cjk {
                 self.emit_cjk(source, position, cursor, offset_to, sink);
             } else {
-                self.emit_ascii(analyzer, source, position, cursor, offset_to, sink);
+                self.emit_word(analyzer, source, position, cursor, offset_to, sink);
             }
             position = next_token_position(position);
             cursor = offset_to;
@@ -7381,14 +7407,103 @@ mod tests {
     }
 
     #[test]
+    fn cass_unicode_words_preserve_case_mapping_positions_and_source_offsets() {
+        let source = "СЕРВЕР nginx-Сервер 東京";
+        let mut tokens = Vec::new();
+        CassAnalyzer::default().analyze_borrowed(
+            AnalyzerKind::CassHyphenNormalize,
+            source,
+            &mut |token| tokens.push(owned_analyzed_token(token)),
+        );
+        let observed = tokens
+            .iter()
+            .map(|token| {
+                (
+                    token.text.as_str(),
+                    token.position,
+                    token.offset_from,
+                    token.offset_to,
+                    token.position_length,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            observed,
+            [
+                ("сервер", 0, 0, 12, 1),
+                ("nginx-сервер", 1, 13, 31, 1),
+                ("nginx", 1, 13, 31, 1),
+                ("сервер", 1, 13, 31, 1),
+                ("東京", 2, 32, 38, 1),
+            ]
+        );
+        for kind in [
+            AnalyzerKind::CassHyphenNormalize,
+            AnalyzerKind::CassPrefixNormalize,
+        ] {
+            let mut tokens = Vec::new();
+            CassAnalyzer::default().analyze_borrowed(
+                kind,
+                "ПРИВІТ Ελληνικά ΟΣ İ ǅ K مرحبا שלום ١٢٣ abcРус123",
+                &mut |token| tokens.push(owned_analyzed_token(token)),
+            );
+            assert_eq!(
+                tokens
+                    .iter()
+                    .map(|token| token.text.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "привіт",
+                    "ελληνικά",
+                    "ος",
+                    "i\u{307}",
+                    "ǆ",
+                    "k",
+                    "مرحبا",
+                    "שלום",
+                    "١٢٣",
+                    "abcрус123",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn cass_unicode_token_limit_counts_source_bytes_before_lowercase_expansion() {
+        for kind in [
+            AnalyzerKind::CassHyphenNormalize,
+            AnalyzerKind::CassPrefixNormalize,
+        ] {
+            let source = format!(
+                "{} {} {} tail",
+                "Я".repeat(128),
+                "Я".repeat(129),
+                "İ".repeat(128)
+            );
+            let mut tokens = Vec::new();
+            CassAnalyzer::default().analyze_borrowed(kind, &source, &mut |token| {
+                tokens.push(owned_analyzed_token(token));
+            });
+            assert_eq!(tokens.len(), 3);
+            assert_eq!(tokens[0].text, "я".repeat(128));
+            assert_eq!(tokens[0].position, 0);
+            assert_eq!(tokens[1].text, "i\u{307}".repeat(128));
+            assert_eq!(tokens[1].position, 2);
+            assert_eq!(tokens[1].offset_to - tokens[1].offset_from, 256);
+            assert_eq!(tokens[2].text, "tail");
+            assert_eq!(tokens[2].position, 3);
+        }
+    }
+
+    #[test]
     fn cass_borrowed_ingest_stream_matches_owned_char_walk() {
         // The borrowed ingest stream must be the owned char-walk stream token
         // for token (text, position, offsets, length), for both CASS kinds:
         // hyphen-join edges, ASCII case, CJK runs (one scalar, BMP, 4-byte
-        // Extension B), non-CJK non-ASCII separators, and the 256-byte
+        // Extension B), Unicode words and separators, and the 256-byte
         // retention edge for whole tokens, compounds and their parts.
         const SEED: u64 = 0xCA55_B0BB_0012_0001;
-        const ATOMS: [&str; 26] = [
+        const ATOMS: [&str; 33] = [
             "a",
             "Z",
             "q7",
@@ -7415,6 +7530,13 @@ mod tests {
             "123",
             "x-Y",
             "Ω",
+            "СЕРВЕР",
+            "привіт",
+            "İ",
+            "ΟΣ",
+            "ǅ",
+            "مرحبا",
+            "١٢٣",
         ];
         let mut inputs: Vec<String> = [
             "",
@@ -7444,6 +7566,9 @@ mod tests {
             "mix\u{20000}東京\u{2A700}tail",
             "BD-Q3FY search",
             "He Hel Hell Hello he",
+            "nginx-Сервер Привет-мир",
+            "ОС-СЕРВЕР ΟΣ-ΟΣ İ-ǅ",
+            "я東京сервер-検索مرحبا",
         ]
         .into_iter()
         .map(str::to_owned)

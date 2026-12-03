@@ -21,9 +21,9 @@
 //! intact while the caller builds and validates its replacement.
 //!
 //! Applications retaining an existing `v9-quill` generation can explicitly
-//! select [`legacy_v9`] for its directory, sentinel, and document identities.
-//! The compiled field schema and tokenizer bytes are shared, so query-only
-//! corrections do not require an identity migration or an index rebuild.
+//! select [`legacy_v9`] for its directory and document identities. Its Unicode
+//! tokenizer sentinel still requires a rebuild of pre-Unicode postings; keeping
+//! primary keys does not make indexes written by an older analyzer compatible.
 
 use std::path::{Path, PathBuf};
 
@@ -34,8 +34,9 @@ use crate::scribe::cass_generate_edge_ngrams;
 ///
 /// `v8` names the Tantivy-era on-disk generation. `v9-quill` used ambiguous
 /// delimiter-separated primary keys, so it must also be rebuilt rather than
-/// mixed with this generation's length-prefixed identities.
-pub const CASS_SCHEMA_VERSION: &str = "v10-quill";
+/// mixed with this generation's length-prefixed identities. `v10-quill` had
+/// ASCII-only word runs; v11 requires Unicode-aware postings.
+pub const CASS_SCHEMA_VERSION: &str = "v11-quill";
 
 /// Rebuild sentinel recorded beside a CASS index.
 ///
@@ -44,9 +45,9 @@ pub const CASS_SCHEMA_VERSION: &str = "v10-quill";
 /// difference. It names the engine because the engine determines the on-disk
 /// format, the primary-key encoding because it controls upsert/delete
 /// identity, and the analyzer family because a tokenizer change silently
-/// invalidates every posting. The compiled field descriptor is unchanged;
+/// invalidates every posting. The native analyzer tags fence old segments;
 /// this application-level sentinel additionally fences document identities.
-pub const CASS_SCHEMA_HASH: &str = "quill-fslx-schema-v10-identity-v1-length-prefixed-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external";
+pub const CASS_SCHEMA_HASH: &str = "quill-fslx-schema-v11-identity-v1-length-prefixed-unicode-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external";
 
 /// Longest preview retained in the stored `preview` column, in characters.
 pub const PREVIEW_MAX_CHARS: usize = 400;
@@ -80,11 +81,11 @@ pub fn cass_index_dir(base: &Path) -> std::io::Result<PathBuf> {
 
 /// Explicit access to an existing `v9-quill` identity generation.
 ///
-/// The field schema and analyzers are unchanged between v9 and v10. A caller
-/// can therefore adopt corrected queries while retaining its v9 directory and
-/// primary keys. Every writer, upsert, and deletion must use this same identity
-/// policy; accepting a v9 sentinel while writing v10 identities would duplicate
-/// existing messages instead of revising them.
+/// A caller can retain its v9 directory and primary keys while rebuilding the
+/// derived index with Unicode word runs. The sentinel and native analyzer tags
+/// deliberately reject the original ASCII-only generation. Every writer,
+/// upsert, and deletion must use this same identity policy; accepting these
+/// keys while writing length-prefixed identities would duplicate messages.
 ///
 /// This policy deliberately retains v9's delimiter-based identities, including
 /// their historical ambiguities. Migration to the default length-prefixed
@@ -95,8 +96,9 @@ pub mod legacy_v9 {
     /// Directory generation used by CASS before the identity migration.
     pub const CASS_SCHEMA_VERSION: &str = "v9-quill";
 
-    /// Exact sentinel written by the original v9 profile.
-    pub const CASS_SCHEMA_HASH: &str = "quill-fslx-schema-v9-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external";
+    /// Unicode tokenizer sentinel, retaining the v9 primary-key policy.
+    /// The original v9 sentinel must trigger a full derived-index rebuild.
+    pub const CASS_SCHEMA_HASH: &str = "quill-fslx-schema-v9-unicode-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external";
 
     /// Whether `stored` names the retained v9 schema and identity policy.
     #[must_use]
@@ -1001,8 +1003,8 @@ mod tests {
     }
 
     /// Expected identities are source labels, independent of the analyzer.
-    /// The legacy index cannot distinguish identical token sequences, but
-    /// disconnected, reversed, cross-field and NFD fragments must not match.
+    /// Unicode words retain their letters, while disconnected, reversed,
+    /// cross-field and decomposed-mark fragments must not match.
     #[test]
     fn cass_multilingual_retrieval_uses_original_analyzer_positions() {
         asupersync::test_utils::run_test_with_cx(|cx| async move {
@@ -1026,9 +1028,17 @@ mod tests {
                 ("singleton_long", "review", "éxray"),
                 ("singleton_interior", "review", "axray"),
                 ("at_prefix_limit", "review", "éabcdefghijklmnopqrs"),
-                ("at_prefix_limit_long", "review", "éabcdefghijklmnopqrssuffix"),
+                (
+                    "at_prefix_limit_long",
+                    "review",
+                    "éabcdefghijklmnopqrssuffix",
+                ),
                 ("beyond_prefix_limit", "review", "ézyxwvutsrqponmlkjihg"),
-                ("beyond_prefix_limit_long", "review", "ézyxwvutsrqponmlkjihgsuffix"),
+                (
+                    "beyond_prefix_limit_long",
+                    "review",
+                    "ézyxwvutsrqponmlkjihgsuffix",
+                ),
                 ("french", "review", "élève déjà naïve façade"),
                 ("german", "review", "über Straße schön"),
                 ("punctuation", "review", "pré-commit l'été"),
@@ -1101,21 +1111,8 @@ mod tests {
             .await
             .expect("reopen without changing the index format");
 
-            let exact = [
-                "hungarian",
-                "uppercase",
-                "accent_collision",
-                "space_collision",
-                "deep_content",
-            ];
-            let word = [
-                "hungarian",
-                "uppercase",
-                "accent_collision",
-                "space_collision",
-                "deep_content",
-                "longer_word",
-            ];
+            let exact = ["hungarian", "uppercase", "deep_content"];
+            let word = ["hungarian", "uppercase", "deep_content", "longer_word"];
             for raw in [
                 "kérlek",
                 "KÉRLEK",
@@ -1126,11 +1123,7 @@ mod tests {
             ] {
                 assert_multilingual_matches(&cx, &reader, &labels, raw, &word);
             }
-            for raw in [
-                "\"kérlek\"",
-                "\"kérlek segits\"",
-                "\"KÉRLEK, segits\"",
-            ] {
+            for raw in ["\"kérlek\"", "\"kérlek segits\"", "\"KÉRLEK, segits\""] {
                 assert_multilingual_matches(&cx, &reader, &labels, raw, &exact);
             }
             for (raw, expected) in [
@@ -1140,8 +1133,8 @@ mod tests {
                 ("éx", &["singleton_exact", "singleton_long"][..]),
                 ("éx*", &["singleton_exact", "singleton_long"][..]),
                 ("\"éx\"", &["singleton_exact"][..]),
-                ("xé", &["singleton_exact"][..]),
-                ("xé*", &["singleton_exact"][..]),
+                ("xé", &[][..]),
+                ("xé*", &[][..]),
                 (
                     "éabcdefghijklmnopqrs",
                     &["at_prefix_limit", "at_prefix_limit_long"][..],
@@ -1162,10 +1155,10 @@ mod tests {
                 ("İSTANBUL", &["dotted_i"][..]),
                 ("İSTAN*", &["dotted_i"][..]),
                 ("istanbul", &["ascii_i"][..]),
-                ("Kelvin", &["kelvin_sign"][..]),
-                ("kelvin", &["ascii_kelvin"][..]),
+                ("\u{212A}elvin", &["kelvin_sign", "ascii_kelvin"][..]),
+                ("kelvin", &["kelvin_sign", "ascii_kelvin"][..]),
                 ("café*", &["cafe", "cafe_compound"][..]),
-                ("\"café\"", &["cafe", "cafe_compound"][..]),
+                ("\"café\"", &["cafe"][..]),
                 ("東京", &["cjk", "cjk_long"][..]),
                 ("\"東京\"", &["cjk", "cjk_long"][..]),
                 ("中文测试", &["cjk"][..]),
@@ -1173,10 +1166,10 @@ mod tests {
                 ("\"東é京\"", &["cjk_split"][..]),
                 ("async", &["code"][..]),
                 ("foo_bar", &["code"][..]),
-                ("éOR", &["literal_or"][..]),
-                ("\"éOR\"", &["literal_or"][..]),
-                ("éNOT", &["literal_not"][..]),
-                ("\"éNOT\"", &["literal_not"][..]),
+                ("éOR", &[][..]),
+                ("\"éOR\"", &[][..]),
+                ("éNOT", &[][..]),
+                ("\"éNOT\"", &[][..]),
                 ("kérlek AND NOT markerkeep", &[][..]),
                 ("(kérlek OR Straße) AND NOT markerkeep", &["german"][..]),
             ] {
@@ -1506,7 +1499,9 @@ mod tests {
                 for exact_count in [false, true] {
                     let error = reader
                         .search_preparsed_paginated(&cx, &parsed.query, 10, 0, exact_count)
-                        .expect_err("over-budget prefix must never yield partial results or match-all");
+                        .expect_err(
+                            "over-budget prefix must never yield partial results or match-all",
+                        );
                     assert!(
                         matches!(
                             &error,
@@ -1570,12 +1565,9 @@ mod tests {
                 ..Default::default()
             };
             for raw in [
-                "é",
-                "\"é\"",
-                "é*",
                 "\u{301}",
-                "привет",
-                "مرحبا",
+                "\"\u{301}\"",
+                "\u{301}*",
                 "😀",
                 "!!!",
                 "\"!!!\"",
@@ -1586,24 +1578,24 @@ mod tests {
                 "OR",
                 "NOT",
                 "()",
-                "NOT é",
-                "NOT привет",
+                "NOT \u{301}",
+                "NOT 😀",
                 "NOT !!!",
                 "NOT \"\"",
-                "alpha OR NOT é",
-                "alpha AND привет",
-                "alpha OR привет",
-                "NOT (alpha OR é)",
+                "alpha OR NOT \u{301}",
+                "alpha AND 😀",
+                "alpha OR 😀",
+                "NOT (alpha OR \u{301})",
                 "alpha AND ()",
                 "alpha OR (AND OR NOT)",
                 "NOT (alpha AND ())",
                 "(alpha OR ()) AND kérlek",
                 "alpha (( ))",
                 "alpha AND (",
-                "*kérlek",
-                "*kérlek*",
-                "ké*rlek",
-                "NOT *kérlek",
+                "*ke\u{301}rlek",
+                "*ke\u{301}rlek*",
+                "ké*東rlek",
+                "NOT *ke\u{301}rlek",
             ] {
                 for filters in [&default_filters, &scoped] {
                     let parsed = parser.parse(raw, filters);
@@ -1703,7 +1695,11 @@ mod tests {
                 }
             }
             let ingest_elapsed = ingest_started.elapsed();
-            let segments = writer.snapshot().expect("published benchmark").segments().len();
+            let segments = writer
+                .snapshot()
+                .expect("published benchmark")
+                .segments()
+                .len();
             drop(writer);
 
             let reader = crate::QuillSearchIndex::open_with_schema(
@@ -1737,13 +1733,7 @@ mod tests {
                 let started = Instant::now();
                 let parsed = parser.parse(raw, &filters);
                 let result = reader
-                    .search_preparsed_paginated(
-                        &cx,
-                        &parsed.query,
-                        expected_ids.len() + 1,
-                        0,
-                        true,
-                    )
+                    .search_preparsed_paginated(&cx, &parsed.query, expected_ids.len() + 1, 0, true)
                     .expect("validate complete benchmark result set");
                 first_full_count_ms.push(started.elapsed().as_secs_f64() * 1_000.0);
                 let actual: BTreeSet<_> = result
@@ -1768,10 +1758,8 @@ mod tests {
                 }
             }
 
-            let mut samples: Vec<Vec<std::time::Duration>> = queries
-                .iter()
-                .map(|_| Vec::with_capacity(rounds))
-                .collect();
+            let mut samples: Vec<Vec<std::time::Duration>> =
+                queries.iter().map(|_| Vec::with_capacity(rounds)).collect();
             for round in 0..rounds {
                 // Rotate the first query to avoid always favoring one arm's
                 // cache warmth. Both A/A controls use the live parser and index.
@@ -1826,14 +1814,11 @@ mod tests {
 
     /// A word with an accented Latin letter must find the document it came from.
     ///
-    /// The CASS tokenizer keeps only ASCII alphanumeric and CJK runs, so it
-    /// indexes `kérlek` as `k` + `rlek`. The query parser keeps the whole
-    /// word, so before the fix such a query matched nothing. The query side
-    /// must split like the tokenizer, before lowercasing (`İ`) and at hyphen
-    /// runs. A word with no indexable fragment at all (`привет`) must still
-    /// match nothing rather than everything.
+    /// The index and query analyzer retain Unicode word runs, lowercase their
+    /// complete text (including the dotted-I expansion), and split repeated
+    /// hyphens consistently. An absent word still matches nothing.
     #[test]
-    fn cass_accented_latin_words_match_the_indexed_fragments() {
+    fn cass_accented_latin_words_match_complete_indexed_words() {
         asupersync::test_utils::run_test_with_cx(|cx| async move {
             let directory = tempfile::tempdir().expect("cass index directory");
             let index = crate::index::QuillIndex::create_with_schema(
@@ -1895,6 +1880,122 @@ mod tests {
                     .expect("search the CASS index");
                 assert_eq!(hit.total_count, Some(expected), "query {query:?}");
             }
+        });
+    }
+
+    /// GH cass#586: indexing, publishing, reopening, and searching must retain
+    /// Unicode words in both borrowed ingest and the query analyzer.
+    #[test]
+    fn cass_unicode_word_runs_survive_persistence_and_lexical_queries() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let long_prefix = "проверкадлинногоназваниясервера";
+            assert!(long_prefix.chars().count() > 20);
+            let deep = format!(
+                "{} {long_prefix}завершена",
+                "filler ".repeat(CONTENT_PREFIX_MAX_BYTES / 7 + 2)
+            );
+            let expanding_case = "İ".repeat(128);
+            let fixtures = [
+                ("ru_user", "Проверь сервер и перезапусти nginx"),
+                ("ru_assistant", "Сервер перезапущен, nginx отвечает 200."),
+                ("ru_greeting", "Привет, как дела? Hello world"),
+                ("compound", "СЕВЕРО-ЗАПАДНЫЙ"),
+                ("ukrainian", "Український пошук"),
+                ("arabic", "مرحبا بالعالم"),
+                ("greek", "ΚΟΣΜΟΣ ΟΣ"),
+                ("mixed_cjk", "сервер東京"),
+                ("ascii_decoy", "server privet"),
+                ("deep", deep.as_str()),
+                ("case_expansion", expanding_case.as_str()),
+            ];
+            let directory = tempfile::tempdir().expect("Unicode CASS directory");
+            let config = crate::QuillConfig {
+                deterministic_ingest: true,
+                tier_fanout: usize::MAX,
+                max_visibility_lag_ms: u64::MAX,
+                ..crate::QuillConfig::default()
+            };
+            let writer = crate::QuillIndex::create_with_schema(
+                &cx,
+                directory.path(),
+                crate::schema::CASS_SEMANTIC_SCHEMA,
+                config.clone(),
+            )
+            .await
+            .expect("create Unicode index");
+            let documents = fixtures
+                .iter()
+                .enumerate()
+                .map(|(ordinal, (label, content))| {
+                    sample_document(
+                        label,
+                        u64::try_from(ordinal).expect("fixture ordinal"),
+                        "claude",
+                        "",
+                        content,
+                    )
+                    .to_schema_document()
+                })
+                .collect::<Vec<_>>();
+            let labels = documents
+                .iter()
+                .zip(&fixtures)
+                .map(|(document, (label, _))| (document.id.clone(), (*label).to_owned()))
+                .collect();
+            writer
+                .index_schema_documents(&cx, &documents)
+                .await
+                .expect("index Unicode documents");
+            writer.commit(&cx).await.expect("publish Unicode documents");
+            drop(writer);
+            let reader = crate::QuillSearchIndex::open_with_schema(
+                &cx,
+                directory.path(),
+                crate::schema::CASS_SEMANTIC_SCHEMA,
+                config,
+            )
+            .await
+            .expect("reopen persisted Unicode index");
+            for (raw, expected) in [
+                ("сервер", &["ru_user", "ru_assistant", "mixed_cjk"][..]),
+                ("СЕРВЕР", &["ru_user", "ru_assistant", "mixed_cjk"]),
+                ("серв*", &["ru_user", "ru_assistant", "mixed_cjk"]),
+                ("*ервер", &["ru_user", "ru_assistant", "mixed_cjk"]),
+                ("*ерв*", &["ru_user", "ru_assistant", "mixed_cjk"]),
+                ("се*вер", &["ru_user", "ru_assistant", "mixed_cjk"]),
+                ("привет", &["ru_greeting"]),
+                ("\"проверь сервер\"", &["ru_user"]),
+                ("\"сервер проверь\"", &[]),
+                ("сервер AND nginx", &["ru_user", "ru_assistant"]),
+                ("сервер NOT проверь", &["ru_assistant", "mixed_cjk"]),
+                ("сервер東京", &["mixed_cjk"]),
+                ("東京серв*", &["mixed_cjk"]),
+                ("северо-западный", &["compound"]),
+                ("северо", &["compound"]),
+                ("западный", &["compound"]),
+                ("УКРАЇНСЬКИЙ", &["ukrainian"]),
+                ("مرحبا", &["arabic"]),
+                ("ΚΟΣΜΟΣ", &["greek"]),
+                ("\"ΟΣ\"", &["greek"]),
+                ("nginx", &["ru_user", "ru_assistant"]),
+                ("Hello", &["ru_greeting"]),
+            ] {
+                assert_multilingual_matches(&cx, &reader, &labels, raw, expected);
+            }
+            assert_multilingual_matches(
+                &cx,
+                &reader,
+                &labels,
+                &format!("{long_prefix}*"),
+                &["deep"],
+            );
+            assert_multilingual_matches(
+                &cx,
+                &reader,
+                &labels,
+                &format!("\"{expanding_case}\""),
+                &["case_expansion"],
+            );
         });
     }
 
@@ -1987,10 +2088,10 @@ mod tests {
                     );
                 };
             for (raw, expected) in [
-                // A recovered word requires adjacent fragments; row 2 has
-                // intervening words and therefore is no longer a match.
-                ("kérlek", &[0, 4, 5, 12][..]),
-                ("KÉRLEK", &[0, 4, 5, 12]),
+                // Complete Unicode words must not match ASCII fragments in
+                // rows 2–4, even when those fragments happen to be adjacent.
+                ("kérlek", &[0, 5, 12][..]),
+                ("KÉRLEK", &[0, 5, 12]),
                 ("\"kérlek\"", &[0, 5, 12]),
                 ("\"kérlek nézd\"", &[0, 12]),
                 ("\"nézd kérlek\"", &[5]),
@@ -2008,10 +2109,10 @@ mod tests {
                     &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
                 ),
                 ("backup AND NOT \"kérlek nézd\"", &[1]),
-                ("kér*", &[0, 4, 5, 12]),
-                ("kérl*", &[0, 4, 5, 12]),
-                ("(kérlek OR backup) NOT mentés", &[1, 4, 5, 12]),
-                ("NOT NOT kérlek", &[0, 4, 5, 12]),
+                ("kér*", &[0, 5, 12]),
+                ("kérl*", &[0, 5, 12]),
+                ("(kérlek OR backup) NOT mentés", &[1, 5, 12]),
+                ("NOT NOT kérlek", &[0, 5, 12]),
                 ("backup AND NOT kérlek", &[1]),
                 ("backup OR kérlek AND mentés", &[0, 1]),
                 ("Straße", &[6]),
@@ -2027,9 +2128,9 @@ mod tests {
                 ("café", &[10]),
                 ("café*", &[10]),
                 ("\"café\"", &[10]),
-                ("*érlek", &[]),
-                ("kér*lek", &[]),
-                ("*kérlek*", &[]),
+                ("*érlek", &[0, 5, 12]),
+                ("kér*lek", &[0, 5, 12]),
+                ("*kérlek*", &[0, 5, 12]),
                 ("\"ké*rlek\"", &[]),
                 ("\"ké*rlek nézd\"", &[]),
                 ("привет", &[]),
@@ -2628,6 +2729,12 @@ mod tests {
         assert!(cass_schema_hash_matches(CASS_SCHEMA_HASH));
         assert!(
             !cass_schema_hash_matches(
+                "quill-fslx-schema-v10-identity-v1-length-prefixed-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"
+            ),
+            "ASCII-only postings must force a Unicode rebuild"
+        );
+        assert!(
+            !cass_schema_hash_matches(
                 "quill-fslx-schema-v9-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"
             ),
             "ambiguous Quill primary keys must force a rebuild"
@@ -2642,14 +2749,17 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v9_preserves_its_exact_sentinel_identity_and_columns() {
+    fn legacy_v9_requires_unicode_rebuild_and_preserves_identity_and_columns() {
         use CassConversationKey as Key;
 
         assert_eq!(legacy_v9::CASS_SCHEMA_VERSION, "v9-quill");
         assert_eq!(
             legacy_v9::CASS_SCHEMA_HASH,
-            "quill-fslx-schema-v9-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"
+            "quill-fslx-schema-v9-unicode-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"
         );
+        assert!(!legacy_v9::cass_schema_hash_matches(
+            "quill-fslx-schema-v9-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"
+        ));
         assert!(legacy_v9::cass_schema_hash_matches(
             legacy_v9::CASS_SCHEMA_HASH
         ));
@@ -2841,7 +2951,7 @@ mod tests {
                 query_ids(&reader, "markerkeep"),
                 BTreeSet::from([identities[1].to_owned()])
             );
-            assert!(!directory.path().join("index/v10-quill").exists());
+            assert!(!directory.path().join("index/v11-quill").exists());
         });
     }
 
@@ -2855,7 +2965,7 @@ mod tests {
         std::fs::write(&previous_manifest, sentinel).expect("retain previous manifest");
 
         let current = cass_index_dir(base.path()).expect("create current CASS generation");
-        assert_eq!(current, base.path().join("index").join("v10-quill"));
+        assert_eq!(current, base.path().join("index").join("v11-quill"));
         assert_ne!(current, previous);
         assert!(current.is_dir());
         assert_eq!(
