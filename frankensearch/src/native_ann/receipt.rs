@@ -220,9 +220,8 @@ impl NativeGenerationReceipt {
     pub(super) fn encoded(&self) -> SearchResult<Vec<u8>> {
         self.validate()?;
         let mut buffer = ReceiptBuffer(Vec::new());
-        serde_json::to_writer(&mut buffer, self).map_err(|_| {
-            invalid("encoding", "authority receipt exceeds its encoding limit")
-        })?;
+        serde_json::to_writer(&mut buffer, self)
+            .map_err(|_| invalid("encoding", "authority receipt exceeds its encoding limit"))?;
         buffer.write_all(b"\n")?;
         Ok(buffer.0)
     }
@@ -658,9 +657,9 @@ impl Write for ReceiptBuffer {
 }
 
 pub(super) fn new_receipt_path(path: &Path) -> SearchResult<PathBuf> {
-    let name = path.file_name().ok_or_else(|| {
-        invalid("destination", "receipt destination must name a new file")
-    })?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| invalid("destination", "receipt destination must name a new file"))?;
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -827,7 +826,10 @@ mod tests {
         selected.write_new(&path).unwrap();
         assert_eq!(fs::read(&path).unwrap(), expected);
         let reopened = NativeGenerationReceipt::read(&path).unwrap();
-        assert_eq!(reopened.recovery_attempt().unwrap(), selected.recovery_attempt().unwrap());
+        assert_eq!(
+            reopened.recovery_attempt().unwrap(),
+            selected.recovery_attempt().unwrap()
+        );
         assert!(selected.write_new(&path).is_err());
         // Exercise the final no-replace operation independently of the earlier
         // existence check, as when another writer wins between those steps.
@@ -842,7 +844,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("selection.json");
         let mut selected = receipt();
-        selected.root = PathBuf::from(format!("/{}", "x".repeat(NativeGenerationReceipt::MAX_RECEIPT_BYTES)));
+        selected.root = PathBuf::from(format!(
+            "/{}",
+            "x".repeat(NativeGenerationReceipt::MAX_RECEIPT_BYTES)
+        ));
         assert!(selected.write_new(&path).is_err());
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
     }
@@ -868,7 +873,12 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(selected.write_new(&link).is_err());
         assert_eq!(fs::read(&link).unwrap(), fs::read(&target).unwrap());
-        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]

@@ -177,12 +177,12 @@ impl FsfsRuntime {
             if mode != InterfaceMode::Cli {
                 return Err(complete_cli_error(
                     "authority_receipt",
-                    "trusted authority receipt search requires CLI mode",
+                    "trusted authority receipt commands require CLI mode",
                 ));
             }
             let _cancellation_scope =
-                Self::bind_foreground_cli_cancellation(cx, CliCommand::Search, shutdown)?;
-            return Box::pin(self.run_authority_search(cx)).await;
+                Self::bind_foreground_cli_cancellation(cx, self.cli_input.command, shutdown)?;
+            return Box::pin(self.run_authority_command(cx)).await;
         }
         let dashboard = mode == InterfaceMode::Tui || self.cli_input.command == CliCommand::Tui;
         let effective_command = if dashboard {

@@ -228,7 +228,9 @@ impl fmt::Display for NativePublicationError {
             self.reason(),
         )?;
         if self.recovery_receipt().is_some() {
-            formatter.write_str("; use the saved authority receipt to inspect or reconcile before retrying")?;
+            formatter.write_str(
+                "; use the saved authority receipt to inspect or reconcile before retrying",
+            )?;
         }
         Ok(())
     }
@@ -418,9 +420,9 @@ fn receipt_from_build(
         // Artifact vector_count includes tombstoned rows after deletion. Only
         // the admitted live owner proves the actual surviving quality subset.
         quality_documents: match topology {
-            NativeGenerationTopology::PartialQuality { quality_documents, .. } => {
-                Some(quality_documents)
-            }
+            NativeGenerationTopology::PartialQuality {
+                quality_documents, ..
+            } => Some(quality_documents),
             _ => None,
         },
         documents: built.metadata().total_documents,
@@ -501,7 +503,10 @@ fn validate_prepared(
         let expectation =
             GenerationFileExpectation::immutable(component.byte_len, component.sha256)
                 .map_err(root_error)?;
-        Ok(root.admit_file(&path, expectation).map_err(root_error)?.bytes())
+        Ok(root
+            .admit_file(&path, expectation)
+            .map_err(root_error)?
+            .bytes())
     };
     let readers = admit_components_with_coverage(
         cx,
@@ -541,7 +546,9 @@ fn validate_prepared(
     Ok(())
 }
 
-fn root_error(source: frankensearch_index::generation_root::GenerationRootError) -> crate::SearchError {
+fn root_error(
+    source: frankensearch_index::generation_root::GenerationRootError,
+) -> crate::SearchError {
     crate::SearchError::SubsystemError {
         subsystem: "native_generation_publication.root",
         source: Box::new(source),
@@ -592,7 +599,10 @@ fn publish_and_admit(
                 .reconcile_pending_with_budget(cx, None, budget)
                 .map_err(|_| unresolved())?
                 .ok_or_else(unresolved)?;
-            if matches!(reconciled.reconciliation, ReconcileOutcomeV1::Committed { .. }) {
+            if matches!(
+                reconciled.reconciliation,
+                ReconcileOutcomeV1::Committed { .. }
+            ) {
                 reconciled.activation
             } else {
                 let mut error = unresolved();
@@ -626,14 +636,11 @@ fn publish_and_admit(
             None,
         ));
     };
-    receipt.admit_opened(cx, opened, max_image_bytes).map_err(|_| {
-        NativePublicationError::outcome(
-            receipt,
-            "committed",
-            "engine_admission_refused",
-            None,
-        )
-    })
+    receipt
+        .admit_opened(cx, opened, max_image_bytes)
+        .map_err(|_| {
+            NativePublicationError::outcome(receipt, "committed", "engine_admission_refused", None)
+        })
 }
 
 fn attempt_report(permit: &AttemptPermitV1) -> serde_json::Value {

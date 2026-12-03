@@ -41,9 +41,9 @@ mod fallback;
 mod generation;
 mod hybrid;
 #[cfg(feature = "quill")]
-mod quill;
-#[cfg(feature = "quill")]
 mod publication;
+#[cfg(feature = "quill")]
+mod quill;
 #[cfg(feature = "quill")]
 mod receipt;
 mod shards;
@@ -58,12 +58,12 @@ pub use generation::{
     NativeLexicalRerankWindow, NativeSourceSnippet,
 };
 #[cfg(feature = "quill")]
-pub use quill::NativeQuillSnapshot;
-#[cfg(feature = "quill")]
 pub use publication::{
     NativeGenerationPublication, NativePublicationError, NativePublishedGeneration,
     publish_native_generation, publish_prepared_native_generation,
 };
+#[cfg(feature = "quill")]
+pub use quill::NativeQuillSnapshot;
 #[cfg(feature = "quill")]
 pub use receipt::{NativeGenerationReceipt, NativeGenerationSavedAttempt};
 

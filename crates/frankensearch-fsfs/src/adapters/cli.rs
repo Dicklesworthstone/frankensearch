@@ -205,15 +205,15 @@ pub struct CliInput {
     pub query: Option<String>,
     /// Search, build, or diagnose the independently admitted quality vector tier.
     pub quality_only: bool,
-    /// Explicit trusted native fixed-authority selection receipt for search.
+    /// Explicit trusted native fixed-authority selection receipt for reads.
     pub authority_receipt: Option<PathBuf>,
     /// Independently trusted current receipt when searching an authenticated ancestor.
     pub authority_current_receipt: Option<PathBuf>,
     /// Native receipt query mode: lexical, fast, quality, full, or partial.
     pub authority_mode: Option<String>,
-    /// Maximum authenticated component bytes admitted for a native search.
+    /// Maximum authenticated component bytes admitted for a native read.
     pub authority_max_image_bytes: Option<usize>,
-    /// Maximum retained source bytes hydrated for one native result page.
+    /// Maximum retained source bytes hydrated for a native result page or doctor check.
     pub authority_max_source_bytes: Option<usize>,
     /// Explicitly rebuild a complete store from these sources before searching.
     /// Models must already be available unless acquisition is explicitly requested.
@@ -341,10 +341,32 @@ impl CliInput {
             return Ok(());
         }
         let reason = if self.authority_receipt.is_none() {
-            Some("authority query options require --authority-receipt PATH")
-        } else if self.command != CliCommand::Search {
+            Some("authority options require --authority-receipt PATH")
+        } else if !matches!(
+            self.command,
+            CliCommand::Search | CliCommand::Status | CliCommand::Doctor
+        ) {
             Some(
-                "--authority-receipt supports search only; explain, mutation, watch, serve and daemon commands are not supported",
+                "--authority-receipt supports search, status and doctor; explain, mutation, watch, serve and daemon commands are not supported",
+            )
+        } else if matches!(self.command, CliCommand::Status | CliCommand::Doctor)
+            && (self.authority_mode.is_some()
+                || self.query.is_some()
+                || self.result_id.is_some()
+                || self.filter.is_some()
+                || self.stream
+                || self.overrides.limit.is_some()
+                || self.overrides.explain.is_some()
+                || self.overrides.rerank.is_some()
+                || self.overrides.ranking_priors.is_some()
+                || self.overrides.fast_only.is_some())
+        {
+            Some(
+                "authority status and doctor inspect the whole retained generation; search, ranking, filtering and streaming options are not applicable",
+            )
+        } else if self.command == CliCommand::Status && self.authority_max_source_bytes.is_some() {
+            Some(
+                "--authority-max-source-bytes applies to search hydration and doctor source validation; status only admits component images",
             )
         } else if [&self.authority_receipt, &self.authority_current_receipt]
             .into_iter()
@@ -366,7 +388,7 @@ impl CliInput {
             )
         } else if self.recover_source.is_some() || self.acquire_models {
             Some(
-                "authority receipt search cannot recover sources or acquire models; install the selected models separately",
+                "authority receipt reads cannot recover sources or acquire models; install the selected models separately",
             )
         } else if self.quality_only || self.overrides.fast_only == Some(true) {
             Some(
@@ -378,11 +400,11 @@ impl CliInput {
             || self.daemon_poll_ms.is_some()
             || self.daemon_stop
         {
-            Some("authority receipt search runs locally and cannot use daemon options")
+            Some("authority receipt reads run locally and cannot use daemon options")
         } else if self.stream && !matches!(self.format, OutputFormat::Jsonl | OutputFormat::Toon) {
             Some("authority streaming requires --format jsonl or --format toon")
         } else if self.expand || self.compact {
-            Some("authority receipt search does not support --expand or --compact")
+            Some("authority receipt reads do not support --expand or --compact")
         } else if self.model_name.is_some()
             || self.download_list
             || self.download_verify
@@ -398,7 +420,7 @@ impl CliInput {
             || self.uninstall_dry_run
         {
             Some(
-                "authority receipt search cannot accept model download, configuration edit, update, or uninstall options",
+                "authority receipt reads cannot accept model download, configuration edit, update, or uninstall options",
             )
         } else if self.watch
             || self.full_reindex
@@ -412,7 +434,7 @@ impl CliInput {
             || self.overrides.upgrade_reuse.is_some()
             || self.overrides.allow_background_indexing.is_some()
         {
-            Some("authority receipt search cannot accept source indexing or mutation options")
+            Some("authority receipt reads cannot accept source indexing or mutation options")
         } else {
             None
         };
@@ -1867,6 +1889,77 @@ mod tests {
             vec!["watch", "--authority-receipt", "selection.json"],
         ] {
             assert!(parse_cli_args(args.clone()).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn authority_diagnostics_accept_current_and_historical_reads_without_search_options() {
+        for command in ["status", "doctor"] {
+            let input = parse_cli_args([
+                command,
+                "--authority-receipt",
+                "selected.json",
+                "--authority-current-receipt",
+                "head.json",
+                "--authority-max-image-bytes",
+                "1048576",
+                "--format",
+                "json",
+                "--offline",
+            ])
+            .unwrap();
+            assert!(!input.daemon);
+            assert_eq!(
+                input.authority_receipt,
+                Some(PathBuf::from("selected.json"))
+            );
+            assert_eq!(
+                input.authority_current_receipt,
+                Some(PathBuf::from("head.json"))
+            );
+            assert_eq!(input.authority_max_image_bytes, Some(1_048_576));
+            for extra in [
+                vec!["--authority-mode", "fast"],
+                vec!["--filter", "path:src"],
+                vec!["--stream", "--format", "jsonl"],
+                vec!["--limit", "10"],
+                vec!["--explain"],
+                vec!["--no-explain"],
+                vec!["--rerank"],
+                vec!["--ranking-priors"],
+                vec!["--no-fast-only"],
+                vec!["--quality-only"],
+                vec!["--daemon"],
+                vec!["--index-dir", "unrelated"],
+                vec!["--acquire-models"],
+            ] {
+                let mut arguments = vec![command, "--authority-receipt", "selected.json"];
+                arguments.extend(extra);
+                assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+            }
+        }
+        let doctor = parse_cli_args([
+            "doctor",
+            "--authority-receipt",
+            "selected.json",
+            "--authority-max-source-bytes",
+            "2048",
+        ])
+        .unwrap();
+        assert_eq!(doctor.authority_max_source_bytes, Some(2048));
+        assert!(
+            parse_cli_args([
+                "status",
+                "--authority-receipt",
+                "selected.json",
+                "--authority-max-source-bytes",
+                "2048",
+            ])
+            .is_err()
+        );
+        for command in ["status", "doctor"] {
+            assert!(parse_cli_args([command, "--authority-max-image-bytes", "4096"]).is_err());
+            assert!(parse_cli_args([command, "--authority-current-receipt", "head.json"]).is_err());
         }
     }
 

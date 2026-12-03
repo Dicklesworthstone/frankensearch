@@ -46,6 +46,9 @@ use crate::{CliCommand, CliInput, FsfsConfig, OutputFormat};
 #[path = "authority_search_explanation_tests.rs"]
 mod explanation_tests;
 
+#[path = "authority_diagnostics_tests.rs"]
+mod diagnostics_tests;
+
 const IMAGE_BUDGET: usize = 16 * 1024 * 1024;
 const ROOT_ID: [u8; 16] = [0x51; 16];
 const PROFILE: GenerationRootSecurityProfileV1 = GenerationRootSecurityProfileV1::CooperativeLocal;

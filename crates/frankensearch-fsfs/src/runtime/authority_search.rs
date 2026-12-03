@@ -43,8 +43,8 @@ use crate::stream_protocol::{
 #[path = "authority_search_output.rs"]
 mod output;
 
-const DEFAULT_IMAGE_BYTES: usize = 256 * 1024 * 1024;
-const DEFAULT_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const DEFAULT_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const DEFAULT_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 const SNIPPET_CHARS: usize = 480;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -21,14 +21,14 @@ use frankensearch::native_ann::builder::{
     NativeBuildPrecision, NativeBuildRetrieval, NativeBuiltExactGeneration, NativeIndexBuilder,
 };
 use frankensearch::native_ann::{
-    NativeGenerationPublication, NativePublicationError,
-    NativeGenerationReceipt as Receipt, NativeGenerationSavedAttempt as SavedAttempt,
-    NativeGenerationSnapshot, NativeGenerationTopology, NativeProgressiveSearch, NativeSearchPhase,
+    NativeGenerationPublication, NativeGenerationReceipt as Receipt,
+    NativeGenerationSavedAttempt as SavedAttempt, NativeGenerationSnapshot,
+    NativeGenerationTopology, NativeProgressiveSearch, NativePublicationError, NativeSearchPhase,
     publish_native_generation, publish_prepared_native_generation,
 };
 use frankensearch::{
-    Cx, Embedder, GenerationCandidateV1, GenerationPublisherV1,
-    IndexableDocument, ScoredResult, SearchError,
+    Cx, Embedder, GenerationCandidateV1, GenerationPublisherV1, IndexableDocument, ScoredResult,
+    SearchError,
 };
 #[cfg(test)]
 use frankensearch_core::generation::{ArtifactGenerationIdentityV1, AuthoritySlotV1};
@@ -38,12 +38,12 @@ use frankensearch_core::generation::{
     QuantizationFormat,
 };
 use frankensearch_index::FsviV2IdentityBinding;
+#[cfg(test)]
+use frankensearch_index::generation_root::authority_publisher::PublicationOutcomeV1;
 use frankensearch_index::generation_root::authority_publisher::{
     AUTHORITY_PUBLISHER_LOCK_BYTES_V1, AttemptPermitV1, ExpectedAuthorityPairV1,
     ReconcileOutcomeV1, WriterIdentityV1,
 };
-#[cfg(test)]
-use frankensearch_index::generation_root::authority_publisher::PublicationOutcomeV1;
 use frankensearch_index::generation_root::generation_reader::{
     SnapshotOpenOutcomeV1, activation_manifest_path_v1,
 };
@@ -3236,8 +3236,7 @@ fn rollback(cx: &Cx, options: &Options, output: &mut impl Write) -> Result<()> {
     if candidate.owned_image_bytes() > u64::try_from(options.max_image_bytes)? {
         return Err(bad("rollback generation exceeds the encoded-image budget"));
     }
-    let publisher =
-        GenerationPublisherV1::new(&root, selected.root_id, writer.writer_id, PROFILE)?;
+    let publisher = GenerationPublisherV1::new(&root, selected.root_id, writer.writer_id, PROFILE)?;
     let attempt = publisher.prepare_attempt(
         &candidate,
         // The target snapshot carries the actual current pair that authorized

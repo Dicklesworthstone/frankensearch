@@ -1,0 +1,341 @@
+//! Read-only inspection of an explicitly trusted native authority selection.
+//!
+//! Status admits the exact retained component closure. Doctor additionally
+//! decodes every retained source document under an aggregate payload budget.
+//! Neither operation discovers a legacy catalog, loads models, infers vectors,
+//! writes an explanation/cache, repairs artifacts, or changes the selection.
+
+use std::io::{self, Write};
+use std::time::Instant;
+
+use asupersync::Cx;
+use frankensearch::native_ann::builder::NativeBuildRetrieval;
+use frankensearch::native_ann::{
+    NativeGenerationReceipt, NativeGenerationSnapshot, NativeGenerationTopology,
+};
+use frankensearch_core::generation::{
+    ArtifactGenerationIdentityV1, CommitRange, EmbedderTierTag, FrozenEmbeddingIdentityBundleV1,
+    VectorArtifact,
+};
+use frankensearch_core::{SearchError, SearchResult};
+use serde::Serialize;
+
+use super::authority_search::{DEFAULT_IMAGE_BYTES, DEFAULT_SOURCE_BYTES};
+use super::{FsfsRuntime, iso_timestamp_now, retained_search_checkpoint, sha256_digest_hex};
+use crate::adapters::format_emitter::{emit_envelope, meta_for_format, with_buffered_output};
+use crate::output_schema::OutputEnvelope;
+use crate::{CliCommand, OutputFormat};
+
+#[derive(Serialize)]
+struct AuthorityComponentDiagnostic {
+    role: &'static str,
+    bytes: u64,
+    sha256: String,
+}
+
+#[derive(Serialize)]
+struct AuthorityTierDiagnostic {
+    tier: &'static str,
+    documents: u64,
+    physical_records: u64,
+    dimension: u32,
+    retrieval: &'static str,
+    identity_sha256: String,
+    space_sha256: String,
+    producer_sha256: String,
+    input_sha256: String,
+    storage_sha256: String,
+}
+
+impl AuthorityTierDiagnostic {
+    fn new(
+        artifact: &VectorArtifact,
+        documents: u64,
+        identity: &FrozenEmbeddingIdentityBundleV1,
+        retrieval: NativeBuildRetrieval,
+    ) -> Self {
+        Self {
+            tier: match artifact.embedder_tier {
+                EmbedderTierTag::Fast => "fast",
+                EmbedderTierTag::Quality => "quality",
+            },
+            documents,
+            physical_records: artifact.vector_count,
+            dimension: artifact.dimension,
+            retrieval: match retrieval {
+                NativeBuildRetrieval::Exact => "exact",
+                NativeBuildRetrieval::Hnsw { .. } => "native_hnsw",
+            },
+            identity_sha256: identity.fingerprint.clone(),
+            space_sha256: identity.identity.space.fingerprint(),
+            producer_sha256: identity.identity.producer.fingerprint(),
+            input_sha256: identity.identity.input.fingerprint(),
+            storage_sha256: identity.identity.storage.fingerprint(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AuthorityDiagnostics {
+    schema: &'static str,
+    operation: &'static str,
+    selection_kind: &'static str,
+    topology: &'static str,
+    profile: String,
+    root_id: [u8; 16],
+    generation: ArtifactGenerationIdentityV1,
+    authority: Vec<u8>,
+    authority_sequence: u64,
+    authority_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_history_of: Option<Vec<u8>>,
+    total_documents: u64,
+    source_checkpoint: CommitRange,
+    tiers: Vec<AuthorityTierDiagnostic>,
+    components: Vec<AuthorityComponentDiagnostic>,
+    retained_image_bytes: u64,
+    image_budget_bytes: usize,
+    component_integrity: &'static str,
+    source_integrity: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_documents_verified: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_budget_bytes: Option<usize>,
+    model_execution: &'static str,
+}
+
+impl AuthorityDiagnostics {
+    fn from_snapshot(
+        receipt: &NativeGenerationReceipt,
+        snapshot: &NativeGenerationSnapshot,
+        command: CliCommand,
+        max_image_bytes: usize,
+        max_source_bytes: usize,
+        source_documents_verified: Option<u64>,
+    ) -> SearchResult<Self> {
+        let retained = snapshot.retained_snapshot();
+        let mut tiers = Vec::with_capacity(snapshot.metadata().vector_artifacts.len());
+        for artifact in &snapshot.metadata().vector_artifacts {
+            let (identity, retrieval) = if artifact.embedder_tier == receipt.tier {
+                (&receipt.identity, snapshot.retrieval_configuration())
+            } else {
+                (
+                    receipt.quality_identity.as_ref().ok_or_else(|| {
+                        refused("admitted quality artifact has no independent identity")
+                    })?,
+                    snapshot.quality_retrieval_configuration().ok_or_else(|| {
+                        refused("admitted quality artifact has no independent retrieval policy")
+                    })?,
+                )
+            };
+            let documents = match (snapshot.topology(), artifact.embedder_tier) {
+                (
+                    NativeGenerationTopology::PartialQuality {
+                        quality_documents, ..
+                    },
+                    EmbedderTierTag::Quality,
+                ) => quality_documents,
+                _ => snapshot.metadata().total_documents,
+            };
+            tiers.push(AuthorityTierDiagnostic::new(
+                artifact, documents, identity, retrieval,
+            ));
+        }
+        let history = retained.selected_history_of();
+        Ok(Self {
+            schema: "fsfs.native-authority-diagnostics.v1",
+            operation: if command == CliCommand::Doctor {
+                "doctor"
+            } else {
+                "status"
+            },
+            selection_kind: if retained.selected_predecessor_of().is_some() {
+                "retained_predecessor"
+            } else if history.is_some() {
+                "retained_ancestor"
+            } else {
+                "current"
+            },
+            topology: receipt.topology_name(),
+            profile: receipt.profile.clone(),
+            root_id: receipt.root_id,
+            generation: receipt.generation,
+            authority: snapshot.authority().canonical_bytes().to_vec(),
+            authority_sequence: snapshot.authority().sequence,
+            authority_sha256: sha256_digest_hex(snapshot.authority().fingerprint()),
+            selected_history_of: history.map(|head| head.canonical_bytes().to_vec()),
+            total_documents: snapshot.metadata().total_documents,
+            source_checkpoint: snapshot.metadata().commit_range.clone(),
+            tiers,
+            components: retained
+                .manifest()
+                .components()
+                .iter()
+                .map(|(role, component)| AuthorityComponentDiagnostic {
+                    role: role.as_str(),
+                    bytes: component.byte_len,
+                    sha256: sha256_digest_hex(component.sha256),
+                })
+                .collect(),
+            retained_image_bytes: retained
+                .retained_image_bytes()
+                .ok_or_else(|| refused("retained image byte accounting overflowed"))?,
+            image_budget_bytes: max_image_bytes,
+            component_integrity: "verified",
+            source_integrity: if source_documents_verified.is_some() {
+                "verified"
+            } else {
+                "not_decoded"
+            },
+            source_documents_verified,
+            source_budget_bytes: source_documents_verified.map(|_| max_source_bytes),
+            model_execution: "not_checked",
+        })
+    }
+
+    fn write_table(&self, writer: &mut impl Write) -> SearchResult<()> {
+        writeln!(writer, "Native authority {}", self.operation)?;
+        writeln!(
+            writer,
+            "{} / {}  ·  generation {}  ·  {} documents",
+            self.selection_kind, self.topology, self.generation.sequence, self.total_documents,
+        )?;
+        writeln!(
+            writer,
+            "Authority {}  {}",
+            self.authority_sequence, self.authority_sha256
+        )?;
+        writeln!(writer, "Profile: {}", self.profile)?;
+        writeln!(
+            writer,
+            "Source checkpoint: {}..{}",
+            self.source_checkpoint.low, self.source_checkpoint.high,
+        )?;
+        for tier in &self.tiers {
+            writeln!(
+                writer,
+                "{} tier: {}/{} documents, {} dimensions, {} ({} physical records)",
+                tier.tier,
+                tier.documents,
+                self.total_documents,
+                tier.dimension,
+                tier.retrieval,
+                tier.physical_records,
+            )?;
+            writeln!(writer, "  identity {}", tier.identity_sha256)?;
+        }
+        writeln!(
+            writer,
+            "Component integrity: verified ({} components, {} retained bytes)",
+            self.components.len(),
+            self.retained_image_bytes,
+        )?;
+        match self.source_documents_verified {
+            Some(count) => writeln!(
+                writer,
+                "Retained source integrity: verified ({count} documents)"
+            )?,
+            None => writeln!(
+                writer,
+                "Retained source fields: not decoded; use doctor to validate them"
+            )?,
+        }
+        writeln!(
+            writer,
+            "Model availability and numerical execution: not checked"
+        )?;
+        Ok(())
+    }
+}
+
+fn refused(reason: &str) -> SearchError {
+    SearchError::InvalidConfig {
+        field: "fsfs.authority.diagnostics".to_owned(),
+        value: "refused".to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+impl FsfsRuntime {
+    #[allow(clippy::future_not_send)]
+    pub(super) async fn run_authority_command(&self, cx: &Cx) -> SearchResult<()> {
+        self.cli_input.validate_authority_selection()?;
+        match self.cli_input.command {
+            CliCommand::Search => self.run_authority_search(cx).await,
+            CliCommand::Status | CliCommand::Doctor => {
+                self.run_authority_diagnostics_with_writer(cx, &mut io::stdout())
+                    .await
+            }
+            _ => Err(refused("unsupported authority command")),
+        }
+    }
+
+    #[allow(clippy::future_not_send)]
+    pub(super) async fn run_authority_diagnostics_with_writer<W: Write>(
+        &self,
+        cx: &Cx,
+        writer: &mut W,
+    ) -> SearchResult<()> {
+        retained_search_checkpoint(cx)?;
+        self.cli_input.validate_authority_selection()?;
+        let command = self.cli_input.command;
+        if !matches!(command, CliCommand::Status | CliCommand::Doctor) {
+            return Err(refused("diagnostics require status or doctor"));
+        }
+        let path = self
+            .cli_input
+            .authority_receipt
+            .clone()
+            .ok_or_else(|| refused("diagnostics require --authority-receipt PATH"))?;
+        let current = self.cli_input.authority_current_receipt.clone();
+        let max_image_bytes = self
+            .cli_input
+            .authority_max_image_bytes
+            .unwrap_or(DEFAULT_IMAGE_BYTES);
+        let max_source_bytes = self
+            .cli_input
+            .authority_max_source_bytes
+            .unwrap_or(DEFAULT_SOURCE_BYTES);
+        let context = cx.clone();
+        let started = Instant::now();
+        let inspect = move || {
+            retained_search_checkpoint(&context)?;
+            let receipt = NativeGenerationReceipt::read(&path)?;
+            let (_root, snapshot) =
+                receipt.open_read_selection(&context, current.as_deref(), max_image_bytes)?;
+            let source_documents_verified = if command == CliCommand::Doctor {
+                let documents = snapshot.source_documents(&context, max_source_bytes)?;
+                Some(
+                    u64::try_from(documents.len())
+                        .map_err(|_| refused("source count overflowed"))?,
+                )
+            } else {
+                None
+            };
+            retained_search_checkpoint(&context)?;
+            AuthorityDiagnostics::from_snapshot(
+                &receipt,
+                &snapshot,
+                command,
+                max_image_bytes,
+                max_source_bytes,
+                source_documents_verified,
+            )
+        };
+        let payload = if cx.blocking_pool_handle().is_some() {
+            Self::search_blocking(cx, inspect).await??
+        } else {
+            inspect()?
+        };
+        retained_search_checkpoint(cx)?;
+        with_buffered_output(writer, |writer| {
+            if self.cli_input.format == OutputFormat::Table {
+                return payload.write_table(writer);
+            }
+            let meta = meta_for_format(payload.operation, self.cli_input.format)
+                .with_duration_ms(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            let envelope = OutputEnvelope::success(payload, meta, iso_timestamp_now());
+            emit_envelope(&envelope, self.cli_input.format, writer)
+        })
+    }
+}

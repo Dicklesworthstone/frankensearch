@@ -60,7 +60,11 @@ fn partial_deletion_receipt_counts_live_quality_documents_after_covered_tombston
             let retained = selected.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
             let selected_bytes = fs::read(&initial.receipt).unwrap();
             fs::rename(initial.work.as_ref().unwrap(), parent.join("archived-work")).unwrap();
-            fs::rename(initial.input.as_ref().unwrap(), parent.join("archived-input")).unwrap();
+            fs::rename(
+                initial.input.as_ref().unwrap(),
+                parent.join("archived-input"),
+            )
+            .unwrap();
 
             let input = parent.join("delete-covered.jsonl");
             fs::write(&input, "{\"op\":\"delete\",\"id\":\"garden\"}\n").unwrap();
@@ -92,7 +96,10 @@ fn partial_deletion_receipt_counts_live_quality_documents_after_covered_tombston
                     coverage_ppm: 500_000,
                 }
             );
-            assert_eq!(reopened.partial_quality_document_ids(&cx).unwrap(), ["quality"]);
+            assert_eq!(
+                reopened.partial_quality_document_ids(&cx).unwrap(),
+                ["quality"]
+            );
             assert_eq!(
                 reopened
                     .metadata()
@@ -104,13 +111,25 @@ fn partial_deletion_receipt_counts_live_quality_documents_after_covered_tombston
                 2,
                 "physical quality rows retain the deleted row as a tombstone"
             );
-            assert_eq!(reopened.retrieval_configuration(), retained.retrieval_configuration());
+            assert_eq!(
+                reopened.retrieval_configuration(),
+                retained.retrieval_configuration()
+            );
             assert_eq!(
                 reopened.quality_retrieval_configuration(),
                 retained.quality_retrieval_configuration()
             );
-            assert!(reopened.search_lexical_text(&cx, "garden", 3).await.unwrap().is_empty());
-            assert_eq!(retained.partial_quality_document_ids(&cx).unwrap(), ["garden", "quality"]);
+            assert!(
+                reopened
+                    .search_lexical_text(&cx, "garden", 3)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                retained.partial_quality_document_ids(&cx).unwrap(),
+                ["garden", "quality"]
+            );
             assert_eq!(retained.metadata().total_documents, 3);
             assert_eq!(fs::read(&initial.receipt).unwrap(), selected_bytes);
         }

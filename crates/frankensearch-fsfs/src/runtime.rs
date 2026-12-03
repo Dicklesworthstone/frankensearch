@@ -8615,7 +8615,7 @@ impl FsfsRuntime {
         if self.cli_input.authority_selection_requested() {
             let _cancellation_scope =
                 Self::bind_foreground_cli_cancellation(cx, self.cli_input.command, shutdown)?;
-            return Box::pin(self.run_authority_search(cx)).await;
+            return Box::pin(self.run_authority_command(cx)).await;
         }
         if self.cli_input.retained_selection_requested() {
             // Library entry points must honor the same explicit selection as
@@ -9360,6 +9360,8 @@ impl FsfsRuntime {
                     CliCommand::Index
                         | CliCommand::Watch
                         | CliCommand::Search
+                        | CliCommand::Status
+                        | CliCommand::Doctor
                         | CliCommand::Explain
                         | CliCommand::AppendBatch
                         | CliCommand::Delete
@@ -31012,8 +31014,9 @@ Search flags: --limit/-l <n|all> --filter \"lang:rust path:src\" --fast-only --q
               --generation ID --manifest-sha256 HASH --index-dir STORE searches an exact retained generation locally.
               Copy both values from one trusted publication receipt. The same selectors support the follow-up explain command.
               --previous --index-dir STORE searches the most recent distinct predecessor; also supported by explain.
-              --authority-receipt PATH searches one trusted native fixed-authority generation locally.
+              --authority-receipt PATH selects one trusted native fixed-authority generation for search, status or doctor.
               Add --authority-current-receipt HEAD to search an authenticated ancestor selected by --authority-receipt.
+              Authority status verifies component admission; doctor also validates every retained source document without loading models.
               --authority-mode lexical|fast|quality|full|partial selects its query tier; default follows the receipt (partial defaults to fast).
               --authority-max-image-bytes N (default 268435456) and --authority-max-source-bytes N (default 16777216) bound admission and hydration.
               Native receipt search returns the final page, or emits live phases with --stream --format jsonl|toon.
