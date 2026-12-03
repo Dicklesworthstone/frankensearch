@@ -31014,18 +31014,23 @@ Search flags: --limit/-l <n|all> --filter \"lang:rust path:src\" --fast-only --q
               --generation ID --manifest-sha256 HASH --index-dir STORE searches an exact retained generation locally.
               Copy both values from one trusted publication receipt. The same selectors support the follow-up explain command.
               --previous --index-dir STORE searches the most recent distinct predecessor; also supported by explain.
-              --authority-receipt PATH selects one trusted native fixed-authority generation for search, status or doctor.
-              Add --authority-current-receipt HEAD to search an authenticated ancestor selected by --authority-receipt.
+              --authority-receipt PATH selects one trusted native fixed-authority generation for search, status, doctor or delete.
+              Add --authority-current-receipt HEAD to read an authenticated ancestor with search, status or doctor.
               Authority status verifies component admission; doctor also validates every retained source document without loading models.
               --authority-mode lexical|fast|quality|full|partial selects its query tier; default follows the receipt (partial defaults to fast).
               --authority-max-image-bytes N (default 268435456) and --authority-max-source-bytes N (default 16777216) bound admission and hydration.
               Native receipt search returns the final page, or emits live phases with --stream --format jsonl|toon.
               Full and partial streams flush fast hits before loading quality. Each phase uses the same retained generation.
-              It supports --limit all and --no-fast-only, but not --explain, daemon, filter, recovery, or mutation options.
+              Native search supports --limit all, --no-fast-only, --filter and --explain; it runs locally with the selected receipt.
               --recover-source DIR --index-dir STORE always rebuilds locally, verifies the original query, then publishes and searches once.
               Recovery uses installed models by default. Add --acquire-models to download missing required models first; --offline still forbids acquisition.
               After provisioning, recovery captures the current selection; changes during rebuilding or preview prevent publication. It never retries automatically.
 Doctor flags: --quality-only or --fast-only checks readiness for the selected semantic tier.
+Native delete: --authority-receipt CURRENT --authority-output-receipt NEW --authority-work-dir NEW_DIR
+               --authority-source-high N deletes literal retained IDs without loading models; --prefix matches ID prefixes.
+               The source checkpoint cannot move backward. Work and output receipt destinations must be new and outside the root.
+               --authority-allow-coverage-transition explicitly permits partial quality to become fast-only or full coverage.
+               Empty matches leave the generation unchanged and return the original receipt; existing readers keep their snapshot.
 Index flags:  --watch --force/--full --roots <a,b> --exclude <glob,glob> --index-dir <dir>
               --quality-only builds a standalone quality tier without a fast producer.
               Online interactive table runs can offer the missing quality model before building; offline and machine output never prompt.

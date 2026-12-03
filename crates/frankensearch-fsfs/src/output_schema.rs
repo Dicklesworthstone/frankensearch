@@ -228,6 +228,11 @@ pub struct OutputError {
     /// executable recovery capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_plan: Option<serde_json::Value>,
+    /// Typed native publication and delivery outcome. A committed or uncertain
+    /// mutation must retain its recovery receipt independently of semantic
+    /// readiness advice. Deserialized diagnostics confer no recovery authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_publication: Option<serde_json::Value>,
 }
 
 #[derive(Debug)]
@@ -274,6 +279,7 @@ impl OutputError {
             suggestion: None,
             context: None,
             recovery_plan: None,
+            authority_publication: None,
         }
     }
 
@@ -1024,6 +1030,45 @@ pub fn output_error_from(err: &frankensearch_core::SearchError) -> OutputError {
     }
     use frankensearch_core::SearchError;
 
+    if let SearchError::SubsystemError { source, .. } = err {
+        if let Some(delivery) =
+            source.downcast_ref::<crate::runtime::authority_delete::CommittedDeleteDeliveryError>()
+        {
+            return delivery.output_error();
+        }
+        if let Some(publication) =
+            source.downcast_ref::<frankensearch::native_ann::NativePublicationError>()
+        {
+            let action = match publication.publication() {
+                "committed" => {
+                    "The mutation committed. Inspect its saved receipt and current selection before any further mutation."
+                }
+                "unknown" => "Reconcile the saved authority receipt before retrying the mutation.",
+                _ => {
+                    "The mutation did not commit. Admit the current selection before preparing a new attempt."
+                }
+            };
+            let suggestion = if let Some(path) = publication.recovery_receipt() {
+                format!(
+                    "{action} Recovery receipt: {}",
+                    crate::adapters::format_emitter::terminal_safe(&path.to_string_lossy()),
+                )
+            } else {
+                action.to_owned()
+            };
+            // This concrete type formats only bounded protocol codes. Its
+            // arbitrary infrastructure source remains outside public output.
+            let mut output = OutputError::new(
+                OutputErrorCode::SUBSYSTEM_ERROR,
+                publication.to_string(),
+                exit_code_for(err),
+            )
+            .with_suggestion(suggestion);
+            output.authority_publication = Some(publication.report());
+            return output;
+        }
+    }
+
     let code = error_code_for(err);
     let exit = exit_code_for(err);
     let message = match err {
@@ -1094,6 +1139,7 @@ pub fn output_error_from(err: &frankensearch_core::SearchError) -> OutputError {
         suggestion: suggestion_for_error(err),
         context: context_for_error(err),
         recovery_plan: None,
+        authority_publication: None,
     }
 }
 

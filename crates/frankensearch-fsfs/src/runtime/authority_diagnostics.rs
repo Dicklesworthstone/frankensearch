@@ -262,6 +262,7 @@ impl FsfsRuntime {
         self.cli_input.validate_authority_selection()?;
         match self.cli_input.command {
             CliCommand::Search => self.run_authority_search(cx).await,
+            CliCommand::Delete => self.run_authority_delete(cx).await,
             CliCommand::Status | CliCommand::Doctor => {
                 self.run_authority_diagnostics_with_writer(cx, &mut io::stdout())
                     .await

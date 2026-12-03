@@ -308,8 +308,11 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
     let generation_retention = parse_generation_retention(&env_map)?;
     let mut resolved_config = loaded.config;
     let source_recovery_requested = runtime_cli_input.recover_source.is_some();
-    let authority_diagnostics_requested = runtime_cli_input.authority_receipt.is_some()
-        && matches!(command, CliCommand::Status | CliCommand::Doctor);
+    let authority_model_free_requested = runtime_cli_input.authority_receipt.is_some()
+        && matches!(
+            command,
+            CliCommand::Status | CliCommand::Doctor | CliCommand::Delete
+        );
     if source_recovery_requested && !runtime_cli_input.acquire_models {
         // Ordinary source recovery remains local. Explicit model acquisition
         // preserves resolved offline policy for the recovery preflight to check.
@@ -392,7 +395,7 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
     if !updates_disabled
         && !cli_quiet
         && command != CliCommand::Update
-        && !authority_diagnostics_requested
+        && !authority_model_free_requested
     {
         let _ = maybe_print_update_notice(false);
         // If cache is expired or missing, refresh in background.

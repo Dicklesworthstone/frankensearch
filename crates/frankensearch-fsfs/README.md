@@ -142,6 +142,65 @@ fsfs config show
 fsfs --tui
 ```
 
+## Inspecting and deleting from a native authority generation
+
+An explicit trusted native selection receipt selects its physical root and
+immutable generation. Search, status, doctor, and delete support this selection:
+
+```bash
+fsfs status --authority-receipt /data/receipts/current.json --format json
+fsfs doctor --authority-receipt /data/receipts/current.json --format json
+
+fsfs delete doc-42 doc-57 \
+  --authority-receipt /data/receipts/current.json \
+  --authority-output-receipt /data/receipts/after-delete.json \
+  --authority-work-dir /data/delete-work \
+  --authority-source-high "$SOURCE_HIGH" \
+  --format json
+```
+
+Status admits the selected component closure and reports its identities,
+retrieval policies, source checkpoint, live coverage, and physical vector-record
+counts. Doctor additionally decodes and validates every live retained source
+document. These checks do not load models or establish that a model can execute.
+For an authenticated historical read, add
+`--authority-current-receipt /data/receipts/current.json` alongside the older
+`--authority-receipt`; deletion requires the current receipt directly.
+
+Deletion uses literal retained document IDs. `--prefix` applies case-sensitive
+prefix matching to those IDs. Duplicate and overlapping selectors count each
+matching document once; unmatched IDs have no effect. The command rebuilds the
+immutable successor from retained source and vectors without loading models,
+reading a source directory, or opening a legacy catalog. Independent tier
+identities and exact/HNSW retrieval settings are preserved. Already-open readers
+continue to use their original snapshot.
+
+Choose a new work directory and new output receipt outside the generation root
+and other sealed indexes; their parent directories must already exist. The
+source high checkpoint must be at least the retained high checkpoint and must
+form a valid range with the retained low checkpoint. The default component-image
+budget is 256 MiB, and the aggregate retained-source budget is 16 MiB; set
+`--authority-max-image-bytes` and `--authority-max-source-bytes` explicitly for
+larger generations. Forced-pause configuration prevents deletion.
+
+A partial-quality generation normally remains partial after deletion. If its
+last covered document or last uncovered document is removed, explicitly add
+`--authority-allow-coverage-transition` to permit the resulting fast-only or
+fully covered topology. Deleting every document from a partial generation
+produces an empty fast-only generation under the same explicit option.
+
+The new receipt is durably saved before publication. A competing writer or stale
+receipt prevents silently applying the deletion to a different generation.
+Publication failures preserve `error.authority_publication`, including whether
+the mutation is committed, not committed, or still unknown, and the saved
+recovery receipt when available. A result-delivery failure after publication
+remains a committed outcome. Reconcile an unknown outcome before retrying.
+
+If no IDs match, no new work directory, receipt, or generation is created. The
+success report sets `publication: "unchanged"` and returns the original receipt
+path; use the report's `receipt` field as the selection for a subsequent command.
+These capabilities are source changes and do not update existing release binaries.
+
 ## Reusing an index after a binary upgrade
 
 Complete-generation indexes can reuse verified indexing work across executable

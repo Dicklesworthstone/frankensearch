@@ -58,6 +58,7 @@ pub mod redaction;
 pub mod repro;
 pub mod root_discovery;
 pub mod runtime {
+    pub(crate) mod authority_delete;
     mod authority_diagnostics;
     mod authority_search;
     pub mod deferred_quality;

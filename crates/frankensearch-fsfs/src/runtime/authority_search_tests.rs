@@ -49,6 +49,9 @@ mod explanation_tests;
 #[path = "authority_diagnostics_tests.rs"]
 mod diagnostics_tests;
 
+#[path = "authority_delete_tests.rs"]
+mod deletion_tests;
+
 const IMAGE_BUDGET: usize = 16 * 1024 * 1024;
 const ROOT_ID: [u8; 16] = [0x51; 16];
 const PROFILE: GenerationRootSecurityProfileV1 = GenerationRootSecurityProfileV1::CooperativeLocal;

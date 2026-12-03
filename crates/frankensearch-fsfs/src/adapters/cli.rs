@@ -205,16 +205,24 @@ pub struct CliInput {
     pub query: Option<String>,
     /// Search, build, or diagnose the independently admitted quality vector tier.
     pub quality_only: bool,
-    /// Explicit trusted native fixed-authority selection receipt for reads.
+    /// Explicit trusted native fixed-authority selection receipt for reads or deletion.
     pub authority_receipt: Option<PathBuf>,
     /// Independently trusted current receipt when searching an authenticated ancestor.
     pub authority_current_receipt: Option<PathBuf>,
     /// Native receipt query mode: lexical, fast, quality, full, or partial.
     pub authority_mode: Option<String>,
-    /// Maximum authenticated component bytes admitted for a native read.
+    /// Maximum authenticated component bytes admitted for a native operation.
     pub authority_max_image_bytes: Option<usize>,
-    /// Maximum retained source bytes hydrated for a native result page or doctor check.
+    /// Maximum retained source bytes hydrated for a native result page, doctor check or deletion.
     pub authority_max_source_bytes: Option<usize>,
+    /// New durable selection/recovery receipt for an authority deletion successor.
+    pub authority_output_receipt: Option<PathBuf>,
+    /// New private work directory for constructing an authority deletion successor.
+    pub authority_work_dir: Option<PathBuf>,
+    /// Nondecreasing source checkpoint upper bound for an authority deletion.
+    pub authority_source_high: Option<u64>,
+    /// Explicitly permit a deletion to change partial-quality tier topology.
+    pub authority_allow_coverage_transition: bool,
     /// Explicitly rebuild a complete store from these sources before searching.
     /// Models must already be available unless acquisition is explicitly requested.
     pub recover_source: Option<PathBuf>,
@@ -334,46 +342,80 @@ impl CliInput {
             || self.authority_mode.is_some()
             || self.authority_max_image_bytes.is_some()
             || self.authority_max_source_bytes.is_some()
+            || self.authority_output_receipt.is_some()
+            || self.authority_work_dir.is_some()
+            || self.authority_source_high.is_some()
+            || self.authority_allow_coverage_transition
     }
 
     pub(crate) fn validate_authority_selection(&self) -> SearchResult<()> {
         if !self.authority_selection_requested() {
             return Ok(());
         }
+        let deletion_options_requested = self.authority_output_receipt.is_some()
+            || self.authority_work_dir.is_some()
+            || self.authority_source_high.is_some()
+            || self.authority_allow_coverage_transition;
+        let search_options_requested = self.authority_mode.is_some()
+            || self.query.is_some()
+            || self.result_id.is_some()
+            || self.filter.is_some()
+            || self.stream
+            || self.overrides.limit.is_some()
+            || self.overrides.explain.is_some()
+            || self.overrides.rerank.is_some()
+            || self.overrides.ranking_priors.is_some()
+            || self.overrides.fast_only.is_some();
         let reason = if self.authority_receipt.is_none() {
             Some("authority options require --authority-receipt PATH")
         } else if !matches!(
             self.command,
-            CliCommand::Search | CliCommand::Status | CliCommand::Doctor
+            CliCommand::Search | CliCommand::Status | CliCommand::Doctor | CliCommand::Delete
         ) {
             Some(
-                "--authority-receipt supports search, status and doctor; explain, mutation, watch, serve and daemon commands are not supported",
+                "--authority-receipt supports search, status, doctor and delete; explain, indexing, watch, serve and daemon commands are not supported",
+            )
+        } else if self.command != CliCommand::Delete && deletion_options_requested {
+            Some(
+                "authority output receipt, work directory, source checkpoint and coverage transition options require delete",
+            )
+        } else if self.command == CliCommand::Delete
+            && (self.authority_output_receipt.is_none()
+                || self.authority_work_dir.is_none()
+                || self.authority_source_high.is_none())
+        {
+            Some(
+                "authority delete requires --authority-output-receipt PATH, --authority-work-dir PATH and --authority-source-high N",
+            )
+        } else if self.command == CliCommand::Delete && self.authority_current_receipt.is_some() {
+            Some(
+                "authority delete requires the current receipt directly; --authority-current-receipt cannot authorize mutation of retained history",
+            )
+        } else if self.command == CliCommand::Delete && search_options_requested {
+            Some(
+                "authority delete selects literal document IDs; query, ranking, filtering and streaming options are not applicable",
             )
         } else if matches!(self.command, CliCommand::Status | CliCommand::Doctor)
-            && (self.authority_mode.is_some()
-                || self.query.is_some()
-                || self.result_id.is_some()
-                || self.filter.is_some()
-                || self.stream
-                || self.overrides.limit.is_some()
-                || self.overrides.explain.is_some()
-                || self.overrides.rerank.is_some()
-                || self.overrides.ranking_priors.is_some()
-                || self.overrides.fast_only.is_some())
+            && search_options_requested
         {
             Some(
                 "authority status and doctor inspect the whole retained generation; search, ranking, filtering and streaming options are not applicable",
             )
         } else if self.command == CliCommand::Status && self.authority_max_source_bytes.is_some() {
             Some(
-                "--authority-max-source-bytes applies to search hydration and doctor source validation; status only admits component images",
+                "--authority-max-source-bytes applies to search hydration, doctor source validation and deletion; status only admits component images",
             )
-        } else if [&self.authority_receipt, &self.authority_current_receipt]
-            .into_iter()
-            .flatten()
-            .any(|path| path.as_os_str().is_empty())
+        } else if [
+            &self.authority_receipt,
+            &self.authority_current_receipt,
+            &self.authority_output_receipt,
+            &self.authority_work_dir,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|path| path.as_os_str().is_empty())
         {
-            Some("authority receipt paths must be nonempty")
+            Some("authority receipt and work directory paths must be nonempty")
         } else if self.authority_mode.as_deref().is_some_and(|mode| {
             !matches!(mode, "lexical" | "fast" | "quality" | "full" | "partial")
         }) {
@@ -388,7 +430,7 @@ impl CliInput {
             )
         } else if self.recover_source.is_some() || self.acquire_models {
             Some(
-                "authority receipt reads cannot recover sources or acquire models; install the selected models separately",
+                "authority receipt operations cannot recover sources or acquire models; install the selected models separately",
             )
         } else if self.quality_only || self.overrides.fast_only == Some(true) {
             Some(
@@ -400,11 +442,11 @@ impl CliInput {
             || self.daemon_poll_ms.is_some()
             || self.daemon_stop
         {
-            Some("authority receipt reads run locally and cannot use daemon options")
+            Some("authority receipt operations run locally and cannot use daemon options")
         } else if self.stream && !matches!(self.format, OutputFormat::Jsonl | OutputFormat::Toon) {
             Some("authority streaming requires --format jsonl or --format toon")
         } else if self.expand || self.compact {
-            Some("authority receipt reads do not support --expand or --compact")
+            Some("authority receipt operations do not support --expand or --compact")
         } else if self.model_name.is_some()
             || self.download_list
             || self.download_verify
@@ -420,21 +462,23 @@ impl CliInput {
             || self.uninstall_dry_run
         {
             Some(
-                "authority receipt reads cannot accept model download, configuration edit, update, or uninstall options",
+                "authority receipt operations cannot accept model download, configuration edit, update, or uninstall options",
             )
         } else if self.watch
             || self.full_reindex
             || self.complete_quality
             || self.target_path.is_some()
             || self.input_file.is_some()
-            || !self.delete_ids.is_empty()
-            || self.delete_prefix
+            || (self.command != CliCommand::Delete
+                && (!self.delete_ids.is_empty() || self.delete_prefix))
             || self.overrides.roots.is_some()
             || self.overrides.exclude_patterns.is_some()
             || self.overrides.upgrade_reuse.is_some()
             || self.overrides.allow_background_indexing.is_some()
         {
-            Some("authority receipt reads cannot accept source indexing or mutation options")
+            Some(
+                "authority receipt operations cannot accept source indexing or unrelated mutation options",
+            )
         } else {
             None
         };
@@ -1199,12 +1243,25 @@ where
                 input.index_dir = Some(PathBuf::from(value));
                 idx += 2;
             }
-            "--authority-receipt" | "--authority-current-receipt" => {
+            "--authority-receipt"
+            | "--authority-current-receipt"
+            | "--authority-output-receipt"
+            | "--authority-work-dir" => {
                 let value = expect_value(&tokens, idx, flag)?;
-                let slot = if flag == "--authority-receipt" {
-                    &mut input.authority_receipt
-                } else {
-                    &mut input.authority_current_receipt
+                if matches!(flag, "--authority-output-receipt" | "--authority-work-dir")
+                    && (value.is_empty() || is_known_cli_flag(value))
+                {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.authority_receipt".into(),
+                        value: flag.into(),
+                        reason: format!("{flag} requires a nonempty path value"),
+                    });
+                }
+                let slot = match flag {
+                    "--authority-receipt" => &mut input.authority_receipt,
+                    "--authority-current-receipt" => &mut input.authority_current_receipt,
+                    "--authority-output-receipt" => &mut input.authority_output_receipt,
+                    _ => &mut input.authority_work_dir,
                 };
                 if slot.replace(PathBuf::from(value)).is_some() {
                     return Err(SearchError::InvalidConfig {
@@ -1214,6 +1271,42 @@ where
                     });
                 }
                 idx += 2;
+            }
+            "--authority-source-high" => {
+                let value = expect_value(&tokens, idx, flag)?;
+                let high = value
+                    .parse::<u64>()
+                    .map_err(|_| SearchError::InvalidConfig {
+                        field: "cli.authority_source_high".into(),
+                        value: value.into(),
+                        reason: "--authority-source-high requires a non-negative 64-bit integer"
+                            .into(),
+                    })?;
+                if input.authority_source_high.replace(high).is_some() {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.authority_source_high".into(),
+                        value: flag.into(),
+                        reason: "supply --authority-source-high only once".into(),
+                    });
+                }
+                idx += 2;
+            }
+            "--authority-allow-coverage-transition" => {
+                if std::mem::replace(&mut input.authority_allow_coverage_transition, true) {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.authority_allow_coverage_transition".into(),
+                        value: flag.into(),
+                        reason: "supply --authority-allow-coverage-transition only once".into(),
+                    });
+                }
+                idx += 1;
+            }
+            value if value.starts_with("--authority-allow-coverage-transition=") => {
+                return Err(SearchError::InvalidConfig {
+                    field: "cli.authority_allow_coverage_transition".into(),
+                    value: value.into(),
+                    reason: "--authority-allow-coverage-transition takes no value; use the bare flag to authorize a coverage transition, or omit it".into(),
+                });
             }
             "--authority-mode" => {
                 let value = expect_value(&tokens, idx, flag)?;
@@ -1605,7 +1698,10 @@ fn split_long_flag_values(tokens: Vec<String>) -> Vec<String> {
             literal_next = true;
         } else if let Some((flag, value)) = token.split_once('=')
             && flag.starts_with("--")
-            && !matches!(flag, "--acquire-models" | "--previous")
+            && !matches!(
+                flag,
+                "--acquire-models" | "--previous" | "--authority-allow-coverage-transition"
+            )
             && is_known_cli_flag(flag)
         {
             split.push(flag.to_owned());
@@ -1622,6 +1718,7 @@ fn is_known_cli_flag(token: &str) -> bool {
     // `--acquire-models=false` could become a query plus a bare authorization.
     token.starts_with("--acquire-models=")
         || token.starts_with("--previous=")
+        || token.starts_with("--authority-allow-coverage-transition=")
         || matches!(
             token,
             "--roots"
@@ -1677,6 +1774,10 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--authority-mode"
                 | "--authority-max-image-bytes"
                 | "--authority-max-source-bytes"
+                | "--authority-output-receipt"
+                | "--authority-work-dir"
+                | "--authority-source-high"
+                | "--authority-allow-coverage-transition"
                 | "--generation"
                 | "--previous"
                 | "--manifest-sha256"
@@ -1961,6 +2062,232 @@ mod tests {
             assert!(parse_cli_args([command, "--authority-max-image-bytes", "4096"]).is_err());
             assert!(parse_cli_args([command, "--authority-current-receipt", "head.json"]).is_err());
         }
+    }
+
+    fn authority_delete_arguments() -> Vec<&'static str> {
+        vec![
+            "delete",
+            "document-id",
+            "--authority-receipt",
+            "selected.json",
+            "--authority-output-receipt",
+            "next.json",
+            "--authority-work-dir",
+            "new-work",
+            "--authority-source-high",
+            "9",
+        ]
+    }
+
+    #[test]
+    fn authority_delete_accepts_new_destinations_and_full_u64_checkpoints() {
+        let input = parse_cli_args(authority_delete_arguments()).unwrap();
+        assert_eq!(input.command, CliCommand::Delete);
+        assert_eq!(input.delete_ids, ["document-id"]);
+        assert_eq!(input.authority_source_high, Some(9));
+        assert!(input.authority_selection_requested());
+        assert!(!input.authority_allow_coverage_transition);
+        assert!(!input.daemon);
+        for high in ["0", "18446744073709551615"] {
+            let input = parse_cli_args([
+                "del",
+                "src/",
+                "src/readme",
+                "--authority-receipt=selected.json",
+                "--authority-output-receipt=next.json",
+                "--authority-work-dir=new-work",
+                "--authority-source-high",
+                high,
+                "--authority-allow-coverage-transition",
+                "--authority-max-image-bytes=1048576",
+                "--authority-max-source-bytes=4096",
+                "--prefix",
+                "--format=json",
+                "--offline",
+            ])
+            .unwrap();
+            assert_eq!(
+                input.authority_receipt.as_deref(),
+                Some(Path::new("selected.json"))
+            );
+            assert_eq!(
+                input.authority_output_receipt.as_deref(),
+                Some(Path::new("next.json"))
+            );
+            assert_eq!(
+                input.authority_work_dir.as_deref(),
+                Some(Path::new("new-work"))
+            );
+            assert_eq!(
+                input.authority_source_high,
+                Some(high.parse::<u64>().unwrap())
+            );
+            assert!(input.authority_allow_coverage_transition);
+            assert!(input.delete_prefix);
+            assert_eq!(input.delete_ids, ["src/", "src/readme"]);
+            assert_eq!(input.authority_max_image_bytes, Some(1_048_576));
+            assert_eq!(input.authority_max_source_bytes, Some(4096));
+            assert_eq!(input.format, OutputFormat::Json);
+            assert!(!input.daemon);
+        }
+        let mut equals = authority_delete_arguments();
+        equals.truncate(8);
+        equals.push("--authority-source-high=9");
+        assert_eq!(
+            parse_cli_args(equals).unwrap().authority_source_high,
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn authority_delete_rejects_missing_duplicate_and_malformed_publication_options() {
+        for offset in [2, 4, 6, 8] {
+            let mut arguments = authority_delete_arguments();
+            let _ = arguments.drain(offset..offset + 2);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        let mut without_ids = authority_delete_arguments();
+        without_ids.remove(1);
+        assert!(parse_cli_args(without_ids).is_err());
+        for offset in [3, 5, 7] {
+            let mut arguments = authority_delete_arguments();
+            arguments[offset] = "";
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        for offset in [5, 7] {
+            let mut arguments = authority_delete_arguments();
+            arguments[offset] = "--quiet";
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        for high in ["", "-1", "18446744073709551616", "1.5", "not-a-number"] {
+            let mut arguments = authority_delete_arguments();
+            arguments[9] = high;
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        for extra in [
+            vec!["--authority-receipt=selected.json"],
+            vec!["--authority-output-receipt=next.json"],
+            vec!["--authority-work-dir", "another-work"],
+            vec!["--authority-source-high=9"],
+            vec!["--authority-source-high", "10"],
+            vec!["--authority-output-receipt"],
+            vec!["--authority-work-dir"],
+            vec!["--authority-source-high"],
+            vec![
+                "--authority-allow-coverage-transition",
+                "--authority-allow-coverage-transition",
+            ],
+            vec!["--authority-allow-coverage-transition=false"],
+            vec!["--authority-allow-coverage-transition=true"],
+            vec!["--authority-allow-coverage-transition="],
+        ] {
+            let mut arguments = authority_delete_arguments();
+            arguments.extend(extra);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        for consent in [
+            "--authority-allow-coverage-transition=false",
+            "--authority-allow-coverage-transition=true",
+        ] {
+            assert!(parse_cli_args(["search", consent, "query"]).is_err());
+            let literal = parse_cli_args(["search", "--", consent]).unwrap();
+            assert_eq!(literal.query.as_deref(), Some(consent));
+            assert!(!literal.authority_selection_requested());
+        }
+    }
+
+    #[test]
+    fn authority_delete_refuses_history_query_and_unrelated_mutation_flags() {
+        for extra in [
+            vec!["--authority-current-receipt=head.json"],
+            vec!["--authority-mode=lexical"],
+            vec!["--filter=path:src"],
+            vec!["--stream", "--format=jsonl"],
+            vec!["--limit=all"],
+            vec!["--explain"],
+            vec!["--no-explain"],
+            vec!["--rerank"],
+            vec!["--no-rerank"],
+            vec!["--ranking-priors"],
+            vec!["--no-ranking-priors"],
+            vec!["--fast-only"],
+            vec!["--no-fast-only"],
+            vec!["--quality-only"],
+            vec!["--index-dir=legacy"],
+            vec!["--previous"],
+            vec!["--generation=other"],
+            vec!["--daemon"],
+            vec!["--daemon-socket=socket"],
+            vec!["--watch"],
+            vec!["--full"],
+            vec!["--complete-quality"],
+            vec!["--roots=sources"],
+            vec!["--exclude=generated"],
+            vec!["--upgrade-reuse=same-executable"],
+            vec!["--watch-mode"],
+            vec!["--no-watch-mode"],
+            vec!["--recover-source=sources"],
+            vec!["--acquire-models"],
+            vec!["--expand"],
+            vec!["--compact"],
+        ] {
+            let mut arguments = authority_delete_arguments();
+            arguments.extend(extra);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        let input = parse_cli_args(authority_delete_arguments()).unwrap();
+        let mut query = input.clone();
+        query.query = Some("a library caller cannot supply a query".into());
+        assert!(query.validate_authority_selection().is_err());
+        let mut result = input;
+        result.result_id = Some("R1".into());
+        assert!(result.validate_authority_selection().is_err());
+    }
+
+    #[test]
+    fn authority_delete_options_cannot_fall_back_to_legacy_or_another_command() {
+        for extra in [
+            vec!["--authority-output-receipt=next.json"],
+            vec!["--authority-work-dir=new-work"],
+            vec!["--authority-source-high=0"],
+            vec!["--authority-allow-coverage-transition"],
+        ] {
+            let mut without_receipt = vec!["delete", "document-id"];
+            without_receipt.extend(extra.iter().copied());
+            assert!(
+                matches!(
+                    parse_cli_args(without_receipt),
+                    Err(SearchError::InvalidConfig { field, reason, .. })
+                        if field == "cli.authority_receipt"
+                            && reason.contains("require --authority-receipt")
+                ),
+                "{extra:?}"
+            );
+            for command in [
+                "search", "status", "doctor", "index", "watch", "serve", "daemon",
+            ] {
+                let mut arguments = vec![command];
+                if command == "search" {
+                    arguments.push("query");
+                }
+                arguments.push("--authority-receipt=selected.json");
+                arguments.extend(extra.iter().copied());
+                assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+            }
+        }
+        let input = parse_cli_args(authority_delete_arguments()).unwrap();
+        for name in CliCommand::ALL_NAMES {
+            let command = parse_command(name).unwrap();
+            if command != CliCommand::Delete {
+                let mut other = input.clone();
+                other.command = command;
+                assert!(other.validate_authority_selection().is_err(), "{name}");
+            }
+        }
+        let legacy = parse_cli_args(["delete", "document-id", "--prefix"]).unwrap();
+        assert!(!legacy.authority_selection_requested());
+        assert!(legacy.delete_prefix);
+        assert_eq!(legacy.delete_ids, ["document-id"]);
     }
 
     #[test]
