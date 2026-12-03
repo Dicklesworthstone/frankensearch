@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use frankensearch_core::SearchError;
-use frankensearch_core::config::TwoTierConfig;
+use frankensearch_core::config::{TwoTierConfig, ZeroSignalReason};
 use frankensearch_core::recovery_plan::{
     InteractionPolicy, NetworkPolicy, RecoveryPolicy, RecoveryRequest, RequestMode,
     SemanticReadiness,
@@ -25,8 +25,9 @@ use frankensearch_fsfs::stream_protocol::{
     encode_stream_frame_toon, terminal_event_from_error, validate_stream_frame,
 };
 use frankensearch_fsfs::{
-    CliCommand, advice_for_search_error, parse_cli_args, recovery_plan_for_readiness,
-    recovery_plan_for_search_error,
+    CliCommand, DEGRADATION_ADVICE_SCHEMA_VERSION, DegradationAdvice, DegradationFailureKind,
+    advice_for_search_error, advice_for_zero_signal, parse_cli_args, recovery_plan_for_readiness,
+    recovery_plan_for_search_error, recovery_plan_for_zero_signal,
 };
 use frankensearch_index::{TwoTierIndex, TwoTierIndexPaths};
 
@@ -111,6 +112,84 @@ fn independently_observed_index_and_remote_readiness_keep_specific_actions() {
         assert_eq!(plan.action().unwrap().code(), action_code);
         assert!(!plan.semantic_available());
         assert!(plan.response_contract().is_none());
+    }
+}
+
+#[test]
+fn serialized_zero_signal_advice_preserves_the_exact_repair() {
+    let policy = RecoveryPolicy {
+        interaction: InteractionPolicy::NonInteractive,
+        network: NetworkPolicy::Offline,
+        acquisition_authorization: None,
+    };
+    for (reason, failure, wire_failure, action_code) in [
+        (
+            ZeroSignalReason::NoUsableVectors,
+            DegradationFailureKind::SemanticZeroSignal,
+            "semantic_zero_signal",
+            "recovery.action.reindex_full",
+        ),
+        (
+            ZeroSignalReason::AnnReturnedEmptyDespiteUsableVectors,
+            DegradationFailureKind::AnnZeroSignal,
+            "ann_zero_signal",
+            "recovery.action.rebuild_ann",
+        ),
+    ] {
+        let mut advice = advice_for_zero_signal("query", None, reason).unwrap();
+        assert_eq!(advice.failure, failure);
+        assert_eq!(advice.schema_version, "fsfs.degradation.advice.v3");
+        assert_eq!(advice.schema_version, DEGRADATION_ADVICE_SCHEMA_VERSION);
+        // Human detail is optional and cannot be parsed to recover lost facts.
+        advice.original_error = None;
+        let wire = serde_json::to_value(&advice).unwrap();
+        assert_eq!(wire["failure"], wire_failure);
+        let restored: DegradationAdvice = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored, advice);
+        if failure == DegradationFailureKind::AnnZeroSignal {
+            assert!(restored.next_actions.iter().any(|action| {
+                action.reason_code == "degrade.action.rebuild_ann_generation"
+                    && action.command.is_none()
+            }));
+            assert!(restored.next_actions.iter().all(|action| {
+                action.reason_code != "degrade.action.rebuild_unusable_vectors"
+                    && !action
+                        .command
+                        .as_deref()
+                        .is_some_and(|command| command.starts_with("fsfs index"))
+            }));
+        }
+        for mode in [RequestMode::ExplicitSemantic, RequestMode::Hybrid] {
+            for requested_topology in [
+                RetrievalTopology::FastOnly,
+                RetrievalTopology::QualityOnly,
+                RetrievalTopology::FullProgressive,
+            ] {
+                let request = RecoveryRequest {
+                    mode,
+                    requested_topology,
+                };
+                let plan = restored.recovery_plan(request, &policy, None, 0).unwrap();
+                let direct = recovery_plan_for_zero_signal(reason, request, &policy, 0)
+                    .expect("the lane classification has a canonical recovery plan");
+                assert_eq!(plan, direct);
+                assert_eq!(plan.state(), &SemanticReadiness::IndexEmpty(reason));
+                assert_eq!(plan.action().unwrap().code(), action_code);
+                if failure == DegradationFailureKind::AnnZeroSignal {
+                    assert!(!plan.action().unwrap().potentially_destructive());
+                    assert!(plan.action().unwrap().argv().is_empty());
+                }
+                assert!(!plan.semantic_available());
+                if mode == RequestMode::Hybrid {
+                    let response = plan.response_contract().unwrap();
+                    assert_eq!(response.realized_topology(), RetrievalTopology::LexicalOnly);
+                    assert_eq!(response.coverage_ppm(), 0);
+                    assert_eq!(response.admitted_semantic_scores(), 0);
+                } else {
+                    assert!(plan.response_contract().is_none());
+                }
+            }
+        }
     }
 }
 

@@ -12,7 +12,7 @@ use frankensearch_core::traits::ModelTier;
 use frankensearch_core::types::RetrievalTopology;
 use serde::{Deserialize, Serialize};
 
-pub const DEGRADATION_ADVICE_SCHEMA_VERSION: &str = "fsfs.degradation.advice.v2";
+pub const DEGRADATION_ADVICE_SCHEMA_VERSION: &str = "fsfs.degradation.advice.v3";
 
 /// Resolved request policy retained for a failed search's public diagnostics.
 ///
@@ -98,7 +98,10 @@ pub enum DegradationFailureKind {
     Timeout,
     CorruptIndex,
     CacheMiss,
+    /// Live records exist, but none of their stored vectors is usable.
     SemanticZeroSignal,
+    /// The ANN graph returned no candidates despite usable live vectors.
+    AnnZeroSignal,
     HashControlGeneration,
 }
 
@@ -116,6 +119,7 @@ impl DegradationFailureKind {
             Self::CorruptIndex => "degrade.advice.index_corrupt",
             Self::CacheMiss => "degrade.advice.cache_miss",
             Self::SemanticZeroSignal => "degrade.advice.semantic_zero_signal",
+            Self::AnnZeroSignal => "degrade.advice.ann_zero_signal",
             Self::HashControlGeneration => "degrade.advice.hash_control",
         }
     }
@@ -137,7 +141,10 @@ impl DegradationFailureKind {
             Self::CorruptIndex => "index artifact could not be read safely",
             Self::CacheMiss => "expected cache artifact was missing or stale",
             Self::SemanticZeroSignal => {
-                "semantic lane produced zero signal despite live records; results may be lexical-only"
+                "live records have no usable semantic vectors; results may be lexical-only"
+            }
+            Self::AnnZeroSignal => {
+                "ANN retrieval returned no candidates despite usable live vectors; inspect the ANN generation"
             }
             Self::HashControlGeneration => {
                 "vector generation is a hash control artifact, not semantic search"
@@ -156,6 +163,7 @@ impl DegradationFailureKind {
             | Self::Timeout
             | Self::CacheMiss
             | Self::SemanticZeroSignal
+            | Self::AnnZeroSignal
             | Self::HashControlGeneration => true,
             Self::CorruptIndex | Self::ArtifactIntegrityFailure => false,
         }
@@ -309,20 +317,31 @@ pub fn advice_for_search_error(
 /// Only availability failures (`NoUsableVectors`,
 /// `AnnReturnedEmptyDespiteUsableVectors`) warrant operator advice: every
 /// other [`ZeroSignalReason`] is an expected outcome of the request or index
-/// state and must not surface as degradation. The typed reason code rides in
-/// `original_error` so the advice schema stays at v2; the machine-readable
-/// channel remains `TwoTierMetrics::zero_signal`.
+/// state and must not surface as degradation. The typed failure kind preserves
+/// which availability failure occurred, including after serialization, so the
+/// advice and the lane's canonical recovery plan select the same repair. The
+/// bounded `original_error` is human detail, never a source of readiness facts.
 #[must_use]
 pub fn advice_for_zero_signal(
     query: &str,
     index_dir: Option<&Path>,
     reason: ZeroSignalReason,
 ) -> Option<DegradationAdvice> {
-    if !reason.is_availability_failure() {
-        return None;
-    }
+    let failure = match reason {
+        ZeroSignalReason::NoUsableVectors => DegradationFailureKind::SemanticZeroSignal,
+        ZeroSignalReason::AnnReturnedEmptyDespiteUsableVectors => {
+            DegradationFailureKind::AnnZeroSignal
+        }
+        ZeroSignalReason::CallerRequestedZeroK
+        | ZeroSignalReason::FilterEliminatedAll
+        | ZeroSignalReason::NonFiniteQuery
+        | ZeroSignalReason::ZeroNormQuery
+        | ZeroSignalReason::NewlyCreatedEmpty
+        | ZeroSignalReason::AllTombstoned
+        | ZeroSignalReason::WalOnlyNoLiveRecords => return None,
+    };
     let mut advice = DegradationAdvice::from_input(DegradationAdviceInput {
-        failure: DegradationFailureKind::SemanticZeroSignal,
+        failure,
         query,
         index_dir,
         original_error: None,
@@ -402,6 +421,9 @@ pub const fn semantic_readiness_for_failure(
         DegradationFailureKind::CorruptIndex => SemanticReadiness::ManifestUnsafe,
         DegradationFailureKind::SemanticZeroSignal => {
             SemanticReadiness::IndexEmpty(ZeroSignalReason::NoUsableVectors)
+        }
+        DegradationFailureKind::AnnZeroSignal => {
+            SemanticReadiness::IndexEmpty(ZeroSignalReason::AnnReturnedEmptyDespiteUsableVectors)
         }
         DegradationFailureKind::HashControlGeneration => SemanticReadiness::IdentityMismatch,
     }
@@ -539,6 +561,7 @@ pub fn synthetic_degradation_advice_fixture() -> Vec<DegradationAdvice> {
         DegradationFailureKind::CorruptIndex,
         DegradationFailureKind::CacheMiss,
         DegradationFailureKind::SemanticZeroSignal,
+        DegradationFailureKind::AnnZeroSignal,
         DegradationFailureKind::HashControlGeneration,
     ]
     .into_iter()
@@ -564,6 +587,7 @@ const fn severity_for(failure: DegradationFailureKind) -> DegradationAdviceSever
         | DegradationFailureKind::Timeout
         | DegradationFailureKind::CacheMiss
         | DegradationFailureKind::SemanticZeroSignal
+        | DegradationFailureKind::AnnZeroSignal
         | DegradationFailureKind::HashControlGeneration => DegradationAdviceSeverity::Warn,
         DegradationFailureKind::LexicalFallback => DegradationAdviceSeverity::Info,
         DegradationFailureKind::CorruptIndex | DegradationFailureKind::ArtifactIntegrityFailure => {
@@ -706,6 +730,20 @@ fn next_actions_for(
                 "degrade.action.rebuild_unusable_vectors",
                 "Rebuild in place if the census shows live records without usable vectors (zero-norm or corrupt embeddings).",
                 with_index("fsfs index . --full", ""),
+            ),
+        ],
+        DegradationFailureKind::AnnZeroSignal => vec![
+            action(
+                1,
+                "degrade.action.inspect_zero_signal_census",
+                "Run doctor to inspect the usable-vector census and ANN generation before choosing a repair.",
+                with_index("fsfs doctor", " --format json"),
+            ),
+            action(
+                2,
+                "degrade.action.rebuild_ann_generation",
+                "Rebuild only the affected ANN graph through an executor bound to its exact generation; preserve the usable vector index.",
+                None,
             ),
         ],
         DegradationFailureKind::HashControlGeneration => vec![
@@ -1162,6 +1200,7 @@ mod tests {
                 "degrade.advice.index_corrupt",
                 "degrade.advice.cache_miss",
                 "degrade.advice.semantic_zero_signal",
+                "degrade.advice.ann_zero_signal",
                 "degrade.advice.hash_control",
             ]
         );
@@ -1201,9 +1240,15 @@ mod tests {
             );
         }
 
-        for reason in [
-            ZeroSignalReason::NoUsableVectors,
-            ZeroSignalReason::AnnReturnedEmptyDespiteUsableVectors,
+        for (reason, failure) in [
+            (
+                ZeroSignalReason::NoUsableVectors,
+                DegradationFailureKind::SemanticZeroSignal,
+            ),
+            (
+                ZeroSignalReason::AnnReturnedEmptyDespiteUsableVectors,
+                DegradationFailureKind::AnnZeroSignal,
+            ),
         ] {
             let advice = advice_for_zero_signal(
                 "auth",
@@ -1211,9 +1256,9 @@ mod tests {
                 reason,
             )
             .expect("availability failure must produce advice");
-            assert_eq!(advice.failure, DegradationFailureKind::SemanticZeroSignal);
+            assert_eq!(advice.failure, failure);
             assert_eq!(advice.severity, DegradationAdviceSeverity::Warn);
-            assert_eq!(advice.reason_code, "degrade.advice.semantic_zero_signal");
+            assert_eq!(advice.reason_code, failure.reason_code());
             assert!(advice.preserves_initial_results);
             assert!(
                 advice

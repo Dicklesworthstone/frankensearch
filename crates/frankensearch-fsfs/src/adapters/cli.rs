@@ -4272,6 +4272,7 @@ mod tests {
             DegradationFailureKind::CorruptIndex,
             DegradationFailureKind::CacheMiss,
             DegradationFailureKind::SemanticZeroSignal,
+            DegradationFailureKind::AnnZeroSignal,
             DegradationFailureKind::HashControlGeneration,
         ];
         let mut emitted = Vec::new();
