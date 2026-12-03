@@ -221,13 +221,13 @@ pub struct CliInput {
     pub authority_mode: Option<String>,
     /// Maximum authenticated component bytes admitted for a native operation.
     pub authority_max_image_bytes: Option<usize>,
-    /// Maximum retained source bytes hydrated for a native result page, doctor check or deletion.
+    /// Maximum retained source bytes hydrated for a native result page, doctor check or mutation.
     pub authority_max_source_bytes: Option<usize>,
-    /// New durable selection/recovery receipt for an authority deletion or rollback.
+    /// New durable selection/recovery receipt for an authority mutation.
     pub authority_output_receipt: Option<PathBuf>,
-    /// New private work directory for constructing an authority deletion successor.
+    /// New private work directory for constructing an authority append or deletion successor.
     pub authority_work_dir: Option<PathBuf>,
-    /// Nondecreasing source checkpoint upper bound for an authority deletion.
+    /// Nondecreasing source checkpoint upper bound for an authority append or deletion.
     pub authority_source_high: Option<u64>,
     /// Explicitly permit a deletion to change partial-quality tier topology.
     pub authority_allow_coverage_transition: bool,
@@ -365,9 +365,8 @@ impl CliInput {
         if !self.authority_selection_requested() {
             return Ok(());
         }
-        let deletion_options_requested = self.authority_work_dir.is_some()
-            || self.authority_source_high.is_some()
-            || self.authority_allow_coverage_transition;
+        let build_options_requested =
+            self.authority_work_dir.is_some() || self.authority_source_high.is_some();
         let rollback_options_requested =
             self.authority_target_receipt.is_some() || self.authority_allow_damaged_current;
         let search_options_requested = self.authority_mode.is_some()
@@ -388,11 +387,12 @@ impl CliInput {
                 | CliCommand::Status
                 | CliCommand::Doctor
                 | CliCommand::Delete
+                | CliCommand::AppendBatch
                 | CliCommand::Recover
                 | CliCommand::Rollback
         ) {
             Some(
-                "--authority-receipt supports search, status, doctor, delete, recover and rollback; explain, indexing, watch, serve and daemon commands are not supported",
+                "--authority-receipt supports search, status, doctor, append-batch, delete, recover and rollback; explain, indexing, watch, serve and daemon commands are not supported",
             )
         } else if self.command != CliCommand::Rollback && rollback_options_requested {
             Some("authority target receipt and damaged-current consent require rollback")
@@ -427,14 +427,52 @@ impl CliInput {
             Some(
                 "authority recover reconciles one saved publication attempt; query, ranking, filtering and streaming options are not applicable",
             )
-        } else if !matches!(self.command, CliCommand::Delete | CliCommand::Rollback)
-            && self.authority_output_receipt.is_some()
+        } else if !matches!(
+            self.command,
+            CliCommand::Delete | CliCommand::AppendBatch | CliCommand::Rollback
+        ) && self.authority_output_receipt.is_some()
         {
-            Some("--authority-output-receipt requires an authority delete or rollback operation")
-        } else if self.command != CliCommand::Delete && deletion_options_requested {
             Some(
-                "authority work directory, source checkpoint and coverage transition options require delete",
+                "--authority-output-receipt requires an authority append-batch, delete or rollback operation",
             )
+        } else if !matches!(self.command, CliCommand::Delete | CliCommand::AppendBatch)
+            && build_options_requested
+        {
+            Some(
+                "authority work directory and source checkpoint options require append-batch or delete",
+            )
+        } else if self.command != CliCommand::Delete && self.authority_allow_coverage_transition {
+            Some("--authority-allow-coverage-transition requires delete")
+        } else if self.command == CliCommand::AppendBatch
+            && (self.authority_output_receipt.is_none()
+                || self.authority_work_dir.is_none()
+                || self.authority_source_high.is_none())
+        {
+            Some(
+                "authority append-batch requires --authority-output-receipt PATH, --authority-work-dir PATH and --authority-source-high N",
+            )
+        } else if self.command == CliCommand::AppendBatch
+            && self.authority_current_receipt.is_some()
+        {
+            Some(
+                "authority append-batch requires the current receipt directly; --authority-current-receipt cannot authorize mutation of retained history",
+            )
+        } else if self.command == CliCommand::AppendBatch && search_options_requested {
+            Some(
+                "authority append-batch reads explicit document bodies; query, ranking, filtering and streaming options are not applicable",
+            )
+        } else if self.command == CliCommand::AppendBatch && self.overrides.offline == Some(false) {
+            Some(
+                "authority append-batch uses locally installed matching producers; omit --online and install models separately",
+            )
+        } else if self.command == CliCommand::AppendBatch
+            && self
+                .input_file
+                .as_deref()
+                .and_then(|path| path.to_str())
+                .is_some_and(|value| is_known_cli_flag(value) || value.starts_with("--authority-"))
+        {
+            Some("--file requires a nonempty input path; an option cannot replace its value")
         } else if self.command == CliCommand::Delete
             && (self.authority_output_receipt.is_none()
                 || self.authority_work_dir.is_none()
@@ -459,7 +497,7 @@ impl CliInput {
             )
         } else if self.command == CliCommand::Status && self.authority_max_source_bytes.is_some() {
             Some(
-                "--authority-max-source-bytes applies to search hydration, doctor source validation and deletion; status only admits component images",
+                "--authority-max-source-bytes applies to search hydration, doctor source validation and mutation; status only admits component images",
             )
         } else if [
             &self.authority_receipt,
@@ -467,12 +505,13 @@ impl CliInput {
             &self.authority_target_receipt,
             &self.authority_output_receipt,
             &self.authority_work_dir,
+            &self.input_file,
         ]
         .into_iter()
         .flatten()
         .any(|path| path.as_os_str().is_empty())
         {
-            Some("authority receipt and work directory paths must be nonempty")
+            Some("authority receipt, work directory and input paths must be nonempty")
         } else if self.authority_mode.as_deref().is_some_and(|mode| {
             !matches!(mode, "lexical" | "fast" | "quality" | "full" | "partial")
         }) {
@@ -525,7 +564,7 @@ impl CliInput {
             || self.full_reindex
             || self.complete_quality
             || self.target_path.is_some()
-            || self.input_file.is_some()
+            || (self.command != CliCommand::AppendBatch && self.input_file.is_some())
             || (self.command != CliCommand::Delete
                 && (!self.delete_ids.is_empty() || self.delete_prefix))
             || self.overrides.roots.is_some()
@@ -812,6 +851,7 @@ where
         ..CliInput::default()
     };
     let mut daemon_preference: Option<bool> = None;
+    let mut duplicate_input_file = false;
 
     if command == CliCommand::Help {
         return Ok(input);
@@ -1199,7 +1239,7 @@ where
                     });
                 }
                 let value = expect_value(&tokens, idx, "--file")?;
-                input.input_file = Some(PathBuf::from(value));
+                duplicate_input_file |= input.input_file.replace(PathBuf::from(value)).is_some();
                 idx += 2;
             }
             "--prefix" => {
@@ -1306,12 +1346,16 @@ where
             | "--authority-output-receipt"
             | "--authority-work-dir" => {
                 let value = expect_value(&tokens, idx, flag)?;
-                if (matches!(command, CliCommand::Recover | CliCommand::Rollback)
-                    || matches!(flag, "--authority-output-receipt" | "--authority-work-dir"))
+                if (matches!(
+                    command,
+                    CliCommand::Recover | CliCommand::Rollback | CliCommand::AppendBatch
+                ) || matches!(flag, "--authority-output-receipt" | "--authority-work-dir"))
                     && (value.is_empty()
                         || is_known_cli_flag(value)
-                        || (matches!(command, CliCommand::Recover | CliCommand::Rollback)
-                            && value.starts_with("--authority-")))
+                        || (matches!(
+                            command,
+                            CliCommand::Recover | CliCommand::Rollback | CliCommand::AppendBatch
+                        ) && value.starts_with("--authority-")))
                 {
                     return Err(SearchError::InvalidConfig {
                         field: "cli.authority_receipt".into(),
@@ -1498,6 +1542,13 @@ where
         }
     }
 
+    if duplicate_input_file && input.authority_selection_requested() {
+        return Err(SearchError::InvalidConfig {
+            field: "cli.append_batch.file".into(),
+            value: "--file".into(),
+            reason: "supply --file only once for an authority append-batch operation".into(),
+        });
+    }
     normalize_stream_settings(&mut input)?;
     apply_daemon_settings(&mut input, daemon_preference);
     validate_required_args(&input)?;
@@ -2495,6 +2546,209 @@ mod tests {
         let mut empty_target = valid;
         empty_target.authority_target_receipt = Some(PathBuf::new());
         assert!(empty_target.validate_authority_selection().is_err());
+    }
+
+    fn authority_append_arguments() -> Vec<&'static str> {
+        vec![
+            "append-batch",
+            "--authority-receipt=current.json",
+            "--authority-output-receipt=appended.json",
+            "--authority-work-dir=append-work",
+            "--authority-source-high=9",
+        ]
+    }
+
+    #[test]
+    fn authority_append_accepts_bounded_local_file_or_stdin_input() {
+        for format in ["table", "json", "jsonl", "toon", "csv"] {
+            for file in [None, Some("documents.jsonl")] {
+                let mut arguments = authority_append_arguments();
+                arguments.extend([
+                    "--format",
+                    format,
+                    "--authority-max-image-bytes=1048576",
+                    "--authority-max-source-bytes=4096",
+                    "--offline",
+                ]);
+                if let Some(file) = file {
+                    arguments.extend(["--file", file]);
+                }
+                let input = parse_cli_args(arguments).unwrap();
+                assert_eq!(input.command, CliCommand::AppendBatch);
+                assert!(input.authority_selection_requested());
+                assert_eq!(
+                    input.authority_receipt.as_deref(),
+                    Some(Path::new("current.json"))
+                );
+                assert_eq!(
+                    input.authority_output_receipt.as_deref(),
+                    Some(Path::new("appended.json"))
+                );
+                assert_eq!(
+                    input.authority_work_dir.as_deref(),
+                    Some(Path::new("append-work"))
+                );
+                assert_eq!(input.authority_source_high, Some(9));
+                assert_eq!(input.authority_max_image_bytes, Some(1_048_576));
+                assert_eq!(input.authority_max_source_bytes, Some(4096));
+                assert_eq!(input.input_file.as_deref(), file.map(Path::new));
+                assert!(!input.daemon);
+                assert!(!input.stream);
+                assert!(!input.authority_allow_coverage_transition);
+                assert!(input.delete_ids.is_empty());
+            }
+        }
+        for high in ["0", "18446744073709551615"] {
+            let input = parse_cli_args([
+                "append",
+                "--authority-receipt",
+                "current.json",
+                "--authority-output-receipt",
+                "appended.json",
+                "--authority-work-dir",
+                "append-work",
+                "--authority-source-high",
+                high,
+                "--file=documents.jsonl",
+            ])
+            .unwrap();
+            assert_eq!(
+                input.authority_source_high,
+                Some(high.parse::<u64>().unwrap())
+            );
+            assert_eq!(
+                input.input_file.as_deref(),
+                Some(Path::new("documents.jsonl"))
+            );
+        }
+    }
+
+    #[test]
+    fn authority_append_requires_complete_unique_publication_and_input_paths() {
+        for required in [
+            "--authority-receipt=",
+            "--authority-output-receipt=",
+            "--authority-work-dir=",
+            "--authority-source-high=",
+        ] {
+            let arguments = authority_append_arguments()
+                .into_iter()
+                .filter(|argument| !argument.starts_with(required))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+            let mut empty = arguments;
+            empty.push(required.to_owned());
+            assert!(parse_cli_args(empty.clone()).is_err(), "{empty:?}");
+        }
+        for extra in [
+            vec!["--authority-receipt=other.json"],
+            vec!["--authority-output-receipt=other.json"],
+            vec!["--authority-work-dir=other-work"],
+            vec!["--authority-source-high=10"],
+            vec!["--authority-max-image-bytes=0"],
+            vec!["--authority-max-source-bytes=0"],
+            vec![
+                "--authority-max-source-bytes=4096",
+                "--authority-max-source-bytes=8192",
+            ],
+            vec!["--file"],
+            vec!["--file="],
+            vec!["--file", "--offline"],
+            vec!["--file", "--authority-unknown"],
+            vec!["--file=one.jsonl", "--file=two.jsonl"],
+        ] {
+            let mut arguments = authority_append_arguments();
+            arguments.extend(extra);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        let mut early_files = vec!["append-batch", "--file=one.jsonl", "--file=two.jsonl"];
+        early_files.extend(authority_append_arguments().into_iter().skip(1));
+        assert!(parse_cli_args(early_files).is_err());
+        assert!(
+            parse_cli_args([
+                "append-batch",
+                "--authority-receipt",
+                "--authority-output-receipt=out.json",
+                "--authority-work-dir=work",
+                "--authority-source-high=9",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn authority_append_refuses_history_topology_changes_and_unrelated_mutations() {
+        for extra in [
+            vec!["--authority-current-receipt=head.json"],
+            vec!["--authority-target-receipt=target.json"],
+            vec!["--authority-allow-damaged-current"],
+            vec!["--authority-allow-coverage-transition"],
+            vec!["--authority-mode=fast"],
+            vec!["--previous"],
+            vec!["--generation=old"],
+            vec!["--manifest-sha256=00000000"],
+            vec!["--index-dir=legacy-store"],
+            vec!["--online"],
+            vec!["--acquire-models"],
+            vec!["--model=selected-model"],
+            vec!["--recover-source=sources"],
+            vec!["--authority-replace-source"],
+            vec!["--filter=path:src"],
+            vec!["--limit=10"],
+            vec!["--explain"],
+            vec!["--no-explain"],
+            vec!["--rerank"],
+            vec!["--no-rerank"],
+            vec!["--ranking-priors"],
+            vec!["--no-ranking-priors"],
+            vec!["--fast-only"],
+            vec!["--no-fast-only"],
+            vec!["--quality-only"],
+            vec!["--stream", "--format=jsonl"],
+            vec!["--daemon"],
+            vec!["--daemon-socket=socket"],
+            vec!["--roots=sources"],
+            vec!["--exclude=vendor"],
+            vec!["--watch"],
+            vec!["--full"],
+            vec!["--complete-quality"],
+            vec!["--prefix"],
+            vec!["document-id"],
+        ] {
+            let mut arguments = authority_append_arguments();
+            arguments.extend(extra);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn authority_append_options_never_fall_back_to_legacy_and_validate_direct_inputs() {
+        for flag in [
+            "--authority-output-receipt=out.json",
+            "--authority-work-dir=work",
+            "--authority-source-high=9",
+            "--authority-max-image-bytes=4096",
+            "--authority-max-source-bytes=4096",
+        ] {
+            assert!(parse_cli_args(["append-batch", "--file=batch.jsonl", flag]).is_err());
+        }
+        let legacy = parse_cli_args(["append-batch", "--file=batch.jsonl"]).unwrap();
+        assert!(!legacy.authority_selection_requested());
+        assert_eq!(legacy.input_file.as_deref(), Some(Path::new("batch.jsonl")));
+        let valid = parse_cli_args(authority_append_arguments()).unwrap();
+        let mut query = valid.clone();
+        query.query = Some("query".into());
+        assert!(query.validate_authority_selection().is_err());
+        let mut deletion = valid.clone();
+        deletion.delete_ids = vec!["document-id".into()];
+        assert!(deletion.validate_authority_selection().is_err());
+        let mut empty_file = valid.clone();
+        empty_file.input_file = Some(PathBuf::new());
+        assert!(empty_file.validate_authority_selection().is_err());
+        let mut online = valid;
+        online.overrides.offline = Some(false);
+        assert!(online.validate_authority_selection().is_err());
     }
 
     fn authority_delete_arguments() -> Vec<&'static str> {

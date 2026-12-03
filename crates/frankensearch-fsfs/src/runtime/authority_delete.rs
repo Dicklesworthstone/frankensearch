@@ -568,14 +568,14 @@ fn prepare(cx: &Cx, input: &CliInput) -> SearchResult<PreparedDelete> {
     })
 }
 
-fn new_generation(sequence: u64) -> SearchResult<ArtifactGenerationIdentityV1> {
+pub(super) fn new_generation(sequence: u64) -> SearchResult<ArtifactGenerationIdentityV1> {
     // Qualified-root admission has already refused unsupported platforms.
     let mut nonce = [0_u8; 16];
     File::open("/dev/urandom")?.read_exact(&mut nonce)?;
     ArtifactGenerationIdentityV1::new(sequence, nonce).map_err(authority_error)
 }
 
-fn new_destination(path: &Path) -> SearchResult<PathBuf> {
+pub(super) fn new_destination(path: &Path) -> SearchResult<PathBuf> {
     let name = path
         .file_name()
         .ok_or_else(|| refused("destination", "a new leaf name is required"))?;

@@ -145,8 +145,8 @@ fsfs --tui
 ## Inspecting and maintaining native authority generations
 
 An explicit trusted native selection receipt selects its physical root and
-immutable generation. Search, status, doctor, and delete support this selection;
-recover reconciles the receipt's original publication attempt:
+immutable generation. Search, status, doctor, append-batch, and delete support
+this selection; recover reconciles the receipt's original publication attempt:
 
 ```bash
 fsfs status --authority-receipt /data/receipts/current.json --format json
@@ -166,7 +166,60 @@ counts. Doctor additionally decodes and validates every live retained source
 document. These checks do not load models or establish that a model can execute.
 For an authenticated historical read, add
 `--authority-current-receipt /data/receipts/current.json` alongside the older
-`--authority-receipt`; deletion requires the current receipt directly.
+`--authority-receipt`; append and deletion require the current receipt directly.
+
+### Append and update retained documents
+
+Use `append-batch` with a current authority receipt to insert new document IDs
+or replace the retained body, title, and metadata of existing IDs. Supply JSONL
+through a regular file or stdin:
+
+```json
+{"id":"doc-42","content":"Prepared searchable document body","title":"Updated title","metadata":{"language":"en"}}
+{"id":"doc-58","content":"Another prepared document body"}
+```
+
+```bash
+fsfs append-batch --file /data/documents.jsonl \
+  --authority-receipt /data/receipts/current.json \
+  --authority-output-receipt /data/receipts/after-append.json \
+  --authority-work-dir /data/append-work \
+  --authority-source-high "$SOURCE_HIGH" \
+  --config /path/to/fsfs.toml \
+  --format json
+```
+
+Each record needs a nonblank, NUL-free string `id` and string `content`; `text`
+is an alias for `content`. Optional `title` and string-valued `metadata` are
+retained with the document. This native input is already prepared: the complete
+content is used for embedding and lexical indexing without hidden fsfs
+canonicalization or truncation. Duplicate IDs use their last complete record;
+every record must still validate. Omitted IDs remain in the generation. The
+command does not interpret IDs as filesystem paths or scan source directories.
+
+The exact current snapshot, input, resulting source cohort, and new destinations
+are admitted before loading the required producers. Configure their already
+installed models through the ordinary fsfs configuration. This operation runs
+offline, rejects `--online` and model-acquisition flags, and never falls back to
+a different producer. Fast-only and quality-only generations load their own
+tier; full and partial generations require both independently matching producer
+identities. Unchanged content reuses admitted vectors, including title/metadata
+updates. Changed content is embedded only for the tiers that own that document.
+
+All four native topologies retain their existing tier membership and exact/HNSW
+retrieval policies. For partial quality, previously covered IDs remain covered,
+while new and previously uncovered IDs remain fast-only. A missing or mismatched
+required producer refuses the batch. Append does not complete quality coverage,
+delete omitted documents, replace a model, or authorize a topology transition.
+The legacy catalog and mutable WAL are not involved in this receipt-backed path.
+
+Use fresh work and output paths outside sealed indexes, and a nondecreasing
+source high checkpoint. The same image/source budgets and durable publication
+rules described below apply. Retain the new receipt for subsequent search,
+status, deletion, recovery, or rollback; already-open readers retain their
+original generation.
+
+### Delete retained documents
 
 Deletion uses literal retained document IDs. `--prefix` applies case-sensitive
 prefix matching to those IDs. Duplicate and overlapping selectors count each

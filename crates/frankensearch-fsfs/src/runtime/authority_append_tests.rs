@@ -1,0 +1,930 @@
+//! Exercise receipt-selected native appends through real immutable publications,
+//! including per-tier reuse, bounded source input, and retained readers.
+
+use std::collections::BTreeMap;
+use std::io;
+
+use frankensearch_index::native_hnsw::HnswParams;
+
+use crate::config::DegradationOverrideMode;
+use crate::output_schema::output_error_from;
+
+use super::*;
+
+async fn append_fixture(cx: &Cx, topology: Topology, graph: bool) -> Fixture {
+    let mut fixture = Fixture::new(cx, topology).await;
+    if !graph {
+        return fixture;
+    }
+    let original = fixture.receipt.open(cx, IMAGE_BUDGET).unwrap();
+    let primary: Arc<dyn Embedder> = if matches!(topology, Topology::Quality) {
+        fixture.quality.clone()
+    } else {
+        fixture.fast.clone()
+    };
+    let mut builder = NativeIndexBuilder::new(
+        fixture.parent.path().join("graph-work"),
+        ArtifactGenerationIdentityV1::new(2, [2; 16]).unwrap(),
+        primary,
+    )
+    .unwrap()
+    .with_fast_storage(
+        NativeBuildPrecision::F32,
+        NativeBuildRetrieval::Hnsw {
+            params: HnswParams {
+                ef_search: 24,
+                ..HnswParams::default()
+            },
+            seed: 91,
+        },
+    )
+    .add_documents(documents("original"));
+    if matches!(topology, Topology::Full | Topology::Partial) {
+        builder = builder
+            .with_quality_embedder(fixture.quality.clone())
+            .unwrap()
+            .with_quality_storage(
+                NativeBuildPrecision::F32,
+                NativeBuildRetrieval::Hnsw {
+                    params: HnswParams::default(),
+                    seed: 93,
+                },
+            )
+            .unwrap();
+    }
+    let checkpoint = CommitRange { low: 1, high: 6 };
+    let built = match topology {
+        Topology::Fast | Topology::Quality => {
+            builder
+                .build_exact_generation(
+                    cx,
+                    if matches!(topology, Topology::Quality) {
+                        EmbedderTierTag::Quality
+                    } else {
+                        EmbedderTierTag::Fast
+                    },
+                    checkpoint,
+                    IMAGE_BUDGET,
+                )
+                .await
+        }
+        Topology::Full => {
+            builder
+                .build_progressive_generation(cx, checkpoint, IMAGE_BUDGET)
+                .await
+        }
+        Topology::Partial => {
+            builder
+                .build_partial_quality_generation(
+                    cx,
+                    checkpoint,
+                    ["quality-leader".to_owned()],
+                    IMAGE_BUDGET,
+                )
+                .await
+        }
+    }
+    .unwrap();
+    fixture.receipt_path = fixture.parent.path().join("graph.json");
+    fixture.receipt = publish(
+        cx,
+        &fixture.root,
+        &fixture.root_path,
+        &fixture.receipt_path,
+        &built,
+        topology,
+        Some(&original),
+        0x91,
+    );
+    fixture.fast.reset();
+    fixture.quality.reset();
+    fixture
+}
+
+fn append_runtime(fixture: &Fixture, label: &str, input: &Path) -> FsfsRuntime {
+    let mut runtime = fixture.runtime(None, "unused", 10);
+    runtime.cli_input = CliInput {
+        command: CliCommand::AppendBatch,
+        authority_receipt: Some(fixture.receipt_path.clone()),
+        authority_work_dir: Some(fixture.parent.path().join(format!("{label}-work"))),
+        authority_output_receipt: Some(fixture.parent.path().join(format!("{label}.json"))),
+        authority_source_high: Some(20),
+        input_file: Some(input.to_path_buf()),
+        format: OutputFormat::Json,
+        ..CliInput::default()
+    };
+    runtime.config.indexing.fast_model = "unavailable-configured-fast".to_owned();
+    runtime.config.indexing.quality_model = "unavailable-configured-quality".to_owned();
+    runtime.config.indexing.model_dir = fixture
+        .parent
+        .path()
+        .join("no-models")
+        .display()
+        .to_string();
+    runtime.config.storage.db_path = fixture
+        .parent
+        .path()
+        .join("no-catalog")
+        .display()
+        .to_string();
+    runtime
+}
+
+async fn run_append<W: io::Write>(
+    cx: &Cx,
+    runtime: &FsfsRuntime,
+    fixture: &Fixture,
+    output: &mut W,
+) -> (SearchResult<()>, Vec<EmbedderTierTag>) {
+    let mut loads = Vec::new();
+    let result = runtime
+        .run_authority_append_with_writer_and_loader(cx, output, |tier| {
+            loads.push(tier);
+            let provider: Arc<dyn Embedder> = match tier {
+                EmbedderTierTag::Fast => fixture.fast.clone(),
+                EmbedderTierTag::Quality => fixture.quality.clone(),
+            };
+            ready(Ok(provider))
+        })
+        .await;
+    (result, loads)
+}
+
+fn write_rows(path: &Path, rows: &[serde_json::Value]) {
+    let mut bytes = Vec::new();
+    for row in rows {
+        serde_json::to_writer(&mut bytes, row).unwrap();
+        bytes.push(b'\n');
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+fn root_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fs::read_dir(root)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            (path.clone(), fs::read(path).unwrap())
+        })
+        .collect()
+}
+
+fn assert_old_components(before: &BTreeMap<PathBuf, Vec<u8>>) {
+    for (path, bytes) in before {
+        if !matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("AUTHORITY" | "LOCK")
+        ) {
+            assert_eq!(fs::read(path).unwrap(), *bytes, "{}", path.display());
+        }
+    }
+}
+
+fn assert_no_new_outputs(runtime: &FsfsRuntime) {
+    assert!(
+        !runtime
+            .cli_input
+            .authority_work_dir
+            .as_ref()
+            .unwrap()
+            .exists()
+    );
+    assert!(
+        !runtime
+            .cli_input
+            .authority_output_receipt
+            .as_ref()
+            .unwrap()
+            .exists()
+    );
+}
+
+fn assert_no_legacy_files(fixture: &Fixture) {
+    assert!(!fixture.parent.path().join("no-models").exists());
+    assert!(!fixture.parent.path().join("no-catalog").exists());
+}
+
+struct BrokenOutput;
+
+impl io::Write for BrokenOutput {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "private-append-output-transport-detail",
+        ))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn authority_append_preserves_all_topologies_retrieval_and_exact_source_with_per_tier_reuse() {
+    run_test_with_cx(|cx| async move {
+        for topology in [
+            Topology::Fast,
+            Topology::Quality,
+            Topology::Full,
+            Topology::Partial,
+        ] {
+            for graph in [false, true] {
+                let fixture = append_fixture(&cx, topology, graph).await;
+                let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+                let old_source = retained.source_documents(&cx, IMAGE_BUDGET).unwrap();
+                let old_receipt = fs::read(&fixture.receipt_path).unwrap();
+                let before = root_files(&fixture.root_path);
+                let raw_text = format!(
+                    "{}尾巴 Å e\u{301} <literal-tag> uniquefinaltoken",
+                    "raw introduction ".repeat(700)
+                );
+                let input = fixture.parent.path().join("input.jsonl");
+                write_rows(
+                    &input,
+                    &[
+                        serde_json::json!({
+                            "id": "ordinary", "text": "discarded duplicate input"
+                        }),
+                        serde_json::json!({
+                            "id": "fast-leader",
+                            "content": "fast-anchor retry guidance",
+                            "title": "Updated source title",
+                            "metadata": {"edition": "new"}
+                        }),
+                        serde_json::json!({
+                            "id": "ordinary", "content": "ordinary-anchor revised source"
+                        }),
+                        serde_json::json!({
+                            "id": "quality-leader", "content": "quality-anchor revised source"
+                        }),
+                        serde_json::json!({"id": "fresh", "text": raw_text}),
+                    ],
+                );
+                let runtime = append_runtime(&fixture, "updated", &input);
+                let mut output = Vec::new();
+                let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+                result.unwrap();
+                let expected_loads = match topology {
+                    Topology::Fast => vec![EmbedderTierTag::Fast],
+                    Topology::Quality => vec![EmbedderTierTag::Quality],
+                    Topology::Full | Topology::Partial => {
+                        vec![EmbedderTierTag::Fast, EmbedderTierTag::Quality]
+                    }
+                };
+                assert_eq!(loads, expected_loads);
+                let expected_inferences = match topology {
+                    Topology::Fast => (3, 0),
+                    Topology::Quality => (0, 3),
+                    Topology::Full => (3, 3),
+                    Topology::Partial => (3, 1),
+                };
+                assert_eq!(
+                    (fixture.fast.calls(), fixture.quality.calls()),
+                    expected_inferences,
+                    "only final changed content is inferred, independently in covered tiers"
+                );
+                let data = payload(&output);
+                assert_eq!(data["publication"], "committed");
+                assert_eq!(data["serving"], "activated");
+                assert_eq!(data["appended"], 1);
+                assert_eq!(data["updated"], 3);
+                assert_eq!(data["edited_ids"], 4);
+                assert_eq!(data["documents"], 5);
+                assert_eq!(data["model_execution"], "admitted");
+                assert_eq!(data["output_receipt_written"], true);
+                assert_eq!(data["topology"], fixture.receipt.topology_name());
+                let next = NativeGenerationReceipt::read(
+                    runtime.cli_input.authority_output_receipt.as_ref().unwrap(),
+                )
+                .unwrap();
+                assert_eq!(next.identity, fixture.receipt.identity);
+                assert_eq!(next.quality_identity, fixture.receipt.quality_identity);
+                assert_eq!(next.quality_documents, fixture.receipt.quality_documents);
+                assert_eq!(
+                    next.generation.sequence,
+                    fixture.receipt.generation.sequence + 1
+                );
+                assert_eq!(
+                    next.authority().unwrap().sequence,
+                    fixture.receipt.authority().unwrap().sequence + 1
+                );
+                assert_eq!(
+                    next.recovery_attempt().unwrap().expected,
+                    retained.retained_snapshot().authority_pair()
+                );
+                let reopened = next.open(&cx, IMAGE_BUDGET).unwrap();
+                assert_eq!(next.topology_name(), fixture.receipt.topology_name());
+                assert_eq!(
+                    reopened.retrieval_configuration(),
+                    retained.retrieval_configuration()
+                );
+                assert_eq!(
+                    reopened.quality_retrieval_configuration(),
+                    retained.quality_retrieval_configuration()
+                );
+                assert_eq!(
+                    reopened.metadata().commit_range,
+                    CommitRange {
+                        low: retained.metadata().commit_range.low,
+                        high: 20
+                    }
+                );
+                let sources = reopened.source_documents(&cx, IMAGE_BUDGET).unwrap();
+                let fresh = sources
+                    .iter()
+                    .find(|document| document.id == "fresh")
+                    .unwrap();
+                assert_eq!(fresh.content, raw_text);
+                let metadata = sources
+                    .iter()
+                    .find(|document| document.id == "fast-leader")
+                    .unwrap();
+                assert_eq!(metadata.title.as_deref(), Some("Updated source title"));
+                assert_eq!(
+                    metadata.metadata.get("edition").map(String::as_str),
+                    Some("new")
+                );
+                assert!(!metadata.metadata.contains_key("version"));
+                let ordinary = sources
+                    .iter()
+                    .find(|document| document.id == "ordinary")
+                    .unwrap();
+                assert_eq!(ordinary.content, "ordinary-anchor revised source");
+                assert!(ordinary.title.is_none());
+                assert!(ordinary.metadata.is_empty());
+                assert_eq!(
+                    reopened
+                        .search_lexical_text(&cx, "uniquefinaltoken", 10)
+                        .await
+                        .unwrap()[0]
+                        .doc_id,
+                    "fresh"
+                );
+                assert!(
+                    retained
+                        .search_lexical_text(&cx, "uniquefinaltoken", 10)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                if matches!(topology, Topology::Partial) {
+                    assert_eq!(
+                        reopened.partial_quality_document_ids(&cx).unwrap(),
+                        ["quality-leader"]
+                    );
+                    assert_eq!(data["quality_documents"], 1);
+                }
+                assert_eq!(
+                    serde_json::to_value(retained.source_documents(&cx, IMAGE_BUDGET).unwrap())
+                        .unwrap(),
+                    serde_json::to_value(old_source).unwrap()
+                );
+                assert_eq!(fs::read(&fixture.receipt_path).unwrap(), old_receipt);
+                assert_old_components(&before);
+                assert_no_legacy_files(&fixture);
+            }
+        }
+    });
+}
+
+#[test]
+fn authority_append_empty_input_preserves_the_original_receipt_without_loading_or_staging() {
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Full).await;
+        let input = fixture.parent.path().join("empty.jsonl");
+        fs::write(&input, b"\n \t\n").unwrap();
+        let runtime = append_runtime(&fixture, "empty", &input);
+        let before = root_files(&fixture.root_path);
+        let receipt_bytes = fs::read(&fixture.receipt_path).unwrap();
+        let mut output = Vec::new();
+        let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+        result.unwrap();
+        let data = payload(&output);
+        assert_eq!(data["publication"], "unchanged");
+        assert_eq!(data["generation_changed"], false);
+        assert_eq!(data["output_receipt_written"], false);
+        assert_eq!(data["model_execution"], "not_required");
+        assert_eq!(data["appended"], 0);
+        assert_eq!(data["updated"], 0);
+        assert_eq!(data["edited_ids"], 0);
+        assert_eq!(data["receipt"], serde_json::json!(fixture.receipt_path));
+        assert!(loads.is_empty());
+        assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
+        assert_no_new_outputs(&runtime);
+        assert_eq!(root_files(&fixture.root_path), before);
+        assert_eq!(fs::read(&fixture.receipt_path).unwrap(), receipt_bytes);
+        assert_no_legacy_files(&fixture);
+    });
+}
+
+#[test]
+fn authority_append_refuses_invalid_input_limits_and_pause_before_models_or_staging() {
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Full).await;
+        let selected = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+        let stored = selected.source_documents(&cx, IMAGE_BUDGET).unwrap();
+        let retained_bytes: usize = stored
+            .iter()
+            .map(|document| {
+                document.id.len()
+                    + document.content.len()
+                    + document.title.as_ref().map_or(0, String::len)
+                    + serde_json::to_vec(&document.metadata).unwrap().len()
+            })
+            .sum();
+        let before = root_files(&fixture.root_path);
+        let receipt_bytes = fs::read(&fixture.receipt_path).unwrap();
+        for case in [
+            "invalid-overwritten",
+            "both-aliases",
+            "blank-id",
+            "nul-id",
+            "unknown-field",
+            "source-budget",
+            "final-source-budget",
+            "image-budget",
+            "backward",
+            "paused",
+            "metadata-only",
+            "lexical-only",
+            "embed-deferred",
+            "configured-fast-only",
+        ] {
+            let input = fixture.parent.path().join(format!("{case}.jsonl"));
+            let row = match case {
+                "both-aliases" => serde_json::json!({"id":"new", "text":"one", "content":"two"}),
+                "blank-id" => serde_json::json!({"id":" \t ", "content":"source"}),
+                "nul-id" => serde_json::json!({"id":"bad\0id", "content":"source"}),
+                "unknown-field" => {
+                    serde_json::json!({"id":"new", "content":"source", "unexpected":true})
+                }
+                "final-source-budget" => {
+                    serde_json::json!({"id":"new", "content":"source ".repeat(1024)})
+                }
+                _ => serde_json::json!({"id":"new", "content":"new bounded source"}),
+            };
+            if case == "invalid-overwritten" {
+                fs::write(
+                    &input,
+                    "{\"id\":\"new\",\"content\":7}\n{\"id\":\"new\",\"content\":\"valid final record\"}\n",
+                ).unwrap();
+            } else {
+                write_rows(&input, &[row]);
+            }
+            let mut runtime = append_runtime(&fixture, case, &input);
+            match case {
+                "source-budget" => runtime.cli_input.authority_max_source_bytes = Some(1),
+                "final-source-budget" => {
+                    runtime.cli_input.authority_max_source_bytes = Some(retained_bytes + 32)
+                }
+                "image-budget" => runtime.cli_input.authority_max_image_bytes = Some(1),
+                "backward" => {
+                    runtime.cli_input.authority_source_high =
+                        Some(selected.metadata().commit_range.high - 1)
+                }
+                "paused" => {
+                    runtime.config.pressure.degradation_override =
+                        DegradationOverrideMode::ForcePaused
+                }
+                "metadata-only" => {
+                    runtime.config.pressure.degradation_override =
+                        DegradationOverrideMode::ForceMetadataOnly
+                }
+                "lexical-only" => {
+                    runtime.config.pressure.degradation_override =
+                        DegradationOverrideMode::ForceLexicalOnly
+                }
+                "embed-deferred" => {
+                    runtime.config.pressure.degradation_override =
+                        DegradationOverrideMode::ForceEmbedDeferred
+                }
+                "configured-fast-only" => runtime.config.search.fast_only = true,
+                _ => {}
+            }
+            let policy_refusal = matches!(
+                case,
+                "paused"
+                    | "metadata-only"
+                    | "lexical-only"
+                    | "embed-deferred"
+                    | "configured-fast-only"
+            );
+            if policy_refusal {
+                // The policy diagnosis must precede even opening the input.
+                runtime.cli_input.input_file =
+                    Some(fixture.parent.path().join("must-not-read.jsonl"));
+            }
+            let mut output = Vec::new();
+            let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+            let error = result.expect_err(case);
+            if policy_refusal {
+                assert!(
+                    matches!(error, SearchError::InvalidConfig { ref field, .. } if field == "append_batch.authority_policy"),
+                    "{case}: {error}"
+                );
+            }
+            assert!(loads.is_empty(), "{case}");
+            assert!(output.is_empty(), "{case}");
+            assert_eq!(
+                (fixture.fast.calls(), fixture.quality.calls()),
+                (0, 0),
+                "{case}"
+            );
+            assert_no_new_outputs(&runtime);
+            assert_eq!(root_files(&fixture.root_path), before, "{case}");
+            assert_eq!(
+                fs::read(&fixture.receipt_path).unwrap(),
+                receipt_bytes,
+                "{case}"
+            );
+        }
+        let input = fixture.parent.path().join("cancelled.jsonl");
+        write_rows(
+            &input,
+            &[serde_json::json!({"id":"new", "content":"new source"})],
+        );
+        let runtime = append_runtime(&fixture, "cancelled", &input);
+        let mut output = Vec::new();
+        cx.set_cancel_requested(true);
+        let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+        cx.set_cancel_requested(false);
+        assert!(matches!(result, Err(SearchError::Cancelled { .. })));
+        assert!(loads.is_empty());
+        assert!(output.is_empty());
+        assert_no_new_outputs(&runtime);
+        assert_eq!(root_files(&fixture.root_path), before);
+        assert_no_legacy_files(&fixture);
+    });
+}
+
+#[test]
+fn authority_append_refuses_either_drifted_producer_before_any_inference_or_work() {
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Full).await;
+        let input = fixture.parent.path().join("new.jsonl");
+        write_rows(
+            &input,
+            &[serde_json::json!({"id":"new", "content":"new source"})],
+        );
+        let before = root_files(&fixture.root_path);
+        for bad_tier in [EmbedderTierTag::Fast, EmbedderTierTag::Quality] {
+            let mut changed = Producer::new(bad_tier);
+            changed.identity.producer.implementation_revision =
+                "incompatible-current-producer".to_owned();
+            changed.identity.validate().unwrap();
+            let changed = Arc::new(changed);
+            let runtime = append_runtime(
+                &fixture,
+                if bad_tier == EmbedderTierTag::Fast {
+                    "wrong-fast"
+                } else {
+                    "wrong-quality"
+                },
+                &input,
+            );
+            let mut loads = Vec::new();
+            let mut output = Vec::new();
+            let result = runtime
+                .run_authority_append_with_writer_and_loader(&cx, &mut output, |tier| {
+                    loads.push(tier);
+                    let provider: Arc<dyn Embedder> = if tier == bad_tier {
+                        changed.clone()
+                    } else if tier == EmbedderTierTag::Quality {
+                        fixture.quality.clone()
+                    } else {
+                        fixture.fast.clone()
+                    };
+                    ready(Ok(provider))
+                })
+                .await;
+            assert!(result.is_err());
+            assert!(loads.contains(&bad_tier));
+            assert_eq!(changed.calls(), 0);
+            assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
+            assert!(output.is_empty());
+            assert_no_new_outputs(&runtime);
+            assert_eq!(root_files(&fixture.root_path), before);
+        }
+        assert_no_legacy_files(&fixture);
+    });
+}
+
+#[test]
+fn authority_append_preserves_existing_destinations_and_refuses_stale_receipts_before_loading() {
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Fast).await;
+        let input = fixture.parent.path().join("new.jsonl");
+        write_rows(
+            &input,
+            &[serde_json::json!({"id":"new", "content":"new source"})],
+        );
+        let before = root_files(&fixture.root_path);
+        for occupied_work in [false, true] {
+            let mut runtime = append_runtime(
+                &fixture,
+                if occupied_work {
+                    "work-occupied"
+                } else {
+                    "receipt-occupied"
+                },
+                &input,
+            );
+            let occupied = fixture.parent.path().join(if occupied_work {
+                "occupied-work"
+            } else {
+                "occupied-receipt.json"
+            });
+            let sentinel = if occupied_work {
+                fs::create_dir(&occupied).unwrap();
+                runtime.cli_input.authority_work_dir = Some(occupied.clone());
+                occupied.join("keep")
+            } else {
+                runtime.cli_input.authority_output_receipt = Some(occupied.clone());
+                occupied.clone()
+            };
+            fs::write(&sentinel, b"operator-owned bytes").unwrap();
+            let mut output = Vec::new();
+            let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+            assert!(result.is_err());
+            assert!(loads.is_empty());
+            assert!(output.is_empty());
+            assert_eq!(fs::read(&sentinel).unwrap(), b"operator-owned bytes");
+            assert_eq!(root_files(&fixture.root_path), before);
+            if occupied_work {
+                assert!(
+                    !runtime
+                        .cli_input
+                        .authority_output_receipt
+                        .as_ref()
+                        .unwrap()
+                        .exists()
+                );
+            } else {
+                assert!(
+                    !runtime
+                        .cli_input
+                        .authority_work_dir
+                        .as_ref()
+                        .unwrap()
+                        .exists()
+                );
+            }
+        }
+        let winner = append_runtime(&fixture, "winner", &input);
+        run_append(&cx, &winner, &fixture, &mut Vec::new())
+            .await
+            .0
+            .unwrap();
+        fixture.fast.reset();
+        fixture.quality.reset();
+        let selected = root_files(&fixture.root_path);
+        let stale = append_runtime(&fixture, "stale", &input);
+        let mut output = Vec::new();
+        let (result, loads) = run_append(&cx, &stale, &fixture, &mut output).await;
+        assert!(result.is_err());
+        assert!(loads.is_empty());
+        assert!(output.is_empty());
+        assert_no_new_outputs(&stale);
+        assert_eq!(root_files(&fixture.root_path), selected);
+        assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
+        assert_no_legacy_files(&fixture);
+    });
+}
+
+#[test]
+fn authority_append_does_not_follow_a_winner_published_during_model_loading() {
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Fast).await;
+        let original = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+        let expected = original.retained_snapshot().authority_pair();
+        let built = build(
+            &cx,
+            &fixture.parent.path().join("winner-work"),
+            Topology::Fast,
+            2,
+            (&fixture.fast, &fixture.quality),
+            documents("concurrent-winner"),
+        )
+        .await;
+        fixture.fast.reset();
+        let winner_path = fixture.parent.path().join("winner.json");
+        let input = fixture.parent.path().join("loser.jsonl");
+        write_rows(
+            &input,
+            &[serde_json::json!({"id":"loser", "content":"losing source"})],
+        );
+        let runtime = append_runtime(&fixture, "loser", &input);
+        let mut published = None;
+        let mut output = Vec::new();
+        let result = runtime
+            .run_authority_append_with_writer_and_loader(&cx, &mut output, |_| {
+                assert!(published.is_none());
+                published = Some(publish(
+                    &cx,
+                    &fixture.root,
+                    &fixture.root_path,
+                    &winner_path,
+                    &built,
+                    Topology::Fast,
+                    Some(&original),
+                    0x94,
+                ));
+                ready(Ok(fixture.fast.clone() as Arc<dyn Embedder>))
+            })
+            .await;
+        let error = result.unwrap_err();
+        assert!(output.is_empty());
+        let winner = published.expect("loader ran after original selection admission");
+        let current = winner.open(&cx, IMAGE_BUDGET).unwrap();
+        assert!(
+            current
+                .source_documents(&cx, IMAGE_BUDGET)
+                .unwrap()
+                .iter()
+                .all(|document| document.id != "loser"
+                    && document.metadata["version"] == "concurrent-winner")
+        );
+        assert!(
+            original
+                .source_documents(&cx, IMAGE_BUDGET)
+                .unwrap()
+                .iter()
+                .all(|document| document.metadata["version"] == "original")
+        );
+        let rendered = output_error_from(&error);
+        let knowledge = rendered
+            .authority_publication
+            .expect("losing publication knowledge");
+        assert_eq!(knowledge["publication"], "not_committed");
+        let loser_path = runtime.cli_input.authority_output_receipt.as_ref().unwrap();
+        // Preparation validates the old declaration without reading the head.
+        // The shared publisher durably saves it before the expected-pair fence
+        // observes this winner, so even this losing attempt has an exact receipt.
+        assert_eq!(knowledge["receipt"], serde_json::json!(loser_path));
+        let loser = NativeGenerationReceipt::read(loser_path).unwrap();
+        assert_eq!(loser.recovery_attempt().unwrap().expected, expected);
+        assert_ne!(loser.authority, winner.authority);
+        assert_no_legacy_files(&fixture);
+    });
+}
+
+#[test]
+fn authority_append_broken_output_keeps_a_committed_and_reopenable_receipt() {
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Partial).await;
+        let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+        let old_receipt = fs::read(&fixture.receipt_path).unwrap();
+        let input = fixture.parent.path().join("new.jsonl");
+        write_rows(
+            &input,
+            &[serde_json::json!({
+                "id":"fresh", "content":"retry newly committed source",
+                "title":"Saved source", "metadata":{"origin":"operator"}
+            })],
+        );
+        let runtime = append_runtime(&fixture, "committed", &input);
+        let (result, _) = run_append(&cx, &runtime, &fixture, &mut BrokenOutput).await;
+        let rendered = output_error_from(&result.unwrap_err());
+        let knowledge = rendered.authority_publication.as_ref().unwrap();
+        assert_eq!(knowledge["publication"], "committed");
+        assert_eq!(knowledge["serving"], "activated");
+        assert_eq!(knowledge["reason"], "result_delivery_failed");
+        let path = runtime.cli_input.authority_output_receipt.as_ref().unwrap();
+        assert_eq!(knowledge["receipt"], serde_json::json!(path));
+        let next = NativeGenerationReceipt::read(path).unwrap();
+        assert_eq!(knowledge["generation"], serde_json::json!(next.generation));
+        assert_eq!(
+            next.authority().unwrap().sequence,
+            fixture.receipt.authority().unwrap().sequence + 1
+        );
+        let reopened = next.open(&cx, IMAGE_BUDGET).unwrap();
+        assert_eq!(reopened.metadata().total_documents, 5);
+        assert_eq!(
+            reopened.partial_quality_document_ids(&cx).unwrap(),
+            ["quality-leader"]
+        );
+        assert_eq!(
+            reopened
+                .source_document(&cx, "fresh", IMAGE_BUDGET)
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Saved source")
+        );
+        assert_eq!(retained.metadata().total_documents, 4);
+        assert!(
+            retained
+                .source_document(&cx, "fresh", IMAGE_BUDGET)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fs::read(&fixture.receipt_path).unwrap(), old_receipt);
+        assert!(
+            !serde_json::to_string(&rendered)
+                .unwrap()
+                .contains("private-append-output-transport-detail")
+        );
+        assert_no_legacy_files(&fixture);
+    });
+}
+
+#[test]
+fn authority_append_cancels_pending_primary_and_quality_loaders_before_staging() {
+    struct PendingLifetime<'a>(&'a AtomicUsize);
+
+    impl Drop for PendingLifetime<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Full).await;
+        let input = fixture.parent.path().join("pending-load.jsonl");
+        write_rows(
+            &input,
+            &[serde_json::json!({"id":"new", "content":"new pending source"})],
+        );
+        let before = root_files(&fixture.root_path);
+        let receipt_bytes = fs::read(&fixture.receipt_path).unwrap();
+        for pending_tier in [EmbedderTierTag::Fast, EmbedderTierTag::Quality] {
+            let request = Cx::for_testing();
+            let mut runtime = append_runtime(
+                &fixture,
+                if pending_tier == EmbedderTierTag::Fast {
+                    "pending-primary"
+                } else {
+                    "pending-quality"
+                },
+                &input,
+            );
+            runtime.config.pressure.degradation_override = DegradationOverrideMode::ForceFull;
+            let pending_polls = AtomicUsize::new(0);
+            let pending_drops = AtomicUsize::new(0);
+            let mut loads = Vec::new();
+            let mut output = Vec::new();
+            let mut append = Box::pin(runtime.run_authority_append_with_writer_and_loader(
+                &request,
+                &mut output,
+                |tier| {
+                    loads.push(tier);
+                    let polls = &pending_polls;
+                    let drops = &pending_drops;
+                    let provider: Arc<dyn Embedder> = match tier {
+                        EmbedderTierTag::Fast => fixture.fast.clone(),
+                        EmbedderTierTag::Quality => fixture.quality.clone(),
+                    };
+                    async move {
+                        if tier == pending_tier {
+                            let _lifetime = PendingLifetime(drops);
+                            std::future::poll_fn(|_| {
+                                polls.fetch_add(1, Ordering::SeqCst);
+                                Poll::<SearchResult<Arc<dyn Embedder>>>::Pending
+                            })
+                            .await
+                        } else {
+                            Ok(provider)
+                        }
+                    }
+                },
+            ));
+            // File admission is genuinely asynchronous. Drive it with the
+            // runtime's waker until the selected loader has actually suspended.
+            std::future::poll_fn(|task| {
+                assert!(append.as_mut().poll(task).is_pending());
+                if pending_polls.load(Ordering::SeqCst) > 0 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            let polls_before_cancel = pending_polls.load(Ordering::SeqCst);
+            assert_eq!(pending_drops.load(Ordering::SeqCst), 0);
+            request.set_cancel_requested(true);
+            let mut task = Context::from_waker(Waker::noop());
+            let Poll::Ready(Err(error)) = append.as_mut().poll(&mut task) else {
+                panic!("cancellation must finish a request with a suspended model loader");
+            };
+            assert!(matches!(error, SearchError::Cancelled { .. }));
+            assert_eq!(pending_polls.load(Ordering::SeqCst), polls_before_cancel);
+            assert_eq!(pending_drops.load(Ordering::SeqCst), 1);
+            drop(append);
+            assert_eq!(
+                loads,
+                if pending_tier == EmbedderTierTag::Fast {
+                    vec![EmbedderTierTag::Fast]
+                } else {
+                    vec![EmbedderTierTag::Fast, EmbedderTierTag::Quality]
+                }
+            );
+            assert!(output.is_empty());
+            assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
+            assert_no_new_outputs(&runtime);
+            assert_eq!(root_files(&fixture.root_path), before);
+            assert_eq!(fs::read(&fixture.receipt_path).unwrap(), receipt_bytes);
+        }
+        assert_no_legacy_files(&fixture);
+    });
+}

@@ -43,7 +43,9 @@ use crate::generation_store::{
 // module would resolve beside it in `runtime/`, not in `runtime/retained_reuse/`.
 #[path = "retained_reuse/append_input.rs"]
 mod append_input;
-pub(super) use append_input::{AppendDocument, read_append_documents};
+pub(super) use append_input::{
+    AppendDocument, read_append_documents, read_native_append_documents,
+};
 #[path = "retained_reuse/configuration.rs"]
 mod configuration;
 #[path = "retained_reuse/execution.rs"]

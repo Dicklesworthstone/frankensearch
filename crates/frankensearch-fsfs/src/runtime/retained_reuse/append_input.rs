@@ -3,17 +3,20 @@
 //! Input is consumed once in fixed-size chunks. Only the current record and
 //! the final body for each ID survive; there is no whole-input String or Vec
 //! of lines. Every record is validated, duplicates remain last-write-wins,
-//! and each canonicalizer runs once per final body before publication ownership
-//! is acquired. Lexical text preserves the whole document while embedding text
-//! follows the ordinary indexer's bounded input policy. These are payload/work
-//! limits, not a process-wide RSS cap.
+//! and ordinary append canonicalizes each final body once before publication
+//! ownership is acquired. Its lexical text preserves the whole document while
+//! embedding text follows the ordinary indexer's bounded input policy. Native
+//! append retains complete prepared source fields without canonicalization.
+//! These are payload/work limits, not a process-wide RSS cap.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read};
 
 use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncReadExt};
-use frankensearch_core::{Canonicalizer, DefaultCanonicalizer, SearchError, SearchResult};
+use frankensearch_core::{
+    Canonicalizer, DefaultCanonicalizer, IndexableDocument, SearchError, SearchResult,
+};
 use serde::Deserialize;
 
 use super::{FsfsRuntime, retained_search_checkpoint};
@@ -71,17 +74,55 @@ pub(in crate::runtime) async fn read_append_documents(
     cx: &Cx,
     runtime: &FsfsRuntime,
 ) -> SearchResult<BTreeMap<String, AppendDocument>> {
+    read_documents_with(
+        cx,
+        runtime,
+        AppendInput::new(INPUT_LIMITS),
+        AppendInput::finish,
+    )
+    .await
+}
+
+/// Read complete prepared native source documents without changing any field.
+///
+/// Native records contain `id`, `content` (or its `text` alias), optional `title`
+/// and string-valued `metadata`. Unknown or duplicate fields are refused. The
+/// final complete record for each ID replaces all previous fields; empty content
+/// is valid for zero-signal and title/metadata-only documents. No canonicalizer,
+/// input truncation, title concatenation, model or index is involved here.
+/// The retained limit counts the serialized complete documents, including IDs,
+/// titles, metadata and escaping. Transport and wire/record/ID limits are shared
+/// with ordinary append, and every overwritten record is still validated.
+pub(in crate::runtime) async fn read_native_append_documents(
+    cx: &Cx,
+    runtime: &FsfsRuntime,
+) -> SearchResult<BTreeMap<String, IndexableDocument>> {
+    read_documents_with(
+        cx,
+        runtime,
+        AppendInput::new_native(INPUT_LIMITS),
+        AppendInput::finish_native,
+    )
+    .await
+}
+
+async fn read_documents_with<T>(
+    cx: &Cx,
+    runtime: &FsfsRuntime,
+    input: AppendInput,
+    finish: fn(AppendInput, &Cx) -> SearchResult<T>,
+) -> SearchResult<T> {
     retained_search_checkpoint(cx)?;
     if let Some(path) = runtime.cli_input.input_file.as_ref() {
         let mut file = open_append_file(cx, path).await?;
-        read_async(cx, &mut file, INPUT_LIMITS).await
+        read_async(cx, &mut file, input, finish).await
     } else {
         let stdin = io::stdin();
         #[cfg(target_os = "linux")]
         if let Some(mut pipe) = open_nonblocking_pipe(cx, &stdin)? {
-            return read_nonblocking(cx, &mut pipe, INPUT_LIMITS).await;
+            return read_nonblocking(cx, &mut pipe, input, finish).await;
         }
-        read_sync(cx, &mut stdin.lock(), INPUT_LIMITS)
+        read_sync(cx, &mut stdin.lock(), input, finish)
     }
 }
 
@@ -170,13 +211,13 @@ fn open_nonblocking_pipe(
 }
 
 #[cfg(target_os = "linux")]
-async fn read_nonblocking(
+async fn read_nonblocking<T>(
     cx: &Cx,
     reader: &mut std::fs::File,
-    limits: InputLimits,
-) -> SearchResult<BTreeMap<String, AppendDocument>> {
+    mut input: AppendInput,
+    finish: fn(AppendInput, &Cx) -> SearchResult<T>,
+) -> SearchResult<T> {
     retained_search_checkpoint(cx)?;
-    let mut input = AppendInput::new(limits);
     let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
     loop {
         retained_search_checkpoint(cx)?;
@@ -191,19 +232,19 @@ async fn read_nonblocking(
             other => other?,
         };
         if count == 0 {
-            return input.finish(cx);
+            return finish(input, cx);
         }
         input.push(cx, &buffer[..count])?;
     }
 }
 
-async fn read_async<R: AsyncRead + Unpin>(
+async fn read_async<R: AsyncRead + Unpin, T>(
     cx: &Cx,
     reader: &mut R,
-    limits: InputLimits,
-) -> SearchResult<BTreeMap<String, AppendDocument>> {
+    mut input: AppendInput,
+    finish: fn(AppendInput, &Cx) -> SearchResult<T>,
+) -> SearchResult<T> {
     retained_search_checkpoint(cx)?;
-    let mut input = AppendInput::new(limits);
     let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
     loop {
         retained_search_checkpoint(cx)?;
@@ -215,19 +256,19 @@ async fn read_async<R: AsyncRead + Unpin>(
             other => other?,
         };
         if count == 0 {
-            return input.finish(cx);
+            return finish(input, cx);
         }
         input.push(cx, &buffer[..count])?;
     }
 }
 
-fn read_sync<R: Read>(
+fn read_sync<R: Read, T>(
     cx: &Cx,
     reader: &mut R,
-    limits: InputLimits,
-) -> SearchResult<BTreeMap<String, AppendDocument>> {
+    mut input: AppendInput,
+    finish: fn(AppendInput, &Cx) -> SearchResult<T>,
+) -> SearchResult<T> {
     retained_search_checkpoint(cx)?;
-    let mut input = AppendInput::new(limits);
     let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
     loop {
         retained_search_checkpoint(cx)?;
@@ -238,7 +279,7 @@ fn read_sync<R: Read>(
             other => other?,
         };
         if count == 0 {
-            return input.finish(cx);
+            return finish(input, cx);
         }
         input.push(cx, &buffer[..count])?;
     }
@@ -250,7 +291,48 @@ struct AppendInput {
     line_number: usize,
     wire_bytes: usize,
     retained_bytes: usize,
-    documents: BTreeMap<String, String>,
+    documents: BTreeMap<String, AppendRecord>,
+    native: bool,
+}
+
+enum AppendRecord {
+    Text(String),
+    Native {
+        document: IndexableDocument,
+        encoded_bytes: usize,
+    },
+}
+
+impl AppendRecord {
+    fn retained_bytes(&self, id: &str) -> SearchResult<usize> {
+        match self {
+            Self::Text(text) => id
+                .len()
+                .checked_add(text.len())
+                .ok_or_else(|| input_error("record", "retained payload length overflow")),
+            Self::Native { encoded_bytes, .. } => Ok(*encoded_bytes),
+        }
+    }
+}
+
+struct EncodedSize {
+    bytes: usize,
+    limit: usize,
+}
+
+impl io::Write for EncodedSize {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes.len())
+            .filter(|&total| total <= self.limit)
+            .ok_or_else(|| io::Error::other("native append payload limit"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl AppendInput {
@@ -262,6 +344,14 @@ impl AppendInput {
             wire_bytes: 0,
             retained_bytes: 0,
             documents: BTreeMap::new(),
+            native: false,
+        }
+    }
+
+    fn new_native(limits: InputLimits) -> Self {
+        Self {
+            native: true,
+            ..Self::new(limits)
         }
     }
 
@@ -323,34 +413,76 @@ impl AppendInput {
         if line.trim().is_empty() {
             return Ok(());
         }
-        #[derive(Deserialize)]
-        struct Document {
-            id: String,
-            text: String,
-        }
-        let document: Document = serde_json::from_str(line).map_err(|error| {
+        let decode_error = |error: serde_json::Error| {
             // serde's Display can quote a private body or ID on a type error.
             // Position and category diagnose malformed input without echoing it.
             input_error(
                 location(),
                 format!(
-                    "expected a JSON object with string id and text fields ({:?} at column {})",
+                    "{} ({:?} at column {})",
+                    if self.native {
+                        "expected a strict native document with id and content (or text), optional title and string metadata"
+                    } else {
+                        "expected a JSON object with string id and text fields"
+                    },
                     error.classify(),
                     error.column(),
                 ),
             )
-        })?;
+        };
+        let (id, record) = if self.native {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct NativeDocument {
+                id: String,
+                #[serde(alias = "text")]
+                content: String,
+                title: Option<String>,
+                #[serde(default)]
+                metadata: HashMap<String, String>,
+            }
+            let value: NativeDocument = serde_json::from_str(line).map_err(decode_error)?;
+            let document = IndexableDocument {
+                id: value.id,
+                content: value.content,
+                title: value.title,
+                metadata: value.metadata,
+            };
+            let mut size = EncodedSize {
+                bytes: 0,
+                limit: self.limits.retained_bytes,
+            };
+            serde_json::to_writer(&mut size, &document).map_err(|_| {
+                limit_error(
+                    location(),
+                    "retained-payload-byte",
+                    self.limits.retained_bytes,
+                )
+            })?;
+            (
+                document.id.clone(),
+                AppendRecord::Native {
+                    document,
+                    encoded_bytes: size.bytes,
+                },
+            )
+        } else {
+            #[derive(Deserialize)]
+            struct Document {
+                id: String,
+                text: String,
+            }
+            let document: Document = serde_json::from_str(line).map_err(decode_error)?;
+            (document.id, AppendRecord::Text(document.text))
+        };
         retained_search_checkpoint(cx)?;
-        if document.id.trim().is_empty()
-            || document.id.contains('\0')
-            || document.id.len() > usize::from(u16::MAX)
-        {
+        if id.trim().is_empty() || id.contains('\0') || id.len() > usize::from(u16::MAX) {
             return Err(input_error(
                 location(),
                 "document IDs must be nonblank, contain no reserved NUL byte, and fit the vector record's 65535-byte limit",
             ));
         }
-        let previous = self.documents.get(&document.id);
+        let previous = self.documents.get(&id);
         if previous.is_none() && self.documents.len() >= self.limits.documents {
             return Err(limit_error(
                 location(),
@@ -360,17 +492,12 @@ impl AppendInput {
         }
         // Replacement releases the superseded body, rather than charging its
         // size forever. Encoded-byte accounting still bounds repeated updates.
-        let old_bytes = previous.map_or(0, String::len);
-        let new_key_bytes = if previous.is_none() {
-            document.id.len()
-        } else {
-            0
-        };
+        let old_bytes = previous.map_or(Ok(0), |previous| previous.retained_bytes(&id))?;
+        let new_bytes = record.retained_bytes(&id)?;
         let retained_bytes = self
             .retained_bytes
             .checked_sub(old_bytes)
-            .and_then(|total| total.checked_add(new_key_bytes))
-            .and_then(|total| total.checked_add(document.text.len()))
+            .and_then(|total| total.checked_add(new_bytes))
             .filter(|&total| total <= self.limits.retained_bytes)
             .ok_or_else(|| {
                 limit_error(
@@ -379,7 +506,7 @@ impl AppendInput {
                     self.limits.retained_bytes,
                 )
             })?;
-        self.documents.insert(document.id, document.text);
+        self.documents.insert(id, record);
         self.retained_bytes = retained_bytes;
         Ok(())
     }
@@ -393,7 +520,13 @@ impl AppendInput {
         drop(self.line);
         let canonicalizer = DefaultCanonicalizer::default();
         let mut documents = BTreeMap::new();
-        for (id, text) in self.documents {
+        for (id, record) in self.documents {
+            let AppendRecord::Text(text) = record else {
+                return Err(input_error(
+                    "preparation",
+                    "native input requires native preparation",
+                ));
+            };
             retained_search_checkpoint(cx)?;
             let embedding_text = canonicalizer.canonicalize(&text);
             retained_search_checkpoint(cx)?;
@@ -438,6 +571,27 @@ impl AppendInput {
         retained_search_checkpoint(cx)?;
         Ok(documents)
     }
+
+    fn finish_native(mut self, cx: &Cx) -> SearchResult<BTreeMap<String, IndexableDocument>> {
+        retained_search_checkpoint(cx)?;
+        if !self.line.is_empty() {
+            self.accept_line(cx)?;
+        }
+        drop(self.line);
+        let mut documents = BTreeMap::new();
+        for (id, record) in self.documents {
+            retained_search_checkpoint(cx)?;
+            let AppendRecord::Native { document, .. } = record else {
+                return Err(input_error(
+                    "preparation",
+                    "native preparation requires native input",
+                ));
+            };
+            documents.insert(id, document);
+        }
+        retained_search_checkpoint(cx)?;
+        Ok(documents)
+    }
 }
 
 #[cfg(test)]
@@ -447,6 +601,33 @@ mod tests {
     use asupersync::test_utils::run_test_with_cx;
     use std::pin::Pin;
     use std::task::{Context, Poll};
+
+    // Keep the canonical-input transport cases below on the same preparation
+    // they have always exercised; native cases select their own finalizer.
+    fn read_sync<R: Read>(
+        cx: &Cx,
+        reader: &mut R,
+        limits: InputLimits,
+    ) -> SearchResult<BTreeMap<String, AppendDocument>> {
+        super::read_sync(cx, reader, AppendInput::new(limits), AppendInput::finish)
+    }
+
+    async fn read_async<R: AsyncRead + Unpin>(
+        cx: &Cx,
+        reader: &mut R,
+        limits: InputLimits,
+    ) -> SearchResult<BTreeMap<String, AppendDocument>> {
+        super::read_async(cx, reader, AppendInput::new(limits), AppendInput::finish).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn read_nonblocking(
+        cx: &Cx,
+        reader: &mut std::fs::File,
+        limits: InputLimits,
+    ) -> SearchResult<BTreeMap<String, AppendDocument>> {
+        super::read_nonblocking(cx, reader, AppendInput::new(limits), AppendInput::finish).await
+    }
 
     fn record(id: &str, text: &str) -> Vec<u8> {
         let mut bytes = serde_json::to_vec(&serde_json::json!({"id": id, "text": text})).unwrap();
@@ -465,6 +646,271 @@ mod tests {
             parser.push(cx, part)?;
         }
         parser.finish(cx)
+    }
+
+    fn parse_native(
+        cx: &Cx,
+        bytes: &[u8],
+        chunk: usize,
+        limits: InputLimits,
+    ) -> SearchResult<BTreeMap<String, IndexableDocument>> {
+        let mut parser = AppendInput::new_native(limits);
+        for part in bytes.chunks(chunk) {
+            parser.push(cx, part)?;
+        }
+        parser.finish_native(cx)
+    }
+
+    fn native_record(document: &IndexableDocument) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(document).unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    #[test]
+    fn native_prepared_source_retains_unicode_full_text_titles_metadata_and_empty_content() {
+        run_test_with_cx(|cx| async move {
+            let content = format!(
+                "# Cafe\u{301}\r\n```rust\r\n{}tail-sentinel 🦀\r\n```\r\n",
+                "  let retained = \"東京\";\r\n".repeat(700),
+            );
+            let original = IndexableDocument::new("opaque/東京", content)
+                .with_title(" Title\r\nCafe\u{301} ")
+                .with_metadata("private-path", "literal/../source\0value")
+                .with_metadata("version", "complete");
+            let bytes = native_record(&original);
+            for chunk in [1, 2, 3, 7, 64 * 1024] {
+                let actual = parse_native(&cx, &bytes, chunk, INPUT_LIMITS).unwrap();
+                assert_eq!(
+                    serde_json::to_value(&actual[&original.id]).unwrap(),
+                    serde_json::to_value(&original).unwrap(),
+                );
+                assert!(actual[&original.id].content.contains("tail-sentinel"));
+                assert!(actual[&original.id].content.chars().count() > 2_000);
+            }
+            for content in ["", " \r\n\t"] {
+                let original =
+                    IndexableDocument::new("zero-signal", content).with_title("retained title");
+                let actual = parse_native(&cx, &native_record(&original), 1, INPUT_LIMITS).unwrap();
+                assert_eq!(actual["zero-signal"].content, content);
+                assert_eq!(actual["zero-signal"].title, original.title);
+            }
+            assert!(
+                parse_native(&cx, b"\r\n\t ", 1, INPUT_LIMITS)
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+    }
+
+    #[test]
+    fn native_alias_and_last_record_replace_all_source_fields_without_merging() {
+        run_test_with_cx(|cx| async move {
+            let original = IndexableDocument::new("same", "obsolete")
+                .with_title("obsolete title")
+                .with_metadata("obsolete", "metadata");
+            let mut bytes = native_record(&original);
+            bytes.extend(record("same", "café 🦀\r\n  exact body"));
+            bytes.pop();
+            let parsed = parse_native(&cx, &bytes, 1, INPUT_LIMITS).unwrap();
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed["same"].content, "café 🦀\r\n  exact body");
+            assert!(parsed["same"].title.is_none());
+            assert!(parsed["same"].metadata.is_empty());
+        });
+    }
+
+    #[test]
+    fn native_invalid_tail_aliases_and_overwritten_records_are_rejected_without_echoing_source() {
+        run_test_with_cx(|cx| async move {
+            let valid = record("accepted", "before invalid input");
+            for invalid in [
+                br#"{"id":"private-id","content":"private-body","text":"duplicate"}"#.as_slice(),
+                br#"{"id":"private-id","content":"private-body","unknown":"private-value"}"#,
+                br#"{"id":"private-id","content":"private-body","metadata":{"key":7}}"#,
+                br#"{"id":"private-id","content":"private-body","title":[]}"#,
+                br#"{"id":"private-id","content":false}"#,
+                br#"{"id":"private-id","content":"private-body""#,
+                br#"{"id":" ","content":"private-body"}"#,
+                br#"{"id":"private\u0000id","content":"private-body"}"#,
+                b"\xff",
+            ] {
+                let mut bytes = valid.clone();
+                bytes.extend_from_slice(invalid);
+                let error = parse_native(&cx, &bytes, 1, INPUT_LIMITS).unwrap_err();
+                let display = error.to_string();
+                for private in ["private-id", "private-body", "private-value"] {
+                    assert!(!display.contains(private), "{display}");
+                }
+                // Even a later replacement for the invalid ID cannot hide it.
+                bytes.push(b'\n');
+                bytes.extend(record("private-id", "replacement"));
+                assert!(parse_native(&cx, &bytes, 5, INPUT_LIMITS).is_err());
+            }
+            let id = "x".repeat(usize::from(u16::MAX) + 1);
+            assert!(parse_native(&cx, &record(&id, "body"), 1_024, INPUT_LIMITS).is_err());
+        });
+    }
+
+    #[test]
+    fn native_limits_charge_complete_serialized_fields_and_release_replaced_documents() {
+        run_test_with_cx(|cx| async move {
+            let document = IndexableDocument::new("東京", "body\n\0")
+                .with_title("a title larger than the body")
+                .with_metadata("escaped", "\"\\\r\n\0")
+                .with_metadata("large", "metadata ".repeat(80));
+            let bytes = native_record(&document);
+            let encoded = serde_json::to_vec(&document).unwrap().len();
+            let limits = InputLimits {
+                wire_bytes: bytes.len(),
+                record_bytes: bytes.len() - 1,
+                retained_bytes: encoded,
+                documents: 1,
+            };
+            assert!(parse_native(&cx, &bytes, 3, limits).is_ok());
+            for (limit, name) in [
+                (
+                    InputLimits {
+                        wire_bytes: bytes.len() - 1,
+                        ..limits
+                    },
+                    "encoded-byte",
+                ),
+                (
+                    InputLimits {
+                        record_bytes: bytes.len() - 2,
+                        ..limits
+                    },
+                    "record-byte",
+                ),
+                (
+                    InputLimits {
+                        retained_bytes: encoded - 1,
+                        ..limits
+                    },
+                    "retained-payload-byte",
+                ),
+            ] {
+                assert_limit(parse_native(&cx, &bytes, 2, limit).unwrap_err(), name);
+            }
+            let mut parser = AppendInput::new_native(InputLimits {
+                wire_bytes: INPUT_LIMITS.wire_bytes,
+                ..limits
+            });
+            let replacement = IndexableDocument::new("東京", "");
+            let replacement_size = serde_json::to_vec(&replacement).unwrap().len();
+            for _ in 0..100 {
+                parser.push(&cx, &bytes).unwrap();
+                assert_eq!(parser.retained_bytes, encoded);
+                parser.push(&cx, &native_record(&replacement)).unwrap();
+                assert_eq!(parser.retained_bytes, replacement_size);
+                assert_eq!(parser.documents.len(), 1);
+            }
+            let retained = parser.finish_native(&cx).unwrap();
+            assert_eq!(retained["東京"].content, "");
+            assert!(retained["東京"].metadata.is_empty());
+            let mut distinct = AppendInput::new_native(InputLimits {
+                documents: 1,
+                ..INPUT_LIMITS
+            });
+            distinct.push(&cx, &native_record(&replacement)).unwrap();
+            assert_limit(
+                distinct.push(&cx, &record("other", "body")).unwrap_err(),
+                "distinct-document",
+            );
+        });
+    }
+
+    #[test]
+    fn native_sync_and_async_transports_keep_full_source_and_preserve_cancellation() {
+        run_test_with_cx(|cx| async move {
+            let document = IndexableDocument::new("native", "prepared 🦀\r\n".repeat(20_000))
+                .with_metadata("source", "complete");
+            let bytes = native_record(&document);
+            let sync = super::read_sync(
+                &cx,
+                &mut bytes.as_slice(),
+                AppendInput::new_native(INPUT_LIMITS),
+                AppendInput::finish_native,
+            )
+            .unwrap();
+            let asynchronous = super::read_async(
+                &cx,
+                &mut bytes.as_slice(),
+                AppendInput::new_native(INPUT_LIMITS),
+                AppendInput::finish_native,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(&sync["native"]).unwrap(),
+                serde_json::to_value(&document).unwrap(),
+            );
+            assert_eq!(
+                serde_json::to_value(&asynchronous).unwrap(),
+                serde_json::to_value(&sync).unwrap(),
+            );
+            for eof in [false, true] {
+                let mut reader = CancelReader {
+                    cx: &cx,
+                    eof,
+                    reads: 0,
+                };
+                let result = super::read_sync(
+                    &cx,
+                    &mut reader,
+                    AppendInput::new_native(INPUT_LIMITS),
+                    AppendInput::finish_native,
+                );
+                cx.set_cancel_requested(false);
+                assert!(matches!(result, Err(SearchError::Cancelled { .. })));
+                assert_eq!(reader.reads, 1);
+                let result = super::read_async(
+                    &cx,
+                    &mut reader,
+                    AppendInput::new_native(INPUT_LIMITS),
+                    AppendInput::finish_native,
+                )
+                .await;
+                cx.set_cancel_requested(false);
+                assert!(matches!(result, Err(SearchError::Cancelled { .. })));
+                assert_eq!(reader.reads, 2);
+            }
+        });
+    }
+
+    #[test]
+    fn native_file_input_admits_complete_documents_before_creating_any_store() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let path = parent.path().join("native.jsonl");
+            let root = parent.path().join("must-not-create");
+            let document = IndexableDocument::new("opaque-id", " exact prepared source\r\n")
+                .with_title("retained title")
+                .with_metadata("version", "original");
+            let bytes = native_record(&document);
+            std::fs::write(&path, &bytes).unwrap();
+            let runtime =
+                FsfsRuntime::new(crate::FsfsConfig::default()).with_cli_input(crate::CliInput {
+                    command: crate::CliCommand::AppendBatch,
+                    input_file: Some(path.clone()),
+                    index_dir: Some(root.clone()),
+                    ..crate::CliInput::default()
+                });
+            let accepted = read_native_append_documents(&cx, &runtime).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(&accepted["opaque-id"]).unwrap(),
+                serde_json::to_value(&document).unwrap(),
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert!(!root.exists());
+            let mut invalid_tail = bytes;
+            invalid_tail.extend_from_slice(br#"{"id":"private-id","text":false}"#);
+            std::fs::write(&path, &invalid_tail).unwrap();
+            assert!(read_native_append_documents(&cx, &runtime).await.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), invalid_tail);
+            assert!(!root.exists());
+        });
     }
 
     fn assert_limit(error: SearchError, name: &str) {

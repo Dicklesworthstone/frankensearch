@@ -262,6 +262,7 @@ impl FsfsRuntime {
         self.cli_input.validate_authority_selection()?;
         match self.cli_input.command {
             CliCommand::Search => self.run_authority_search(cx).await,
+            CliCommand::AppendBatch => self.run_authority_append(cx).await,
             CliCommand::Delete => self.run_authority_delete(cx).await,
             CliCommand::Recover => self.run_authority_recover(cx),
             CliCommand::Rollback => self.run_authority_rollback(cx),

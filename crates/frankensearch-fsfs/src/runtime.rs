@@ -31005,7 +31005,7 @@ Commands:
   version                   Show version
 
 Index Management:
-  append-batch [--file <path>]             Append documents to index via WAL (aliases: append, ab)
+  append-batch [--file <path>]             Append or update documents (aliases: append, ab)
   delete <id>... [--prefix]                Soft-delete documents by ID or prefix (alias: del)
   compact                                  Merge WAL into main index and vacuum tombstones
   daemon [--poll-ms <ms>] [--idle-timeout-ms <ms>]  Compact queued WAL records and poll for growth
@@ -31017,7 +31017,7 @@ Search flags: --limit/-l <n|all> --filter \"lang:rust path:src\" --fast-only --q
               --generation ID --manifest-sha256 HASH --index-dir STORE searches an exact retained generation locally.
               Copy both values from one trusted publication receipt. The same selectors support the follow-up explain command.
               --previous --index-dir STORE searches the most recent distinct predecessor; also supported by explain.
-              --authority-receipt PATH selects one trusted native fixed-authority generation for search, status, doctor, delete, recover or rollback.
+              --authority-receipt PATH selects one trusted native fixed-authority generation for search, status, doctor, append-batch, delete, recover or rollback.
               Add --authority-current-receipt HEAD to read an authenticated ancestor with search, status or doctor.
               Authority status verifies component admission; doctor also validates every retained source document without loading models.
               --authority-mode lexical|fast|quality|full|partial selects its query tier; default follows the receipt (partial defaults to fast).
@@ -31029,6 +31029,14 @@ Search flags: --limit/-l <n|all> --filter \"lang:rust path:src\" --fast-only --q
               Recovery uses installed models by default. Add --acquire-models to download missing required models first; --offline still forbids acquisition.
               After provisioning, recovery captures the current selection; changes during rebuilding or preview prevent publication. It never retries automatically.
 Doctor flags: --quality-only or --fast-only checks readiness for the selected semantic tier.
+Native append: append-batch [--file INPUT] --authority-receipt CURRENT --authority-output-receipt NEW
+               --authority-work-dir NEW_DIR --authority-source-high N applies JSONL upserts from a regular file or stdin.
+               Records have id and content (text alias), optional title and string-valued metadata; the last record per ID wins.
+               Content is already prepared: no hidden canonicalization or truncation. Omitted IDs remain in the generation.
+               Input and the complete successor source are bounded before loading independently matching installed producers; no models are downloaded.
+               Existing tier membership and exact/HNSW policies are preserved. Partial-quality new IDs remain fast-only.
+               Work/output destinations must be new and outside sealed roots; the source checkpoint cannot move backward.
+               The new recovery receipt is saved before publication. A stale receipt or competing publisher refuses automatic rebasing.
 Native delete: --authority-receipt CURRENT --authority-output-receipt NEW --authority-work-dir NEW_DIR
                --authority-source-high N deletes literal retained IDs without loading models; --prefix matches ID prefixes.
                The source checkpoint cannot move backward. Work and output receipt destinations must be new and outside the root.
