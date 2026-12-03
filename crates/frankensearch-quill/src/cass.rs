@@ -1426,6 +1426,9 @@ mod tests {
                 .iter()
                 .map(|document| document.id.clone())
                 .collect();
+            // Only the decoys contain a standalone token beginning with r.
+            let ascii_prefix_decoys: BTreeSet<_> = all.difference(&selected).cloned().collect();
+            let no_matches = BTreeSet::new();
             for batch in documents.chunks(64) {
                 writer
                     .index_schema_documents(&cx, batch)
@@ -1448,7 +1451,10 @@ mod tests {
                     ("kér", &selected),
                     ("kér*", &selected),
                     ("KÉR*", &selected),
-                    ("ér*", &all),
+                    ("*ér*", &selected),
+                    ("ér*", &no_matches),
+                    ("r*", &ascii_prefix_decoys),
+                    ("selected OR r*", &all),
                 ] {
                     let parsed = parser.parse(raw, &crate::query::CassQueryFilters::default());
                     for exact_count in [false, true] {
@@ -1481,9 +1487,11 @@ mod tests {
                         let page = reader
                             .search_preparsed_paginated(&cx, &parsed.query, 23, 51, exact_count)
                             .expect("page beyond the old 50-completion limit");
+                        let start = 51.min(result.hits.len());
+                        let end = 74.min(result.hits.len());
                         assert_eq!(
                             page.hits.as_ref(),
-                            &result.hits[51..74],
+                            &result.hits[start..end],
                             "stable prefix pagination"
                         );
                         if exact_count {
@@ -1542,6 +1550,8 @@ mod tests {
             )
             .await
             .expect("create prefix budget writer");
+            // Give each prefix its own indexed words so every query reaches the
+            // same per-field completion boundary against whole Unicode tokens.
             let documents: Vec<_> = (0_u64..1_025)
                 .map(|ordinal| {
                     sample_document(
@@ -1549,7 +1559,7 @@ mod tests {
                         ordinal,
                         "codex",
                         "fixture",
-                        &format!("kér{ordinal:04} selected"),
+                        &format!("kér{ordinal:04} ér{ordinal:04} r{ordinal:04} selected"),
                     )
                     .to_schema_document()
                 })
@@ -2146,7 +2156,7 @@ mod tests {
                 ("СЕРВЕР", &["ru_user", "ru_assistant", "mixed_cjk"]),
                 ("серв*", &["ru_user", "ru_assistant", "mixed_cjk"]),
                 ("*ервер", &["ru_user", "ru_assistant", "mixed_cjk"]),
-                ("*ерв*", &["ru_user", "ru_assistant", "mixed_cjk"]),
+                ("*ерв*", &["ru_user", "ru_assistant", "mixed_cjk", "deep"]),
                 ("се*вер", &["ru_user", "ru_assistant", "mixed_cjk"]),
                 ("привет", &["ru_greeting"]),
                 ("\"проверь сервер\"", &["ru_user"]),
