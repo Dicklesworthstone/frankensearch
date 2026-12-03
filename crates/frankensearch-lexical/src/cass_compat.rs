@@ -6210,7 +6210,9 @@ mod cass_query_tests {
             CassTantivyIndex::open_or_create_with_writer_parallelism(directory.path(), 1)
                 .expect("create complete prefix index");
         let documents = (0..80)
-            .map(|id| cass_prefix_fixture_document(id, "", &format!("kér{id:04}word")))
+            .map(|id| {
+                cass_prefix_fixture_document(id, "", &format!("kér{id:04}word ér{id:04}word"))
+            })
             .collect::<Vec<_>>();
         index
             .add_cass_documents(&documents)
@@ -6259,6 +6261,14 @@ mod cass_query_tests {
                 "{raw:?}"
             );
         }
+        let detached_fragment = cass_build_tantivy_query("r*", &filters, &fields);
+        assert_eq!(
+            searcher
+                .search(&*detached_fragment, &tantivy::collector::Count)
+                .expect("count standalone r prefixes"),
+            0,
+            "neither accented word creates a standalone r prefix"
+        );
     }
 
     #[test]
