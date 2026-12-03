@@ -7022,7 +7022,7 @@ mod tests {
         let tokenizer_name = match analyzer_kind {
             AnalyzerKind::CassHyphenNormalize => "hyphen_normalize",
             AnalyzerKind::CassPrefixNormalize => "prefix_normalize",
-            AnalyzerKind::FrankensearchDefault => {
+            AnalyzerKind::FrankensearchDefault | AnalyzerKind::FrankensearchCjkBigrams => {
                 unreachable!("CASS incumbent helper requires a CASS analyzer")
             }
         };
