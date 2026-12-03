@@ -1,4 +1,5 @@
 use super::*;
+use frankensearch::native_ann::NativeRecoveredGeneration;
 #[cfg(target_os = "linux")]
 use frankensearch::native_ann::{NativeExactReason, NativeRetrievalMode};
 use frankensearch_core::generation::{
@@ -2058,6 +2059,68 @@ fn root_receipt_and_work_destinations_are_disjoint() {
     ] {
         assert!(separate_destinations(&paths).is_err());
     }
+}
+
+fn reconciliation_report(
+    receipt: &Receipt,
+    permit: &AttemptPermitV1,
+    outcome: &ReconcileOutcomeV1,
+) -> serde_json::Value {
+    let recovered = NativeRecoveredGeneration {
+        receipt: receipt.clone(),
+        attempt: *permit,
+        outcome: *outcome,
+        snapshot: None,
+    };
+    let mut report = recovered.report();
+    report["schema"] = serde_json::json!(SCHEMA);
+    report["event"] = serde_json::json!("recovered");
+    report["ok"] = serde_json::json!(matches!(
+        outcome,
+        ReconcileOutcomeV1::Committed { .. }
+            | ReconcileOutcomeV1::NotCommitted
+            | ReconcileOutcomeV1::CommittedThenSuperseded { .. }
+    ));
+    report
+}
+
+#[test]
+fn recovery_preflight_failures_preserve_unknown_publication_and_exact_saved_attempt() {
+    let parent = tempfile::tempdir().unwrap().keep();
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let mut selected = receipt();
+        selected.root = parent.join("absent-root");
+        let attempt = selected.recovery_attempt().unwrap();
+        let missing = recover_native_generation(&cx, &selected, DEFAULT_IMAGE_BYTES)
+            .err()
+            .expect("missing root must fail without deciding the saved attempt");
+        assert_eq!(missing.publication(), "unknown");
+        assert_eq!(missing.serving(), "not_activated");
+        assert_eq!(missing.reason(), "root_admission_refused");
+        assert_eq!(missing.attempt(), Some(&attempt));
+        assert!(missing.reconciliation().is_none());
+        assert!(missing.recovery_receipt().is_none());
+        assert!(missing.report().get("detail").is_none());
+
+        cx.set_cancel_requested(true);
+        let cancelled = recover_native_generation(&cx, &selected, DEFAULT_IMAGE_BYTES)
+            .err()
+            .expect("cancelled recovery must preserve unknown commit knowledge");
+        cx.set_cancel_requested(false);
+        assert_eq!(cancelled.publication(), "unknown");
+        assert_eq!(cancelled.reason(), "recovery_preflight_refused");
+        assert_eq!(cancelled.attempt(), Some(&attempt));
+        assert!(cancelled.reconciliation().is_none());
+
+        selected.attempt.as_mut().unwrap().requires_floor = true;
+        let floor = recover_native_generation(&cx, &selected, DEFAULT_IMAGE_BYTES)
+            .err()
+            .expect("recovery must not downgrade an unavailable external floor");
+        assert_eq!(floor.publication(), "unknown");
+        assert_eq!(floor.reason(), "recovery_receipt_refused");
+        assert!(floor.reconciliation().is_none());
+        assert!(!selected.root.exists());
+    });
 }
 
 #[test]

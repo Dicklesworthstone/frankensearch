@@ -127,6 +127,8 @@ pub enum CliCommand {
     Download,
     /// Run self-diagnostics.
     Doctor,
+    /// Reconcile one saved native-authority publication attempt without republishing.
+    Recover,
     /// Self-update the fsfs binary.
     Update,
     /// Generate shell completion scripts.
@@ -164,6 +166,7 @@ impl CliCommand {
         "config",
         "download-models",
         "doctor",
+        "recover",
         "update",
         "completions",
         "uninstall",
@@ -205,7 +208,7 @@ pub struct CliInput {
     pub query: Option<String>,
     /// Search, build, or diagnose the independently admitted quality vector tier.
     pub quality_only: bool,
-    /// Explicit trusted native fixed-authority selection receipt for reads or deletion.
+    /// Explicit trusted native fixed-authority receipt for reads, deletion or recovery.
     pub authority_receipt: Option<PathBuf>,
     /// Independently trusted current receipt when searching an authenticated ancestor.
     pub authority_current_receipt: Option<PathBuf>,
@@ -337,7 +340,8 @@ impl CliInput {
     }
 
     pub(crate) fn authority_selection_requested(&self) -> bool {
-        self.authority_receipt.is_some()
+        self.command == CliCommand::Recover
+            || self.authority_receipt.is_some()
             || self.authority_current_receipt.is_some()
             || self.authority_mode.is_some()
             || self.authority_max_image_bytes.is_some()
@@ -370,10 +374,26 @@ impl CliInput {
             Some("authority options require --authority-receipt PATH")
         } else if !matches!(
             self.command,
-            CliCommand::Search | CliCommand::Status | CliCommand::Doctor | CliCommand::Delete
+            CliCommand::Search
+                | CliCommand::Status
+                | CliCommand::Doctor
+                | CliCommand::Delete
+                | CliCommand::Recover
         ) {
             Some(
-                "--authority-receipt supports search, status, doctor and delete; explain, indexing, watch, serve and daemon commands are not supported",
+                "--authority-receipt supports search, status, doctor, delete and recover; explain, indexing, watch, serve and daemon commands are not supported",
+            )
+        } else if self.command == CliCommand::Recover && self.authority_current_receipt.is_some() {
+            Some(
+                "authority recover reconciles the saved attempt in --authority-receipt; --authority-current-receipt cannot replace its original expected authority",
+            )
+        } else if self.command == CliCommand::Recover && self.authority_max_source_bytes.is_some() {
+            Some(
+                "authority recover admits component images without source hydration; omit --authority-max-source-bytes",
+            )
+        } else if self.command == CliCommand::Recover && search_options_requested {
+            Some(
+                "authority recover reconciles one saved publication attempt; query, ranking, filtering and streaming options are not applicable",
             )
         } else if self.command != CliCommand::Delete && deletion_options_requested {
             Some(
@@ -1248,8 +1268,11 @@ where
             | "--authority-output-receipt"
             | "--authority-work-dir" => {
                 let value = expect_value(&tokens, idx, flag)?;
-                if matches!(flag, "--authority-output-receipt" | "--authority-work-dir")
-                    && (value.is_empty() || is_known_cli_flag(value))
+                if (command == CliCommand::Recover
+                    || matches!(flag, "--authority-output-receipt" | "--authority-work-dir"))
+                    && (value.is_empty()
+                        || is_known_cli_flag(value)
+                        || (command == CliCommand::Recover && value.starts_with("--authority-")))
                 {
                     return Err(SearchError::InvalidConfig {
                         field: "cli.authority_receipt".into(),
@@ -1559,6 +1582,7 @@ fn parse_command(token: &str) -> SearchResult<CliCommand> {
         "config" | "cfg" => Ok(CliCommand::Config),
         "download-models" | "download" | "dl" => Ok(CliCommand::Download),
         "doctor" | "doc" => Ok(CliCommand::Doctor),
+        "recover" => Ok(CliCommand::Recover),
         "update" | "up" => Ok(CliCommand::Update),
         "completions" | "comp" => Ok(CliCommand::Completions),
         "uninstall" | "rm" => Ok(CliCommand::Uninstall),
@@ -2062,6 +2086,145 @@ mod tests {
             assert!(parse_cli_args([command, "--authority-max-image-bytes", "4096"]).is_err());
             assert!(parse_cli_args([command, "--authority-current-receipt", "head.json"]).is_err());
         }
+    }
+
+    #[test]
+    fn authority_recover_selects_one_local_attempt_with_an_image_budget() {
+        for format in ["table", "json", "jsonl", "toon", "csv"] {
+            for equal_syntax in [false, true] {
+                let mut arguments = vec!["recover", "--format", format, "--offline"];
+                if equal_syntax {
+                    arguments.extend([
+                        "--authority-receipt=attempt.json",
+                        "--authority-max-image-bytes=1048576",
+                    ]);
+                } else {
+                    arguments.extend([
+                        "--authority-receipt",
+                        "attempt.json",
+                        "--authority-max-image-bytes",
+                        "1048576",
+                    ]);
+                }
+                let input = parse_cli_args(arguments).unwrap();
+                assert_eq!(input.command, CliCommand::Recover);
+                assert!(input.authority_selection_requested());
+                assert_eq!(
+                    input.authority_receipt.as_deref(),
+                    Some(Path::new("attempt.json"))
+                );
+                assert_eq!(input.authority_max_image_bytes, Some(1_048_576));
+                assert!(!input.daemon);
+                assert!(!input.stream);
+                assert!(input.authority_current_receipt.is_none());
+                assert!(input.authority_output_receipt.is_none());
+                assert!(input.authority_work_dir.is_none());
+                assert!(input.authority_source_high.is_none());
+            }
+        }
+        let minimal = parse_cli_args(["recover", "--authority-receipt", "attempt.json"]).unwrap();
+        assert!(minimal.authority_max_image_bytes.is_none());
+    }
+
+    #[test]
+    fn authority_recover_refuses_republication_history_queries_and_legacy_recovery() {
+        for extra in [
+            vec!["--authority-current-receipt=current.json"],
+            vec!["--authority-max-source-bytes=4096"],
+            vec!["--authority-output-receipt=successor.json"],
+            vec!["--authority-work-dir=work"],
+            vec!["--authority-source-high=9"],
+            vec!["--authority-allow-coverage-transition"],
+            vec!["--authority-mode=lexical"],
+            vec!["--authority-receipt=second.json"],
+            vec!["--authority-max-image-bytes=0"],
+            vec!["--authority-max-image-bytes=-1"],
+            vec![
+                "--authority-max-image-bytes=4096",
+                "--authority-max-image-bytes=8192",
+            ],
+            vec!["--index-dir=legacy-store"],
+            vec!["--generation=retained"],
+            vec!["--manifest-sha256=00000000"],
+            vec!["--previous"],
+            vec!["--resume-file=preparation.json"],
+            vec!["--apply"],
+            vec!["--prepare"],
+            vec!["--repair-vectors"],
+            vec!["--confirm-durability"],
+            vec!["--recover-source=sources"],
+            vec!["--acquire-models"],
+            vec!["--model=selected-model"],
+            vec!["--query=query"],
+            vec!["--filter=path:src"],
+            vec!["--limit=10"],
+            vec!["--explain"],
+            vec!["--no-explain"],
+            vec!["--rerank"],
+            vec!["--no-rerank"],
+            vec!["--ranking-priors"],
+            vec!["--no-ranking-priors"],
+            vec!["--fast-only"],
+            vec!["--no-fast-only"],
+            vec!["--quality-only"],
+            vec!["--stream", "--format=jsonl"],
+            vec!["--daemon"],
+            vec!["--no-daemon"],
+            vec!["--daemon-socket=socket"],
+            vec!["--roots=sources"],
+            vec!["--exclude=vendor"],
+            vec!["--watch"],
+            vec!["--full"],
+            vec!["--complete-quality"],
+            vec!["--prefix"],
+            vec!["--file=batch.jsonl"],
+            vec!["document-id"],
+        ] {
+            let mut arguments = vec!["recover", "--authority-receipt=attempt.json"];
+            arguments.extend(extra);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn authority_recover_never_falls_back_when_receipt_is_absent_or_malformed() {
+        for arguments in [
+            vec!["recover"],
+            vec!["recover", "--authority-max-image-bytes=4096"],
+            vec!["recover", "--authority-current-receipt=current.json"],
+            vec!["recover", "--authority-receipt"],
+            vec!["recover", "--authority-receipt="],
+            vec!["recover", "--authority-receipt", "--offline"],
+            vec!["recover", "--authority-receipt", "--authority-unknown"],
+            vec![
+                "recover",
+                "--authority-receipt",
+                "--authority-max-image-bytes=4096",
+            ],
+        ] {
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+
+        let mut input = CliInput {
+            command: CliCommand::Recover,
+            ..CliInput::default()
+        };
+        assert!(input.authority_selection_requested());
+        assert!(input.validate_authority_selection().is_err());
+        input.authority_receipt = Some(PathBuf::from("attempt.json"));
+        input.validate_authority_selection().unwrap();
+
+        let mut query = input.clone();
+        query.query = Some("query".into());
+        assert!(query.validate_authority_selection().is_err());
+        let mut result = input.clone();
+        result.result_id = Some("R0".into());
+        assert!(result.validate_authority_selection().is_err());
+        let mut deletion = input.clone();
+        deletion.delete_ids = vec!["document-id".into()];
+        assert!(deletion.validate_authority_selection().is_err());
+        input.authority_receipt = Some(PathBuf::new());
+        assert!(input.validate_authority_selection().is_err());
     }
 
     fn authority_delete_arguments() -> Vec<&'static str> {
@@ -4050,6 +4213,7 @@ mod tests {
                 "explain" => parse_cli_args(["explain", "result-id"]),
                 "completions" => parse_cli_args(["completions", "bash"]),
                 "delete" => parse_cli_args(["delete", "doc-id"]),
+                "recover" => parse_cli_args(["recover", "--authority-receipt", "attempt.json"]),
                 _ => parse_cli_args([*name]),
             };
             let _input = parsed.expect(name);

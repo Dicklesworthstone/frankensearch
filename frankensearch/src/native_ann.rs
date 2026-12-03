@@ -60,7 +60,8 @@ pub use generation::{
 #[cfg(feature = "quill")]
 pub use publication::{
     NativeGenerationPublication, NativePublicationError, NativePublishedGeneration,
-    publish_native_generation, publish_prepared_native_generation,
+    NativeRecoveredGeneration, publish_native_generation, publish_prepared_native_generation,
+    recover_native_generation,
 };
 #[cfg(feature = "quill")]
 pub use quill::NativeQuillSnapshot;

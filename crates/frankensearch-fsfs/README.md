@@ -142,10 +142,11 @@ fsfs config show
 fsfs --tui
 ```
 
-## Inspecting and deleting from a native authority generation
+## Inspecting, deleting, and recovering native authority generations
 
 An explicit trusted native selection receipt selects its physical root and
-immutable generation. Search, status, doctor, and delete support this selection:
+immutable generation. Search, status, doctor, and delete support this selection;
+recover reconciles the receipt's original publication attempt:
 
 ```bash
 fsfs status --authority-receipt /data/receipts/current.json --format json
@@ -195,6 +196,31 @@ Publication failures preserve `error.authority_publication`, including whether
 the mutation is committed, not committed, or still unknown, and the saved
 recovery receipt when available. A result-delivery failure after publication
 remains a committed outcome. Reconcile an unknown outcome before retrying.
+
+```bash
+fsfs recover \
+  --authority-receipt /data/receipts/after-delete.json \
+  --format json
+```
+
+Recovery uses the exact saved writer, expected authority slots, attempt, and
+idempotency key. It does not republish, rebuild, load models, create a new receipt,
+or adopt a competing generation. A resolved report distinguishes `committed`,
+`not_committed`, and `committed_then_superseded` reconciliation. Only an exact
+current committed attempt admits readers; superseded attempts report
+`serving: "superseded"` without switching the selection.
+
+An unresolved, forked, or repair-required attempt produces an error with its
+typed publication state. A committed attempt whose component admission fails
+still reports `publication: "committed"` and `serving: "not_activated"`.
+The image budget applies to reader admission; a budget refusal does not prove
+that publication failed. Result-delivery failures also retain the reconciled
+outcome. Repeating recovery on the same receipt is supported. Forced-pause
+configuration prevents recovery because it can complete the saved lock frame.
+
+The existing `fsfs recover --index-dir STORE ...` flow remains available for
+complete-generation stores. Its arguments cannot be mixed with native authority
+receipt recovery.
 
 If no IDs match, no new work directory, receipt, or generation is created. The
 success report sets `publication: "unchanged"` and returns the original receipt

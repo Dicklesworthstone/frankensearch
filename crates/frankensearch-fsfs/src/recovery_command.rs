@@ -46,10 +46,19 @@ fsfs recover --index-dir STORE --rebuild-source SOURCE --query TEXT --prepare|--
 fsfs recover --index-dir STORE --rebuild-source SOURCE --query TEXT --resume-build FILE --prepare|--apply [OPTIONS]
 fsfs recover --index-dir STORE --resume-file FILE --apply [OPTIONS]
 fsfs recover --index-dir STORE --resume-file FILE --confirm-durability
+fsfs recover --authority-receipt RECEIPT [--authority-max-image-bytes N] [--format FORMAT]
+
+Native authority mode reconciles the exact saved publication attempt in RECEIPT.
+It never republishes, rebuilds, downloads models, or follows a newer generation.
+Publication knowledge is separate from reader admission: a committed attempt can
+remain committed when its component images cannot be opened. Superseded attempts
+are reported without activating a reader. Repeat recovery on the same receipt
+when its outcome remains unknown; do not retry the original mutation blindly.
+Native authority mode requires fsfs; the standalone fsfs-recover utility accepts
+the complete-store options below.
 
 Inspect an explicitly receipted complete generation, even if FSFS-CURRENT is damaged.
 No directory scan chooses a recovery target. Models are never downloaded.
-The standalone fsfs-recover utility accepts the same options.
 
   --previous          Inspect the most recent distinct generation from this store's activation
                       history. --prepare or --apply binds that choice to the observed head.
@@ -134,7 +143,9 @@ After a lost response or uncertain publication, use --resume-file FILE --confirm
 confirmation requires that exact target to be selected and never restores or loads models.
 --confirm-durability cannot be combined with configuration, preview, repair, save or manual guard options.
 Durability confirmation is not model admission or a drained watcher queue.
-This operates on cooperative complete stores, not the fixed-authority antirollback layout.
+The --index-dir mode operates on cooperative complete stores. Native authority
+receipts select the separate --authority-receipt mode and cannot be mixed with
+the complete-store options above.
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

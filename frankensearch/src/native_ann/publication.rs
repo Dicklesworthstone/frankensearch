@@ -15,13 +15,15 @@ use frankensearch_fusion::generation_publication::{
     GenerationActivationV1, GenerationCandidateV1, GenerationPublisherV1,
 };
 use frankensearch_index::generation_root::authority_publisher::{
-    AttemptPermitV1, ExpectedAuthorityPairV1, PublicationOutcomeV1, ReconcileOutcomeV1,
+    AUTHORITY_PUBLISHER_LOCK_BYTES_V1, AttemptPermitV1, ExpectedAuthorityPairV1,
+    PublicationOutcomeV1, ReconcileOutcomeV1, WriterIdentityV1,
 };
 use frankensearch_index::generation_root::generation_reader::{
     activation_manifest_path_v1, component_object_path_v1,
 };
 use frankensearch_index::generation_root::{
-    GenerationFileExpectation, GenerationRootObjectWitness, QualifiedGenerationRoot,
+    GenerationFileExpectation, GenerationRootAnchorLayout, GenerationRootObjectWitness,
+    QualifiedGenerationRoot,
 };
 use frankensearch_index::vector_cohort::VectorCohortCoverage;
 use frankensearch_quill::{DEFAULT_SCHEMA, QuillConfig};
@@ -73,6 +75,53 @@ pub struct NativePublishedGeneration {
     pub receipt: NativeGenerationReceipt,
     /// Readers of the exact candidate, not a subsequently observed winner.
     pub snapshot: Arc<NativeGenerationSnapshot>,
+}
+
+/// A resolved saved publication attempt, with exact readers when still current.
+///
+/// A superseded commit remains committed, but does not activate the newer head.
+/// A proven unperformed attempt does not require candidate component images.
+pub struct NativeRecoveredGeneration {
+    /// Validated selection and original publication inputs.
+    pub receipt: NativeGenerationReceipt,
+    /// Original writer, candidate, expected physical slots and idempotency key.
+    pub attempt: AttemptPermitV1,
+    /// Exact verdict from the qualified root's existing reconciliation protocol.
+    pub outcome: ReconcileOutcomeV1,
+    /// Readers of this receipt's candidate, only for a current admitted commit.
+    pub snapshot: Option<Arc<NativeGenerationSnapshot>>,
+}
+
+impl NativeRecoveredGeneration {
+    /// Stable recovery state without an executable-specific schema or event.
+    #[must_use]
+    pub fn report(&self) -> serde_json::Value {
+        let (publication, serving) = match self.outcome {
+            ReconcileOutcomeV1::Committed { .. } => (
+                "committed",
+                if self.snapshot.is_some() {
+                    "activated"
+                } else {
+                    "not_activated"
+                },
+            ),
+            ReconcileOutcomeV1::NotCommitted => ("not_committed", "not_activated"),
+            ReconcileOutcomeV1::CommittedThenSuperseded { .. } => ("committed", "superseded"),
+            ReconcileOutcomeV1::StillUnknown(_)
+            | ReconcileOutcomeV1::Fork { .. }
+            | ReconcileOutcomeV1::RepairRequired(_) => ("unknown", "not_activated"),
+        };
+        let mut report = serde_json::json!({
+            "publication": publication,
+            "serving": serving,
+            "root": self.receipt.root,
+            "root_id": self.receipt.root_id,
+            "authority": self.receipt.authority,
+            "attempt": attempt_report(&self.attempt),
+        });
+        annotate_reconciliation(&mut report, &self.outcome);
+        report
+    }
 }
 
 #[derive(Debug)]
@@ -193,26 +242,7 @@ impl NativePublicationError {
             report["attempt"] = attempt_report(attempt);
         }
         if let Some(outcome) = self.reconciliation() {
-            let code = match outcome {
-                ReconcileOutcomeV1::Committed { .. } => "committed",
-                ReconcileOutcomeV1::NotCommitted => "not_committed",
-                ReconcileOutcomeV1::StillUnknown(current) => {
-                    report["attempt"] = attempt_report(current);
-                    "still_unknown"
-                }
-                ReconcileOutcomeV1::Fork { observed } => {
-                    report["observed_authority"] =
-                        serde_json::json!(observed.authority.canonical_bytes().as_slice());
-                    "fork"
-                }
-                ReconcileOutcomeV1::RepairRequired(_) => "repair_required",
-                ReconcileOutcomeV1::CommittedThenSuperseded { head } => {
-                    report["current_authority"] =
-                        serde_json::json!(head.authority.canonical_bytes().as_slice());
-                    "committed_then_superseded"
-                }
-            };
-            report["reconciliation"] = serde_json::json!(code);
+            annotate_reconciliation(&mut report, outcome);
         }
         report
     }
@@ -243,6 +273,115 @@ impl Error for NativePublicationError {
             .as_deref()
             .map(|source| source as &(dyn Error + 'static))
     }
+}
+
+/// Reconcile one saved publication attempt and admit its exact current readers.
+///
+/// This uses the existing authority protocol once, without rebuilding,
+/// republishing, changing a receipt, loading models, or following a newer head.
+/// One qualified physical root is retained across reconciliation and reader
+/// admission. Once reconciliation starts, its verdict is preserved even if
+/// cancellation or an admission failure prevents serving the committed image.
+/// Root I/O is synchronous; callers must not discard the outcome through a
+/// cancellable worker join after the operation begins.
+///
+/// # Errors
+/// Reports pre-operation refusals as unknown, because this invocation cannot
+/// infer whether the saved attempt committed. Unresolved, fork and repair
+/// outcomes retain the exact attempt; reader admission failures preserve a
+/// proven commit separately from activation.
+pub fn recover_native_generation(
+    cx: &Cx,
+    receipt: &NativeGenerationReceipt,
+    max_image_bytes: usize,
+) -> Result<NativeRecoveredGeneration, NativePublicationError> {
+    let attempt = receipt
+        .recovery_attempt()
+        .map_err(|source| recovery_refused(receipt, None, "recovery_receipt_refused", source))?;
+    checkpoint(cx, "native_ann.recovery.prepare").map_err(|source| {
+        recovery_refused(receipt, Some(attempt), "recovery_preflight_refused", source)
+    })?;
+    let layout =
+        GenerationRootAnchorLayout::new(AUTHORITY_PUBLISHER_LOCK_BYTES_V1).map_err(|source| {
+            recovery_refused(receipt, Some(attempt), "root_admission_refused", source)
+        })?;
+    let root = QualifiedGenerationRoot::admit(&receipt.root, layout).map_err(|source| {
+        recovery_refused(receipt, Some(attempt), "root_admission_refused", source)
+    })?;
+    let writer = WriterIdentityV1::for_current_process().map_err(|source| {
+        recovery_refused(receipt, Some(attempt), "writer_admission_refused", source)
+    })?;
+    let publisher = root
+        .authority_publisher(
+            receipt.root_id,
+            writer.writer_id,
+            NativeGenerationReceipt::PROFILE,
+        )
+        .map_err(|source| {
+            recovery_refused(
+                receipt,
+                Some(attempt),
+                "publisher_admission_refused",
+                source,
+            )
+        })?;
+    checkpoint(cx, "native_ann.recovery.reconcile").map_err(|source| {
+        recovery_refused(receipt, Some(attempt), "recovery_preflight_refused", source)
+    })?;
+    let outcome = publisher.reconcile(&attempt, None).map_err(|source| {
+        recovery_refused(receipt, Some(attempt), "reconciliation_failed", source)
+    })?;
+    let snapshot = match outcome {
+        ReconcileOutcomeV1::Committed { .. } => {
+            let snapshot = receipt
+                .open_on_root(cx, &root, max_image_bytes)
+                .map_err(|source| {
+                    let mut error = NativePublicationError::outcome(
+                        receipt,
+                        "committed",
+                        "snapshot_activation_deferred_or_refused",
+                        Some(attempt),
+                    );
+                    error.0.reconciliation = Some(outcome);
+                    error.0.source = Some(Box::new(source));
+                    error
+                })?;
+            Some(Arc::new(snapshot))
+        }
+        ReconcileOutcomeV1::NotCommitted | ReconcileOutcomeV1::CommittedThenSuperseded { .. } => {
+            None
+        }
+        ReconcileOutcomeV1::StillUnknown(_)
+        | ReconcileOutcomeV1::Fork { .. }
+        | ReconcileOutcomeV1::RepairRequired(_) => {
+            let reason = match outcome {
+                ReconcileOutcomeV1::StillUnknown(_) => "reconciliation_required",
+                ReconcileOutcomeV1::Fork { .. } => "authority_fork",
+                _ => "authority_repair_required",
+            };
+            let mut error =
+                NativePublicationError::outcome(receipt, "unknown", reason, Some(attempt));
+            error.0.reconciliation = Some(outcome);
+            return Err(error);
+        }
+    };
+    Ok(NativeRecoveredGeneration {
+        receipt: receipt.clone(),
+        attempt,
+        outcome,
+        snapshot,
+    })
+}
+
+fn recovery_refused(
+    receipt: &NativeGenerationReceipt,
+    attempt: Option<AttemptPermitV1>,
+    reason: &'static str,
+    source: impl Error + Send + Sync + 'static,
+) -> NativePublicationError {
+    let mut error = NativePublicationError::outcome(receipt, "unknown", reason, attempt);
+    error.0.source = Some(Box::new(source));
+    error
 }
 
 /// Stage, durably save the exact recovery receipt, publish once and admit readers.
@@ -652,4 +791,27 @@ fn attempt_report(permit: &AttemptPermitV1) -> serde_json::Value {
         "expected_second": permit.expected.second.map(|slot| slot.authority.canonical_bytes().to_vec()),
         "stage": format!("{:?}", permit.stage), "idempotency_key": permit.idempotency_key,
     })
+}
+
+fn annotate_reconciliation(report: &mut serde_json::Value, outcome: &ReconcileOutcomeV1) {
+    let code = match outcome {
+        ReconcileOutcomeV1::Committed { .. } => "committed",
+        ReconcileOutcomeV1::NotCommitted => "not_committed",
+        ReconcileOutcomeV1::StillUnknown(current) => {
+            report["attempt"] = attempt_report(current);
+            "still_unknown"
+        }
+        ReconcileOutcomeV1::Fork { observed } => {
+            report["observed_authority"] =
+                serde_json::json!(observed.authority.canonical_bytes().as_slice());
+            "fork"
+        }
+        ReconcileOutcomeV1::RepairRequired(_) => "repair_required",
+        ReconcileOutcomeV1::CommittedThenSuperseded { head } => {
+            report["current_authority"] =
+                serde_json::json!(head.authority.canonical_bytes().as_slice());
+            "committed_then_superseded"
+        }
+    };
+    report["reconciliation"] = serde_json::json!(code);
 }

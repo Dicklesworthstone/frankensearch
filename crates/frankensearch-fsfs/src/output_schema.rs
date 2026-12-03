@@ -1031,6 +1031,11 @@ pub fn output_error_from(err: &frankensearch_core::SearchError) -> OutputError {
     use frankensearch_core::SearchError;
 
     if let SearchError::SubsystemError { source, .. } = err {
+        if let Some(operation) =
+            source.downcast_ref::<crate::runtime::authority_recovery::AuthorityOperationError>()
+        {
+            return operation.output_error();
+        }
         if let Some(delivery) =
             source.downcast_ref::<crate::runtime::authority_delete::CommittedDeleteDeliveryError>()
         {

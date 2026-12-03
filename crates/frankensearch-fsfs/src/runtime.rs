@@ -9362,6 +9362,7 @@ impl FsfsRuntime {
                         | CliCommand::Search
                         | CliCommand::Status
                         | CliCommand::Doctor
+                        | CliCommand::Recover
                         | CliCommand::Explain
                         | CliCommand::AppendBatch
                         | CliCommand::Delete
@@ -31014,7 +31015,7 @@ Search flags: --limit/-l <n|all> --filter \"lang:rust path:src\" --fast-only --q
               --generation ID --manifest-sha256 HASH --index-dir STORE searches an exact retained generation locally.
               Copy both values from one trusted publication receipt. The same selectors support the follow-up explain command.
               --previous --index-dir STORE searches the most recent distinct predecessor; also supported by explain.
-              --authority-receipt PATH selects one trusted native fixed-authority generation for search, status, doctor or delete.
+              --authority-receipt PATH selects one trusted native fixed-authority generation for search, status, doctor, delete or recover.
               Add --authority-current-receipt HEAD to read an authenticated ancestor with search, status or doctor.
               Authority status verifies component admission; doctor also validates every retained source document without loading models.
               --authority-mode lexical|fast|quality|full|partial selects its query tier; default follows the receipt (partial defaults to fast).
@@ -31031,6 +31032,10 @@ Native delete: --authority-receipt CURRENT --authority-output-receipt NEW --auth
                The source checkpoint cannot move backward. Work and output receipt destinations must be new and outside the root.
                --authority-allow-coverage-transition explicitly permits partial quality to become fast-only or full coverage.
                Empty matches leave the generation unchanged and return the original receipt; existing readers keep their snapshot.
+Native recover: recover --authority-receipt RECEIPT [--authority-max-image-bytes N]
+                Reconciles that exact saved publication attempt without rebuilding, republishing or loading models.
+                Reports committed, not_committed or unknown separately from reader admission; a superseded attempt never activates a newer reader.
+                Unknown outcomes and admission failures preserve error.authority_publication and the receipt for a later explicit recovery.
 Index flags:  --watch --force/--full --roots <a,b> --exclude <glob,glob> --index-dir <dir>
               --quality-only builds a standalone quality tier without a fast producer.
               Online interactive table runs can offer the missing quality model before building; offline and machine output never prompt.

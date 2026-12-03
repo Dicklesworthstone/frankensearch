@@ -24,7 +24,7 @@ use frankensearch::native_ann::{
     NativeGenerationPublication, NativeGenerationReceipt as Receipt,
     NativeGenerationSavedAttempt as SavedAttempt, NativeGenerationSnapshot,
     NativeGenerationTopology, NativeProgressiveSearch, NativePublicationError, NativeSearchPhase,
-    publish_native_generation, publish_prepared_native_generation,
+    publish_native_generation, publish_prepared_native_generation, recover_native_generation,
 };
 use frankensearch::{
     Cx, Embedder, GenerationCandidateV1, GenerationPublisherV1, IndexableDocument, ScoredResult,
@@ -38,11 +38,12 @@ use frankensearch_core::generation::{
     QuantizationFormat,
 };
 use frankensearch_index::FsviV2IdentityBinding;
-#[cfg(test)]
-use frankensearch_index::generation_root::authority_publisher::PublicationOutcomeV1;
 use frankensearch_index::generation_root::authority_publisher::{
-    AUTHORITY_PUBLISHER_LOCK_BYTES_V1, AttemptPermitV1, ExpectedAuthorityPairV1,
-    ReconcileOutcomeV1, WriterIdentityV1,
+    AUTHORITY_PUBLISHER_LOCK_BYTES_V1, AttemptPermitV1, ExpectedAuthorityPairV1, WriterIdentityV1,
+};
+#[cfg(test)]
+use frankensearch_index::generation_root::authority_publisher::{
+    PublicationOutcomeV1, ReconcileOutcomeV1,
 };
 use frankensearch_index::generation_root::generation_reader::{
     SnapshotOpenOutcomeV1, activation_manifest_path_v1,
@@ -5089,51 +5090,6 @@ async fn serve(
     serve_session(cx, &mut session, &mut io::stdin().lock(), output).await
 }
 
-fn reconciliation_report(
-    receipt: &Receipt,
-    permit: &AttemptPermitV1,
-    outcome: &ReconcileOutcomeV1,
-) -> serde_json::Value {
-    let (publication, reconciliation, serving, resolved) = match outcome {
-        ReconcileOutcomeV1::Committed { .. } => ("committed", "committed", "not_activated", true),
-        ReconcileOutcomeV1::NotCommitted => {
-            ("not_committed", "not_committed", "not_activated", true)
-        }
-        ReconcileOutcomeV1::StillUnknown(_) => ("unknown", "still_unknown", "not_activated", false),
-        ReconcileOutcomeV1::Fork { .. } => ("unknown", "fork", "not_activated", false),
-        ReconcileOutcomeV1::RepairRequired(_) => {
-            ("unknown", "repair_required", "not_activated", false)
-        }
-        ReconcileOutcomeV1::CommittedThenSuperseded { .. } => {
-            ("committed", "committed_then_superseded", "superseded", true)
-        }
-    };
-    let mut report = serde_json::json!({
-        "schema": SCHEMA, "ok": resolved, "event": "recovered",
-        "publication": publication, "reconciliation": reconciliation, "serving": serving,
-        "root": receipt.root, "root_id": receipt.root_id,
-        "authority": receipt.authority, "attempt": attempt_report(permit),
-    });
-    match outcome {
-        ReconcileOutcomeV1::Fork { observed } => {
-            report["observed_authority"] =
-                serde_json::json!(observed.authority.canonical_bytes().as_slice());
-        }
-        ReconcileOutcomeV1::RepairRequired(error) => {
-            report["reason"] = serde_json::json!(error.to_string());
-        }
-        ReconcileOutcomeV1::CommittedThenSuperseded { head } => {
-            report["current_authority"] =
-                serde_json::json!(head.authority.canonical_bytes().as_slice());
-        }
-        ReconcileOutcomeV1::StillUnknown(current) => {
-            report["attempt"] = attempt_report(current);
-        }
-        ReconcileOutcomeV1::Committed { .. } | ReconcileOutcomeV1::NotCommitted => {}
-    }
-    report
-}
-
 fn emit_recovery(output: &mut impl Write, mut report: serde_json::Value) -> Result<()> {
     if report["ok"] != true {
         return Err(Box::new(PublicationFailure(report)));
@@ -5147,36 +5103,20 @@ fn emit_recovery(output: &mut impl Write, mut report: serde_json::Value) -> Resu
 
 fn recover(cx: &Cx, options: &Options, output: &mut impl Write) -> Result<()> {
     let receipt = Receipt::read(&options.receipt)?;
-    let permit = receipt.recovery_attempt()?;
-    checkpoint(cx)?;
-    let root = admit_root(&receipt.root)?;
-    let writer = WriterIdentityV1::for_current_process()?;
-    let publisher = root.authority_publisher(receipt.root_id, writer.writer_id, PROFILE)?;
-    checkpoint(cx)?;
-    // Reconcile the original exact attempt. Never publish, infer a new attempt,
-    // or load models here. Reader admission is separate and remains bounded.
-    let outcome = publisher.reconcile(&permit, None).map_err(|error| {
-        publication_error(
-            &receipt,
-            "unknown",
-            "not_activated",
-            &error.to_string(),
-            Some(&permit),
-        )
-    })?;
-    let mut report = reconciliation_report(&receipt, &permit, &outcome);
-    if matches!(outcome, ReconcileOutcomeV1::Committed { .. }) {
-        match receipt.open(cx, options.max_image_bytes) {
-            Ok(snapshot) => {
-                report["serving"] = serde_json::json!("activated");
-                annotate_snapshot_retrieval(&mut report, &snapshot, None);
-            }
-            Err(error) => {
-                report["ok"] = serde_json::json!(false);
-                report["reason"] = serde_json::json!("snapshot_activation_deferred_or_refused");
-                report["detail"] = serde_json::json!(error.to_string());
-            }
-        }
+    let recovered =
+        recover_native_generation(cx, &receipt, options.max_image_bytes).map_err(|error| {
+            let mut report = error.report();
+            report["schema"] = serde_json::json!(SCHEMA);
+            report["ok"] = serde_json::json!(false);
+            report["event"] = serde_json::json!("recovered");
+            Box::new(PublicationFailure(report)) as Box<dyn Error + Send + Sync>
+        })?;
+    let mut report = recovered.report();
+    report["schema"] = serde_json::json!(SCHEMA);
+    report["ok"] = serde_json::json!(true);
+    report["event"] = serde_json::json!("recovered");
+    if let Some(snapshot) = recovered.snapshot.as_ref() {
+        annotate_snapshot_retrieval(&mut report, snapshot, None);
     }
     emit_recovery(output, report)
 }

@@ -119,6 +119,7 @@ fn main() {
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "recover")
+        && !authority_recovery_options_requested(std::env::args_os().skip(2))
     {
         std::process::exit(i32::from(recovery_command::entry(
             std::env::args_os().skip(2).collect(),
@@ -151,6 +152,50 @@ fn main() {
         );
         std::process::exit(code);
     }
+}
+
+/// Preserve complete-store recovery's dedicated process boundary unless an
+/// explicit native-authority option selects the ordinary CLI. Malformed native
+/// options take that same route, so they cannot silently invoke legacy recovery.
+fn authority_recovery_options_requested(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> bool {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let Some(flag) = arg.to_str() else {
+            continue;
+        };
+        if flag == "--" {
+            break;
+        }
+        if flag.starts_with("--authority-") {
+            return true;
+        }
+        // These are value-bearing options in the existing complete-store
+        // parser. A literal query, filter or path is never a backend selector.
+        if matches!(
+            flag,
+            "--index-dir"
+                | "--generation"
+                | "--manifest-sha256"
+                | "--rebuild-source"
+                | "--save-build"
+                | "--resume-build"
+                | "--config"
+                | "--query"
+                | "--limit"
+                | "--search-mode"
+                | "--filter"
+                | "--expected-selection-sha256"
+                | "--save-preparation"
+                | "--resume-file"
+                | "--max-copy-bytes"
+                | "--format"
+        ) {
+            let _ = args.next();
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_lines)]
@@ -311,7 +356,7 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
     let authority_model_free_requested = runtime_cli_input.authority_receipt.is_some()
         && matches!(
             command,
-            CliCommand::Status | CliCommand::Doctor | CliCommand::Delete
+            CliCommand::Status | CliCommand::Doctor | CliCommand::Delete | CliCommand::Recover
         );
     if source_recovery_requested && !runtime_cli_input.acquire_models {
         // Ordinary source recovery remains local. Explicit model acquisition
@@ -368,6 +413,7 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
                 | CliCommand::Search
                 | CliCommand::Status
                 | CliCommand::Doctor
+                | CliCommand::Recover
                 | CliCommand::Explain
                 | CliCommand::Watch
                 | CliCommand::AppendBatch
@@ -931,6 +977,7 @@ const fn cli_command_name(command: CliCommand) -> &'static str {
         CliCommand::Config => "config",
         CliCommand::Download => "download-models",
         CliCommand::Doctor => "doctor",
+        CliCommand::Recover => "recover",
         CliCommand::Update => "update",
         CliCommand::Completions => "completions",
         CliCommand::Uninstall => "uninstall",
@@ -1218,9 +1265,10 @@ const fn epoch_days_to_ymd(days: u64) -> (u64, u64, u64) {
 mod tests {
     use super::{
         CliCommand, ConfigAction, ProcessErrorContext, SearchError, allow_missing_explicit_config,
-        apply_cli_env_overrides, expand_cli_config_path, flatten_config_values, parse_bool_token,
-        report_process_error, run_config_get_command, run_config_init_command,
-        run_config_reset_command, run_config_set_command, run_config_show_command,
+        apply_cli_env_overrides, authority_recovery_options_requested, expand_cli_config_path,
+        flatten_config_values, parse_bool_token, report_process_error, run_config_get_command,
+        run_config_init_command, run_config_reset_command, run_config_set_command,
+        run_config_show_command,
     };
     use frankensearch_fsfs::config::PressureProfile;
     use frankensearch_fsfs::{
@@ -1230,6 +1278,68 @@ mod tests {
     use std::path::{Path, PathBuf};
     use tempfile::tempdir;
     use toml::Value;
+
+    #[test]
+    fn authority_recovery_route_preserves_complete_store_recovery_and_literal_values() {
+        for arguments in [
+            vec![],
+            vec!["--help"],
+            vec!["--index-dir", "store", "--previous", "--apply"],
+            vec![
+                "--index-dir",
+                "store",
+                "--resume-file",
+                "preparation.json",
+                "--confirm-durability",
+            ],
+            vec![
+                "--index-dir",
+                "store",
+                "--previous",
+                "--query",
+                "--authority-receipt",
+            ],
+            vec!["--index-dir", "--authority-store", "--previous"],
+            vec!["--filter", "--authority-mode=lexical"],
+            vec!["--config", "--authority-config"],
+            vec!["--", "--authority-receipt=literal"],
+        ] {
+            assert!(
+                !authority_recovery_options_requested(
+                    arguments.iter().map(|arg| std::ffi::OsString::from(*arg))
+                ),
+                "{arguments:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn authority_recovery_route_keeps_missing_malformed_and_mixed_options_in_native_validation() {
+        for arguments in [
+            vec!["--authority-receipt", "attempt.json"],
+            vec!["--authority-receipt=attempt.json"],
+            vec!["--authority-receipt"],
+            vec!["--authority-receipt="],
+            vec!["--authority-max-image-bytes=4096"],
+            vec!["--authority-unknown"],
+            vec!["--format", "json", "--authority-receipt=attempt.json"],
+            vec![
+                "--index-dir",
+                "store",
+                "--previous",
+                "--authority-receipt=attempt.json",
+            ],
+            vec!["--query", "--authority-receipt", "--authority-mode=lexical"],
+            vec!["--authority-receipt=attempt.json", "--", "--previous"],
+        ] {
+            assert!(
+                authority_recovery_options_requested(
+                    arguments.iter().map(|arg| std::ffi::OsString::from(*arg))
+                ),
+                "{arguments:?}"
+            );
+        }
+    }
 
     #[test]
     fn expand_cli_config_path_expands_tilde_prefix() {
