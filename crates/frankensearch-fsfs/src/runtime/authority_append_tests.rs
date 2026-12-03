@@ -1165,6 +1165,74 @@ fn authority_source_replacement_can_remove_omitted_documents_without_loading_mod
 }
 
 #[test]
+fn authority_source_replacement_defers_quality_models_and_can_prune_retained_rows() {
+    run_test_with_cx(|cx| async move {
+        for (policy, fast_only) in [
+            (DegradationOverrideMode::ForceEmbedDeferred, false),
+            (DegradationOverrideMode::Auto, true),
+        ] {
+            let fixture = Fixture::new(&cx, Topology::Full).await;
+            let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+            let document = retained
+                .source_documents(&cx, IMAGE_BUDGET)
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+            let unchanged = serde_json::to_value(document).unwrap();
+            let mut edited = unchanged.clone();
+            edited["content"] = serde_json::json!("changed source requires new embeddings");
+            let input = fixture.parent.path().join("deferred-inventory.jsonl");
+            write_rows(&input, &[edited]);
+
+            let mut runtime = append_runtime(&fixture, "deferred-prune", &input);
+            runtime.cli_input.authority_replace_source = true;
+            runtime.config.pressure.degradation_override = policy;
+            runtime.config.search.fast_only = fast_only;
+            let before = root_files(&fixture.root_path);
+            let mut output = Vec::new();
+            let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+            assert!(matches!(
+                result,
+                Err(SearchError::InvalidConfig { ref field, .. })
+                    if field == "append_batch.authority_policy"
+            ));
+            assert!(loads.is_empty());
+            assert!(output.is_empty());
+            assert_no_new_outputs(&runtime);
+            assert_eq!(root_files(&fixture.root_path), before);
+
+            write_rows(&input, std::slice::from_ref(&unchanged));
+            let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+            result.expect("quality deferral permits copying retained vectors during pruning");
+            assert!(loads.is_empty());
+            assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
+            let data = payload(&output);
+            assert_eq!(data["publication"], "committed");
+            assert_eq!(data["model_execution"], "not_required");
+            assert_eq!(data["deleted"], 3);
+            assert_eq!(data["quality_documents"], 1);
+
+            let next = NativeGenerationReceipt::read(
+                runtime.cli_input.authority_output_receipt.as_ref().unwrap(),
+            )
+            .unwrap();
+            let snapshot = next.open(&cx, IMAGE_BUDGET).unwrap();
+            assert_eq!(snapshot.topology(), retained.topology());
+            assert_eq!(next.quality_identity, fixture.receipt.quality_identity);
+            let actual = snapshot.source_documents(&cx, IMAGE_BUDGET).unwrap();
+            assert_eq!(actual.len(), 1);
+            assert_eq!(serde_json::to_value(&actual[0]).unwrap(), unchanged);
+            assert_eq!(
+                retained.source_documents(&cx, IMAGE_BUDGET).unwrap().len(),
+                4
+            );
+            assert_no_legacy_files(&fixture);
+        }
+    });
+}
+
+#[test]
 fn authority_source_replacement_empty_inventory_clears_without_models_then_can_repopulate() {
     run_test_with_cx(|cx| async move {
         for topology in [

@@ -190,18 +190,21 @@ impl FsfsRuntime {
         };
         let needs_quality = base.receipt.tier == EmbedderTierTag::Quality
             || base.receipt.quality_identity.is_some();
-        if needs_quality
+        let quality_models_deferred = needs_quality
             && (policy == DegradationOverrideMode::ForceEmbedDeferred
                 || self
                     .cli_input
                     .overrides
                     .fast_only
-                    .unwrap_or(self.config.search.fast_only))
-        {
-            return Err(refused(
+                    .unwrap_or(self.config.search.fast_only));
+        let quality_policy_error = || {
+            refused(
                 "policy",
-                "the retained quality tier must stay synchronized; fast-only or deferred-quality policy cannot change this generation's topology",
-            ));
+                "the retained quality tier must stay synchronized; fast-only or deferred-quality policy forbids loading its producer",
+            )
+        };
+        if quality_models_deferred && !base.replace_source {
+            return Err(quality_policy_error());
         }
         // Read and validate the entire batch and merged source before loading
         // any producer or creating an inactive work directory.
@@ -213,6 +216,9 @@ impl FsfsRuntime {
         } else {
             prepare()?
         };
+        if quality_models_deferred && prepared.requires_models {
+            return Err(quality_policy_error());
+        }
         // A replacement is an explicit complete inventory. Even an empty one
         // publishes its source checkpoint and clears every omitted document.
         let changed = prepared.base.replace_source || !prepared.documents.is_empty();

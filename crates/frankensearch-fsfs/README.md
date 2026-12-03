@@ -244,6 +244,8 @@ Existing readers keep their original source and vectors after publication.
 
 If every supplied record has the same ID, content, title, and metadata as a
 retained record, replacement removes the omitted IDs without loading models.
+This works with `search.fast_only` or `force_embed_deferred` because the
+successor copies the retained vectors for each surviving tier.
 An empty inventory removes every retained document. New and changed records
 require matching installed producers. Omitting `--file` reads the inventory
 from stdin, where an empty stream clears the inventory. Use the bare
