@@ -605,7 +605,7 @@ mod lifecycle {
         let root = create_root(&root_path).unwrap();
         let root_id = new_generation(1).unwrap().nonce;
         let writer = WriterIdentityV1::for_current_process().unwrap();
-        let mut publisher =
+        let publisher =
             GenerationPublisherV1::new(&root, root_id, writer.writer_id, PROFILE).unwrap();
         let attempt = publisher
             .prepare_attempt(
@@ -652,7 +652,7 @@ mod lifecycle {
         save_receipt(&receipt, &fixture.parent.join("selected.json")).unwrap();
         let snapshot = publish_and_admit(
             cx,
-            &mut publisher,
+            &root,
             &candidate,
             &attempt,
             &receipt,

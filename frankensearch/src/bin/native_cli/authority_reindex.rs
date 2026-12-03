@@ -876,7 +876,7 @@ impl Inputs<'_> {
         if candidate.owned_image_bytes() > u64::try_from(self.options.max_image_bytes)? {
             return Err(bad("reindex rollback exceeds the encoded-image budget"));
         }
-        let mut restoration = GenerationPublisherV1::new(
+        let restoration = GenerationPublisherV1::new(
             self.root,
             self.selected.root_id,
             writer.writer_id,
@@ -923,7 +923,7 @@ impl Inputs<'_> {
         save_receipt(&receipt, path)?;
         publish_and_admit_with_reconciliation(
             cx,
-            &mut restoration,
+            self.root,
             &candidate,
             &attempt,
             &receipt,

@@ -42,6 +42,82 @@ async fn publish_deletion_fixture(
 }
 
 #[test]
+fn partial_deletion_receipt_counts_live_quality_documents_after_covered_tombstones() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        for ann in [false, true] {
+            let parent = private_parent();
+            let fast = provider(false);
+            let quality = provider(true);
+            let mut initial = partial_index_options(&parent, ann);
+            initial.quality_ids = Some(vec!["garden".to_owned(), "quality".to_owned()]);
+            index_with_loader(&cx, &initial, &mut Vec::new(), |_| {
+                Ok(models(&fast, &quality))
+            })
+            .await
+            .unwrap();
+            let selected = Receipt::read(&initial.receipt).unwrap();
+            assert_eq!(selected.quality_documents, Some(2));
+            let retained = selected.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+            let selected_bytes = fs::read(&initial.receipt).unwrap();
+            fs::rename(initial.work.as_ref().unwrap(), parent.join("archived-work")).unwrap();
+            fs::rename(initial.input.as_ref().unwrap(), parent.join("archived-input")).unwrap();
+
+            let input = parent.join("delete-covered.jsonl");
+            fs::write(&input, "{\"op\":\"delete\",\"id\":\"garden\"}\n").unwrap();
+            let options = update_options(&parent, &initial.receipt, "deleted", &input, 8);
+            let before = calls(&fast, &quality);
+            let mut output = Vec::new();
+            update_generation_with_loader(&cx, &options, &mut output, |_| {
+                panic!("deleting covered IDs must not load either model")
+            })
+            .await
+            .unwrap();
+            assert_eq!(calls(&fast, &quality), before);
+
+            let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(report["publication"], "committed");
+            assert_eq!(report["selection"]["quality_documents"], 1);
+            let next = Receipt::read(&options.receipt).unwrap();
+            assert_eq!(next.schema, PARTIAL_QUALITY_RECEIPT_SCHEMA);
+            assert_eq!(next.documents, 2);
+            assert_eq!(next.quality_documents, Some(1));
+            assert_eq!(next.identity, selected.identity);
+            assert_eq!(next.quality_identity, selected.quality_identity);
+            let reopened = next.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+            assert_eq!(
+                reopened.topology(),
+                NativeGenerationTopology::PartialQuality {
+                    quality_documents: 1,
+                    total_documents: 2,
+                    coverage_ppm: 500_000,
+                }
+            );
+            assert_eq!(reopened.partial_quality_document_ids(&cx).unwrap(), ["quality"]);
+            assert_eq!(
+                reopened
+                    .metadata()
+                    .vector_artifacts
+                    .iter()
+                    .find(|artifact| artifact.embedder_tier == EmbedderTierTag::Quality)
+                    .unwrap()
+                    .vector_count,
+                2,
+                "physical quality rows retain the deleted row as a tombstone"
+            );
+            assert_eq!(reopened.retrieval_configuration(), retained.retrieval_configuration());
+            assert_eq!(
+                reopened.quality_retrieval_configuration(),
+                retained.quality_retrieval_configuration()
+            );
+            assert!(reopened.search_lexical_text(&cx, "garden", 3).await.unwrap().is_empty());
+            assert_eq!(retained.partial_quality_document_ids(&cx).unwrap(), ["garden", "quality"]);
+            assert_eq!(retained.metadata().total_documents, 3);
+            assert_eq!(fs::read(&initial.receipt).unwrap(), selected_bytes);
+        }
+    });
+}
+
+#[test]
 fn authority_deletions_preserve_every_topology_without_loading_models_or_original_paths() {
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         for tier in ["fast", "quality", "full", "partial"] {

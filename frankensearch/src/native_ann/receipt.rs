@@ -8,8 +8,8 @@
 //!
 //! Receipt and root I/O are synchronous and belong on the caller's blocking lane.
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -198,6 +198,33 @@ impl NativeGenerationReceipt {
             .map_err(|_| invalid("json", "invalid authority selection receipt"))?;
         receipt.validate()?;
         Ok(receipt)
+    }
+
+    /// Durably publish this complete receipt at a new name outside sealed indexes.
+    ///
+    /// Encoding is bounded and validated before filesystem changes. The new
+    /// name becomes visible only after the staged bytes have synced. An existing
+    /// receipt, including a competing publisher's winner, is never overwritten.
+    /// This saves selection/recovery inputs; it does not publish an authority.
+    ///
+    /// # Errors
+    /// Refuses invalid receipts, existing or sealed destinations, encoding
+    /// overflow, unavailable entropy, and filesystem/durability failures.
+    pub fn write_new(&self, path: &Path) -> SearchResult<()> {
+        let encoded = self.encoded()?;
+        let path = new_receipt_path(path)?;
+        write_encoded_receipt(&path, &encoded)?;
+        Ok(())
+    }
+
+    pub(super) fn encoded(&self) -> SearchResult<Vec<u8>> {
+        self.validate()?;
+        let mut buffer = ReceiptBuffer(Vec::new());
+        serde_json::to_writer(&mut buffer, self).map_err(|_| {
+            invalid("encoding", "authority receipt exceeds its encoding limit")
+        })?;
+        buffer.write_all(b"\n")?;
+        Ok(buffer.0)
     }
 
     /// Validate the complete receipt contract without filesystem I/O.
@@ -614,6 +641,95 @@ fn selection_error(code: &'static str) -> SearchError {
     }
 }
 
+struct ReceiptBuffer(Vec<u8>);
+
+impl Write for ReceiptBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > NativeGenerationReceipt::MAX_RECEIPT_BYTES.saturating_sub(self.0.len()) {
+            return Err(io::Error::other("authority receipt exceeds 64 KiB"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn new_receipt_path(path: &Path) -> SearchResult<PathBuf> {
+    let name = path.file_name().ok_or_else(|| {
+        invalid("destination", "receipt destination must name a new file")
+    })?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = fs::canonicalize(parent)?;
+    // Resolve parent aliases before checking every sealed ancestor. A new leaf
+    // inside a sealed cohort still changes its authenticated inventory.
+    for ancestor in parent.ancestors() {
+        for marker in [
+            "native.hybrid.json",
+            "native.snapshot.json",
+            "native.sharded.json",
+            "native.sharded-hybrid.json",
+            "FSFS-BUNDLE.json",
+            "AUTHORITY",
+        ] {
+            match fs::symlink_metadata(ancestor.join(marker)) {
+                Ok(_) => {
+                    return Err(invalid(
+                        "destination",
+                        "receipt destination is inside a sealed index; choose a sibling path",
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    let path = parent.join(name);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(invalid(
+            "destination",
+            "receipt destination already exists and will not be overwritten",
+        )),
+    }
+}
+
+pub(super) fn write_encoded_receipt(path: &Path, encoded: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let directory = File::open(parent)?;
+    let mut nonce = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    let staging = parent.join(format!(
+        ".native-receipt-{:032x}.tmp",
+        u128::from_be_bytes(nonce)
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&staging)?;
+    let published = file
+        .write_all(encoded)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::hard_link(&staging, path));
+    let cleanup = fs::remove_file(&staging);
+    published?;
+    directory.sync_all()?;
+    cleanup
+}
+
 #[cfg(test)]
 mod tests {
     use frankensearch_core::generation::{EmbeddingIdentityBundleV1, QuantizationFormat};
@@ -699,6 +815,60 @@ mod tests {
                 schema != NativeGenerationReceipt::SELECTION_ONLY_SCHEMA,
             );
         }
+    }
+
+    #[test]
+    fn public_receipt_write_preserves_wire_bytes_and_never_replaces_a_winner() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("selection.json");
+        let selected = receipt();
+        let mut expected = serde_json::to_vec(&selected).unwrap();
+        expected.push(b'\n');
+        selected.write_new(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        let reopened = NativeGenerationReceipt::read(&path).unwrap();
+        assert_eq!(reopened.recovery_attempt().unwrap(), selected.recovery_attempt().unwrap());
+        assert!(selected.write_new(&path).is_err());
+        // Exercise the final no-replace operation independently of the earlier
+        // existence check, as when another writer wins between those steps.
+        let error = write_encoded_receipt(&path, b"competing receipt\n").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn public_receipt_write_refuses_encoding_overflow_before_creating_any_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("selection.json");
+        let mut selected = receipt();
+        selected.root = PathBuf::from(format!("/{}", "x".repeat(NativeGenerationReceipt::MAX_RECEIPT_BYTES)));
+        assert!(selected.write_new(&path).is_err());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn public_receipt_write_refuses_sealed_ancestors_and_symlink_destinations() {
+        let directory = tempfile::tempdir().unwrap();
+        let sealed = directory.path().join("sealed");
+        let nested = sealed.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(sealed.join("AUTHORITY"), b"sealed").unwrap();
+        let alias = directory.path().join("alias");
+        std::os::unix::fs::symlink(&nested, &alias).unwrap();
+        let selected = receipt();
+        assert!(selected.write_new(&nested.join("selection.json")).is_err());
+        assert!(selected.write_new(&alias.join("selection.json")).is_err());
+        assert_eq!(fs::read_dir(&nested).unwrap().count(), 0);
+
+        let target = directory.path().join("winner.json");
+        selected.write_new(&target).unwrap();
+        let link = directory.path().join("receipt-link.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(selected.write_new(&link).is_err());
+        assert_eq!(fs::read(&link).unwrap(), fs::read(&target).unwrap());
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     }
 
     #[test]

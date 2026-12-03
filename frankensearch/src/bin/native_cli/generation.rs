@@ -21,11 +21,13 @@ use frankensearch::native_ann::builder::{
     NativeBuildPrecision, NativeBuildRetrieval, NativeBuiltExactGeneration, NativeIndexBuilder,
 };
 use frankensearch::native_ann::{
+    NativeGenerationPublication, NativePublicationError,
     NativeGenerationReceipt as Receipt, NativeGenerationSavedAttempt as SavedAttempt,
     NativeGenerationSnapshot, NativeGenerationTopology, NativeProgressiveSearch, NativeSearchPhase,
+    publish_native_generation, publish_prepared_native_generation,
 };
 use frankensearch::{
-    Cx, Embedder, GenerationActivationV1, GenerationCandidateV1, GenerationPublisherV1,
+    Cx, Embedder, GenerationCandidateV1, GenerationPublisherV1,
     IndexableDocument, ScoredResult, SearchError,
 };
 #[cfg(test)]
@@ -38,10 +40,12 @@ use frankensearch_core::generation::{
 use frankensearch_index::FsviV2IdentityBinding;
 use frankensearch_index::generation_root::authority_publisher::{
     AUTHORITY_PUBLISHER_LOCK_BYTES_V1, AttemptPermitV1, ExpectedAuthorityPairV1,
-    PublicationOutcomeV1, ReconcileOutcomeV1, WriterIdentityV1,
+    ReconcileOutcomeV1, WriterIdentityV1,
 };
+#[cfg(test)]
+use frankensearch_index::generation_root::authority_publisher::PublicationOutcomeV1;
 use frankensearch_index::generation_root::generation_reader::{
-    SnapshotOpenOutcomeV1, activation_manifest_path_v1, component_object_path_v1,
+    SnapshotOpenOutcomeV1, activation_manifest_path_v1,
 };
 use frankensearch_index::generation_root::{
     GENERATION_ROOT_AUTHORITY_FILE_BYTES, GenerationRootAnchorLayout, GenerationRootObjectWitness,
@@ -1446,9 +1450,7 @@ fn separate_destinations(paths: &[&Path]) -> Result<()> {
 }
 
 fn save_receipt(receipt: &Receipt, path: &Path) -> Result<()> {
-    receipt.validate()?;
-    let bytes = encode(receipt, MAX_RECEIPT_BYTES)?;
-    super::write_new_receipt(path, |file| file.write_all(&bytes))?;
+    receipt.write_new(path)?;
     Ok(())
 }
 
@@ -1496,6 +1498,28 @@ fn publication_error(
         payload["attempt"] = attempt_report(permit);
     }
     Box::new(PublicationFailure(payload))
+}
+
+fn shared_publication_error(error: NativePublicationError) -> Box<dyn Error + Send + Sync> {
+    if error.receipt().is_none() {
+        return Box::new(error);
+    }
+    let mut report = error.report();
+    report["schema"] = serde_json::json!(SCHEMA);
+    report["ok"] = serde_json::json!(false);
+    report["event"] = serde_json::json!(if error.reconciliation().is_some() {
+        "recovered"
+    } else {
+        "publication"
+    });
+    if error.reconciliation().is_some()
+        && let Some(fields) = report.as_object_mut()
+    {
+        // Preserve the existing reconciliation wire: the typed verdict owns
+        // recovery, and infrastructure Display bodies are not protocol fields.
+        fields.remove("reason");
+    }
+    Box::new(PublicationFailure(report))
 }
 
 struct PublishedGeneration {
@@ -1984,88 +2008,28 @@ fn stage_prepared_and_publish(
             |document| Ok(filter.matches(document)),
         )?)
     } else {
-        built.validate_candidate(cx, &candidate)?;
         None
     };
-    let mut publisher = GenerationPublisherV1::new(root, root_id, writer.writer_id, PROFILE)?;
-    let attempt = publisher.prepare_attempt(
-        &candidate,
-        expected,
-        new_generation(1)?.nonce,
-        new_generation(1)?.nonce,
-    )?;
-    let receipt = Receipt {
-        schema: if built.coverage() == VectorCohortCoverage::PartialQuality {
-            PARTIAL_QUALITY_RECEIPT_SCHEMA
-        } else if built.quality_binding().is_some() {
-            PROGRESSIVE_RECEIPT_SCHEMA
-        } else {
-            RECEIPT_SCHEMA
-        }
-        .to_owned(),
-        root: root_path.to_path_buf(),
-        root_id,
-        profile: PROFILE.as_str().to_owned(),
-        authority: candidate.authority().canonical_bytes().to_vec(),
-        generation: built.binding().generation(),
-        identity: built.binding().frozen_identity().clone(),
-        tier: built.metadata().vector_artifacts[0].embedder_tier,
-        quality_identity: built
-            .quality_binding()
-            .map(|binding| binding.frozen_identity().clone()),
-        quality_documents: if built.coverage() == VectorCohortCoverage::PartialQuality {
-            Some(
-                built
-                    .metadata()
-                    .vector_artifacts
-                    .iter()
-                    .find(|artifact| artifact.embedder_tier == EmbedderTierTag::Quality)
-                    .ok_or_else(|| bad("partial generation is missing its quality artifact"))?
-                    .vector_count,
-            )
-        } else {
-            None
-        },
-        documents: built.metadata().total_documents,
-        image_bytes: candidate.owned_image_bytes(),
-        attempt: Some(SavedAttempt::from_permit(&attempt, false)),
-    };
-    // Freeze the recovery/selection inputs before any authority mutation.
-    // Encoding is also preflighted before writing any candidate object.
-    receipt.validate()?;
-    encode(&receipt, MAX_RECEIPT_BYTES)?;
-    for (role, component) in candidate.manifest().components().iter() {
-        checkpoint(cx)?;
-        let bytes = built
-            .component_bytes(role)
-            .ok_or_else(|| bad("the generation builder omitted a declared component"))?;
-        root.stage_immutable_file(&component_object_path_v1(role, component.sha256)?, &bytes)?;
-    }
-    checkpoint(cx)?;
-    root.stage_immutable_file(
-        &activation_manifest_path_v1(candidate.authority().object_id)?,
-        candidate.manifest_bytes(),
-    )?;
-    root.revalidate()?;
-    save_receipt(&receipt, receipt_path)?;
-    let snapshot = publish_and_admit_with_reconciliation(
+    let published = publish_native_generation(
         cx,
-        &mut publisher,
-        &candidate,
-        &attempt,
-        &receipt,
-        max_image_bytes,
-        options.reconcile_unknown,
+        NativeGenerationPublication {
+            root,
+            root_path,
+            receipt_path,
+            built,
+            candidate: &candidate,
+            root_id,
+            expected,
+            writer_id: writer.writer_id,
+            attempt_id: new_generation(1)?.nonce,
+            idempotency_key: new_generation(1)?.nonce,
+            max_image_bytes,
+            reconcile_unknown: options.reconcile_unknown,
+        },
     )
-    .map_err(|mut error| {
-        // Only this boundary follows a successfully synced recovery receipt.
-        // Earlier staging failures must not advertise a usable saved attempt.
-        if let Some(failure) = error.downcast_mut::<PublicationFailure>() {
-            failure.0["receipt"] = serde_json::json!(receipt_path);
-        }
-        error
-    })?;
-    let snapshot = Arc::new(snapshot);
+    .map_err(shared_publication_error)?;
+    let receipt = published.receipt;
+    let snapshot = published.snapshot;
     // Binding only checks the sealed candidate identity; source, membership,
     // budgets and predicates are already complete. It performs no checkpoint.
     let scope = prepared_scope
@@ -2093,7 +2057,7 @@ fn stage_prepared_and_publish(
 
 fn publish_and_admit(
     cx: &Cx,
-    publisher: &mut GenerationPublisherV1<'_>,
+    root: &QualifiedGenerationRoot,
     candidate: &GenerationCandidateV1,
     attempt: &AttemptPermitV1,
     receipt: &Receipt,
@@ -2101,7 +2065,7 @@ fn publish_and_admit(
 ) -> Result<NativeGenerationSnapshot> {
     publish_and_admit_with_reconciliation(
         cx,
-        publisher,
+        root,
         candidate,
         attempt,
         receipt,
@@ -2112,115 +2076,23 @@ fn publish_and_admit(
 
 fn publish_and_admit_with_reconciliation(
     cx: &Cx,
-    publisher: &mut GenerationPublisherV1<'_>,
+    root: &QualifiedGenerationRoot,
     candidate: &GenerationCandidateV1,
     attempt: &AttemptPermitV1,
     receipt: &Receipt,
     max_image_bytes: usize,
     reconcile_unknown: bool,
 ) -> Result<NativeGenerationSnapshot> {
-    let result = publisher
-        .publish_prepared(
-            cx,
-            candidate,
-            attempt,
-            None,
-            u64::try_from(max_image_bytes)?,
-        )
-        .map_err(|error| {
-            let reason = if reconcile_unknown {
-                "publication_preflight_refused".to_owned()
-            } else {
-                error.to_string()
-            };
-            publication_error(receipt, "not_committed", "not_activated", &reason, None)
-        })?;
-    let activation = match result.publication {
-        PublicationOutcomeV1::NotCommitted(reason) => {
-            let reason = if reconcile_unknown {
-                "publication_not_committed".to_owned()
-            } else {
-                format!("{reason:?}")
-            };
-            return Err(publication_error(
-                receipt,
-                "not_committed",
-                "not_activated",
-                &reason,
-                None,
-            ));
-        }
-        PublicationOutcomeV1::CommitOutcomeUnknown(permit) if reconcile_unknown => {
-            // Exactly one reconciliation of this pending attempt. Never publish
-            // again, follow a successor, or replay against an unresolved head.
-            let reconciled = publisher
-                .reconcile_pending_with_budget(cx, None, u64::try_from(max_image_bytes)?)
-                .map_err(|_| {
-                    publication_error(
-                        receipt,
-                        "unknown",
-                        "not_activated",
-                        "reconciliation_required",
-                        Some(&permit),
-                    )
-                })?
-                .ok_or_else(|| {
-                    publication_error(
-                        receipt,
-                        "unknown",
-                        "not_activated",
-                        "reconciliation_required",
-                        Some(&permit),
-                    )
-                })?;
-            if matches!(
-                reconciled.reconciliation,
-                ReconcileOutcomeV1::Committed { .. }
-            ) {
-                reconciled.activation
-            } else {
-                let mut report =
-                    reconciliation_report(receipt, &permit, &reconciled.reconciliation);
-                report["ok"] = serde_json::json!(false);
-                // The typed reconciliation code is sufficient. An infrastructure
-                // error's Display body is not part of the recovery protocol.
-                if let Some(fields) = report.as_object_mut() {
-                    fields.remove("reason");
-                }
-                return Err(Box::new(PublicationFailure(report)));
-            }
-        }
-        PublicationOutcomeV1::CommitOutcomeUnknown(permit) => {
-            return Err(publication_error(
-                receipt,
-                "unknown",
-                "not_activated",
-                "reconciliation_required",
-                Some(&permit),
-            ));
-        }
-        PublicationOutcomeV1::Committed { .. } => result.activation,
-    };
-    let Some(GenerationActivationV1::Installed(opened)) = activation else {
-        return Err(publication_error(
-            receipt,
-            "committed",
-            "not_activated",
-            "snapshot_activation_deferred_or_refused",
-            None,
-        ));
-    };
-    receipt
-        .admit_opened(cx, opened, max_image_bytes)
-        .map_err(|_| {
-            publication_error(
-                receipt,
-                "committed",
-                "not_activated",
-                "engine_admission_refused",
-                None,
-            )
-        })
+    publish_prepared_native_generation(
+        cx,
+        root,
+        candidate,
+        attempt,
+        receipt,
+        max_image_bytes,
+        reconcile_unknown,
+    )
+    .map_err(shared_publication_error)
 }
 
 async fn index(
@@ -3364,7 +3236,7 @@ fn rollback(cx: &Cx, options: &Options, output: &mut impl Write) -> Result<()> {
     if candidate.owned_image_bytes() > u64::try_from(options.max_image_bytes)? {
         return Err(bad("rollback generation exceeds the encoded-image budget"));
     }
-    let mut publisher =
+    let publisher =
         GenerationPublisherV1::new(&root, selected.root_id, writer.writer_id, PROFILE)?;
     let attempt = publisher.prepare_attempt(
         &candidate,
@@ -3411,7 +3283,7 @@ fn rollback(cx: &Cx, options: &Options, output: &mut impl Write) -> Result<()> {
     save_receipt(&receipt, &receipt_path)?;
     publish_and_admit(
         cx,
-        &mut publisher,
+        &root,
         &candidate,
         &attempt,
         &receipt,
