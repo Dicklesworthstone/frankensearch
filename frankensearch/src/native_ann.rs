@@ -59,9 +59,9 @@ pub use generation::{
 };
 #[cfg(feature = "quill")]
 pub use publication::{
-    NativeGenerationPublication, NativePublicationError, NativePublishedGeneration,
-    NativeRecoveredGeneration, publish_native_generation, publish_prepared_native_generation,
-    recover_native_generation,
+    NativeGenerationPublication, NativeGenerationRollback, NativePublicationError,
+    NativePublishedGeneration, NativeRecoveredGeneration, publish_native_generation,
+    publish_prepared_native_generation, recover_native_generation, rollback_native_generation,
 };
 #[cfg(feature = "quill")]
 pub use quill::NativeQuillSnapshot;

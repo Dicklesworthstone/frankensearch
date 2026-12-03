@@ -75,20 +75,21 @@ pub(super) fn recovery_failure(source: SearchError, receipt: &Path) -> SearchErr
     preserve_outcome(source, output)
 }
 
-pub(super) fn recovery_delivery_failure(
+pub(super) fn authority_delivery_failure(
     source: SearchError,
     report: serde_json::Value,
     receipt: &Path,
+    message: &'static str,
 ) -> SearchError {
     let mut report = with_receipt(report, receipt);
     report["reason"] = serde_json::json!("result_delivery_failed");
     let mut output = OutputError::new(
         OutputErrorCode::SUBSYSTEM_ERROR,
-        "Native authority recovery finished, but its result could not be delivered.",
+        message,
         exit_code_for(&source),
     )
     .with_suggestion(format!(
-        "Repeat fsfs recover --authority-receipt PATH to inspect the same saved attempt. Receipt: {}",
+        "Use fsfs recover --authority-receipt PATH to inspect the same saved attempt. Receipt: {}",
         terminal_safe(&receipt.to_string_lossy()),
     ));
     output.authority_publication = Some(report);
@@ -189,6 +190,13 @@ impl FsfsRuntime {
                 writer,
             )
         })
-        .map_err(|source| recovery_delivery_failure(source, outcome, receipt_path))
+        .map_err(|source| {
+            authority_delivery_failure(
+                source,
+                outcome,
+                receipt_path,
+                "Native authority recovery finished, but its result could not be delivered.",
+            )
+        })
     }
 }

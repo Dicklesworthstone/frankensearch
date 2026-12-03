@@ -356,7 +356,11 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
     let authority_model_free_requested = runtime_cli_input.authority_receipt.is_some()
         && matches!(
             command,
-            CliCommand::Status | CliCommand::Doctor | CliCommand::Delete | CliCommand::Recover
+            CliCommand::Status
+                | CliCommand::Doctor
+                | CliCommand::Delete
+                | CliCommand::Recover
+                | CliCommand::Rollback
         );
     if source_recovery_requested && !runtime_cli_input.acquire_models {
         // Ordinary source recovery remains local. Explicit model acquisition
@@ -414,6 +418,7 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
                 | CliCommand::Status
                 | CliCommand::Doctor
                 | CliCommand::Recover
+                | CliCommand::Rollback
                 | CliCommand::Explain
                 | CliCommand::Watch
                 | CliCommand::AppendBatch
@@ -978,6 +983,7 @@ const fn cli_command_name(command: CliCommand) -> &'static str {
         CliCommand::Download => "download-models",
         CliCommand::Doctor => "doctor",
         CliCommand::Recover => "recover",
+        CliCommand::Rollback => "rollback",
         CliCommand::Update => "update",
         CliCommand::Completions => "completions",
         CliCommand::Uninstall => "uninstall",

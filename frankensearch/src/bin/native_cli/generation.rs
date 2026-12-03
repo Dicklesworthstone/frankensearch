@@ -21,10 +21,11 @@ use frankensearch::native_ann::builder::{
     NativeBuildPrecision, NativeBuildRetrieval, NativeBuiltExactGeneration, NativeIndexBuilder,
 };
 use frankensearch::native_ann::{
-    NativeGenerationPublication, NativeGenerationReceipt as Receipt,
+    NativeGenerationPublication, NativeGenerationReceipt as Receipt, NativeGenerationRollback,
     NativeGenerationSavedAttempt as SavedAttempt, NativeGenerationSnapshot,
     NativeGenerationTopology, NativeProgressiveSearch, NativePublicationError, NativeSearchPhase,
     publish_native_generation, publish_prepared_native_generation, recover_native_generation,
+    rollback_native_generation,
 };
 use frankensearch::{
     Cx, Embedder, GenerationCandidateV1, GenerationPublisherV1, IndexableDocument, ScoredResult,
@@ -45,9 +46,7 @@ use frankensearch_index::generation_root::authority_publisher::{
 use frankensearch_index::generation_root::authority_publisher::{
     PublicationOutcomeV1, ReconcileOutcomeV1,
 };
-use frankensearch_index::generation_root::generation_reader::{
-    SnapshotOpenOutcomeV1, activation_manifest_path_v1,
-};
+use frankensearch_index::generation_root::generation_reader::activation_manifest_path_v1;
 use frankensearch_index::generation_root::{
     GENERATION_ROOT_AUTHORITY_FILE_BYTES, GenerationRootAnchorLayout, GenerationRootObjectWitness,
     QualifiedGenerationRoot,
@@ -90,7 +89,6 @@ const PARTIAL_QUALITY_RECEIPT_SCHEMA: &str = Receipt::PARTIAL_QUALITY_SCHEMA;
 const SELECTION_ONLY_RECEIPT_SCHEMA: &str = Receipt::SELECTION_ONLY_SCHEMA;
 const DEFAULT_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_AUTHORITY_MUTATIONS: usize = 1_000;
-const MAX_HISTORY_HOPS: u64 = Receipt::MAX_HISTORY_HOPS;
 const PROFILE: GenerationRootSecurityProfileV1 = Receipt::PROFILE;
 const HELP: &str = "Fixed AUTHORITY search (explicit fast, quality, full, or partial topology)\n\n\
   authority-index --root NEW_ROOT --work-dir NEW_DIR --receipt NEW_JSON\n\
@@ -1350,15 +1348,6 @@ fn open_read_selection(
             }
             Box::new(error) as Box<dyn Error + Send + Sync>
         })
-}
-
-fn history_image_budget(current: &NativeGenerationSnapshot, max_image_bytes: usize) -> Result<u64> {
-    let retained = current.retained_snapshot();
-    retained
-        .retained_image_bytes()
-        .and_then(|used| u64::try_from(max_image_bytes).ok()?.checked_sub(used))
-        .filter(|remaining| *remaining > 0)
-        .ok_or_else(|| serve_refused("historical_image_budget_exceeded"))
 }
 
 fn annotate_selection(response: &mut serde_json::Value, snapshot: &NativeGenerationSnapshot) {
@@ -3168,127 +3157,20 @@ fn rollback(cx: &Cx, options: &Options, output: &mut impl Write) -> Result<()> {
             .as_deref()
             .ok_or_else(|| bad("missing rollback target receipt"))?,
     )?;
-    if selected.root != target.root
-        || selected.root_id != target.root_id
-        || selected.profile != target.profile
-    {
-        return Err(bad(
-            "rollback receipts must select the same root and security profile",
-        ));
-    }
-    // Quality completion and explicit coverage transitions can change topology.
-    // Restore the target's independently admitted tiers rather than requiring
-    // the current shape. The exact ancestry walk and target admission below
-    // still verify every producer, component and coverage claim before staging.
     let receipt_path = new_path(&options.receipt)?;
-    separate_destinations(&[&selected.root, &receipt_path])?;
-    let root = admit_root(&selected.root)?;
-    let expected_current = selected.authority()?;
-    expected_current.next_sequence()?;
-    // The default route still requires a complete current reader. Recovery is
-    // an explicit alternative, never a fallback from a failed ordinary open.
-    let current = if options.allow_damaged_current {
-        None
-    } else {
-        Some(selected.open_on_root(cx, &root, options.max_image_bytes)?)
-    };
-    checkpoint(cx)?;
-    let target_budget = u64::try_from(options.max_image_bytes)?.min(target.image_bytes);
-    let opened = match &current {
-        Some(current) => root.open_historical_generation_snapshot_with_budget(
-            current.retained_snapshot(),
-            target.authority()?,
-            MAX_HISTORY_HOPS,
-            history_image_budget(current, options.max_image_bytes)?,
-        )?,
-        None => {
-            // Charge the current and intermediate control manifests plus the
-            // target's complete images against one cap. The target receipt's
-            // narrower image bound is independently enforced during admission.
-            root.open_historical_generation_for_recovery_with_budget(
-                selected.root_id,
-                expected_current,
-                selected.generation,
-                target.authority()?,
-                MAX_HISTORY_HOPS,
-                u64::try_from(options.max_image_bytes)?,
-            )?
-        }
-    };
-    checkpoint(cx)?;
-    let SnapshotOpenOutcomeV1::Opened(opened) = opened else {
-        return Err(bad(&format!(
-            "rollback target admission refused: {opened:?}"
-        )));
-    };
-    let predecessor = target.admit_opened(cx, opened, usize::try_from(target_budget)?)?;
-    let writer = WriterIdentityV1::for_current_process()?;
-    let object_id = new_generation(1)?.nonce;
-    let mut hasher = Sha256::new();
-    hasher.update(b"frankensearch.native.authority-rollback.v1");
-    hasher.update(writer.writer_id);
-    hasher.update(writer.nonce);
-    hasher.update(object_id);
-    let fence = hasher.finalize().into();
-    let candidate = match &current {
-        Some(current) => predecessor.rollback_candidate(cx, current, object_id, fence)?,
-        None => predecessor.rollback_selected_predecessor_candidate(cx, object_id, fence)?,
-    };
-    if candidate.owned_image_bytes() > u64::try_from(options.max_image_bytes)? {
-        return Err(bad("rollback generation exceeds the encoded-image budget"));
-    }
-    let publisher = GenerationPublisherV1::new(&root, selected.root_id, writer.writer_id, PROFILE)?;
-    let attempt = publisher.prepare_attempt(
-        &candidate,
-        // The target snapshot carries the actual current pair that authorized
-        // predecessor selection, even when current components were unreadable.
-        predecessor.retained_snapshot().authority_pair(),
-        new_generation(1)?.nonce,
-        new_generation(1)?.nonce,
-    )?;
-    let receipt = Receipt {
-        schema: if target.quality_documents.is_some() {
-            PARTIAL_QUALITY_RECEIPT_SCHEMA
-        } else if target.quality_identity.is_some() {
-            PROGRESSIVE_RECEIPT_SCHEMA
-        } else {
-            RECEIPT_SCHEMA
-        }
-        .to_owned(),
-        root: selected.root.clone(),
-        root_id: selected.root_id,
-        profile: selected.profile.clone(),
-        authority: candidate.authority().canonical_bytes().to_vec(),
-        generation: target.generation,
-        identity: target.identity.clone(),
-        tier: target.tier,
-        quality_identity: target.quality_identity.clone(),
-        quality_documents: target.quality_documents,
-        documents: target.documents,
-        // The new activation manifest can be larger than the target's old
-        // genesis manifest even though every component image is unchanged.
-        image_bytes: candidate.owned_image_bytes(),
-        attempt: Some(SavedAttempt::from_permit(&attempt, false)),
-    };
-    receipt.validate()?;
-    encode(&receipt, MAX_RECEIPT_BYTES)?;
-    checkpoint(cx)?;
-    // The target's exact component objects were independently admitted above.
-    // Only this new activation manifest is staged; no component is rewritten.
-    root.stage_immutable_file(
-        &activation_manifest_path_v1(candidate.authority().object_id)?,
-        candidate.manifest_bytes(),
-    )?;
-    root.revalidate()?;
-    save_receipt(&receipt, &receipt_path)?;
-    publish_and_admit(
+    let published = rollback_native_generation(
         cx,
-        &root,
-        &candidate,
-        &attempt,
-        &receipt,
-        options.max_image_bytes,
-    )?;
+        NativeGenerationRollback {
+            current: &selected,
+            target: &target,
+            receipt_path: &receipt_path,
+            max_image_bytes: options.max_image_bytes,
+            allow_damaged_current: options.allow_damaged_current,
+            reconcile_unknown: false,
+        },
+    )
+    .map_err(shared_publication_error)?;
+    let receipt = &published.receipt;
     let mut report = serde_json::json!({
         "schema": SCHEMA, "ok": true, "event": "rolled_back", "publication": "committed",
         "serving": "activated", "receipt": receipt_path, "replaces": selected.authority,
@@ -3300,15 +3182,19 @@ fn rollback(cx: &Cx, options: &Options, output: &mut impl Write) -> Result<()> {
         },
         "selection": receipt,
     });
-    annotate_snapshot_retrieval(&mut report, &predecessor, None);
+    annotate_snapshot_retrieval(&mut report, &published.snapshot, None);
     emit(output, &report).map_err(|_| {
-        publication_error(
-            &receipt,
+        let mut error = publication_error(
+            receipt,
             "committed",
             "activated",
             "result_delivery_failed",
             None,
-        )
+        );
+        if let Some(failure) = error.downcast_mut::<PublicationFailure>() {
+            failure.0["receipt"] = serde_json::json!(receipt_path);
+        }
+        error
     })
 }
 

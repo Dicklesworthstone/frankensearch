@@ -129,6 +129,8 @@ pub enum CliCommand {
     Doctor,
     /// Reconcile one saved native-authority publication attempt without republishing.
     Recover,
+    /// Publish an authenticated retained native generation as a new authority.
+    Rollback,
     /// Self-update the fsfs binary.
     Update,
     /// Generate shell completion scripts.
@@ -167,6 +169,7 @@ impl CliCommand {
         "download-models",
         "doctor",
         "recover",
+        "rollback",
         "update",
         "completions",
         "uninstall",
@@ -208,17 +211,19 @@ pub struct CliInput {
     pub query: Option<String>,
     /// Search, build, or diagnose the independently admitted quality vector tier.
     pub quality_only: bool,
-    /// Explicit trusted native fixed-authority receipt for reads, deletion or recovery.
+    /// Explicit trusted native fixed-authority receipt for reads, mutation or recovery.
     pub authority_receipt: Option<PathBuf>,
     /// Independently trusted current receipt when searching an authenticated ancestor.
     pub authority_current_receipt: Option<PathBuf>,
+    /// Trusted retained target receipt for a native authority rollback.
+    pub authority_target_receipt: Option<PathBuf>,
     /// Native receipt query mode: lexical, fast, quality, full, or partial.
     pub authority_mode: Option<String>,
     /// Maximum authenticated component bytes admitted for a native operation.
     pub authority_max_image_bytes: Option<usize>,
     /// Maximum retained source bytes hydrated for a native result page, doctor check or deletion.
     pub authority_max_source_bytes: Option<usize>,
-    /// New durable selection/recovery receipt for an authority deletion successor.
+    /// New durable selection/recovery receipt for an authority deletion or rollback.
     pub authority_output_receipt: Option<PathBuf>,
     /// New private work directory for constructing an authority deletion successor.
     pub authority_work_dir: Option<PathBuf>,
@@ -226,6 +231,8 @@ pub struct CliInput {
     pub authority_source_high: Option<u64>,
     /// Explicitly permit a deletion to change partial-quality tier topology.
     pub authority_allow_coverage_transition: bool,
+    /// Explicitly permit rollback from intact current controls with damaged component images.
+    pub authority_allow_damaged_current: bool,
     /// Explicitly rebuild a complete store from these sources before searching.
     /// Models must already be available unless acquisition is explicitly requested.
     pub recover_source: Option<PathBuf>,
@@ -340,9 +347,10 @@ impl CliInput {
     }
 
     pub(crate) fn authority_selection_requested(&self) -> bool {
-        self.command == CliCommand::Recover
+        matches!(self.command, CliCommand::Recover | CliCommand::Rollback)
             || self.authority_receipt.is_some()
             || self.authority_current_receipt.is_some()
+            || self.authority_target_receipt.is_some()
             || self.authority_mode.is_some()
             || self.authority_max_image_bytes.is_some()
             || self.authority_max_source_bytes.is_some()
@@ -350,16 +358,18 @@ impl CliInput {
             || self.authority_work_dir.is_some()
             || self.authority_source_high.is_some()
             || self.authority_allow_coverage_transition
+            || self.authority_allow_damaged_current
     }
 
     pub(crate) fn validate_authority_selection(&self) -> SearchResult<()> {
         if !self.authority_selection_requested() {
             return Ok(());
         }
-        let deletion_options_requested = self.authority_output_receipt.is_some()
-            || self.authority_work_dir.is_some()
+        let deletion_options_requested = self.authority_work_dir.is_some()
             || self.authority_source_high.is_some()
             || self.authority_allow_coverage_transition;
+        let rollback_options_requested =
+            self.authority_target_receipt.is_some() || self.authority_allow_damaged_current;
         let search_options_requested = self.authority_mode.is_some()
             || self.query.is_some()
             || self.result_id.is_some()
@@ -379,9 +389,31 @@ impl CliInput {
                 | CliCommand::Doctor
                 | CliCommand::Delete
                 | CliCommand::Recover
+                | CliCommand::Rollback
         ) {
             Some(
-                "--authority-receipt supports search, status, doctor, delete and recover; explain, indexing, watch, serve and daemon commands are not supported",
+                "--authority-receipt supports search, status, doctor, delete, recover and rollback; explain, indexing, watch, serve and daemon commands are not supported",
+            )
+        } else if self.command != CliCommand::Rollback && rollback_options_requested {
+            Some("authority target receipt and damaged-current consent require rollback")
+        } else if self.command == CliCommand::Rollback
+            && (self.authority_target_receipt.is_none() || self.authority_output_receipt.is_none())
+        {
+            Some(
+                "authority rollback requires --authority-target-receipt PATH and --authority-output-receipt PATH",
+            )
+        } else if self.command == CliCommand::Rollback && self.authority_current_receipt.is_some() {
+            Some(
+                "authority rollback takes its current receipt from --authority-receipt; omit --authority-current-receipt",
+            )
+        } else if self.command == CliCommand::Rollback && self.authority_max_source_bytes.is_some()
+        {
+            Some(
+                "authority rollback reuses authenticated component images without source hydration; omit --authority-max-source-bytes",
+            )
+        } else if self.command == CliCommand::Rollback && search_options_requested {
+            Some(
+                "authority rollback selects one authenticated retained generation; query, ranking, filtering and streaming options are not applicable",
             )
         } else if self.command == CliCommand::Recover && self.authority_current_receipt.is_some() {
             Some(
@@ -395,9 +427,13 @@ impl CliInput {
             Some(
                 "authority recover reconciles one saved publication attempt; query, ranking, filtering and streaming options are not applicable",
             )
+        } else if !matches!(self.command, CliCommand::Delete | CliCommand::Rollback)
+            && self.authority_output_receipt.is_some()
+        {
+            Some("--authority-output-receipt requires an authority delete or rollback operation")
         } else if self.command != CliCommand::Delete && deletion_options_requested {
             Some(
-                "authority output receipt, work directory, source checkpoint and coverage transition options require delete",
+                "authority work directory, source checkpoint and coverage transition options require delete",
             )
         } else if self.command == CliCommand::Delete
             && (self.authority_output_receipt.is_none()
@@ -428,6 +464,7 @@ impl CliInput {
         } else if [
             &self.authority_receipt,
             &self.authority_current_receipt,
+            &self.authority_target_receipt,
             &self.authority_output_receipt,
             &self.authority_work_dir,
         ]
@@ -1265,14 +1302,16 @@ where
             }
             "--authority-receipt"
             | "--authority-current-receipt"
+            | "--authority-target-receipt"
             | "--authority-output-receipt"
             | "--authority-work-dir" => {
                 let value = expect_value(&tokens, idx, flag)?;
-                if (command == CliCommand::Recover
+                if (matches!(command, CliCommand::Recover | CliCommand::Rollback)
                     || matches!(flag, "--authority-output-receipt" | "--authority-work-dir"))
                     && (value.is_empty()
                         || is_known_cli_flag(value)
-                        || (command == CliCommand::Recover && value.starts_with("--authority-")))
+                        || (matches!(command, CliCommand::Recover | CliCommand::Rollback)
+                            && value.starts_with("--authority-")))
                 {
                     return Err(SearchError::InvalidConfig {
                         field: "cli.authority_receipt".into(),
@@ -1283,6 +1322,7 @@ where
                 let slot = match flag {
                     "--authority-receipt" => &mut input.authority_receipt,
                     "--authority-current-receipt" => &mut input.authority_current_receipt,
+                    "--authority-target-receipt" => &mut input.authority_target_receipt,
                     "--authority-output-receipt" => &mut input.authority_output_receipt,
                     _ => &mut input.authority_work_dir,
                 };
@@ -1329,6 +1369,23 @@ where
                     field: "cli.authority_allow_coverage_transition".into(),
                     value: value.into(),
                     reason: "--authority-allow-coverage-transition takes no value; use the bare flag to authorize a coverage transition, or omit it".into(),
+                });
+            }
+            "--authority-allow-damaged-current" => {
+                if std::mem::replace(&mut input.authority_allow_damaged_current, true) {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.authority_allow_damaged_current".into(),
+                        value: flag.into(),
+                        reason: "supply --authority-allow-damaged-current only once".into(),
+                    });
+                }
+                idx += 1;
+            }
+            value if value.starts_with("--authority-allow-damaged-current=") => {
+                return Err(SearchError::InvalidConfig {
+                    field: "cli.authority_allow_damaged_current".into(),
+                    value: value.into(),
+                    reason: "--authority-allow-damaged-current takes no value; use the bare flag to authorize rollback without current component images, or omit it".into(),
                 });
             }
             "--authority-mode" => {
@@ -1583,6 +1640,7 @@ fn parse_command(token: &str) -> SearchResult<CliCommand> {
         "download-models" | "download" | "dl" => Ok(CliCommand::Download),
         "doctor" | "doc" => Ok(CliCommand::Doctor),
         "recover" => Ok(CliCommand::Recover),
+        "rollback" => Ok(CliCommand::Rollback),
         "update" | "up" => Ok(CliCommand::Update),
         "completions" | "comp" => Ok(CliCommand::Completions),
         "uninstall" | "rm" => Ok(CliCommand::Uninstall),
@@ -1724,7 +1782,10 @@ fn split_long_flag_values(tokens: Vec<String>) -> Vec<String> {
             && flag.starts_with("--")
             && !matches!(
                 flag,
-                "--acquire-models" | "--previous" | "--authority-allow-coverage-transition"
+                "--acquire-models"
+                    | "--previous"
+                    | "--authority-allow-coverage-transition"
+                    | "--authority-allow-damaged-current"
             )
             && is_known_cli_flag(flag)
         {
@@ -1743,6 +1804,7 @@ fn is_known_cli_flag(token: &str) -> bool {
     token.starts_with("--acquire-models=")
         || token.starts_with("--previous=")
         || token.starts_with("--authority-allow-coverage-transition=")
+        || token.starts_with("--authority-allow-damaged-current=")
         || matches!(
             token,
             "--roots"
@@ -1795,6 +1857,7 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--index-dir"
                 | "--authority-receipt"
                 | "--authority-current-receipt"
+                | "--authority-target-receipt"
                 | "--authority-mode"
                 | "--authority-max-image-bytes"
                 | "--authority-max-source-bytes"
@@ -1802,6 +1865,7 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--authority-work-dir"
                 | "--authority-source-high"
                 | "--authority-allow-coverage-transition"
+                | "--authority-allow-damaged-current"
                 | "--generation"
                 | "--previous"
                 | "--manifest-sha256"
@@ -2225,6 +2289,212 @@ mod tests {
         assert!(deletion.validate_authority_selection().is_err());
         input.authority_receipt = Some(PathBuf::new());
         assert!(input.validate_authority_selection().is_err());
+    }
+
+    fn authority_rollback_arguments() -> Vec<&'static str> {
+        vec![
+            "rollback",
+            "--authority-receipt=current.json",
+            "--authority-target-receipt=retained.json",
+            "--authority-output-receipt=rollback.json",
+        ]
+    }
+
+    #[test]
+    fn authority_rollback_accepts_only_explicit_receipts_and_damaged_current_consent() {
+        for format in ["table", "json", "jsonl", "toon", "csv"] {
+            for allow_damaged in [false, true] {
+                let mut arguments = authority_rollback_arguments();
+                arguments.extend(["--format", format, "--authority-max-image-bytes=1048576"]);
+                if allow_damaged {
+                    arguments.push("--authority-allow-damaged-current");
+                }
+                let input = parse_cli_args(arguments).unwrap();
+                assert_eq!(input.command, CliCommand::Rollback);
+                assert!(input.authority_selection_requested());
+                assert_eq!(
+                    input.authority_receipt.as_deref(),
+                    Some(Path::new("current.json"))
+                );
+                assert_eq!(
+                    input.authority_target_receipt.as_deref(),
+                    Some(Path::new("retained.json"))
+                );
+                assert_eq!(
+                    input.authority_output_receipt.as_deref(),
+                    Some(Path::new("rollback.json"))
+                );
+                assert_eq!(input.authority_max_image_bytes, Some(1_048_576));
+                assert_eq!(input.authority_allow_damaged_current, allow_damaged);
+                assert!(input.authority_current_receipt.is_none());
+                assert!(input.authority_work_dir.is_none());
+                assert!(input.authority_source_high.is_none());
+                assert!(!input.daemon);
+                assert!(!input.stream);
+            }
+        }
+        let separated = parse_cli_args([
+            "rollback",
+            "--authority-receipt",
+            "current.json",
+            "--authority-target-receipt",
+            "retained.json",
+            "--authority-output-receipt",
+            "rollback.json",
+            "--offline",
+        ])
+        .unwrap();
+        assert!(separated.authority_max_image_bytes.is_none());
+        assert!(!separated.authority_allow_damaged_current);
+    }
+
+    #[test]
+    fn authority_rollback_refuses_missing_empty_duplicate_or_implicit_authorizations() {
+        for required in [
+            "--authority-receipt=",
+            "--authority-target-receipt=",
+            "--authority-output-receipt=",
+        ] {
+            let arguments = authority_rollback_arguments()
+                .into_iter()
+                .filter(|argument| !argument.starts_with(required))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+            for replacement in [required.to_owned(), format!("{required}--offline")] {
+                let mut malformed = arguments.clone();
+                malformed.push(replacement);
+                assert!(parse_cli_args(malformed.clone()).is_err(), "{malformed:?}");
+            }
+        }
+        assert!(parse_cli_args(["rollback"]).is_err());
+        for extra in [
+            vec!["--authority-receipt=other.json"],
+            vec!["--authority-target-receipt=other.json"],
+            vec!["--authority-output-receipt=other.json"],
+            vec!["--authority-max-image-bytes=0"],
+            vec!["--authority-max-image-bytes=-1"],
+            vec![
+                "--authority-max-image-bytes=4096",
+                "--authority-max-image-bytes=8192",
+            ],
+            vec![
+                "--authority-allow-damaged-current",
+                "--authority-allow-damaged-current",
+            ],
+            vec!["--authority-allow-damaged-current=false"],
+            vec!["--authority-allow-damaged-current=true"],
+            vec!["--authority-allow-damaged-current="],
+        ] {
+            let mut arguments = authority_rollback_arguments();
+            arguments.extend(extra);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        for flag in [
+            "--authority-allow-damaged-current=false",
+            "--authority-allow-damaged-current=true",
+        ] {
+            assert!(parse_cli_args(["search", flag, "query"]).is_err());
+            let literal = parse_cli_args(["search", "--", flag]).unwrap();
+            assert_eq!(literal.query.as_deref(), Some(flag));
+            assert!(!literal.authority_selection_requested());
+        }
+    }
+
+    #[test]
+    fn authority_rollback_refuses_search_deletion_and_legacy_recovery_options() {
+        for extra in [
+            vec!["--authority-current-receipt=other-current.json"],
+            vec!["--authority-max-source-bytes=4096"],
+            vec!["--authority-work-dir=work"],
+            vec!["--authority-source-high=9"],
+            vec!["--authority-allow-coverage-transition"],
+            vec!["--authority-mode=lexical"],
+            vec!["--previous"],
+            vec!["--generation=old"],
+            vec!["--manifest-sha256=00000000"],
+            vec!["--index-dir=store"],
+            vec!["--resume-file=preparation.json"],
+            vec!["--apply"],
+            vec!["--prepare"],
+            vec!["--repair-vectors"],
+            vec!["--confirm-durability"],
+            vec!["--recover-source=sources"],
+            vec!["--acquire-models"],
+            vec!["--model=selected-model"],
+            vec!["--query=query"],
+            vec!["--filter=path:src"],
+            vec!["--limit=10"],
+            vec!["--explain"],
+            vec!["--no-explain"],
+            vec!["--rerank"],
+            vec!["--no-rerank"],
+            vec!["--ranking-priors"],
+            vec!["--no-ranking-priors"],
+            vec!["--fast-only"],
+            vec!["--no-fast-only"],
+            vec!["--quality-only"],
+            vec!["--stream", "--format=jsonl"],
+            vec!["--daemon"],
+            vec!["--daemon-socket=socket"],
+            vec!["--roots=sources"],
+            vec!["--exclude=vendor"],
+            vec!["--watch"],
+            vec!["--full"],
+            vec!["--complete-quality"],
+            vec!["--prefix"],
+            vec!["--file=batch.jsonl"],
+            vec!["document-id"],
+        ] {
+            let mut arguments = authority_rollback_arguments();
+            arguments.extend(extra);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn authority_rollback_options_require_the_native_rollback_command_even_programmatically() {
+        for flag in [
+            "--authority-target-receipt=retained.json",
+            "--authority-allow-damaged-current",
+        ] {
+            for command in ["search", "status", "doctor", "recover", "delete"] {
+                let mut arguments = vec![command];
+                if command == "search" {
+                    arguments.push("query");
+                } else if command == "delete" {
+                    arguments.push("document-id");
+                }
+                arguments.push(flag);
+                assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+                arguments.push("--authority-receipt=current.json");
+                assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+            }
+        }
+        let missing = CliInput {
+            command: CliCommand::Rollback,
+            ..CliInput::default()
+        };
+        assert!(missing.authority_selection_requested());
+        assert!(missing.validate_authority_selection().is_err());
+        let valid = parse_cli_args(authority_rollback_arguments()).unwrap();
+        for name in CliCommand::ALL_NAMES {
+            let command = parse_command(name).unwrap();
+            if command != CliCommand::Rollback {
+                let mut other = valid.clone();
+                other.command = command;
+                assert!(other.validate_authority_selection().is_err(), "{name}");
+            }
+        }
+        let mut query = valid.clone();
+        query.query = Some("query".into());
+        assert!(query.validate_authority_selection().is_err());
+        let mut deletion = valid.clone();
+        deletion.delete_ids = vec!["document-id".into()];
+        assert!(deletion.validate_authority_selection().is_err());
+        let mut empty_target = valid;
+        empty_target.authority_target_receipt = Some(PathBuf::new());
+        assert!(empty_target.validate_authority_selection().is_err());
     }
 
     fn authority_delete_arguments() -> Vec<&'static str> {
@@ -4214,6 +4484,12 @@ mod tests {
                 "completions" => parse_cli_args(["completions", "bash"]),
                 "delete" => parse_cli_args(["delete", "doc-id"]),
                 "recover" => parse_cli_args(["recover", "--authority-receipt", "attempt.json"]),
+                "rollback" => parse_cli_args([
+                    "rollback",
+                    "--authority-receipt=current.json",
+                    "--authority-target-receipt=retained.json",
+                    "--authority-output-receipt=rollback.json",
+                ]),
                 _ => parse_cli_args([*name]),
             };
             let _input = parsed.expect(name);

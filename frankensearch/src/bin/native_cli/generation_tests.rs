@@ -5485,6 +5485,7 @@ mod warm_authority {
             assert_eq!(failure["publication"], "committed");
             assert_eq!(failure["serving"], "activated");
             assert_eq!(failure["reason"], "result_delivery_failed");
+            assert_eq!(failure["receipt"], serde_json::json!(options.receipt));
             assert_eq!(provider.calls.load(Ordering::Relaxed), calls);
             let restored = Receipt::read(&options.receipt).unwrap();
             assert_eq!(restored.generation, target.generation);
@@ -5601,7 +5602,18 @@ mod warm_authority {
                     }
                 }
                 let mut output = Vec::new();
-                assert!(rollback(&cx, &options, &mut output).is_err(), "{label}");
+                let error = rollback(&cx, &options, &mut output).unwrap_err();
+                // Malformed profiles fail while reading the trust input. Every
+                // admitted receipt reaches the shared library and preserves
+                // definite non-commit without advertising an unsaved receipt.
+                if label != "profile" {
+                    let failure = error
+                        .downcast_ref::<NativePublicationError>()
+                        .expect("shared rollback preflight must retain typed commit knowledge");
+                    assert_eq!(failure.publication(), "not_committed", "{label}");
+                    assert_eq!(failure.serving(), "not_activated", "{label}");
+                    assert!(failure.recovery_receipt().is_none(), "{label}");
+                }
                 assert!(output.is_empty(), "{label}");
                 assert!(!options.receipt.exists(), "{label}");
                 assert_eq!(
@@ -5657,6 +5669,7 @@ mod warm_authority {
             let failure = publication_failure(error.as_ref()).unwrap();
             assert_eq!(failure["publication"], "committed");
             assert_eq!(failure["serving"], "activated");
+            assert_eq!(failure["receipt"], serde_json::json!(options.receipt));
             let restored = Receipt::read(&options.receipt).unwrap();
             assert_eq!(restored.generation, old.generation);
             assert_eq!(restored.authority().unwrap().sequence, 3);

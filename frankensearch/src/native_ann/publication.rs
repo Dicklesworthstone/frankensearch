@@ -7,6 +7,8 @@
 
 use std::error::Error;
 use std::fmt;
+use std::fs::File;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,7 +21,7 @@ use frankensearch_index::generation_root::authority_publisher::{
     PublicationOutcomeV1, ReconcileOutcomeV1, WriterIdentityV1,
 };
 use frankensearch_index::generation_root::generation_reader::{
-    activation_manifest_path_v1, component_object_path_v1,
+    SnapshotOpenOutcomeV1, activation_manifest_path_v1, component_object_path_v1,
 };
 use frankensearch_index::generation_root::{
     GenerationFileExpectation, GenerationRootAnchorLayout, GenerationRootObjectWitness,
@@ -27,6 +29,7 @@ use frankensearch_index::generation_root::{
 };
 use frankensearch_index::vector_cohort::VectorCohortCoverage;
 use frankensearch_quill::{DEFAULT_SCHEMA, QuillConfig};
+use sha2::{Digest as _, Sha256};
 
 use super::builder::NativeBuiltExactGeneration;
 use super::generation::admit_components_with_coverage;
@@ -66,6 +69,28 @@ pub struct NativeGenerationPublication<'a> {
     /// Aggregate encoded component and activation-manifest budget.
     pub max_image_bytes: usize,
     /// Reconcile an uncertain attempt once; never republish it.
+    pub reconcile_unknown: bool,
+}
+
+/// Explicit current and historical selections for one model-free rollback.
+///
+/// The target must be an authenticated ancestor of the exact selected current
+/// authority. Rollback restores its artifact generation and component images
+/// under a new, higher authority sequence; it never copies an old authority
+/// slot over the current one or rewrites historical components.
+pub struct NativeGenerationRollback<'a> {
+    /// Exact current authority; a stale selection cannot authorize a rollback.
+    pub current: &'a NativeGenerationReceipt,
+    /// Retained ancestor whose complete healthy component closure is restored.
+    pub target: &'a NativeGenerationReceipt,
+    /// New durable recovery receipt outside every sealed index and root.
+    pub receipt_path: &'a Path,
+    /// Aggregate admission budget, including retained current and history.
+    pub max_image_bytes: usize,
+    /// Admit current control manifests without requiring healthy current payloads.
+    /// This is an explicit alternative, never a fallback after ordinary refusal.
+    pub allow_damaged_current: bool,
+    /// Reconcile an uncertain publication once without republishing.
     pub reconcile_unknown: bool,
 }
 
@@ -382,6 +407,230 @@ fn recovery_refused(
     let mut error = NativePublicationError::outcome(receipt, "unknown", reason, attempt);
     error.0.source = Some(Box::new(source));
     error
+}
+
+/// Restore an authenticated ancestor under a new authority sequence.
+///
+/// One qualified root is retained across current and target admission, receipt
+/// persistence and expected-old publication. Ordinary rollback requires the
+/// complete current reader; damaged-current recovery explicitly authenticates
+/// its control manifest and ancestry without making its payloads queryable.
+/// Both routes independently admit the target's full native component closure.
+/// Only a fresh activation manifest and receipt are written before invoking the
+/// existing publisher. No models, new source, or replacement vectors are needed.
+///
+/// Root I/O is synchronous. Once publication starts, callers must preserve its
+/// returned commit knowledge even if cancellation or result delivery fails.
+///
+/// # Errors
+/// Refuses incompatible or stale receipts, unauthenticated ancestry, damaged
+/// targets, exhausted history/image budgets, existing receipt destinations and
+/// cancellation before publication. After the receipt is durable, every error
+/// retains its actual recovery path and exact publication knowledge.
+pub fn rollback_native_generation(
+    cx: &Cx,
+    request: NativeGenerationRollback<'_>,
+) -> Result<NativePublishedGeneration, NativePublicationError> {
+    let before = |source| NativePublicationError::before("rollback_preflight_refused", source);
+    checkpoint(cx, "native_ann.rollback.prepare").map_err(before)?;
+    let selected = request.current;
+    let target = request.target;
+    selected.validate().map_err(before)?;
+    target.validate().map_err(before)?;
+    if selected.root != target.root
+        || selected.root_id != target.root_id
+        || selected.profile != target.profile
+    {
+        return Err(before(invalid(
+            "rollback.receipts",
+            "different-root-or-profile",
+            "rollback receipts must select the same root and security profile",
+        )));
+    }
+    let receipt_path = super::receipt::new_receipt_path(request.receipt_path)
+        .map_err(|source| NativePublicationError::before("receipt_destination_refused", source))?;
+    let budget = u64::try_from(request.max_image_bytes).map_err(|source| {
+        NativePublicationError::before("rollback_image_budget_refused", source)
+    })?;
+    let layout = GenerationRootAnchorLayout::new(AUTHORITY_PUBLISHER_LOCK_BYTES_V1)
+        .map_err(root_error)
+        .map_err(before)?;
+    let root = QualifiedGenerationRoot::admit(&selected.root, layout)
+        .map_err(root_error)
+        .map_err(before)?;
+    let expected_current = selected.authority().map_err(before)?;
+    expected_current
+        .next_sequence()
+        .map_err(|source| NativePublicationError::before("rollback_sequence_refused", source))?;
+    let current = if request.allow_damaged_current {
+        None
+    } else {
+        Some(
+            selected
+                .open_on_root(cx, &root, request.max_image_bytes)
+                .map_err(before)?,
+        )
+    };
+    checkpoint(cx, "native_ann.rollback.history").map_err(before)?;
+    let target_authority = target.authority().map_err(before)?;
+    let opened = match &current {
+        Some(current) => {
+            let history_budget = current
+                .retained_snapshot()
+                .retained_image_bytes()
+                .and_then(|used| budget.checked_sub(used))
+                .filter(|remaining| *remaining > 0)
+                .ok_or_else(|| {
+                    before(invalid(
+                        "rollback.history",
+                        "historical-image-budget-exceeded",
+                        "current readers exhaust the aggregate historical image budget",
+                    ))
+                })?;
+            root.open_historical_generation_snapshot_with_budget(
+                current.retained_snapshot(),
+                target_authority,
+                NativeGenerationReceipt::MAX_HISTORY_HOPS,
+                history_budget,
+            )
+        }
+        None => root.open_historical_generation_for_recovery_with_budget(
+            selected.root_id,
+            expected_current,
+            selected.generation,
+            target_authority,
+            NativeGenerationReceipt::MAX_HISTORY_HOPS,
+            budget,
+        ),
+    }
+    .map_err(root_error)
+    .map_err(before)?;
+    checkpoint(cx, "native_ann.rollback.target").map_err(before)?;
+    let SnapshotOpenOutcomeV1::Opened(opened) = opened else {
+        return Err(before(invalid(
+            "rollback.target",
+            "historical-target-refused",
+            "the exact rollback target was not admitted from current ancestry",
+        )));
+    };
+    let target_budget = usize::try_from(budget.min(target.image_bytes)).map_err(|source| {
+        NativePublicationError::before("rollback_image_budget_refused", source)
+    })?;
+    let predecessor = target
+        .admit_opened(cx, opened, target_budget)
+        .map_err(before)?;
+    let writer = WriterIdentityV1::for_current_process()
+        .map_err(root_error)
+        .map_err(before)?;
+    let object_id = fresh_nonce().map_err(before)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"frankensearch.native.authority-rollback.v1");
+    hasher.update(writer.writer_id);
+    hasher.update(writer.nonce);
+    hasher.update(object_id);
+    let fence = hasher.finalize().into();
+    let candidate = match &current {
+        Some(current) => predecessor.rollback_candidate(cx, current, object_id, fence),
+        None => predecessor.rollback_selected_predecessor_candidate(cx, object_id, fence),
+    }
+    .map_err(before)?;
+    if candidate.owned_image_bytes() > budget {
+        return Err(before(invalid(
+            "rollback.budget",
+            "encoded-image-limit",
+            "rollback generation exceeds the encoded-image budget",
+        )));
+    }
+    let publisher = GenerationPublisherV1::new(
+        &root,
+        selected.root_id,
+        writer.writer_id,
+        NativeGenerationReceipt::PROFILE,
+    )
+    .map_err(|source| NativePublicationError::before("publisher_admission_refused", source))?;
+    let attempt = publisher
+        .prepare_attempt(
+            &candidate,
+            // Historical admission captures the exact current physical pair,
+            // including when its payloads were deliberately not opened.
+            predecessor.retained_snapshot().authority_pair(),
+            fresh_nonce().map_err(before)?,
+            fresh_nonce().map_err(before)?,
+        )
+        .map_err(|source| NativePublicationError::before("attempt_admission_refused", source))?;
+    let receipt = NativeGenerationReceipt {
+        schema: if target.quality_documents.is_some() {
+            NativeGenerationReceipt::PARTIAL_QUALITY_SCHEMA
+        } else if target.quality_identity.is_some() {
+            NativeGenerationReceipt::PROGRESSIVE_SCHEMA
+        } else {
+            NativeGenerationReceipt::EXACT_SCHEMA
+        }
+        .to_owned(),
+        root: selected.root.clone(),
+        root_id: selected.root_id,
+        profile: selected.profile.clone(),
+        authority: candidate.authority().canonical_bytes().to_vec(),
+        generation: target.generation,
+        identity: target.identity.clone(),
+        tier: target.tier,
+        quality_identity: target.quality_identity.clone(),
+        quality_documents: target.quality_documents,
+        documents: target.documents,
+        // The activation manifest is new even though every component is reused.
+        image_bytes: candidate.owned_image_bytes(),
+        attempt: Some(NativeGenerationSavedAttempt::from_permit(&attempt, false)),
+    };
+    let encoded = receipt.encoded().map_err(before)?;
+    checkpoint(cx, "native_ann.rollback.stage").map_err(before)?;
+    let manifest_path = activation_manifest_path_v1(candidate.authority().object_id)
+        .map_err(root_error)
+        .map_err(before)?;
+    root.stage_immutable_file(&manifest_path, candidate.manifest_bytes())
+        .map_err(|source| NativePublicationError::before("manifest_staging_refused", source))?;
+    root.revalidate()
+        .map_err(|source| NativePublicationError::before("root_revalidation_refused", source))?;
+    super::receipt::write_encoded_receipt(&receipt_path, &encoded)
+        .map_err(|source| NativePublicationError::before("receipt_persistence_failed", source))?;
+    let snapshot = publish_prepared_native_generation(
+        cx,
+        &root,
+        &candidate,
+        &attempt,
+        &receipt,
+        request.max_image_bytes,
+        request.reconcile_unknown,
+    )
+    .map_err(|mut error| {
+        // A second admission can refuse a now-cancelled or replaced object
+        // before the publisher runs. The receipt is nevertheless durable and
+        // still describes the exact prepared attempt available for recovery.
+        if error.0.receipt.is_none() {
+            error.0.receipt = Some(receipt.clone());
+        }
+        if error.0.attempt.is_none() {
+            error.0.attempt = Some(attempt);
+        }
+        error.0.recovery_receipt = Some(receipt_path);
+        error
+    })?;
+    Ok(NativePublishedGeneration {
+        receipt,
+        snapshot: Arc::new(snapshot),
+    })
+}
+
+fn fresh_nonce() -> SearchResult<[u8; 16]> {
+    let mut nonce = [0_u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    if nonce == [0; 16] {
+        return Err(invalid(
+            "publication.nonce",
+            "reserved-identity",
+            "publication requires a fresh nonzero random identity",
+        ));
+    }
+    Ok(nonce)
 }
 
 /// Stage, durably save the exact recovery receipt, publish once and admit readers.

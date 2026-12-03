@@ -142,7 +142,7 @@ fsfs config show
 fsfs --tui
 ```
 
-## Inspecting, deleting, and recovering native authority generations
+## Inspecting and maintaining native authority generations
 
 An explicit trusted native selection receipt selects its physical root and
 immutable generation. Search, status, doctor, and delete support this selection;
@@ -221,6 +221,35 @@ configuration prevents recovery because it can complete the saved lock frame.
 The existing `fsfs recover --index-dir STORE ...` flow remains available for
 complete-generation stores. Its arguments cannot be mixed with native authority
 receipt recovery.
+
+To restore an authenticated retained ancestor, supply the current and target
+receipts and a new output receipt:
+
+```bash
+fsfs rollback \
+  --authority-receipt /data/receipts/after-delete.json \
+  --authority-target-receipt /data/receipts/before-delete.json \
+  --authority-output-receipt /data/receipts/restored.json \
+  --format json
+```
+
+Rollback publishes a new, greater authority sequence while restoring the
+target's original artifact generation, source checkpoint, independent producer
+identities, and exact/HNSW retrieval policies. It authenticates the target
+through the current generation's actual ancestry; an unrelated receipt cannot
+authorize restoration. Immutable component bytes and already-open readers are
+preserved. Models, original source paths, and the legacy catalog are not needed.
+
+Normal rollback requires a healthy current generation. If the current component
+images are damaged, `--authority-allow-damaged-current` explicitly permits
+admission through its intact control manifest and authenticated history. This
+does not relax target admission or permit damaged or missing ancestry controls.
+The image budget covers the current selection, traversed history, and target
+together. The output receipt must be a new file outside sealed indexes, and it
+is saved before publication. Stale current receipts, competing publishers, and
+forced pause refuse the operation. Use the report's new receipt for subsequent
+commands; recovery of an uncertain rollback uses the same `fsfs recover` command
+shown above.
 
 If no IDs match, no new work directory, receipt, or generation is created. The
 success report sets `publication: "unchanged"` and returns the original receipt
