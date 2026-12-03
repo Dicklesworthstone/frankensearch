@@ -1,5 +1,5 @@
-//! Public diagnostic boundaries must not format caller-owned error sources.
-//! These are serializer/contract tests, not model or end-to-end search evidence.
+//! Public diagnostics preserve caller-owned error sources and readiness evidence.
+//! These are diagnostic contract tests, not model or end-to-end search evidence.
 
 use std::error::Error;
 use std::fmt;
@@ -9,6 +9,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use frankensearch_core::SearchError;
+use frankensearch_core::config::TwoTierConfig;
+use frankensearch_core::recovery_plan::{
+    InteractionPolicy, NetworkPolicy, RecoveryPolicy, RecoveryRequest, RequestMode,
+    SemanticReadiness,
+};
+use frankensearch_core::types::RetrievalTopology;
 use frankensearch_fsfs::output_schema::{
     CompatibilityMode, OutputEnvelope, OutputMeta, decode_envelope_toon, encode_envelope_toon,
     error_code_for, exit_code_for, output_error_from, validate_envelope,
@@ -18,9 +24,95 @@ use frankensearch_fsfs::stream_protocol::{
     decode_stream_frame_ndjson, decode_stream_frame_toon, encode_stream_frame_ndjson,
     encode_stream_frame_toon, terminal_event_from_error, validate_stream_frame,
 };
+use frankensearch_fsfs::{
+    CliCommand, advice_for_search_error, parse_cli_args, recovery_plan_for_readiness,
+    recovery_plan_for_search_error,
+};
+use frankensearch_index::{TwoTierIndex, TwoTierIndexPaths};
 
 const PRIVATE: &str = "private-provider-response-canary";
 const TIMESTAMP: &str = "2026-10-13T18:00:00Z";
+
+#[test]
+fn unproven_index_and_producer_errors_require_readiness_inspection() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = TwoTierIndexPaths::new(directory.path().join("absent.fsvi"));
+    let errors = [
+        TwoTierIndex::open(directory.path(), TwoTierConfig::default())
+            .expect_err("conventional paths contain no index"),
+        TwoTierIndex::open_with_paths(&paths, TwoTierConfig::default())
+            .expect_err("the explicit vector path is absent"),
+        SearchError::UnverifiableRemoteSpace {
+            producer: "fsfs.vector_generation".to_owned(),
+            reason: "local persisted producer revision does not match".to_owned(),
+        },
+    ];
+    assert!(matches!(
+        errors[0],
+        SearchError::IndexCandidatesNotFound { .. }
+    ));
+    assert!(matches!(errors[1], SearchError::IndexNotFound { .. }));
+    let request = RecoveryRequest {
+        mode: RequestMode::Hybrid,
+        requested_topology: RetrievalTopology::FullProgressive,
+    };
+    let policy = RecoveryPolicy {
+        interaction: InteractionPolicy::NonInteractive,
+        network: NetworkPolicy::Offline,
+        acquisition_authorization: None,
+    };
+    for error in errors {
+        let advice = advice_for_search_error("query", Some(directory.path()), &error);
+        for plan in [
+            recovery_plan_for_search_error(&error, request, &policy, None, 0).unwrap(),
+            advice.recovery_plan(request, &policy, None, 0).unwrap(),
+        ] {
+            assert_eq!(plan.state(), &SemanticReadiness::ReadinessUnproven);
+            assert!(!plan.semantic_available());
+            let action = plan.action().unwrap();
+            assert_eq!(action.code(), "recovery.action.inspect_readiness");
+            assert!(!action.network_required());
+            assert!(!action.potentially_destructive());
+            let parsed = parse_cli_args(action.argv().iter().skip(1).cloned()).unwrap();
+            assert_eq!(parsed.command, CliCommand::Doctor);
+            let response = plan.response_contract().unwrap();
+            assert_eq!(response.realized_topology(), RetrievalTopology::LexicalOnly);
+            assert_eq!(response.coverage_ppm(), 0);
+            assert_eq!(response.admitted_semantic_scores(), 0);
+        }
+    }
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn independently_observed_index_and_remote_readiness_keep_specific_actions() {
+    let request = RecoveryRequest {
+        mode: RequestMode::ExplicitSemantic,
+        requested_topology: RetrievalTopology::QualityOnly,
+    };
+    let policy = RecoveryPolicy {
+        interaction: InteractionPolicy::NonInteractive,
+        network: NetworkPolicy::Offline,
+        acquisition_authorization: None,
+    };
+    for (state, action_code) in [
+        (
+            SemanticReadiness::IndexAbsent,
+            "recovery.action.build_index",
+        ),
+        (
+            SemanticReadiness::RemoteUnverified,
+            "recovery.action.provide_attestation",
+        ),
+    ] {
+        let plan = recovery_plan_for_readiness(&state, request, &policy, None, 0)
+            .expect("independent readiness observations retain their specific recovery");
+        assert_eq!(plan.state(), &state);
+        assert_eq!(plan.action().unwrap().code(), action_code);
+        assert!(!plan.semantic_available());
+        assert!(plan.response_contract().is_none());
+    }
+}
 
 #[derive(Clone)]
 struct OpaqueSource {

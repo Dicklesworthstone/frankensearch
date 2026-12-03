@@ -68,30 +68,11 @@ impl SearchRecoveryContext {
         {
             return;
         }
-        let readiness = match error {
-            // Missing index paths do not establish that a compatible model is
-            // installed. Only an independent readiness probe can assert the
-            // stronger IndexAbsent state and select a build action.
-            SearchError::IndexNotFound { .. } | SearchError::IndexCandidatesNotFound { .. } => {
-                SemanticReadiness::ReadinessUnproven
-            }
-            // Generic model failures do not carry their failing tier. Even a
-            // single-tier request can prepare a bundle containing both models.
-            // Unavailable also covers compiled-out loaders and refused remote
-            // intent. Never infer readiness from names, filenames or messages.
-            SearchError::ModelNotFound { .. }
-            | SearchError::EmbedderUnavailable { .. }
-            | SearchError::ModelLoadFailed { .. }
-            | SearchError::HashMismatch { .. } => SemanticReadiness::ReadinessUnproven,
-            // Local generation identity checks also use this error variant.
-            // It does not prove that the caller selected a remote producer.
-            SearchError::UnverifiableRemoteSpace { .. } => SemanticReadiness::ReadinessUnproven,
-            _ => semantic_readiness_for_search_error(
-                error,
-                self.request.mode,
-                self.request.requested_topology,
-            ),
-        };
+        let readiness = semantic_readiness_for_search_error(
+            error,
+            self.request.mode,
+            self.request.requested_topology,
+        );
         // These inputs come from the resolved runtime and contain no model
         // acquisition authorization, so no clock or external probe is needed.
         // A diagnostic-construction failure must not replace the primary error.
@@ -389,7 +370,8 @@ pub fn classify_search_error(error: &SearchError) -> DegradationFailureKind {
 /// Map a [`DegradationFailureKind`] to the canonical [`SemanticReadiness`]
 /// state under the caller's requested mode and retrieval topology.
 ///
-/// Generic model and artifact failures do not identify a stored producer.
+/// Generic model, artifact and space-verification failures do not identify a
+/// stored producer or establish that a remote producer was requested.
 /// Independently observed quality absence keeps its exact tier; the planner
 /// rejects requests whose topology cannot include that tier.
 #[must_use]
@@ -413,8 +395,10 @@ pub const fn semantic_readiness_for_failure(
         | DegradationFailureKind::LexicalFallback
         | DegradationFailureKind::CacheMiss
         | DegradationFailureKind::ModelUnavailable
-        | DegradationFailureKind::ArtifactIntegrityFailure => SemanticReadiness::ReadinessUnproven,
-        DegradationFailureKind::UnverifiableEmbeddingSpace => SemanticReadiness::RemoteUnverified,
+        | DegradationFailureKind::ArtifactIntegrityFailure
+        | DegradationFailureKind::UnverifiableEmbeddingSpace => {
+            SemanticReadiness::ReadinessUnproven
+        }
         DegradationFailureKind::CorruptIndex => SemanticReadiness::ManifestUnsafe,
         DegradationFailureKind::SemanticZeroSignal => {
             SemanticReadiness::IndexEmpty(ZeroSignalReason::NoUsableVectors)
@@ -429,8 +413,11 @@ pub const fn semantic_readiness_for_failure(
 /// Generic model errors identify neither a tier nor a proven acquisition need.
 /// A requested topology is policy, not evidence of the failed producer: even a
 /// single-tier request can admit a retained bundle containing both tiers.
+/// A missing index does not establish that a compatible model is installed,
+/// and an unverifiable space can come from local generation admission as well
+/// as a remote producer. Those failures require independent readiness evidence.
 /// Use [`recovery_plan_for_readiness`] with independently observed typed model
-/// readiness when choosing a tier-specific recovery action.
+/// and index readiness when choosing a tier-specific recovery action.
 #[must_use]
 pub fn semantic_readiness_for_search_error(
     error: &SearchError,
@@ -444,9 +431,13 @@ pub fn semantic_readiness_for_search_error(
         SearchError::ModelNotFound { .. }
         | SearchError::EmbedderUnavailable { .. }
         | SearchError::ModelLoadFailed { .. }
-        | SearchError::HashMismatch { .. } => SemanticReadiness::ReadinessUnproven,
-        SearchError::IndexNotFound { .. } | SearchError::IndexCandidatesNotFound { .. } => {
-            SemanticReadiness::IndexAbsent
+        | SearchError::HashMismatch { .. }
+        | SearchError::IndexNotFound { .. }
+        | SearchError::IndexCandidatesNotFound { .. }
+        | SearchError::UnverifiableRemoteSpace { .. } => {
+            // IndexAbsent requires a verified, loadable model. RemoteUnverified
+            // requires explicit remote intent. Neither fact is in these errors.
+            SemanticReadiness::ReadinessUnproven
         }
         SearchError::DimensionMismatch { .. } | SearchError::IndexVersionMismatch { .. } => {
             SemanticReadiness::IdentityMismatch
@@ -882,6 +873,23 @@ mod tests {
                     ))
                     .expect("terminal plan matches independently known state and policy");
                 assert_eq!(plan.state(), &state);
+                let direct =
+                    super::recovery_plan_for_search_error(error, request, &policy, None, 0)
+                        .expect("the public error planner preserves the same unknown facts");
+                assert_eq!(
+                    direct, plan,
+                    "public recovery and terminal output must not disagree about readiness"
+                );
+                let advice = advice_for_search_error(
+                    "private query",
+                    Some(Path::new("/private/index")),
+                    error,
+                );
+                assert_eq!(
+                    advice.recovery_plan(request, &policy, None, 0).unwrap(),
+                    plan,
+                    "classification must not promote missing artifacts or an unproven local space into readiness evidence"
+                );
                 let mut expected = crate::output_schema::output_error_from(error);
                 expected.recovery_plan = Some(serde_json::to_value(&plan).unwrap());
                 assert_eq!(output, expected, "original public error must remain intact");
@@ -1546,43 +1554,6 @@ mod tests {
                     assert!(!action.network_required());
                 }
             }
-        }
-    }
-
-    #[test]
-    fn concrete_index_absence_remains_distinct_from_an_unproven_cache_miss() {
-        use frankensearch_core::recovery_plan::{RequestMode, SemanticReadiness};
-        use frankensearch_core::types::RetrievalTopology;
-
-        for error in [
-            SearchError::IndexNotFound {
-                path: PathBuf::from("/index/fast.fsvi"),
-            },
-            SearchError::IndexCandidatesNotFound {
-                paths: vec![PathBuf::from("/index/fast.fsvi")],
-            },
-        ] {
-            assert_eq!(
-                super::semantic_readiness_for_search_error(
-                    &error,
-                    RequestMode::Hybrid,
-                    RetrievalTopology::FullProgressive,
-                ),
-                SemanticReadiness::IndexAbsent
-            );
-        }
-        for failure in [
-            DegradationFailureKind::LexicalFallback,
-            DegradationFailureKind::CacheMiss,
-        ] {
-            assert_eq!(
-                super::semantic_readiness_for_failure(
-                    failure,
-                    RequestMode::Hybrid,
-                    RetrievalTopology::FullProgressive,
-                ),
-                SemanticReadiness::ReadinessUnproven
-            );
         }
     }
 }
