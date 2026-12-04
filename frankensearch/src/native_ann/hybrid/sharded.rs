@@ -1450,6 +1450,7 @@ mod tests {
             rows.iter().map(|&(id, values)| (id, values, true)),
             generation,
             ann,
+            0,
         )
     }
 
@@ -1459,6 +1460,7 @@ mod tests {
         rows: impl IntoIterator<Item = (&'a str, &'a [f32], bool)>,
         generation: u64,
         ann: bool,
+        publication_nonce: u16,
     ) -> Arc<NativeAnnIndex> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("part.fsvi");
@@ -1471,7 +1473,9 @@ mod tests {
             bundle.freeze().unwrap(),
         )
         .unwrap();
-        let mut writer = VectorIndex::create_v2(&path, binding.clone()).unwrap();
+        let mut writer = VectorIndex::create_v2(&path, binding.clone())
+            .unwrap()
+            .with_publication_nonce(publication_nonce);
         for (id, values, live) in rows {
             if live {
                 writer.write_record(id, values).unwrap();
@@ -1823,7 +1827,7 @@ mod tests {
                 let b = set(
                     &cx,
                     vec![
-                        partition_states(&cx, &quality, rows.iter().copied(), 1, false),
+                        partition_states(&cx, &quality, rows.iter().copied(), 1, false, 0),
                         partition(
                             &cx,
                             &quality,
@@ -2241,13 +2245,22 @@ mod tests {
                     } else {
                         &[]
                     };
-                    let shards = set(
-                        &cx,
-                        vec![
-                            partition_states(&cx, &provider, deleted.iter().copied(), 1, false),
-                            partition(&cx, &provider, &[], 1, true),
-                        ],
-                    );
+                    // Two zero-row FSVI images with the same binding and nonce
+                    // are byte-identical, even if only one has an ANN graph.
+                    let exact =
+                        partition_states(&cx, &provider, deleted.iter().copied(), 1, false, 1);
+                    let graph = partition(&cx, &provider, &[], 1, true);
+                    let witness = graph.owner_witness().clone();
+                    assert!(matches!(
+                        NativeShardSet::admit(
+                            &cx,
+                            &[witness.clone(), witness],
+                            vec![Arc::clone(&graph), Arc::clone(&graph)],
+                        ),
+                        Err(SearchError::InvalidConfig { field, value, .. })
+                            if field == "native_ann.shards.inventory" && value == "duplicate-image"
+                    ));
+                    let shards = set(&cx, vec![exact, graph]);
                     assert_eq!(shards.live_count(), 0);
                     let lexical = Lexical::new(&["lexical-only", "other"]);
                     let baseline = if quality_primary {
