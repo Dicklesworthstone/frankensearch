@@ -73,6 +73,19 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   overflow-x: clip;
+  /* On a short page such as the 404, main grows so the footer sits at the bottom of the screen. */
+  display: flex;
+  flex-direction: column;
+}
+body > main {
+  flex: 1 0 auto;
+}
+/* No one-word last lines in running text. */
+p,
+li,
+figcaption,
+dd {
+  text-wrap: pretty;
 }
 /* A faint film grain over everything, on screens large enough to see it. */
 @media (min-width: 900px) and (prefers-reduced-motion: no-preference) {
@@ -719,27 +732,27 @@ dialog::backdrop {
   font-size: 12px;
   padding: 6px 9px;
 }
-.palette .hits {
+.palette .found {
   flex: 1;
   overflow-y: auto;
   padding: 8px;
   overscroll-behavior: contain;
 }
-.palette .hit {
+.palette .match {
   display: block;
   padding: 11px 13px;
   border-radius: 12px;
 }
-.palette .hit[aria-selected="true"] {
+.palette .match[aria-selected="true"] {
   background: rgba(196, 241, 53, 0.08);
   box-shadow: inset 0 0 0 1px rgba(196, 241, 53, 0.22);
 }
-.palette .hit strong {
+.palette .match strong {
   display: block;
   font-weight: 650;
   font-size: 15px;
 }
-.palette .hit .where {
+.palette .match .where {
   display: block;
   font-family: var(--mono);
   font-size: 11px;
@@ -748,7 +761,7 @@ dialog::backdrop {
   color: var(--dim);
   margin-bottom: 3px;
 }
-.palette .hit p {
+.palette .match p {
   margin: 4px 0 0;
   font-size: 13.5px;
   color: var(--mute);
@@ -933,6 +946,12 @@ dialog::backdrop {
   border-top: 1px solid var(--line);
   font-size: 1.85rem;
   font-weight: 780;
+}
+/* The page header already draws a rule above the first section. */
+.prose > h2:first-child {
+  margin-top: 40px;
+  padding-top: 0;
+  border-top: 0;
 }
 .prose h3 {
   margin: 40px 0 12px;

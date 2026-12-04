@@ -43,9 +43,10 @@ md.renderer.rules.fence = (tokens, i) => {
   const t = tokens[i]!;
   const lang = t.info.trim().split(/[\s,]/)[0] ?? "";
   const code = t.content.replace(/\n$/, "");
-  return `<div class="code"${lang ? ` data-lang="${escape(lang)}"` : ""}><pre><code>${escape(code)}</code></pre><button type="button" class="copy" hidden>Copy</button></div>`;
+  return `<div class="code"${lang ? ` data-lang="${escape(lang)}"` : ""}><pre tabindex="0"><code>${escape(code)}</code></pre><button type="button" class="copy" hidden>Copy</button></div>`;
 };
-md.renderer.rules.table_open = () => '<div class="table"><table>';
+// Tables scroll sideways on narrow screens, so the wrapper takes focus for keyboard scrolling.
+md.renderer.rules.table_open = () => '<div class="table" tabindex="0"><table>';
 md.renderer.rules.table_close = () => "</table></div>";
 
 export interface Heading {

@@ -74,14 +74,28 @@ async function find(term) {
     const module = await pagefind();
     const response = await module.search(term);
     const docs = await Promise.all(response.results.slice(0, 4).map((r) => r.data()));
-    // One page holds the whole manual, so its sections are the results.
-    return docs.flatMap((d) => (d.sub_results?.length ? d.sub_results : [d])).slice(0, 12);
+    // One page holds the whole manual, so its sections are the results. Pagefind lists them in page
+    // order. Rank them instead: a query word in the heading first, then the strongest single match
+    // (a sum would favour long sections that mention everything). Skip the page's own entry.
+    const words = term.toLowerCase().split(/\W+/).filter((w) => w.length > 2 && !QUIET.has(w));
+    const score = (s) =>
+      (words.some((w) => s.title.toLowerCase().includes(w)) ? 1000 : 0) +
+      Math.max(0, ...(s.weighted_locations ?? []).map((w) => w.balanced_score ?? w.weight ?? 0));
+    const sections = (d) =>
+      (d.sub_results ?? [])
+        .filter((s) => s.url.includes("#"))
+        .map((s) => [s, score(s)])
+        .sort((a, b) => b[1] - a[1])
+        .map(([s]) => s);
+    return docs.flatMap((d) => (sections(d).length ? sections(d) : [d])).slice(0, 12);
   } catch (error) {
     engine = undefined;
     attempts++;
     throw error;
   }
 }
+// Pagefind marks every query word it finds, "a" and "the" included; those marks only add noise.
+const QUIET = new Set("a an and are as at be by for from how in is it of on or that the this to was what when where which with".split(" "));
 /** Pagefind escapes the source text and wraps matching words in mark elements. */
 function excerpt(html) {
   const fragment = document.createDocumentFragment();
@@ -91,8 +105,10 @@ function excerpt(html) {
     if (part === "<mark>") {
       parent = document.createElement("mark");
       fragment.append(parent);
-    } else if (part === "</mark>") parent = fragment;
-    else {
+    } else if (part === "</mark>") {
+      if (parent !== fragment && QUIET.has(parent.textContent.toLowerCase().replace(/[^a-z]/g, ""))) parent.replaceWith(parent.textContent);
+      parent = fragment;
+    } else {
       decoder.innerHTML = part.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
       parent.append(document.createTextNode(decoder.value));
     }
@@ -104,7 +120,7 @@ function hit(result) {
   text.append(excerpt(result.excerpt || ""));
   return el(
     "a",
-    { class: "hit", href: result.url },
+    { class: "match", href: result.url },
     el("span", { class: "where" }, "Manual"),
     el("strong", {}, result.title || result.meta?.title || "Manual"),
     text,
@@ -130,7 +146,8 @@ function buildPalette() {
     spellcheck: "false",
     maxlength: "200",
   });
-  const hits = el("div", { class: "hits", id: "palette-hits", role: "listbox", "aria-label": "Results" });
+  // Not .hit/.hits: the overview's result replay already styles those names.
+  const hits = el("div", { class: "found", id: "palette-hits", role: "listbox", "aria-label": "Results" });
   const q = el("div", { class: "q" });
   q.innerHTML = SEARCH_ICON;
   q.append(input);
@@ -143,7 +160,7 @@ function buildPalette() {
   let revision = 0;
   let timer = 0;
   let active = -1;
-  const options = () => $$(".hit", hits);
+  const options = () => $$(".match", hits);
   const choose = (i) => {
     const list = options();
     if (!list.length) return;
@@ -211,7 +228,7 @@ function buildPalette() {
     }
   });
   hits.addEventListener("click", (e) => {
-    if (e.target.closest(".hit")) dialog.close();
+    if (e.target.closest(".match")) dialog.close();
   });
   close.addEventListener("click", () => dialog.close());
   dialog.addEventListener("click", (e) => {

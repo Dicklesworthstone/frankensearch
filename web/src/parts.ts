@@ -138,4 +138,4 @@ export const read = (name: string, label: string, value: string, note = "") =>
 
 /** A shell command with a copy button. The text is ours; it is escaped all the same. */
 export const command = (text: string, label = "Copy command") =>
-  `<div class="cmd"><pre><code>${escape(text)}</code></pre><button type="button" class="copy" data-copy="${escape(text)}" aria-label="${escape(label)}">${icon("copy")}<span>Copy</span></button></div>`;
+  `<div class="cmd"><pre tabindex="0"><code>${escape(text)}</code></pre><button type="button" class="copy" data-copy="${escape(text)}" aria-label="${escape(label)}">${icon("copy")}<span>Copy</span></button></div>`;

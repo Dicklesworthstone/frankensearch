@@ -193,6 +193,7 @@
   font-size: 14px;
   font-weight: 620;
   color: var(--soft);
+  text-wrap: balance;
 }
 .todo::before {
   content: "";
@@ -950,6 +951,10 @@ ol.hits {
 }
 .qfield input:focus {
   border-color: var(--chapter);
+}
+.qfield input:focus-visible {
+  outline: 2px solid var(--chapter);
+  outline-offset: 2px;
 }
 .classify .chips {
   margin: 0;

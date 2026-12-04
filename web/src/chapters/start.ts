@@ -64,8 +64,8 @@ const library = `<div class="lib"><div class="feat"><p class="micro">Feature fla
   .map(([f, what]) => `<div><dt><code>${f}</code></dt><dd>${escape(what)}</dd></div>`)
   .join("")}</dl><p class="aside">${copy(
   "The default feature set is `hash` only: no downloads, for tests. The workspace builds with Rust nightly, edition 2024.",
-)}</p></div><div class="code-card"><p class="micro">Index and search</p><div class="code" data-lang="rust"><pre><code>${escape(example)}</code></pre><button type="button" class="copy" hidden>Copy</button></div><p class="aside">${copy(
-  "Abridged from the README, where the full version runs under the gate with the real models. `cx` is the asupersync capability context your program passes in.",
+)}</p></div><div class="code-card"><p class="micro">Index and search</p><div class="code" data-lang="rust"><pre tabindex="0"><code>${escape(example)}</code></pre><button type="button" class="copy" hidden>Copy</button></div><p class="aside">${copy(
+  "Abridged from the README. An integration test runs the same path with the real models. `cx` is the asupersync capability context your program passes in.",
 )}</p></div></div>`;
 
 export const renderStart = (ref: Refs) =>
