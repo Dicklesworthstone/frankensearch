@@ -237,6 +237,7 @@
   font-size: 13px;
   line-height: 1.55;
   color: var(--mute);
+  overflow-wrap: break-word;
 }
 .fig-foot code {
   font-size: 0.86em;
@@ -775,8 +776,11 @@ ol.hits {
   line-height: 1.6;
   flex: 1;
 }
+/* Short enough to read whole, so wrap instead of hiding the end of the command. */
 .way .cmd pre {
   font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .tools-table {
   margin-top: 40px;
@@ -929,6 +933,7 @@ ol.hits {
 /* ---------- Classifier ---------- */
 .classify {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
 .qfield input {
@@ -977,12 +982,12 @@ ol.hits {
 }
 .budget {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
 .bud {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: end;
   gap: 8px 10px;
   padding: 14px;
@@ -1073,10 +1078,13 @@ ol.hits {
   font-family: var(--mono);
   font-size: 12px;
   color: var(--mute);
+  transition: background 0.2s;
+}
+.ranks li .name {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  transition: background 0.2s;
 }
 .ranks li .num {
   width: 18px;

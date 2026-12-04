@@ -26,6 +26,7 @@ const sizes = [
   { name: "desktop", width: 1440, height: 900, mobile: false },
   { name: "tablet", width: 820, height: 1180, mobile: true },
   { name: "phone", width: 390, height: 844, mobile: true },
+  { name: "small", width: 320, height: 640, mobile: true },
 ];
 const problems: string[] = [];
 for (const size of sizes) {
@@ -50,8 +51,10 @@ for (const size of sizes) {
       await page.waitForTimeout(120);
     }
     await page.waitForTimeout(2600);
-    const report = await page.evaluate(() => ({
-      overflow: document.documentElement.scrollWidth - innerWidth,
+    // On a phone, a too-wide page widens the layout viewport itself, so innerWidth grows with it.
+    // Compare against the width the device was given.
+    const report = await page.evaluate((width) => ({
+      overflow: Math.max(document.documentElement.scrollWidth, innerWidth) - width,
       waiting: [...document.querySelectorAll<HTMLElement>("[data-fig]")]
         .filter((f) => f.dataset.fig && !("ready" in f.dataset) && !f.querySelector(".noscript"))
         .map((f) => f.dataset.fig),
@@ -59,11 +62,11 @@ for (const size of sizes) {
       wide: [...document.querySelectorAll<HTMLElement>("body *")]
         .filter((el) => {
           const r = el.getBoundingClientRect();
-          return r.width > 0 && r.right > innerWidth + 1 && getComputedStyle(el).position !== "fixed";
+          return r.width > 0 && r.right > width + 1 && getComputedStyle(el).position !== "fixed";
         })
         .slice(0, 5)
         .map((el) => `${el.tagName.toLowerCase()}.${el.className}`),
-    }));
+    }), size.width);
     const dynamic = ["replay", "classify", "fuse", "slope", "fallback", "windows", "identity", "generations", "formats", "explain"];
     const notStarted = report.waiting.filter((f) => dynamic.includes(f!));
     if (report.overflow > 0) problems.push(`${size.name} ${path}: scrolls sideways by ${report.overflow}px (${report.wide.join(", ")})`);

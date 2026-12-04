@@ -56,7 +56,7 @@ const listOf = (side: "lex" | "sem") =>
     .sort((a, b) => a[side]! - b[side]!)
     .map(
       (h) =>
-        `<li data-key="${escape(key(h))}" class="${h.both ? "both" : ""}"><span class="num">${h[side]! + 1}</span>${escape(short(h.path))}</li>`,
+        `<li data-key="${escape(key(h))}" class="${h.both ? "both" : ""}"><span class="num">${h[side]! + 1}</span><span class="name" title="${escape(h.path)}">${escape(short(h.path))}</span></li>`,
     )
     .join("");
 const fuse = figure({

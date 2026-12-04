@@ -1,4 +1,5 @@
 import { code } from "../facts";
+import { repo } from "../layout";
 import { chapterClose, chapterOpen, figure, range, read, section, seg, type Chapter, type Refs } from "../parts";
 
 export const windows: Chapter = {
@@ -60,7 +61,7 @@ const chart = figure({
   name: "codeeval",
   todo: "Compare hybrid search with and without windows.",
   kind: "measured",
-  note: `nDCG@10 on ${code.queries} judged code queries over a ${code.cost.files}-file, ${code.cost.treeMb} MB tree (docs/quality_harness/fsfs_code_product_eval.py). The two windowed results sit inside the confidence interval of keyword search. Recall@100 is ${code.recall.windows} with windows against ${code.recall.keyword} for keywords.`,
+  note: `nDCG@10 on ${code.queries} judged code queries over a ${code.cost.files}-file, ${code.cost.treeMb} MB tree, measured by [the code evaluation harness](${repo}/blob/main/docs/quality_harness/fsfs_code_product_eval.py). The two windowed results sit inside the confidence interval of keyword search. Recall@100 is ${code.recall.windows} with windows against ${code.recall.keyword} for keywords.`,
   body: `<div class="hbars">${bars
     .map(
       ([label, v, cls]) =>

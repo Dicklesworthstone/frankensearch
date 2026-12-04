@@ -26,7 +26,7 @@
   --text: #eaf0e5;
   --soft: #c6cfc1;
   --mute: #96a291;
-  --dim: #6d786a;
+  --dim: #7b8777; /* 4.7:1 or better on every surface the site uses */
   --lime: #c4f135;
   --lime-2: #a6dc1f;
   --lime-ink: #0b1102;
@@ -126,7 +126,8 @@ pre {
   color: #e3f5c0;
   white-space: nowrap;
 }
-/* The manual has long paths and flags in running text; there they may break. */
+/* Long commands, and the manual's paths and flags in running text, may break. */
+code.long,
 .prose :not(pre) > code {
   white-space: normal;
   overflow-wrap: anywhere;
@@ -913,6 +914,7 @@ dialog::backdrop {
   font-size: 16.5px;
   line-height: 1.72;
   color: var(--soft);
+  overflow-wrap: break-word;
 }
 .prose > * {
   max-width: 100%;

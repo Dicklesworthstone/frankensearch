@@ -24,7 +24,7 @@ const quality = figure({
   name: "beir",
   todo: "Compare the three stages on each dataset.",
   kind: "measured",
-  note: "nDCG@10 on held-out BEIR test queries through the release `fsfs` binary with default settings, 2026-09-22 (docs/quality_harness/fsfs_beir_product_eval.py). Higher is better.",
+  note: `nDCG@10 on held-out BEIR test queries through the release \`fsfs\` binary with default settings, 2026-09-22, measured by [the BEIR evaluation harness](${repo}/blob/main/docs/quality_harness/fsfs_beir_product_eval.py). Higher is better.`,
   body: `<div class="beir">${beir
     .map(
       (b) =>

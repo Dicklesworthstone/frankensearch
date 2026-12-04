@@ -52,7 +52,8 @@ export const title = (s: string) => escape(s).replace(/\*(.+?)\*/g, '<em class="
 /** Inline copy: `code`, **bold** and [links](url). Links that start with § open a section of the manual. */
 export const copy = (s: string, ref?: Refs) =>
   escape(s)
-    .replace(/`(.+?)`/g, "<code>$1</code>")
+    // Short spans such as `--compact` stay on one line; long commands may wrap.
+    .replace(/`(.+?)`/g, (_, c: string) => (c.length > 28 ? `<code class="long">${c}</code>` : `<code>${c}</code>`))
     .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
     .replace(/\[(.+?)\]\((.+?)\)/g, (_, text, to) => {
       const href = to.startsWith("§") ? ref!(to.slice(1)) : to;
