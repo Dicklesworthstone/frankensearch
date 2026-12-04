@@ -6409,7 +6409,13 @@ impl QuillSnapshotIndex {
             |field_ord, generator, content, checkpoint| {
                 let excerpt =
                     generator.plain_excerpt_with_checkpoint(content, char_limit, &|| {
-                        self.reader.snippet_analysis_checkpoint(cx, checkpoint)
+                        QuillReader::snippet_analysis_checkpoint(
+                            #[cfg(feature = "conformance-internals")]
+                            &self.reader.conformance_controller,
+                            #[cfg(feature = "conformance-internals")]
+                            cx,
+                            checkpoint,
+                        )
                     })?;
                 remaining_bytes = remaining_bytes.checked_sub(excerpt.len()).ok_or(
                     QuillIndexError::StoredFieldBudgetExceeded {
@@ -13720,15 +13726,12 @@ impl QuillReader {
     }
 
     fn snippet_analysis_checkpoint(
-        &self,
-        cx: &Cx,
+        #[cfg(feature = "conformance-internals")] controller: &ConformanceCancellationController,
+        #[cfg(feature = "conformance-internals")] cx: &Cx,
         checkpoint: &QueryCheckpointHandle<'_>,
     ) -> Result<(), QuillIndexError> {
         #[cfg(feature = "conformance-internals")]
-        self.conformance_controller
-            .checkpoint(ConformanceCancellationStage::SnippetSourceAnalysis, cx);
-        #[cfg(not(feature = "conformance-internals"))]
-        let _ = cx;
+        controller.checkpoint(ConformanceCancellationStage::SnippetSourceAnalysis, cx);
         // Source scans can outlive a request even when they emit no token.
         // Cancellation polls share the query context without changing the
         // established one-PositionDocument-unit enrichment fuel contract.
@@ -13818,7 +13821,13 @@ impl QuillReader {
                 .transpose()?
                 .map(|content| {
                     generator.snippet_with_checkpoint(content, &|| {
-                        self.snippet_analysis_checkpoint(cx, &checkpoint)
+                        Self::snippet_analysis_checkpoint(
+                            #[cfg(feature = "conformance-internals")]
+                            &self.conformance_controller,
+                            #[cfg(feature = "conformance-internals")]
+                            cx,
+                            &checkpoint,
+                        )
                     })
                 })
                 .transpose()?
@@ -13883,7 +13892,13 @@ impl QuillReader {
                     end -= 1;
                 }
                 generator.snippet_or_prefix_with_checkpoint(&content[..end], &|| {
-                    self.snippet_analysis_checkpoint(cx, checkpoint)
+                    Self::snippet_analysis_checkpoint(
+                        #[cfg(feature = "conformance-internals")]
+                        &self.conformance_controller,
+                        #[cfg(feature = "conformance-internals")]
+                        cx,
+                        checkpoint,
+                    )
                 })
             },
         )
@@ -20714,11 +20729,11 @@ fn lower_numeric_field_set<'a>(
     finish_numeric_set(clauses, boost, mode)
 }
 
-fn finish_numeric_set<'a>(
-    clauses: Vec<ScorerClause<'a>>,
+fn finish_numeric_set(
+    clauses: Vec<ScorerClause<'_>>,
     boost: f32,
     mode: QueryLoweringMode,
-) -> Result<ReferenceScorer<'a>, QuillIndexError> {
+) -> Result<ReferenceScorer<'_>, QuillIndexError> {
     let matching = lower_boolean(
         clauses,
         QueryLoweringMode::Unscored,
