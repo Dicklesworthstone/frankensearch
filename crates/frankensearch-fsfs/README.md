@@ -226,6 +226,21 @@ Add `--authority-replace-source` to make the JSONL input the complete inventory
 for the next generation. The command inserts new records, updates changed
 records, and deletes retained IDs omitted from the inventory.
 
+To prune a retained generation, start with its exact records from the
+`frankensearch-native` companion CLI. Export to a separate file and check that
+the command succeeds before preparing the replacement inventory.
+
+```bash
+frankensearch-native authority-export \
+  --receipt /data/receipts/current.json \
+  --max-source-bytes 16777216 > /data/current-inventory.jsonl
+```
+
+The example caps retained source and JSONL output at 16 MiB, which is FSFS's
+default source budget. Export loads no models. Make a copy at
+`/data/inventory.jsonl`, remove the rows you want to prune, and leave the other
+records intact. Review the copy before submitting it.
+
 ```bash
 fsfs append-batch --authority-replace-source --file /data/inventory.jsonl \
   --authority-receipt /data/receipts/current.json \
