@@ -25,6 +25,7 @@ use std::sync::Arc;
 use asupersync::runtime::blocking_pool::BlockingPoolHandle;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use frankensearch_core::generation::{
     ArtifactGenerationIdentityV1, EmbeddingIdentityBundleV1, QuantizationFormat,
@@ -35,7 +36,7 @@ use frankensearch_index::{
     FsviV2IdentityBinding, ValidatedFsviBytes, VectorIndex, VectorIndexWriter,
 };
 
-use super::{NativeAnnIndex, NativeWorker, checkpoint, invalid};
+use super::{NativeAnnIndex, NativeWorker, checkpoint, invalid, lower_hex};
 use crate::{Cx, Embedder, IndexableDocument, SearchResult, VectorHit};
 
 mod batch;
@@ -184,7 +185,17 @@ impl TierPlan {
         }
         for (document, bound) in documents.iter().zip(response) {
             checkpoint(cx, "native_ann.builder.write_row")?;
-            writer.write_record(document.id.as_str(), &bound.values)?;
+            writer
+                .write_record(document.id.as_str(), &bound.values)
+                .map_err(|mut error| {
+                    if let crate::SearchError::InvalidConfig { field, reason, .. } = &mut error
+                        && field == "embedding"
+                    {
+                        let fingerprint = lower_hex(&Sha256::digest(document.id.as_bytes()).into());
+                        reason.push_str(&format!(" (source_id_sha256={fingerprint})"));
+                    }
+                    error
+                })?;
         }
         Ok(())
     }

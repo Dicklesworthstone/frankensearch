@@ -205,6 +205,8 @@ a different producer. Fast-only and quality-only generations load their own
 tier; full and partial generations require both independently matching producer
 identities. Unchanged content reuses admitted vectors, including title/metadata
 updates. Changed content is embedded only for the tiers that own that document.
+If a new embedding cannot be stored, `source_id_sha256` in the error identifies
+the failing record. It hashes the UTF-8 `id` value without JSON quotes or a newline.
 
 All four native topologies retain their existing tier membership and exact/HNSW
 retrieval policies. For partial quality, previously covered IDs remain covered,
