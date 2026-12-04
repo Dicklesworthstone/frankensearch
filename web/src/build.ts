@@ -1,0 +1,100 @@
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { docsDock, docsPage, manual, readme, ref, version } from "./docs";
+import { home, homeNav } from "./home";
+import { origin, shell, type Shell } from "./layout";
+import { icon, title } from "./parts";
+
+const root = resolve(import.meta.dir, "..");
+const out = join(root, "out");
+// Pagefind leaves content-addressed shards from earlier runs in its output directory.
+rmSync(out, { recursive: true, force: true });
+
+function emit(path: string, data: string | Uint8Array) {
+  const dest = join(out, path);
+  mkdirSync(dirname(dest), { recursive: true });
+  writeFileSync(dest, data);
+}
+const hash = (data: string | Uint8Array) => Bun.hash(data).toString(16).padStart(16, "0").slice(0, 10);
+const versions = new Map<string, string>();
+/** A static file's address, with its content hash so that a deploy never mixes two versions. */
+function asset(file: string) {
+  if (!versions.has(file)) versions.set(file, `${file}?v=${hash(readFileSync(join(root, "static", file)))}`);
+  return versions.get(file)!;
+}
+
+/* ---------- Scripts ---------- */
+const bundle = await Bun.build({
+  entrypoints: [join(root, "src/client/home.ts")],
+  target: "browser",
+  format: "esm",
+  splitting: true,
+  minify: true,
+  naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]" },
+});
+if (!bundle.success) throw new AggregateError(bundle.logs, "The figures did not bundle");
+let client = "";
+for (const file of bundle.outputs) {
+  const path = `/assets/${file.path.replace(/^\.?\//, "")}`;
+  if (file.kind === "entry-point") client = path;
+  emit(path, new Uint8Array(await file.arrayBuffer()));
+}
+
+/* ---------- Pages ---------- */
+function share(): Shell["share"] {
+  const file = (name: string) => {
+    const path = `/media/share/${name}.jpg`;
+    const disk = join(root, path);
+    return existsSync(disk) ? `${path}?v=${hash(readFileSync(disk))}` : `${path}`;
+  };
+  return {
+    src: file("home"),
+    alt: "frankensearch: Find it without knowing what it’s called. A search result list reorders as a second, stronger ranking arrives.",
+  };
+}
+const page = (o: Omit<Shell, "version" | "share">) => emit(`${o.path}index.html`, shell({ ...o, share: share(), version: asset }));
+// The class is set before the first paint, so content waits for its entrance only where scripts run.
+const js = `<script>document.documentElement.classList.add("js")</script>`;
+
+page({
+  path: "/",
+  title: "frankensearch · Hybrid local search for Rust",
+  body: home(ref),
+  nav: homeNav,
+  head: `${js}<link rel="stylesheet" href="${asset("/home.css")}"><link rel="modulepreload" href="${client}"><script type="module" src="${client}" onerror="document.documentElement.classList.remove('js')"></script>`,
+});
+page({
+  path: "/docs/",
+  title: "Manual",
+  description: `The frankensearch and fsfs ${version} manual: installation, commands, configuration, the library API, receipts and limits.`,
+  body: docsPage(),
+  dock: docsDock,
+  head: js,
+  solid: true,
+});
+const missing = `<div class="wrap simple"><p class="kick"><span class="joint" aria-hidden="true"></span>404</p><h1 class="d2">${title("No such *page*.")}</h1><p class="lede">This address doesn’t exist. The manual has everything the overview links to.</p><div class="cta"><a class="btn go" href="/">Overview</a><a class="btn" href="/docs/">${icon("book")}Manual</a></div></div>`;
+emit("404.html", shell({ path: "/404/", share: share(), title: "Page not found", body: missing, head: js, solid: true, version: asset }));
+
+/* ---------- Files ---------- */
+cpSync(join(root, "static"), out, { recursive: true });
+cpSync(join(root, "media"), join(out, "media"), { recursive: true, filter: (from) => !from.endsWith(".DS_Store") });
+emit("media/illustration.webp", readFileSync(join(root, "../frankensearch_illustration.webp")));
+emit("README.md", readme);
+for (const [font, pkg, file] of [
+  ["inter-latin", "inter", "inter-latin-opsz-normal"],
+  ["mono-latin", "jetbrains-mono", "jetbrains-mono-latin-wght-normal"],
+] as const) {
+  const dir = join(root, "node_modules/@fontsource-variable", pkg);
+  emit(`fonts/${font}.woff2`, readFileSync(join(dir, "files", `${file}.woff2`)));
+  emit(`fonts/${pkg}-license.txt`, readFileSync(join(dir, "LICENSE")));
+}
+emit(
+  "sitemap.xml",
+  `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${["/", "/docs/"]
+    .map((p) => `<url><loc>${origin}${p}</loc></url>`)
+    .join("")}</urlset>`,
+);
+emit("robots.txt", `User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`);
+// Read by hosts that take a headers file; everything under these paths has a hash in its name.
+emit("_headers", "/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n");
+console.log(`Built the overview and the manual (fsfs ${version}, ${manual.headings.length} headings).`);

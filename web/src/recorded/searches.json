@@ -1,0 +1,952 @@
+{
+ "fsfs": "1.13.0",
+ "host": "Apple M5 Ultra, macOS",
+ "recorded": "2026-12-04",
+ "corpus": {
+  "files": 534,
+  "characters": 34414045,
+  "windows": 14515,
+  "index_bytes": 64872862,
+  "fast": "potion-multilingual-128M",
+  "quality": "all-MiniLM-L6-v2 (native)",
+  "index_seconds": 36.1
+ },
+ "queries": [
+  {
+   "q": "refuse to mix vectors from two different embedding models",
+   "label": "Two models, one index",
+   "initial": [
+    {
+     "path": "crates/frankensearch-fusion/src/refresh.rs",
+     "line": 681,
+     "score": 0.029857,
+     "snippet": "bootstrap replacement cannot mix vector spaces. BootstrapReplaceable, /// At least one tier is an attested FSVI v2 artifact, every gate (space /// join, SameProducer, quality republication capability",
+     "lex": 7,
+     "sem": 5,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-index/src/two_tier.rs",
+     "line": 3209,
+     "score": 0.016393,
+     "snippet": "admission( &doc_id, fast_embedding, self.fast_dimension, &self.fast_ids, \"fast\", )?; if let Some(quality_embedding) = quality_embedding { validate_record_admission( &doc_id, quality_embedding, self",
+     "lex": 0,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-embed/src/api_embedder.rs",
+     "line": 3128,
+     "score": 0.016393,
+     "snippet": "vectors), Err(SearchError::UnverifiableRemoteSpace { .. }) )); } #[test] fn attestation_rejects_replay_request_reorder_and_payload_tamper() { let embedder = verified_test_embedder(4); let vectors",
+     "lex": null,
+     "sem": 0,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-storage/src/embedding_publication.rs",
+     "line": 739,
+     "score": 0.016129,
+     "snippet": "point = storage .get_published_embedding(\"doc\", \"model\", &output.identity) .unwrap() .unwrap(); assert_eq!(point.embedding.values[0].to_bits(), scale.to_bits()); assert_eq!(point.embedding.values[1",
+     "lex": 1,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-index/src/in_memory.rs",
+     "line": 4743,
+     "score": 0.016129,
+     "snippet": "InMemoryVectorIndex::from_vectors_with_identity( doc_ids, vectors, dim, &fast_bundle.space, ) .expect(\"build fast tier\"); let (doc_ids, vectors) = identity_rows(dim, 2); let quality",
+     "lex": null,
+     "sem": 1,
+     "both": false
+    },
+    {
+     "path": "frankensearch/src/bin/native_cli/models.rs",
+     "line": 592,
+     "score": 0.015873,
+     "snippet": "documents().len(), 3); assert!(fresh.vectors().document(\"queue.rs\").is_some()); assert_eq!(reader.vectors().documents().len(), 2); assert!(reader.vectors().document(\"queue.rs\").is_none()); assert_eq",
+     "lex": 2,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-embed/src/simd.rs",
+     "line": 159,
+     "score": 0.015873,
+     "snippet": "embedding row end overflows usize\"); (start, end) } /// Form one embedding row only after calculating its bounds with checked arithmetic. [inline] fn model2vec_embedding_row(embeddings: &[f32], index",
+     "lex": null,
+     "sem": 2,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-core/src/traits.rs",
+     "line": 2002,
+     "score": 0.015625,
+     "snippet": "pin \u2014 and returned /// success. The observable damage was silent: deferred winners came back /// with no metadata restored and no error raised, so a cross-engine mix /// degraded to missing fields",
+     "lex": 3,
+     "sem": null,
+     "both": false
+    }
+   ],
+   "refined": [
+    {
+     "path": "crates/frankensearch-embed/src/model2vec_embedder/registered.rs",
+     "line": 296,
+     "score": 0.029877,
+     "snippet": "the selected files before cache lookup. The complete /// identity is part of the key, so equal names or dimensions cannot mix two /// models. Construction and qualification share the existing single",
+     "lex": 4,
+     "sem": 8,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-fusion/src/refresh.rs",
+     "line": 681,
+     "score": 0.029857,
+     "snippet": "bootstrap replacement cannot mix vector spaces. BootstrapReplaceable, /// At least one tier is an attested FSVI v2 artifact, every gate (space /// join, SameProducer, quality republication capability",
+     "lex": 7,
+     "sem": 5,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-index/src/two_tier.rs",
+     "line": 3209,
+     "score": 0.016393,
+     "snippet": "admission( &doc_id, fast_embedding, self.fast_dimension, &self.fast_ids, \"fast\", )?; if let Some(quality_embedding) = quality_embedding { validate_record_admission( &doc_id, quality_embedding, self",
+     "lex": 0,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-embed/src/api_embedder.rs",
+     "line": 3128,
+     "score": 0.016393,
+     "snippet": "vectors), Err(SearchError::UnverifiableRemoteSpace { .. }) )); } #[test] fn attestation_rejects_replay_request_reorder_and_payload_tamper() { let embedder = verified_test_embedder(4); let vectors",
+     "lex": null,
+     "sem": 0,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-storage/src/embedding_publication.rs",
+     "line": 739,
+     "score": 0.016129,
+     "snippet": "point = storage .get_published_embedding(\"doc\", \"model\", &output.identity) .unwrap() .unwrap(); assert_eq!(point.embedding.values[0].to_bits(), scale.to_bits()); assert_eq!(point.embedding.values[1",
+     "lex": 1,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-index/src/in_memory.rs",
+     "line": 4743,
+     "score": 0.016129,
+     "snippet": "InMemoryVectorIndex::from_vectors_with_identity( doc_ids, vectors, dim, &fast_bundle.space, ) .expect(\"build fast tier\"); let (doc_ids, vectors) = identity_rows(dim, 2); let quality",
+     "lex": null,
+     "sem": 1,
+     "both": false
+    },
+    {
+     "path": "frankensearch/src/bin/native_cli/models.rs",
+     "line": 592,
+     "score": 0.015873,
+     "snippet": "documents().len(), 3); assert!(fresh.vectors().document(\"queue.rs\").is_some()); assert_eq!(reader.vectors().documents().len(), 2); assert!(reader.vectors().document(\"queue.rs\").is_none()); assert_eq",
+     "lex": 2,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-embed/src/simd.rs",
+     "line": 159,
+     "score": 0.015873,
+     "snippet": "embedding row end overflows usize\"); (start, end) } /// Form one embedding row only after calculating its bounds with checked arithmetic. [inline] fn model2vec_embedding_row(embeddings: &[f32], index",
+     "lex": null,
+     "sem": 2,
+     "both": false
+    }
+   ],
+   "ms": {
+    "initial": 21.4,
+    "refined": 32.8
+   }
+  },
+  {
+   "q": "repair a vector file after disk corruption",
+   "label": "Repairing a damaged file",
+   "initial": [
+    {
+     "path": "crates/frankensearch-core/src/repair.rs",
+     "line": 1543,
+     "score": 0.032787,
+     "snippet": "degraded orch.report_corruption(corruption_event(\"a.fsvi\", 1000)); orch.report_corruption(corruption_event(\"b.fsvi\", 1001)); assert!(orch.state().is_healthy()); // 2 < 3 orch.report_corruption",
+     "lex": 0,
+     "sem": 0,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-durability/src/file_protector.rs",
+     "line": 126,
+     "score": 0.031514,
+     "snippet": "repair. bytes_written: usize, /// Wall-clock time for the repair operation. repair_time: Duration, }, /// Corruption was detected but repair failed. Unrecoverable { /// Explanation of why repair",
+     "lex": 1,
+     "sem": 4,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-index/src/in_memory.rs",
+     "line": 5390,
+     "score": 0.016129,
+     "snippet": "returns Ok(false)\"), \"direct try_open_exact_residual_sidecar must reject a corrupt candidate\" ); assert_eq!( exact_residual_sidecar_build_count(), 0, \"try_open_exact_residual_sidecar must reject a",
+     "lex": null,
+     "sem": 1,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/generation_store/maintenance/repair.rs",
+     "line": 344,
+     "score": 0.015873,
+     "snippet": "REPAIR_SOURCE_BYTES || observed .get(&file.path) .is_some_and(|(size, _)| size > MAX_REPAIR_SOURCE_BYTES) || protected.0 > MAX_REPAIR_SIDECAR_BYTES { return Err(invalid( root, \"repair sidecar changed",
+     "lex": 2,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fusion/src/refresh.rs",
+     "line": 4737,
+     "score": 0.015873,
+     "snippet": "the vector slab (the file tail): the header \u2014 // including its CRC \u2014 stays valid, so header-only inspection // still reports identity-complete v2. let mut bytes = std::fs::read(&fast_path).expect",
+     "lex": null,
+     "sem": 2,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-durability/src/repair_trailer.rs",
+     "line": 98,
+     "score": 0.015625,
+     "snippet": "return Err(trailer_corruption(\"repair trailer crc mismatch\")); } if read_magic(payload, 0)? != REPAIR_TRAILER_MAGIC { return Err(trailer_corruption(\"invalid repair trailer magic\")); } let version",
+     "lex": 3,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "frankensearch/examples/validate_index_io.rs",
+     "line": 302,
+     "score": 0.015625,
+     "snippet": "corrupt a byte in the middle of the header. if data2.len() > 20 { data2[15] ^= 0xFF; // corrupt a byte within the header (embedder_id area) std::fs::write(&corrupt_crc_path, &data2).expect(\"write crc",
+     "lex": null,
+     "sem": 3,
+     "both": false
+    },
+    {
+     "path": "frankensearch/src/native_ann/builder/generation/vector_recovery.rs",
+     "line": 99,
+     "score": 0.015385,
+     "snippet": "component_budget, lexical.len())?; let original_vector = self.retained_vector_source().vector_bytes(); if original_vector.len() > vector_budget { return Err(image_budget_error()); } let started",
+     "lex": 4,
+     "sem": null,
+     "both": false
+    }
+   ],
+   "refined": [
+    {
+     "path": "crates/frankensearch-core/src/repair.rs",
+     "line": 1543,
+     "score": 0.032787,
+     "snippet": "degraded orch.report_corruption(corruption_event(\"a.fsvi\", 1000)); orch.report_corruption(corruption_event(\"b.fsvi\", 1001)); assert!(orch.state().is_healthy()); // 2 < 3 orch.report_corruption",
+     "lex": 0,
+     "sem": 0,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-durability/src/file_protector.rs",
+     "line": 126,
+     "score": 0.031514,
+     "snippet": "repair. bytes_written: usize, /// Wall-clock time for the repair operation. repair_time: Duration, }, /// Corruption was detected but repair failed. Unrecoverable { /// Explanation of why repair",
+     "lex": 1,
+     "sem": 4,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-core/src/fsvi/repair.rs",
+     "line": 67,
+     "score": 0.028624,
+     "snippet": "endian flags is the in-place tombstone. if row[..14] == repair[..14] && row[14] & 1 != 0 && repair[14] & 1 == 0 { return Err(conflict( \"repair image would resurrect a tombstoned legacy row",
+     "lex": 6,
+     "sem": 12,
+     "both": true
+    },
+    {
+     "path": "frankensearch/src/bin/native_cli/authority_repair.rs",
+     "line": 5,
+     "score": 0.028219,
+     "snippet": "physical authority pair through model loading //! and rebuilding, then publishes a fully admitted Repair successor. Explicit //! retained-vector repair skips models and source export, preserving",
+     "lex": 7,
+     "sem": 13,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-index/src/in_memory.rs",
+     "line": 5390,
+     "score": 0.016129,
+     "snippet": "returns Ok(false)\"), \"direct try_open_exact_residual_sidecar must reject a corrupt candidate\" ); assert_eq!( exact_residual_sidecar_build_count(), 0, \"try_open_exact_residual_sidecar must reject a",
+     "lex": null,
+     "sem": 1,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/generation_store/maintenance/repair.rs",
+     "line": 344,
+     "score": 0.015873,
+     "snippet": "REPAIR_SOURCE_BYTES || observed .get(&file.path) .is_some_and(|(size, _)| size > MAX_REPAIR_SOURCE_BYTES) || protected.0 > MAX_REPAIR_SIDECAR_BYTES { return Err(invalid( root, \"repair sidecar changed",
+     "lex": 2,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fusion/src/refresh.rs",
+     "line": 4737,
+     "score": 0.015873,
+     "snippet": "the vector slab (the file tail): the header \u2014 // including its CRC \u2014 stays valid, so header-only inspection // still reports identity-complete v2. let mut bytes = std::fs::read(&fast_path).expect",
+     "lex": null,
+     "sem": 2,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-durability/src/repair_trailer.rs",
+     "line": 98,
+     "score": 0.015625,
+     "snippet": "return Err(trailer_corruption(\"repair trailer crc mismatch\")); } if read_magic(payload, 0)? != REPAIR_TRAILER_MAGIC { return Err(trailer_corruption(\"invalid repair trailer magic\")); } let version",
+     "lex": 3,
+     "sem": null,
+     "both": false
+    }
+   ],
+   "ms": {
+    "initial": 11.1,
+    "refined": 22.5
+   }
+  },
+  {
+   "q": "merge ranked lists from keyword search and vector search",
+   "label": "Merging two rankings",
+   "initial": [
+    {
+     "path": "README.md",
+     "line": 387,
+     "score": 0.031754,
+     "snippet": "re-protects the file. Keyword segments carry no sidecars, since they rebuild from your files in seconds: every keyword writer verifies its segments when it opens, quarantines one that fails (.fslx",
+     "lex": 3,
+     "sem": 1,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-index/src/search.rs",
+     "line": 5622,
+     "score": 0.031319,
+     "snippet": "partial_heaps_empty_list() { let merged = merge_partial_heaps(vec![], 10, UncancelledScan).expect(\"uncancelled merge\"); assert!(merged.is_empty()); } #[test] fn merge_partial_heaps_single_heap() { let",
+     "lex": 0,
+     "sem": 6,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-storage/src/fts5_adapter.rs",
+     "line": 1231,
+     "score": 0.03009,
+     "snippet": "keyword.len(); true } fn expect_keyword(&mut self, keyword: &str, table_name: &str) -> SearchResult<()> { if self.consume_keyword(keyword) { Ok(()) } else { Err(persisted_fts5_metadata_error( table",
+     "lex": 7,
+     "sem": 4,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-index/src/two_tier.rs",
+     "line": 3622,
+     "score": 0.016393,
+     "snippet": "self.owner .index .classify_owner_search(&self.cx, self.query.vector(), k, true, |limit| { self.search_native_candidates(graph, ef_search, limit) }) } fn search_native_candidates( &self, graph",
+     "lex": null,
+     "sem": 0,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-quill/src/session_merge.rs",
+     "line": 379,
+     "score": 0.016129,
+     "snippet": "TierMergePolicy::from_config(&QuillConfig::default()); assert!(plan_tier_merge(&segments, ordinary).unwrap().is_none()); let plan = plan_session_merge(&cx, &segments, SessionMergePolicy::default",
+     "lex": 1,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "docs/tutorials/searching-from-claude-code.md",
+     "line": 95,
+     "score": 0.015873,
+     "snippet": "fsfs search \"adaptive budgets for short keyword queries\" --limit 5 rg -n \"candidate_multiplier|QueryClass\" crates/frankensearch-fusion 6) Capture structured artifacts For deterministic debugging or CI",
+     "lex": 2,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fusion/src/sync_searcher.rs",
+     "line": 999,
+     "score": 0.015873,
+     "snippet": "initial .search_metrics(self.initial_search_mode(query), None), ); } let outcome = if let Some(refinement) = prepared.refinement { let refined = self.search_refined(prepared.initial, refinement",
+     "lex": null,
+     "sem": 2,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/query_execution.rs",
+     "line": 1137,
+     "score": 0.015625,
+     "snippet": "None, hash_score: None, in_both_sources: false, }; row.assign_vector_rank(rank, vector_score, vector_is_hash); row }); } merged } /// Build search output payload rows from fused candidate rankings",
+     "lex": null,
+     "sem": 3,
+     "both": false
+    }
+   ],
+   "refined": [
+    {
+     "path": "README.md",
+     "line": 387,
+     "score": 0.031754,
+     "snippet": "re-protects the file. Keyword segments carry no sidecars, since they rebuild from your files in seconds: every keyword writer verifies its segments when it opens, quarantines one that fails (.fslx",
+     "lex": 3,
+     "sem": 1,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-index/src/search.rs",
+     "line": 5622,
+     "score": 0.031319,
+     "snippet": "partial_heaps_empty_list() { let merged = merge_partial_heaps(vec![], 10, UncancelledScan).expect(\"uncancelled merge\"); assert!(merged.is_empty()); } #[test] fn merge_partial_heaps_single_heap() { let",
+     "lex": 0,
+     "sem": 6,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-storage/src/fts5_adapter.rs",
+     "line": 1231,
+     "score": 0.029857,
+     "snippet": "keyword.len(); true } fn expect_keyword(&mut self, keyword: &str, table_name: &str) -> SearchResult<()> { if self.consume_keyword(keyword) { Ok(()) } else { Err(persisted_fts5_metadata_error( table",
+     "lex": 7,
+     "sem": 5,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-fusion/src/rrf.rs",
+     "line": 1,
+     "score": 0.029418,
+     "snippet": "//! Reciprocal Rank Fusion (RRF) for combining lexical and semantic search results. //! //! RRF is a principled, training-free method for fusing ranked lists from //! different retrieval systems",
+     "lex": 6,
+     "sem": 8,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-index/src/two_tier.rs",
+     "line": 3622,
+     "score": 0.016393,
+     "snippet": "self.owner .index .classify_owner_search(&self.cx, self.query.vector(), k, true, |limit| { self.search_native_candidates(graph, ef_search, limit) }) } fn search_native_candidates( &self, graph",
+     "lex": null,
+     "sem": 0,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-quill/src/session_merge.rs",
+     "line": 379,
+     "score": 0.016129,
+     "snippet": "TierMergePolicy::from_config(&QuillConfig::default()); assert!(plan_tier_merge(&segments, ordinary).unwrap().is_none()); let plan = plan_session_merge(&cx, &segments, SessionMergePolicy::default",
+     "lex": 1,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "docs/tutorials/searching-from-claude-code.md",
+     "line": 95,
+     "score": 0.015873,
+     "snippet": "fsfs search \"adaptive budgets for short keyword queries\" --limit 5 rg -n \"candidate_multiplier|QueryClass\" crates/frankensearch-fusion 6) Capture structured artifacts For deterministic debugging or CI",
+     "lex": 2,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fusion/src/sync_searcher.rs",
+     "line": 999,
+     "score": 0.015873,
+     "snippet": "initial .search_metrics(self.initial_search_mode(query), None), ); } let outcome = if let Some(refinement) = prepared.refinement { let refined = self.search_refined(prepared.initial, refinement",
+     "lex": null,
+     "sem": 2,
+     "both": false
+    }
+   ],
+   "ms": {
+    "initial": 11.1,
+    "refined": 22.4
+   }
+  },
+  {
+   "q": "explain why a document ranked where it did",
+   "label": "Why a result ranked",
+   "initial": [
+    {
+     "path": "crates/frankensearch-core/src/explanation.rs",
+     "line": 296,
+     "score": 0.032002,
+     "snippet": "Per-hit explanation decomposing why a result was ranked where it is. /// /// Attached to [crate::ScoredResult] when TwoTierConfig { explain: true }. /// When explain = false, no HitExplanation is",
+     "lex": 2,
+     "sem": 1,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/runtime/authority_search.rs",
+     "line": 1022,
+     "score": 0.030536,
+     "snippet": "let lexical = snapshot .explain_lexical_document(cx, query, result.doc_id.as_str())? .ok_or_else(|| { refused( \"explain\", \"a ranked lexical document has no retained explanation\", ) })?; // Quill's per",
+     "lex": 4,
+     "sem": 5,
+     "both": true
+    },
+    {
+     "path": "docs/tutorials/searching-from-claude-code.md",
+     "line": 24,
+     "score": 0.016393,
+     "snippet": "8 KB to 3 KB of JSON: [code: bash] fsfs search \"where is rrf fusion implemented\" --limit 5 --compact --format json fsfs explain R0 # why the first hit ranked where it did The id values are the ones",
+     "lex": 0,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-quill-gauntlet/src/runner.rs",
+     "line": 25082,
+     "score": 0.016393,
+     "snippet": "oracle .index() .search_doc_ids(&cx, FULL_QUERY, 100) .expect(\"search ranked Tantivy aggregate\"); let quill_ranked_score = quill_ranked .hits .iter() .find(|hit| hit.document_id == TARGET) .expect",
+     "lex": null,
+     "sem": 0,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/output_schema.rs",
+     "line": 491,
+     "score": 0.016129,
+     "snippet": "Option<QualityTimeoutPayload>, /// search --explain: per returned hit path, the ranking that /// fsfs explain R<n> prints for it. Filled only when asked; retained /// daemon replies preserve the",
+     "lex": 1,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/explanation_payload.rs",
+     "line": 788,
+     "score": 0.015873,
+     "snippet": "ormalized_score: 0.8, rrf_contribution: 0.014, weight: 0.7, }, ], }; let ranking = RankingExplanation::from_hit_explanation(\"doc-1\", &hit, \"query.explain.attached\", 940); assert_eq!(ranking.doc_id",
+     "lex": null,
+     "sem": 2,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-storage/src/document.rs",
+     "line": 980,
+     "score": 0.015625,
+     "snippet": "open_in_memory().expect(\"in-memory storage should open\"); let doc_a = sample_document(\"doc-a\", 1); let doc_b = sample_document(\"doc-a\", 2); let err = storage .upsert_batch(&[doc_a, doc_b]) .expect_err",
+     "lex": 3,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/lexical_pipeline.rs",
+     "line": 659,
+     "score": 0.015625,
+     "snippet": "document_content_hash(&document)?; // A published witness cannot describe a preceding // change still in this batch or an uncommitted flush. // In particular A -> B -> A is not an unchanged A. let can",
+     "lex": null,
+     "sem": 3,
+     "both": false
+    }
+   ],
+   "refined": [
+    {
+     "path": "crates/frankensearch-core/src/explanation.rs",
+     "line": 296,
+     "score": 0.032002,
+     "snippet": "Per-hit explanation decomposing why a result was ranked where it is. /// /// Attached to [crate::ScoredResult] when TwoTierConfig { explain: true }. /// When explain = false, no HitExplanation is",
+     "lex": 2,
+     "sem": 1,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/runtime/authority_search.rs",
+     "line": 1022,
+     "score": 0.030536,
+     "snippet": "let lexical = snapshot .explain_lexical_document(cx, query, result.doc_id.as_str())? .ok_or_else(|| { refused( \"explain\", \"a ranked lexical document has no retained explanation\", ) })?; // Quill's per",
+     "lex": 4,
+     "sem": 5,
+     "both": true
+    },
+    {
+     "path": "docs/tutorials/searching-from-claude-code.md",
+     "line": 24,
+     "score": 0.016393,
+     "snippet": "8 KB to 3 KB of JSON: [code: bash] fsfs search \"where is rrf fusion implemented\" --limit 5 --compact --format json fsfs explain R0 # why the first hit ranked where it did The id values are the ones",
+     "lex": 0,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-quill-gauntlet/src/runner.rs",
+     "line": 25082,
+     "score": 0.016393,
+     "snippet": "oracle .index() .search_doc_ids(&cx, FULL_QUERY, 100) .expect(\"search ranked Tantivy aggregate\"); let quill_ranked_score = quill_ranked .hits .iter() .find(|hit| hit.document_id == TARGET) .expect",
+     "lex": null,
+     "sem": 0,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/output_schema.rs",
+     "line": 491,
+     "score": 0.016129,
+     "snippet": "Option<QualityTimeoutPayload>, /// search --explain: per returned hit path, the ranking that /// fsfs explain R<n> prints for it. Filled only when asked; retained /// daemon replies preserve the",
+     "lex": 1,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/explanation_payload.rs",
+     "line": 788,
+     "score": 0.015873,
+     "snippet": "ormalized_score: 0.8, rrf_contribution: 0.014, weight: 0.7, }, ], }; let ranking = RankingExplanation::from_hit_explanation(\"doc-1\", &hit, \"query.explain.attached\", 940); assert_eq!(ranking.doc_id",
+     "lex": null,
+     "sem": 2,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-storage/src/document.rs",
+     "line": 980,
+     "score": 0.015625,
+     "snippet": "open_in_memory().expect(\"in-memory storage should open\"); let doc_a = sample_document(\"doc-a\", 1); let doc_b = sample_document(\"doc-a\", 2); let err = storage .upsert_batch(&[doc_a, doc_b]) .expect_err",
+     "lex": 3,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/lexical_pipeline.rs",
+     "line": 659,
+     "score": 0.015625,
+     "snippet": "document_content_hash(&document)?; // A published witness cannot describe a preceding // change still in this batch or an uncommitted flush. // In particular A -> B -> A is not an unchanged A. let can",
+     "lex": null,
+     "sem": 3,
+     "both": false
+    }
+   ],
+   "ms": {
+    "initial": 11.3,
+    "refined": 22.6
+   }
+  },
+  {
+   "q": "TwoTierSearcher",
+   "label": "An exact type name",
+   "initial": [
+    {
+     "path": "crates/frankensearch-fusion/src/searcher.rs",
+     "line": 3,
+     "score": 0.016393,
+     "snippet": "//! Progressive two-tier search orchestrator. //! //! [TwoTierSearcher] coordinates fast-tier and quality-tier search phases, //! delivering results incrementally via an async callback. Consumers see",
+     "lex": 0,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "frankensearch/examples/validate_full_pipeline.rs",
+     "line": 63,
+     "score": 0.016129,
+     "snippet": "new(fast_embedder); let searcher = TwoTierSearcher::new( Arc::clone(&index), Arc::clone(&fast), TwoTierConfig::default(), ); check(&mut pass, &mut fail, \"Searcher creation\", true); // \u2500\u2500 Step 3",
+     "lex": 1,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fusion/src/federated.rs",
+     "line": 1,
+     "score": 0.015873,
+     "snippet": "//! Federated search across multiple independent [TwoTierSearcher] instances. //! //! A single query fans out to multiple indices, then gathered results are fused //! into one ranked list. Fusion",
+     "lex": 2,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "README.md",
+     "line": 1300,
+     "score": 0.015625,
+     "snippet": "end flow: [code: rust,no_run] use std::path::Path; use std::sync::Arc; use frankensearch::{ EmbedderStack, IndexBuilder, TwoTierConfig, TwoTierIndex, TwoTierSearcher, }; asupersync::test_utils::run",
+     "lex": 3,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fusion/src/lib.rs",
+     "line": 10,
+     "score": 0.015385,
+     "snippet": "7 quality / 0.3 fast). //! - TwoTierSearcher: Progressive iterator orchestrator yielding SearchPhase results. //! - Query classification: Adaptive candidate budgets per query class. //! - Score",
+     "lex": 4,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "frankensearch/src/lib.rs",
+     "line": 51,
+     "score": 0.015152,
+     "snippet": "with\"); //! let index = Arc::new( //! TwoTierIndex::open(Path::new(\"./my_index\"), TwoTierConfig::default()).unwrap(), //! ); //! let mut searcher = TwoTierSearcher::new(index, stack.fast_arc",
+     "lex": 5,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "docs/architecture/overview.md",
+     "line": 15,
+     "score": 0.014925,
+     "snippet": "progressive two-tier search orchestration (TwoTierSearcher) | | frankensearch-rerank | Optional cross-encoder reranking: pure-Rust frankentorch native backend used by the library and fsfs search",
+     "lex": 6,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fusion/src/phase_gate.rs",
+     "line": 9,
+     "score": 0.014706,
+     "snippet": "the running e-value crosses //! 1/alpha, the decision is statistically guaranteed (Ville's inequality). //! //! # Integration //! //! The phase gate sits alongside TwoTierSearcher: //! - Before",
+     "lex": 7,
+     "sem": null,
+     "both": false
+    }
+   ],
+   "refined": [
+    {
+     "path": "crates/frankensearch-fusion/src/federated.rs",
+     "line": 1,
+     "score": 0.032266,
+     "snippet": "//! Federated search across multiple independent [TwoTierSearcher] instances. //! //! A single query fans out to multiple indices, then gathered results are fused //! into one ranked list. Fusion",
+     "lex": 2,
+     "sem": 0,
+     "both": true
+    },
+    {
+     "path": "frankensearch/examples/validate_full_pipeline.rs",
+     "line": 63,
+     "score": 0.032258,
+     "snippet": "new(fast_embedder); let searcher = TwoTierSearcher::new( Arc::clone(&index), Arc::clone(&fast), TwoTierConfig::default(), ); check(&mut pass, &mut fail, \"Searcher creation\", true); // \u2500\u2500 Step 3",
+     "lex": 1,
+     "sem": 1,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-fusion/src/searcher.rs",
+     "line": 3,
+     "score": 0.032018,
+     "snippet": "//! Progressive two-tier search orchestrator. //! //! [TwoTierSearcher] coordinates fast-tier and quality-tier search phases, //! delivering results incrementally via an async callback. Consumers see",
+     "lex": 0,
+     "sem": 3,
+     "both": true
+    },
+    {
+     "path": "crates/frankensearch-lexical/src/lib.rs",
+     "line": 1,
+     "score": 0.015873,
+     "snippet": "//! Tantivy BM25 full-text search integration for frankensearch. //! //! Provides the [TantivyIndex] implementation of the [LexicalSearch] trait, //! including schema creation, document indexing, BM25",
+     "lex": null,
+     "sem": 2,
+     "both": false
+    },
+    {
+     "path": "README.md",
+     "line": 1300,
+     "score": 0.015625,
+     "snippet": "end flow: [code: rust,no_run] use std::path::Path; use std::sync::Arc; use frankensearch::{ EmbedderStack, IndexBuilder, TwoTierConfig, TwoTierIndex, TwoTierSearcher, }; asupersync::test_utils::run",
+     "lex": 3,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fusion/src/lib.rs",
+     "line": 10,
+     "score": 0.015385,
+     "snippet": "7 quality / 0.3 fast). //! - TwoTierSearcher: Progressive iterator orchestrator yielding SearchPhase results. //! - Query classification: Adaptive candidate budgets per query class. //! - Score",
+     "lex": 4,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-storage/src/publication_rerank.rs",
+     "line": 1,
+     "score": 0.015385,
+     "snippet": "//! Cross-encoder refinement over source-owned candidates from one database cohort. //! //! Candidate retrieval remains independent per tier. This module unions those //! candidates by document ID and",
+     "lex": null,
+     "sem": 4,
+     "both": false
+    },
+    {
+     "path": "frankensearch/src/lib.rs",
+     "line": 51,
+     "score": 0.015152,
+     "snippet": "with\"); //! let index = Arc::new( //! TwoTierIndex::open(Path::new(\"./my_index\"), TwoTierConfig::default()).unwrap(), //! ); //! let mut searcher = TwoTierSearcher::new(index, stack.fast_arc",
+     "lex": 5,
+     "sem": null,
+     "both": false
+    }
+   ],
+   "ms": {
+    "initial": 11.1,
+    "refined": 22.2
+   }
+  },
+  {
+   "q": "quality_timeout_ms",
+   "label": "A config key",
+   "initial": [
+    {
+     "path": "crates/frankensearch-core/src/config.rs",
+     "line": 329,
+     "score": 0.016393,
+     "snippet": "1.0), keeping default\" ), } } if let Ok(val) = std::env::var(\"FRANKENSEARCH_QUALITY_TIMEOUT\") { match val.parse::<u64>() { Ok(ms) => self.quality_timeout_ms = ms, Err(_) => tracing::warn!( var",
+     "lex": 0,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/runtime/complete_daemon_forward.rs",
+     "line": 185,
+     "score": 0.016129,
+     "snippet": "config.search.rerank, rerank_timeout_ms: config.search.rerank_timeout_ms, } } fn delivery_budget(self) -> Duration { FsfsRuntime::search_daemon_delivery_budget( self.quality_timeout_ms, self.rerank",
+     "lex": 1,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/query_planning.rs",
+     "line": 2159,
+     "score": 0.015873,
+     "snippet": "quality_stage.timeout_ms >= 180); } #[test] fn quality_timeout_ms_clamped_high() { let mut cfg = FsfsConfig::default(); cfg.search.quality_timeout_ms = 10_000; // Above 2000 let planner = QueryPlanner",
+     "lex": 2,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/config.rs",
+     "line": 3336,
+     "score": 0.015625,
+     "snippet": "search.quality_timeout_ms\".into(), value: search.quality_timeout_ms.to_string(), reason: \"must be >= 50\".into(), }); } if !(MIN_RERANK_TIMEOUT_MS..=MAX_RERANK_TIMEOUT_MS).contains(&search.rerank",
+     "lex": 3,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/runtime/retained_reuse/configuration.rs",
+     "line": 193,
+     "score": 0.015385,
+     "snippet": "quality_timeout_ms\", |c| { c.search.quality_timeout_ms = 4_000; }), (\"rerank_timeout_ms\", |c| { c.search.rerank_timeout_ms = 5_000; }), ]; for (name, change) in changes { let mut tuned = config.clone",
+     "lex": 4,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "frankensearch/examples/config_override.rs",
+     "line": 90,
+     "score": 0.015152,
+     "snippet": "quality_weight, config.rrf_k, config.fast_only, config.quality_timeout_ms, config.candidate_multiplier ); } const fn sample_config_toml() -> &'static str { r\" quality_weight = 0.55 rrf_k = 42.0",
+     "lex": 5,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/profiling.rs",
+     "line": 741,
+     "score": 0.014925,
+     "snippet": "ms = recommended_quality_timeout_ms(input, fast_only); let quality_weight_per_mille = recommended_quality_weight_per_mille(input, fast_only); Self { quality_weight_per_mille, rrf_k, candidate",
+     "lex": 6,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/runtime/complete_daemon.rs",
+     "line": 960,
+     "score": 0.014706,
+     "snippet": "request: &SearchServeRequest) -> Duration { Self::search_daemon_delivery_budget( request .quality_timeout_ms .unwrap_or(self.config.search.quality_timeout_ms), request.rerank.unwrap_or(self.config",
+     "lex": 7,
+     "sem": null,
+     "both": false
+    }
+   ],
+   "refined": [
+    {
+     "path": "crates/frankensearch-core/src/config.rs",
+     "line": 329,
+     "score": 0.016393,
+     "snippet": "1.0), keeping default\" ), } } if let Ok(val) = std::env::var(\"FRANKENSEARCH_QUALITY_TIMEOUT\") { match val.parse::<u64>() { Ok(ms) => self.quality_timeout_ms = ms, Err(_) => tracing::warn!( var",
+     "lex": 0,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fusion/src/circuit_breaker.rs",
+     "line": 18,
+     "score": 0.016393,
+     "snippet": "Any of these counts as a quality-tier failure: //! 1. Quality tier exceeds latency_threshold_ms. //! 2. Quality tier returns an error. //! 3. Kendall tau improvement < improvement_threshold (quality",
+     "lex": null,
+     "sem": 0,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/runtime/complete_daemon_forward.rs",
+     "line": 185,
+     "score": 0.016129,
+     "snippet": "config.search.rerank, rerank_timeout_ms: config.search.rerank_timeout_ms, } } fn delivery_budget(self) -> Duration { FsfsRuntime::search_daemon_delivery_budget( self.quality_timeout_ms, self.rerank",
+     "lex": 1,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "frankensearch/src/bin/native_cli/query.rs",
+     "line": 52,
+     "score": 0.016129,
+     "snippet": "self, requested_ms: Option<u64>) -> Result<Option<u64>> { validate_timeout(self.maximum_ms)?; validate_timeout(requested_ms)?; Ok(match (self.maximum_ms, requested_ms) { (Some(maximum), Some(requested",
+     "lex": null,
+     "sem": 1,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/query_planning.rs",
+     "line": 2159,
+     "score": 0.015873,
+     "snippet": "quality_stage.timeout_ms >= 180); } #[test] fn quality_timeout_ms_clamped_high() { let mut cfg = FsfsConfig::default(); cfg.search.quality_timeout_ms = 10_000; // Above 2000 let planner = QueryPlanner",
+     "lex": 2,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "frankensearch/examples/validate_index_io.rs",
+     "line": 1,
+     "score": 0.015873,
+     "snippet": "//! E2E validation: vector index (FSVI) read/write integrity (bd-3un.40). //! //! Tests index creation, round-trip vector accuracy (f16 quantization loss), //! header CRC validation, and corruption",
+     "lex": null,
+     "sem": 2,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/config.rs",
+     "line": 3336,
+     "score": 0.015625,
+     "snippet": "search.quality_timeout_ms\".into(), value: search.quality_timeout_ms.to_string(), reason: \"must be >= 50\".into(), }); } if !(MIN_RERANK_TIMEOUT_MS..=MAX_RERANK_TIMEOUT_MS).contains(&search.rerank",
+     "lex": 3,
+     "sem": null,
+     "both": false
+    },
+    {
+     "path": "crates/frankensearch-fsfs/src/runtime/complete_daemon/queued_peer_tests.rs",
+     "line": 1,
+     "score": 0.015625,
+     "snippet": "// Included in admission::tests to exercise the real queue, framing and control // decoder. No model, sleeps, detached workers or deadline expiry are needed. [test] fn abandoned_full_queue_admits",
+     "lex": null,
+     "sem": 3,
+     "both": false
+    }
+   ],
+   "ms": {
+    "initial": 11.1,
+    "refined": 22.1
+   }
+  }
+ ]
+}

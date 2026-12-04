@@ -1,0 +1,182 @@
+{
+ "query": "refuse to mix vectors from two different embedding models",
+ "table": "Result ID: 1\nResult: crates/frankensearch-core/src/traits.rs\nQuery: refuse to mix vectors from two different embedding models\n\nLexical (BM25): 15.398157\n  content:refuse = 2.706313 (doc_freq 115, idf 1.5330)\n  content:to = 0.131906 (doc_freq 503, idf 0.0607)\n  content:mix = 3.544415 (doc_freq 32, idf 2.8010)\n  content:vectors = 2.099460 (doc_freq 190, idf 1.0326)\n  content:from = 0.176162 (doc_freq 491, idf 0.0848)\n  content:two = 1.347307 (doc_freq 214, idf 0.9140)\n  content:different = 0.885029 (doc_freq 197, idf 0.9965)\n  content:embedding = 2.473439 (doc_freq 171, idf 1.1377)\n  content:models = 2.034127 (doc_freq 161, idf 1.1978)\nSemantic (fast): 0.497548 (normalized 0.829686, weight 0.984594)\nSemantic (quality): 0.337806 (normalized 0.735918, weight 0.015406)\nRRF ranks the combined semantic blend once; tier weights apply before fusion.\nReranker: n/a\nRRF: k=60.0, lexical_rank=4, semantic_rank=9, lexical_contrib=0.015625, semantic_contrib=0.014493, total=0.030118\nFinal blended score: 0.030118\n",
+ "ranking": {
+  "doc_id": "crates/frankensearch-core/src/traits.rs",
+  "final_score": 0.030117753623188408,
+  "phase": "Refined",
+  "reason_code": "query.explain.semantic_blend",
+  "confidence_per_mille": 920,
+  "rank_movement": null,
+  "fusion": {
+   "fused_score": 0.030117753623188408,
+   "lexical_rank": 3,
+   "semantic_rank": 8,
+   "lexical_score": 15.398157,
+   "semantic_score": 0.8282413,
+   "in_both_sources": true,
+   "rrf": {
+    "k": 60.0,
+    "lexical": 0.015625,
+    "vector": 0.014492753623188406
+   }
+  },
+  "components": [
+   {
+    "source": "lexical_bm25",
+    "summary": "BM25(content:refuse=2.71, content:to=0.13, content:mix=3.54, content:vectors=2.10, content:from=0.18, content:two=1.35, content:different=0.89, content:embedding=2.47, content:models=2.03)",
+    "raw_score": 15.398157119750977,
+    "normalized_score": 15.398157119750977,
+    "rrf_contribution": 0.015625,
+    "weight": 1.0,
+    "confidence_per_mille": 1000,
+    "terms": [
+     {
+      "term": "refuse",
+      "field": "content",
+      "score": 2.706313133239746,
+      "doc_freq": 115,
+      "idf": 1.5329961776733398
+     },
+     {
+      "term": "refuse",
+      "field": "title",
+      "score": 0.0,
+      "doc_freq": 0,
+      "idf": 6.975413799285889
+     },
+     {
+      "term": "to",
+      "field": "content",
+      "score": 0.131905660033226,
+      "doc_freq": 503,
+      "idf": 0.060683075338602066
+     },
+     {
+      "term": "to",
+      "field": "title",
+      "score": 0.0,
+      "doc_freq": 0,
+      "idf": 6.975413799285889
+     },
+     {
+      "term": "mix",
+      "field": "content",
+      "score": 3.544414758682251,
+      "doc_freq": 32,
+      "idf": 2.8010265827178955
+     },
+     {
+      "term": "mix",
+      "field": "title",
+      "score": 0.0,
+      "doc_freq": 0,
+      "idf": 6.975413799285889
+     },
+     {
+      "term": "vectors",
+      "field": "content",
+      "score": 2.0994603633880615,
+      "doc_freq": 190,
+      "idf": 1.0326145887374878
+     },
+     {
+      "term": "vectors",
+      "field": "title",
+      "score": 0.0,
+      "doc_freq": 0,
+      "idf": 6.975413799285889
+     },
+     {
+      "term": "from",
+      "field": "content",
+      "score": 0.1761617213487625,
+      "doc_freq": 491,
+      "idf": 0.08480478078126907
+     },
+     {
+      "term": "from",
+      "field": "title",
+      "score": 0.0,
+      "doc_freq": 1,
+      "idf": 5.876801490783691
+     },
+     {
+      "term": "two",
+      "field": "content",
+      "score": 1.3473070859909058,
+      "doc_freq": 214,
+      "idf": 0.9139570593833923
+     },
+     {
+      "term": "two",
+      "field": "title",
+      "score": 0.0,
+      "doc_freq": 1,
+      "idf": 5.876801490783691
+     },
+     {
+      "term": "different",
+      "field": "content",
+      "score": 0.8850285410881042,
+      "doc_freq": 197,
+      "idf": 0.9965282082557678
+     },
+     {
+      "term": "different",
+      "field": "title",
+      "score": 0.0,
+      "doc_freq": 0,
+      "idf": 6.975413799285889
+     },
+     {
+      "term": "embedding",
+      "field": "content",
+      "score": 2.4734385013580322,
+      "doc_freq": 171,
+      "idf": 1.1376835107803345
+     },
+     {
+      "term": "embedding",
+      "field": "title",
+      "score": 0.0,
+      "doc_freq": 1,
+      "idf": 5.876801490783691
+     },
+     {
+      "term": "models",
+      "field": "content",
+      "score": 2.0341272354125977,
+      "doc_freq": 161,
+      "idf": 1.1977616548538208
+     },
+     {
+      "term": "models",
+      "field": "title",
+      "score": 0.0,
+      "doc_freq": 2,
+      "idf": 5.365975856781006
+     }
+    ]
+   },
+   {
+    "source": "semantic_fast",
+    "summary": "FastSemantic(potion-multilingual-128M, cos=0.4975)",
+    "raw_score": 0.49754777550697327,
+    "normalized_score": 0.8296859264373779,
+    "rrf_contribution": 0.0,
+    "weight": 0.9845936894416809,
+    "confidence_per_mille": 720
+   },
+   {
+    "source": "semantic_quality",
+    "summary": "QualitySemantic(minilm-384-native-f32, cos=0.3378)",
+    "raw_score": 0.3378064036369324,
+    "normalized_score": 0.7359178066253662,
+    "rrf_contribution": 0.0,
+    "weight": 0.015406285412609577,
+    "confidence_per_mille": 380
+   }
+  ]
+ }
+}
