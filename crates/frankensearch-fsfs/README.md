@@ -223,8 +223,8 @@ original generation.
 ### Replace the complete source inventory
 
 Add `--authority-replace-source` to make the JSONL input the complete inventory
-for the next generation. Included IDs are inserted or updated, and every
-retained ID omitted from the inventory is deleted:
+for the next generation. The command inserts new records, updates changed
+records, and deletes retained IDs omitted from the inventory.
 
 ```bash
 fsfs append-batch --authority-replace-source --file /data/inventory.jsonl \
@@ -241,6 +241,8 @@ instead of using the last record. All input must validate before producer
 loading or creation of successor work files. The same image and source budgets,
 prepared-content contract, vector reuse, and durable publication rules apply.
 Existing readers keep their original source and vectors after publication.
+The report counts new, changed, and omitted records in `appended`, `updated`,
+and `deleted`, respectively. `edited_ids` is their sum.
 
 If every supplied record has the same ID, content, title, and metadata as a
 retained record, replacement removes the omitted IDs without loading models.

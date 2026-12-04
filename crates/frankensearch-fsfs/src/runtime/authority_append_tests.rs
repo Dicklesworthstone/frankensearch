@@ -238,6 +238,7 @@ fn authority_append_preserves_all_topologies_retrieval_and_exact_source_with_per
                     "{}尾巴 Å e\u{301} <literal-tag> uniquefinaltoken",
                     "raw introduction ".repeat(700)
                 );
+                let garden = old_source.iter().find(|row| row.id == "garden").unwrap();
                 let input = fixture.parent.path().join("input.jsonl");
                 write_rows(
                     &input,
@@ -258,6 +259,7 @@ fn authority_append_preserves_all_topologies_retrieval_and_exact_source_with_per
                             "id": "quality-leader", "content": "quality-anchor revised source"
                         }),
                         serde_json::json!({"id": "fresh", "text": raw_text}),
+                        serde_json::to_value(garden).unwrap(),
                     ],
                 );
                 let runtime = append_runtime(&fixture, "updated", &input);
@@ -287,8 +289,8 @@ fn authority_append_preserves_all_topologies_retrieval_and_exact_source_with_per
                 assert_eq!(data["publication"], "committed");
                 assert_eq!(data["serving"], "activated");
                 assert_eq!(data["appended"], 1);
-                assert_eq!(data["updated"], 3);
-                assert_eq!(data["edited_ids"], 4);
+                assert_eq!(data["updated"], 4);
+                assert_eq!(data["edited_ids"], 5);
                 assert_eq!(data["documents"], 5);
                 assert_eq!(data["model_execution"], "admitted");
                 assert_eq!(data["output_receipt_written"], true);
@@ -944,6 +946,7 @@ fn authority_source_replacement_deletes_omitted_ids_and_reuses_each_tier_in_all_
                 let old_source = retained.source_documents(&cx, IMAGE_BUDGET).unwrap();
                 let original_bytes = fs::read(&fixture.receipt_path).unwrap();
                 let before = root_files(&fixture.root_path);
+                let ordinary = old_source.iter().find(|row| row.id == "ordinary").unwrap();
                 let input = fixture.parent.path().join("inventory.jsonl");
                 write_rows(
                     &input,
@@ -956,6 +959,7 @@ fn authority_source_replacement_deletes_omitted_ids_and_reuses_each_tier_in_all_
                             "id":"quality-leader", "text":"quality-anchor replacement content"
                         }),
                         serde_json::json!({"id":"fresh", "content":"new inventory source"}),
+                        serde_json::to_value(ordinary).unwrap(),
                     ],
                 );
                 let mut runtime = append_runtime(&fixture, "replacement", &input);
@@ -984,11 +988,11 @@ fn authority_source_replacement_deletes_omitted_ids_and_reuses_each_tier_in_all_
                 let data = payload(&output);
                 assert_eq!(data["publication"], "committed");
                 assert_eq!(data["source_replaced"], true);
-                assert_eq!(data["deleted"], 2);
+                assert_eq!(data["deleted"], 1);
                 assert_eq!(data["appended"], 1);
                 assert_eq!(data["updated"], 2);
-                assert_eq!(data["edited_ids"], 5);
-                assert_eq!(data["documents"], 3);
+                assert_eq!(data["edited_ids"], 4);
+                assert_eq!(data["documents"], 4);
                 assert_eq!(data["model_execution"], "admitted");
                 let next = NativeGenerationReceipt::read(
                     runtime.cli_input.authority_output_receipt.as_ref().unwrap(),
@@ -1019,7 +1023,11 @@ fn authority_source_replacement_deletes_omitted_ids_and_reuses_each_tier_in_all_
                     .collect();
                 assert_eq!(
                     sources.keys().map(String::as_str).collect::<Vec<_>>(),
-                    ["fast-leader", "fresh", "quality-leader"]
+                    ["fast-leader", "fresh", "ordinary", "quality-leader"]
+                );
+                assert_eq!(
+                    serde_json::to_value(&sources["ordinary"]).unwrap(),
+                    serde_json::to_value(ordinary).unwrap()
                 );
                 assert_eq!(sources["fast-leader"].content, "fast-anchor retry guidance");
                 assert_eq!(
@@ -1113,6 +1121,9 @@ fn authority_source_replacement_can_remove_omitted_documents_without_loading_mod
             assert_eq!(data["publication"], "committed");
             assert_eq!(data["source_replaced"], true);
             assert_eq!(data["deleted"], 2);
+            assert_eq!(data["edited_ids"], 2);
+            assert_eq!(data["appended"], 0);
+            assert_eq!(data["updated"], 0);
             assert_eq!(data["documents"], 2);
             assert_eq!(data["model_execution"], "not_required");
             let next = NativeGenerationReceipt::read(

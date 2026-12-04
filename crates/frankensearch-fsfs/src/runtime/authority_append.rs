@@ -488,26 +488,26 @@ fn prepare_documents(
         .iter()
         .map(|document| (document.id.as_str(), document))
         .collect();
+    let mut appended = 0;
     let mut updated = 0;
-    let mut requires_models = !base.replace_source && !documents.is_empty();
-    // Exact retained records can go through the deletion builder. Comparing
-    // every stored field keeps source edits on the normal update path.
+    // An inventory lists unchanged survivors alongside edits. Ordinary upserts
+    // count every submitted existing ID as an update.
     for (id, document) in &documents {
         retained_search_checkpoint(cx)?;
-        if let Some(retained) = previous_by_id.get(id.as_str()) {
-            updated += 1;
-            requires_models = requires_models
-                || retained.content != document.content
-                || retained.title != document.title
-                || retained.metadata != document.metadata;
-        } else {
-            requires_models = true;
+        match previous_by_id.get(id.as_str()) {
+            None => appended += 1,
+            Some(retained)
+                if !base.replace_source
+                    || retained.content != document.content
+                    || retained.title != document.title
+                    || retained.metadata != document.metadata =>
+            {
+                updated += 1;
+            }
+            Some(_) => {}
         }
     }
-    let appended = documents
-        .len()
-        .checked_sub(updated)
-        .ok_or_else(|| refused("source", "source membership accounting overflowed"))?;
+    let requires_models = appended != 0 || updated != 0;
     let removed_ids: BTreeSet<_> = if base.replace_source {
         previous_by_id
             .keys()
