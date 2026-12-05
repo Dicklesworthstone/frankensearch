@@ -41,18 +41,21 @@ for (const file of bundle.outputs) {
 }
 
 /* ---------- Pages ---------- */
-function share(): Shell["share"] {
+/** A page's link-preview card (1200×630) and its 1200×600 version for X, drawn by `bun run stills`. */
+const CARDS = {
+  home: "frankensearch: Find it without knowing what it’s called. A map of this repository’s files, placed by meaning, with one recorded search lit up and ranked.",
+  docs: "The frankensearch manual: every command, flag and receipt, with a searchable contents list.",
+};
+function share(card: keyof typeof CARDS): Shell["share"] {
   const file = (name: string) => {
     const path = `/media/share/${name}.jpg`;
     const disk = join(root, path);
     return existsSync(disk) ? `${path}?v=${hash(readFileSync(disk))}` : `${path}`;
   };
-  return {
-    src: file("home"),
-    alt: "frankensearch: Find it without knowing what it’s called. A search result list reorders as a second, stronger ranking arrives.",
-  };
+  return { src: file(card), wide: file(`${card}-wide`), alt: CARDS[card] };
 }
-const page = (o: Omit<Shell, "version" | "share">) => emit(`${o.path}index.html`, shell({ ...o, share: share(), version: asset }));
+const page = (o: Omit<Shell, "version" | "share">, card: keyof typeof CARDS) =>
+  emit(`${o.path}index.html`, shell({ ...o, share: share(card), version: asset }));
 // The class is set before the first paint, so content waits for its entrance only where scripts run.
 const js = `<script>document.documentElement.classList.add("js")</script>`;
 
@@ -62,7 +65,7 @@ page({
   body: home(ref),
   nav: homeNav,
   head: `${js}<link rel="stylesheet" href="${asset("/home.css")}"><link rel="modulepreload" href="${client}"><script type="module" src="${client}" onerror="document.documentElement.classList.remove('js')"></script>`,
-});
+}, "home");
 page({
   path: "/docs/",
   title: "Manual",
@@ -71,9 +74,9 @@ page({
   dock: docsDock,
   head: js,
   solid: true,
-});
+}, "docs");
 const missing = `<div class="wrap simple"><p class="kick"><span class="joint" aria-hidden="true"></span>404</p><h1 class="d2">${title("No such *page*.")}</h1><p class="lede">Nothing is published at this address. Start from the overview or the manual.</p><div class="cta"><a class="btn go" href="/">Overview</a><a class="btn" href="/docs/">${icon("book")}Manual</a></div></div>`;
-emit("404.html", shell({ path: "/404/", share: share(), title: "Page not found", body: missing, head: js, solid: true, version: asset }));
+emit("404.html", shell({ path: "/404/", share: share("home"), title: "Page not found", body: missing, head: js, solid: true, version: asset }));
 
 /* ---------- Files ---------- */
 cpSync(join(root, "static"), out, { recursive: true });
