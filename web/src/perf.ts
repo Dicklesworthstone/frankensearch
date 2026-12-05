@@ -1,7 +1,7 @@
 /**
  * Measures how smooth the built site is, so a change can be judged by numbers rather than by eye.
  *
- *   bun run build && bun src/perf.ts [runs=3] [report.json] [--trace dir]
+ *   bun run build && bun src/perf.ts [runs=3] [report.json] [--trace dir] [--site dir]
  *
  * Two profiles: a desktop (1440×900) as is, and a phone (390×844, 3×) with the CPU throttled 4×.
  * Each run measures, in order:
@@ -20,11 +20,13 @@ import { join, resolve } from "node:path";
 import { chromium, type CDPSession, type Page } from "playwright-core";
 
 const root = resolve(import.meta.dir, "..");
-const out = join(root, "out");
 const args = process.argv.slice(2);
+const flag = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+// --site <dir> measures another build (say, a copy of out/ taken before a change), so two builds can be
+// measured turn about in the same minutes: on a busy machine, runs taken at different times don't compare.
+const out = resolve(flag("--site") ?? join(root, "out"));
 const runs = Number(args.find((a) => /^\d+$/.test(a)) ?? 3);
 const report = args.find((a) => a.endsWith(".json"));
-const flag = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 const traceDir = flag("--trace");
 // For attribution: --profile phone runs one profile; --quick stops after the home-page scroll;
 // --css adds a stylesheet before the page's own scripts run (to switch one effect off at a time).
@@ -103,6 +105,9 @@ const busy = (a: Record<string, number>, b: Record<string, number>) => ({
   script: (b.ScriptDuration! - a.ScriptDuration!) * 1e3,
   layout: (b.LayoutDuration! - a.LayoutDuration!) * 1e3,
   style: (b.RecalcStyleDuration! - a.RecalcStyleDuration!) * 1e3,
+  // Counts of work, unlike durations, hardly move when other processes load the machine.
+  layouts: b.LayoutCount! - a.LayoutCount!,
+  recalcs: b.RecalcStyleCount! - a.RecalcStyleCount!,
 });
 
 /** Wheels from the top of the page to the bottom at a brisk, steady reading pace. */
@@ -283,7 +288,7 @@ for (const profile of PROFILES.filter((p) => !only || p.name === only)) {
       longtasks: median(rs.map((r) => r.load.longtasks)),
       shiftSources: [...new Set(rs.flatMap((r) => r.load.shifts.flatMap((s: any) => s.sources)))].slice(0, 8),
     },
-    idle: { ...frameStats(rs.flatMap((r) => r.idle.frames)), busyPerSecond: median(rs.map((r) => r.idle.busy.task / r.idle.seconds)), scriptPerSecond: median(rs.map((r) => r.idle.busy.script / r.idle.seconds)) },
+    idle: { ...frameStats(rs.flatMap((r) => r.idle.frames)), busyPerSecond: median(rs.map((r) => r.idle.busy.task / r.idle.seconds)), scriptPerSecond: median(rs.map((r) => r.idle.busy.script / r.idle.seconds)), layoutsPerSecond: median(rs.map((r) => r.idle.busy.layouts / r.idle.seconds)), recalcsPerSecond: median(rs.map((r) => r.idle.busy.recalcs / r.idle.seconds)) },
     scroll: {
       ...frameStats(rs.flatMap((r) => r.scroll.frames)),
       longAnimationFrames: median(rs.map((r) => r.scroll.loafs.length)),
@@ -292,6 +297,8 @@ for (const profile of PROFILES.filter((p) => !only || p.name === only)) {
       scriptPerSecond: median(rs.map((r) => r.scroll.busy.script / r.scroll.seconds)),
       layoutPerSecond: median(rs.map((r) => r.scroll.busy.layout / r.scroll.seconds)),
       stylePerSecond: median(rs.map((r) => r.scroll.busy.style / r.scroll.seconds)),
+      layoutsPerFrame: median(rs.map((r) => (r.scroll.busy.layouts / Math.max(1, r.scroll.frames.length)) * 10)) / 10,
+      recalcsPerFrame: median(rs.map((r) => (r.scroll.busy.recalcs / Math.max(1, r.scroll.frames.length)) * 10)) / 10,
       shiftsDuringScroll: median(rs.map((r) => r.scroll.shiftsAfterLoad.length)),
       topScripts: [...scripts.entries()].sort((a, b) => b[1].d - a[1].d).slice(0, 8).map(([k, v]) => ({ script: k, totalMs: r1(v.d / rs.length), calls: Math.round(v.n / rs.length), forcedLayoutMs: r1(v.layout / rs.length) })),
     },
