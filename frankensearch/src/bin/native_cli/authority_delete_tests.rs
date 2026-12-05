@@ -254,7 +254,83 @@ fn authority_deletions_preserve_every_topology_without_loading_models_or_origina
 }
 
 #[test]
-fn model_free_partial_deletions_require_explicit_truthful_coverage_transitions() {
+fn authority_replacement_edits_retained_fields_without_loading_models() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let max_source_bytes = 512;
+        for tier in ["fast", "quality", "full", "partial"] {
+            for ann in [false, true] {
+                let parent = private_parent();
+                let fast = provider(false);
+                let quality = provider(true);
+                let (initial, selected) =
+                    publish_deletion_fixture(&cx, &parent, &fast, &quality, tier, ann).await;
+                let retained = selected.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+                let original_source = retained.source_documents(&cx, max_source_bytes).unwrap();
+                let replacement = serde_json::json!({
+                    "id": "quality", "content": "retry retained quality document",
+                    "title": "Zircontrace",
+                    "metadata": {"edition":"revised", "description": "x".repeat(2048)}
+                });
+                let fast_only = serde_json::json!({
+                    "id": "fast-only", "content": "retry retained fast document",
+                    "title": null, "metadata": {}
+                });
+                let input = parent.join("inventory.jsonl");
+                fs::write(&input, format!("{replacement}\n{fast_only}\n")).unwrap();
+                let mut options = update_options(&parent, &initial.receipt, "fields", &input, 8);
+                options.replace_source = true;
+                options.max_source_bytes = max_source_bytes;
+                let before = calls(&fast, &quality);
+                let mut output = Vec::new();
+                update_generation_with_loader(&cx, &options, &mut output, |_| {
+                    panic!("retained inventory fields must not load a model: {tier}, ann={ann}")
+                })
+                .await
+                .unwrap();
+                assert_eq!(calls(&fast, &quality), before);
+                let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(report["publication"], "committed");
+                assert_eq!(report["documents"], 2);
+                assert_eq!(report["edited_ids"], 3);
+                let next = Receipt::read(&options.receipt).unwrap();
+                let reopened = next.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+                assert_eq!(next.identity, selected.identity);
+                assert_eq!(next.quality_identity, selected.quality_identity);
+                assert_eq!(next.quality_documents, selected.quality_documents);
+                assert_eq!(
+                    reopened.retrieval_configuration(),
+                    retained.retrieval_configuration()
+                );
+                assert_eq!(
+                    reopened.quality_retrieval_configuration(),
+                    retained.quality_retrieval_configuration()
+                );
+                let mut source = reopened.source_documents(&cx, MAX_INPUT_BYTES).unwrap();
+                source.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+                assert_eq!(
+                    serde_json::to_value(source).unwrap(),
+                    serde_json::json!([fast_only, replacement])
+                );
+                assert_eq!(
+                    reopened
+                        .search_lexical_text(&cx, "Zircontrace", 10)
+                        .await
+                        .unwrap()[0]
+                        .doc_id,
+                    "quality"
+                );
+                assert_eq!(
+                    serde_json::to_value(retained.source_documents(&cx, MAX_INPUT_BYTES).unwrap())
+                        .unwrap(),
+                    serde_json::to_value(original_source).unwrap()
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn model_free_partial_updates_require_explicit_truthful_coverage_transitions() {
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         for ann in [false, true] {
             for (label, keep, replacement) in [
@@ -262,6 +338,8 @@ fn model_free_partial_deletions_require_explicit_truthful_coverage_transitions()
                 ("fast", vec!["fast-only", "garden"], false),
                 ("empty", vec![], false),
                 ("empty-replacement", vec![], true),
+                ("full-replacement", vec!["quality"], true),
+                ("fast-replacement", vec!["fast-only", "garden"], true),
             ] {
                 let parent = private_parent();
                 let fast = provider(false);
@@ -273,7 +351,17 @@ fn model_free_partial_deletions_require_explicit_truthful_coverage_transitions()
                 let before = calls(&fast, &quality);
                 let input = parent.join("coverage.jsonl");
                 let changes = if replacement {
-                    String::new()
+                    retained
+                        .source_documents(&cx, MAX_INPUT_BYTES)
+                        .unwrap()
+                        .into_iter()
+                        .filter(|document| keep.contains(&document.id.as_str()))
+                        .map(|mut document| {
+                            document.title = Some("Rescanned title".to_owned());
+                            serde_json::to_string(&document).unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 } else {
                     ["quality", "fast-only", "garden"]
                         .into_iter()
@@ -318,7 +406,8 @@ fn model_free_partial_deletions_require_explicit_truthful_coverage_transitions()
                 assert_eq!(calls(&fast, &quality), before);
                 let next = Receipt::read(&options.receipt).unwrap();
                 let reopened = next.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
-                let topology = if label == "full" {
+                let full = keep.contains(&"quality");
+                let topology = if full {
                     NativeGenerationTopology::FullProgressive
                 } else {
                     NativeGenerationTopology::FastOnly
@@ -329,7 +418,7 @@ fn model_free_partial_deletions_require_explicit_truthful_coverage_transitions()
                 assert_eq!(next.identity, selected.identity);
                 assert_eq!(
                     next.quality_identity,
-                    (label == "full").then(|| selected.quality_identity.clone().unwrap())
+                    full.then(|| selected.quality_identity.clone().unwrap())
                 );
                 assert_eq!(
                     reopened.retrieval_configuration(),
@@ -337,7 +426,7 @@ fn model_free_partial_deletions_require_explicit_truthful_coverage_transitions()
                 );
                 assert_eq!(
                     reopened.quality_retrieval_configuration(),
-                    if label == "full" {
+                    if full {
                         retained.quality_retrieval_configuration()
                     } else {
                         None
@@ -347,7 +436,12 @@ fn model_free_partial_deletions_require_explicit_truthful_coverage_transitions()
                     .source_documents(&cx, MAX_INPUT_BYTES)
                     .unwrap()
                     .into_iter()
-                    .map(|document| document.id)
+                    .map(|document| {
+                        if replacement {
+                            assert_eq!(document.title.as_deref(), Some("Rescanned title"));
+                        }
+                        document.id
+                    })
                     .collect();
                 assert_eq!(
                     ids,
@@ -374,32 +468,47 @@ fn model_free_update_routing_still_requires_providers_for_the_last_upsert_and_ho
         let authority_before = fs::read(selected.root.join("AUTHORITY")).unwrap();
         let before = calls(&fast, &quality);
         let input = parent.join("last-upsert.jsonl");
-        fs::write(
-            &input,
-            concat!(
-                "{\"op\":\"delete\",\"id\":\"garden\"}\n",
-                "{\"op\":\"upsert\",\"id\":\"garden\",\"content\":\"retry a surviving replacement\"}\n",
-            ),
-        )
-        .unwrap();
-        let options = update_options(&parent, &initial.receipt, "requires-model", &input, 8);
         let mut attempts = 0;
         let mut output = Vec::new();
-        let refused = update_generation_with_loader(&cx, &options, &mut output, |_| {
-            attempts += 1;
-            Err(bad("the required provider is unavailable"))
-        })
-        .await
-        .unwrap_err();
-        assert!(
-            refused
-                .to_string()
-                .contains("the required provider is unavailable")
-        );
-        assert_eq!(attempts, 1);
-        assert!(output.is_empty());
-        assert!(!options.work.as_ref().unwrap().exists());
-        assert!(!options.receipt.exists());
+        for (label, replace_source, jsonl) in [
+            (
+                "last-upsert",
+                false,
+                concat!(
+                    "{\"op\":\"delete\",\"id\":\"garden\"}\n",
+                    "{\"op\":\"upsert\",\"id\":\"garden\",\"content\":\"garden flowers\"}\n",
+                ),
+            ),
+            (
+                "changed-body",
+                true,
+                r#"{"id":"garden","content":"garden flowers "}"#,
+            ),
+            (
+                "new-id",
+                true,
+                r#"{"id":"new","content":"garden flowers"}"#,
+            ),
+        ] {
+            fs::write(&input, jsonl).unwrap();
+            let mut options = update_options(&parent, &initial.receipt, label, &input, 8);
+            options.replace_source = replace_source;
+            let refused = update_generation_with_loader(&cx, &options, &mut output, |_| {
+                attempts += 1;
+                Err(bad("the required provider is unavailable"))
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .contains("the required provider is unavailable")
+            );
+            assert!(output.is_empty());
+            assert!(!options.work.as_ref().unwrap().exists());
+            assert!(!options.receipt.exists());
+        }
+        assert_eq!(attempts, 3);
 
         fs::write(&input, "{\"op\":\"delete\",\"id\":\"garden\"}\n").unwrap();
         let mut bounded = update_options(&parent, &initial.receipt, "bounded", &input, 8);
@@ -412,7 +521,7 @@ fn model_free_update_routing_still_requires_providers_for_the_last_upsert_and_ho
             .await
             .is_err()
         );
-        assert_eq!(attempts, 1);
+        assert_eq!(attempts, 3);
         assert!(!bounded.work.as_ref().unwrap().exists());
         assert!(!bounded.receipt.exists());
         let cancelled = update_options(&parent, &initial.receipt, "cancelled", &input, 8);
@@ -424,7 +533,7 @@ fn model_free_update_routing_still_requires_providers_for_the_last_upsert_and_ho
         .await;
         cx.set_cancel_requested(false);
         assert!(result.is_err());
-        assert_eq!(attempts, 1);
+        assert_eq!(attempts, 3);
         assert!(output.is_empty());
         assert!(!cancelled.work.as_ref().unwrap().exists());
         assert!(!cancelled.receipt.exists());
@@ -477,7 +586,7 @@ fn a_prepared_model_free_deletion_cannot_replace_a_newer_authority() {
             .unwrap()
         };
         let losing = prepare("loser", "garden", 7);
-        assert!(losing.deletions_only());
+        assert!(!losing.requires_models);
         let winning = prepare("winner", "fast-only", 6);
         let published =
             build_and_publish_update(&cx, &root, &selected, &retained, winning, None, None)

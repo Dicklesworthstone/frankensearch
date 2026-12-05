@@ -245,6 +245,8 @@ live rows, and rebuilds the surviving lexical source and any declared graphs.\n\
 Empty deltas and empty replacement inventories also need no models.\n\
 With --replace-source, input instead contains ordinary index documents defining\n\
 the complete successor inventory. Omitted IDs are deleted; duplicate IDs refuse.\n\
+A replacement with only retained IDs and byte-identical bodies loads no models,\n\
+even when titles or metadata change.\n\
 Unchanged content reuses its independently admitted vectors in either mode.\n\
 Updates preserve the selected producers, topology, precision, and retrieval policy. Only changed or new\n\
 content is embedded; complete vector, graph, and Quill images are still produced.\n\
@@ -2770,14 +2772,7 @@ struct PreparedAuthorityUpdate {
     edits: mutations::Edits,
     document_count: usize,
     quality_document_ids: Option<Vec<String>>,
-}
-
-impl PreparedAuthorityUpdate {
-    /// Classification follows validated last-operation-wins canonicalization.
-    /// An empty replacement inventory also removes only existing documents.
-    fn deletions_only(&self) -> bool {
-        self.edits.values().all(Option::is_none)
-    }
+    requires_models: bool,
 }
 
 fn prepare_authority_update<F>(
@@ -2830,13 +2825,25 @@ where
     separate_destinations(&[&selected.root, &spec.work, &spec.receipt])?;
     let documents = retained_rebuild_documents(cx, snapshot, spec.limits.max_source_bytes)?;
     let mut edits = read_edits()?;
+    let mut retained_bodies = 0;
     if spec.replace_source {
         for previous in &documents {
             checkpoint(cx)?;
-            edits.entry(previous.id.clone()).or_insert(None);
+            let edit = edits.entry(previous.id.clone()).or_insert(None);
+            if edit
+                .as_ref()
+                .is_some_and(|document| document.content == previous.content)
+            {
+                retained_bodies += 1;
+            }
         }
     }
     let document_count = mutations::validate_final_source(cx, &documents, &edits)?;
+    let requires_models = if spec.replace_source {
+        retained_bodies != document_count
+    } else {
+        edits.values().any(Option::is_some)
+    };
     let quality_document_ids = if selected.quality_documents.is_some() {
         let covered = snapshot.partial_quality_document_ids(cx)?;
         let remaining: Vec<_> = covered
@@ -2863,6 +2870,7 @@ where
         edits,
         document_count,
         quality_document_ids,
+        requires_models,
     })
 }
 
@@ -2881,22 +2889,34 @@ async fn build_and_publish_update(
         edits,
         document_count,
         quality_document_ids,
+        requires_models,
     } = prepared;
-    // A semantic server must still be able to serve its successor. Cold
-    // deletion and explicitly lexical sessions have no provider to admit.
+    // A semantic server must still be able to serve its successor, even when
+    // construction can copy its existing vectors without using any provider.
     if let Some(loaded) = loaded {
         admit_serving_models(selected, loaded)?;
     }
-    let built = if edits.values().all(Option::is_none) {
-        let mut transaction = snapshot.begin_deletion(
-            cx,
-            &spec.work,
-            new_generation(sequence)?,
-            spec.limits.max_source_bytes,
-        )?;
-        for id in edits.into_keys() {
+    let built = if !requires_models {
+        // Preparation already bounded reads from this pinned predecessor.
+        // Replacement payloads have their own encoded-source limit.
+        let max_source_bytes = if spec.replace_source {
+            spec.limits.max_source_bytes.max(MAX_INPUT_BYTES)
+        } else {
+            spec.limits.max_source_bytes
+        };
+        let mut transaction =
+            snapshot.begin_deletion(cx, &spec.work, new_generation(sequence)?, max_source_bytes)?;
+        let mut surviving_source = Vec::new();
+        for (id, edit) in edits {
             checkpoint(cx)?;
-            transaction = transaction.delete_document(id);
+            if let Some(document) = edit {
+                surviving_source.push(document);
+            } else {
+                transaction = transaction.delete_document(id);
+            }
+        }
+        if !surviving_source.is_empty() {
+            transaction = transaction.replace_surviving_source(cx, surviving_source)?;
         }
         if spec.allow_coverage_transition {
             Box::pin(transaction.build_with_realized_coverage(
@@ -3103,9 +3123,7 @@ where
     let edit_count = prepared.edits.len();
     let receipt_path = prepared.spec.receipt.clone();
     checkpoint(cx)?;
-    let loaded = if prepared.deletions_only() {
-        None
-    } else {
+    let loaded = if prepared.requires_models {
         Some(Models {
             fast: load_model(selected.tier)?,
             quality: if selected.quality_identity.is_some() {
@@ -3114,6 +3132,8 @@ where
                 None
             },
         })
+    } else {
+        None
     };
     let published = Box::pin(build_and_publish_update(
         cx,
