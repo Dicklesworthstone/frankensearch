@@ -634,6 +634,134 @@ fn a_prepared_model_free_deletion_cannot_replace_a_newer_authority() {
 }
 
 #[test]
+fn lexical_sessions_replace_retained_fields_and_refresh_the_fixed_scope() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        for tier in ["full", "partial"] {
+            let parent = private_parent();
+            let fast = provider(false);
+            let quality = provider(true);
+            let (_, selected) =
+                publish_deletion_fixture(&cx, &parent, &fast, &quality, tier, true).await;
+            let root = admit_root(&selected.root).unwrap();
+            let retained = Arc::new(
+                selected
+                    .open_on_root(&cx, &root, DEFAULT_IMAGE_BYTES)
+                    .unwrap(),
+            );
+            let original_source =
+                serde_json::to_value(retained.source_documents(&cx, MAX_INPUT_BYTES).unwrap())
+                    .unwrap();
+            let mut session = AuthoritySession::new(
+                &cx,
+                root,
+                selected.clone(),
+                Arc::clone(&retained),
+                AuthorityModels::Lexical,
+                (10, DEFAULT_IMAGE_BYTES),
+                false,
+            )
+            .unwrap()
+            .with_filter(
+                &cx,
+                Some(Filter::parse(r#"{"metadata":{"group":"keep"}}"#).unwrap()),
+                MAX_INPUT_BYTES,
+            )
+            .unwrap()
+            .with_updates(2, MAX_INPUT_BYTES)
+            .unwrap();
+            let before = calls(&fast, &quality);
+            let authority_before = fs::read(selected.root.join("AUTHORITY")).unwrap();
+            let replacement = serde_json::json!([
+                {"id":"fast-only", "content":"retry retained fast document",
+                    "title":"Copperlark", "metadata":{"group":"keep"}},
+                {"id":"quality", "content":"retry retained quality document",
+                    "title":null, "metadata":{"group":"retired"}}
+            ]);
+            let request = |label: &str, documents| {
+                serde_json::json!({
+                    "op":"update", "expected_authority":selected.authority,
+                    "work_dir":parent.join(format!("{label}-work")),
+                    "new_receipt":parent.join(format!("{label}.json")),
+                    "source_low":2, "source_high":8, "documents":documents
+                })
+            };
+            let mut changed_body = replacement.clone();
+            changed_body[0]["content"] = serde_json::json!("retry retained fast document ");
+            let mut new_id = replacement.clone();
+            new_id[0]["id"] = serde_json::json!("new");
+            let responses = exchange(
+                &cx,
+                &mut session,
+                &[
+                    request("changed-body", changed_body),
+                    request("new-id", new_id),
+                    serde_json::json!({"query":"retry"}),
+                ],
+            )
+            .await;
+            for (label, response) in ["changed-body", "new-id"].into_iter().zip(&responses[1..3]) {
+                assert_eq!(
+                    response["code"],
+                    "lexical_replacement_requires_retained_bodies"
+                );
+                assert_eq!(response["publication"], "not_committed");
+                assert!(!parent.join(format!("{label}-work")).exists());
+                assert!(!parent.join(format!("{label}.json")).exists());
+            }
+            assert_eq!(responses[3]["results"][0]["doc_id"], "quality");
+            assert_eq!(
+                fs::read(selected.root.join("AUTHORITY")).unwrap(),
+                authority_before
+            );
+
+            let responses = exchange(
+                &cx,
+                &mut session,
+                &[
+                    request("replacement", replacement.clone()),
+                    serde_json::json!({"query":"Copperlark"}),
+                    serde_json::json!({"query":"retry"}),
+                ],
+            )
+            .await;
+            assert_eq!(responses[1]["publication"], "committed");
+            assert_eq!(responses[1]["serving"], "activated");
+            assert_eq!(
+                responses[1]["update_operations"],
+                serde_json::json!(["delete"])
+            );
+            assert_eq!(responses[1]["scope"]["eligible_documents"], 1);
+            assert_eq!(responses[1]["edited_ids"], 3);
+            assert_eq!(responses[2]["results"][0]["doc_id"], "fast-only");
+            assert_eq!(responses[3]["results"].as_array().unwrap().len(), 1);
+            assert_eq!(responses[3]["results"][0]["doc_id"], "fast-only");
+            assert_eq!(calls(&fast, &quality), before);
+            assert_eq!(session.receipt.identity, selected.identity);
+            assert_eq!(session.receipt.quality_identity, selected.quality_identity);
+            assert_eq!(
+                session.receipt.quality_documents,
+                selected.quality_documents
+            );
+            assert_eq!(
+                session.snapshot.metadata().commit_range,
+                CommitRange { low: 2, high: 8 }
+            );
+            let mut source = session
+                .snapshot
+                .source_documents(&cx, MAX_INPUT_BYTES)
+                .unwrap();
+            source.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+            assert_eq!(serde_json::to_value(source).unwrap(), replacement);
+            assert_eq!(
+                serde_json::to_value(retained.source_documents(&cx, MAX_INPUT_BYTES).unwrap())
+                    .unwrap(),
+                original_source
+            );
+        }
+    });
+}
+
+#[test]
 fn lexical_sessions_delete_full_and_partial_cohorts_without_models_and_keep_their_scope() {
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         for tier in ["full", "partial"] {

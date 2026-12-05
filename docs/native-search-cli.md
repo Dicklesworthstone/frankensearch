@@ -1679,14 +1679,17 @@ Semantic sessions use their already loaded producers:
   --allow-updates --batch-size 64 --max-source-bytes 268435456
 ```
 
-The `ready` response advertises `updates_enabled`, `update_operations`, the
-mutation count limit, batch size and source-export budget. A server started with
-`--lexical-only --allow-updates` requires no embedding models and advertises only
-`["delete"]`. It accepts deletion batches, empty checkpoint advances, and empty
-replacement inventories. Any final upsert is refused before constructing a
-successor. Semantic sessions advertise `["upsert", "delete"]` and keep their
-admitted models ready for querying after a deletion. Each update is one JSON
-object with these fields:
+The `ready` response advertises `updates_enabled`, the mutation count limit,
+batch size and source-export budget. Its `update_operations` lists the operations
+allowed in `changes`. A server started with `--lexical-only --allow-updates`
+requires no embedding models and advertises `["delete"]`. It accepts deletion
+batches, empty checkpoint advances, and complete `documents` inventories that
+reuse retained vectors. Such inventories can replace titles and metadata or
+omit documents. Every supplied ID and body must match the retained source
+exactly. A new ID or changed body returns
+`lexical_replacement_requires_retained_bodies` before staging. Semantic sessions
+advertise `["upsert", "delete"]` and keep their admitted models ready for queries.
+Each update is one JSON object with these fields:
 
 | Field | Value |
 |---|---|

@@ -403,14 +403,16 @@ Replies report publication and serving separately. Partial coverage advertises\n
 fast/partial/lexical; full/quality become available only after complete admission.\n\
 Explicit --lexical-only on authority-search/serve runs retained Quill keyword\n\
 search without loading or invoking a model. It excludes model options. With\n\
---allow-updates, it accepts only final deletions, including empty checkpoint\n\
-advances and empty replacement inventories; final upserts are refused. Ready and\n\
-update replies advertise update_operations. Source fetch and granted activation\n\
-remain available. The complete authority still must pass component admission. Results report mode/retrieval\n\
+--allow-updates, it accepts deletion batches and complete replacement inventories\n\
+whose surviving IDs and bodies match retained source. Those inventories may\n\
+replace titles and metadata or omit IDs. Incremental upserts require a semantic\n\
+session. Ready and update replies advertise update_operations for changes.\n\
+Source fetch and granted activation remain available. The complete authority\n\
+still must pass component admission. Results report mode/retrieval\n\
 lexical and raw BM25 scores. Warm requests may choose mode=lexical; a lexical\n\
 session refuses fast/quality/full. There is no automatic fallback after a model error.\n\
 With --allow-updates, an explicit update request can publish and serve a successor\n\
-using the retained model: op=update, expected_authority, work_dir, new_receipt,\n\
+from the retained generation: op=update, expected_authority, work_dir, new_receipt,\n\
 source_low, source_high, and exactly one of changes (upsert/delete objects) or\n\
 documents (the complete replacement inventory). Destinations must be new\n\
 absolute paths. At most 1000 mutations or documents fit within the 1 MiB request\n\
@@ -4520,7 +4522,8 @@ impl AuthoritySession {
             }
             _ => return Err(serve_refused("invalid_update_input")),
         };
-        if self.models.is_lexical() && edits.values().any(Option::is_some) {
+        let lexical = self.models.is_lexical();
+        if lexical && !replace_source && edits.values().any(Option::is_some) {
             return Err(serve_refused("lexical_updates_require_deletions"));
         }
         // A warm reader can intentionally outlive the head. Confirm that it is
@@ -4561,11 +4564,16 @@ impl AuthoritySession {
             },
             || Ok(edits),
         )?;
+        if lexical && prepared.requires_models {
+            return Err(serve_refused(
+                "lexical_replacement_requires_retained_bodies",
+            ));
+        }
         // Prepare the entire serving provider selection before any publication.
         // A partial-to-fast transition retires both quality handles while
         // preserving the exact warm fast cache. Other transitions keep both
         // independently admitted providers and their existing query caches.
-        let successor_models = if !self.models.is_lexical()
+        let successor_models = if !lexical
             && prepared.spec.allow_coverage_transition
             && prepared
                 .quality_document_ids
