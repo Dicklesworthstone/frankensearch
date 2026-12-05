@@ -16,6 +16,7 @@ pub(super) enum Reply {
     Short,
     Foreign,
     NonFinite,
+    LastVector(f32),
     WrongDimension,
     Cancel,
     Pending,
@@ -93,6 +94,7 @@ impl Embedder for Provider {
                     outputs.last_mut().unwrap().identity.producer.backend = "different".to_owned();
                 }
                 Reply::NonFinite => outputs.last_mut().unwrap().values[0] = f32::NAN,
+                Reply::LastVector(value) => outputs.last_mut().unwrap().values.fill(value),
                 Reply::WrongDimension => {
                     let _ = outputs.last_mut().unwrap().values.pop();
                 }
@@ -601,6 +603,53 @@ fn malformed_batch_or_later_failure_returns_no_partial_generation() {
             // The failed attempt may leave files for diagnostics. Directory
             // existence is not evidence of a completed, selectable generation.
             assert!(path.is_dir());
+        }
+    });
+}
+
+#[test]
+fn unusable_stored_embedding_reports_only_the_failing_source_fingerprint() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        for (precision, value, expected_value) in [
+            (NativeBuildPrecision::F32, 0.0, "<zero-norm vector>"),
+            (
+                NativeBuildPrecision::F16,
+                1.0e-10,
+                "<unusable after F16 quantization>",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("generation");
+            let provider = Arc::new(Provider::new("fast", 2, Reply::LastVector(value)));
+            let error = NativeIndexBuilder::new(&path, generation(), provider)
+                .unwrap()
+                .with_fast_storage(precision, NativeBuildRetrieval::Exact)
+                .add_documents([
+                    IndexableDocument::new("public-control", "horizontal"),
+                    IndexableDocument::new("zz-private-source-identifier", "private source body"),
+                ])
+                .build(&cx)
+                .await
+                .err()
+                .expect("unusable vector must refuse the whole batch");
+            let rendered = error.to_string();
+            let SearchError::InvalidConfig {
+                field,
+                value,
+                reason,
+            } = error
+            else {
+                panic!("expected the typed writer refusal: {rendered}");
+            };
+            assert_eq!(field, "embedding");
+            assert_eq!(value, expected_value);
+            assert!(reason.ends_with(
+                "(source_id_sha256=47249eff6a339d0694f63661e0e29fd6fd83a7f58d6786de7e446ac0da7d40c1)"
+            ));
+            for private in ["zz-private-source-identifier", "private source body"] {
+                assert!(!rendered.contains(private));
+            }
+            assert!(!path.join("fast.fsvi").exists());
         }
     });
 }
