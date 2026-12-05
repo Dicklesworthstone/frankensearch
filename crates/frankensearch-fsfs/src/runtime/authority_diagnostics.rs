@@ -4,7 +4,7 @@
 //! decodes every retained source document under an aggregate payload budget.
 //! Export serializes that authenticated inventory for a later replacement.
 //! These operations never discover a legacy catalog, load models, infer vectors,
-//! writes an explanation/cache, repairs artifacts, or changes the selection.
+//! write an explanation or cache, repair artifacts, or change the selection.
 
 use std::io::{self, Write};
 use std::time::Instant;

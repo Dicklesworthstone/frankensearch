@@ -7,7 +7,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::future::{Future as _, ready};
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -403,6 +403,8 @@ impl Fixture {
     }
 
     async fn with_documents(cx: &Cx, topology: Topology, source: Vec<IndexableDocument>) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let base = std::env::var_os("FRANKENSEARCH_TEST_TMPDIR")
             .or_else(|| std::env::var_os("HOME"))
             .expect("a qualified test directory or HOME is required");
