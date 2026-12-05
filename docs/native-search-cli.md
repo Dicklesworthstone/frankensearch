@@ -1199,14 +1199,13 @@ and reuses the stored vectors for unchanged document content. Title and metadata
 changes update the retained source and lexical image without document inference.
 Only the final new or changed content for each ID is embedded.
 
-When every final operation is a deletion, the command loads no embedding
-models. It derives the successor from the authenticated retained vector owners,
+When every final upsert carries a retained ID and its byte-identical body,
+the command applies the batch without loading embedding models. A batch can mix
+these title and metadata edits with deletions. It derives the successor from the authenticated retained vector owners,
 preserving exact stored F16/F32 values and inherited retrieval policies. Surviving
 Quill source and any declared graphs are rebuilt and admitted before the same
-expected-authority publication. This permits removing indexed documents when
-local embedding models are unavailable. A batch ending in any upsert still
-requires the matching models; earlier superseded upserts remain subject to
-normal input validation.
+expected-authority publication. New IDs and changed bodies require their matching models. Every input
+record undergoes normal validation, including superseded upserts.
 
 For example, a file containing only deletion records can be applied without a
 model directory:
@@ -1682,13 +1681,14 @@ Semantic sessions use their already loaded producers:
 The `ready` response advertises `updates_enabled`, the mutation count limit,
 batch size and source-export budget. Its `update_operations` lists the operations
 allowed in `changes`. A server started with `--lexical-only --allow-updates`
-requires no embedding models and advertises `["delete"]`. It accepts deletion
-batches, empty checkpoint advances, and complete `documents` inventories that
-reuse retained vectors. Such inventories can replace titles and metadata or
-omit documents. Every supplied ID and body must match the retained source
-exactly. A new ID or changed body returns
-`lexical_replacement_requires_retained_bodies` before staging. Semantic sessions
-advertise `["upsert", "delete"]` and keep their admitted models ready for queries.
+advertises `["upsert", "delete"]` and `upsert_requires_retained_body: true`.
+A final upsert can change the title and metadata of an existing ID when its
+content matches the retained body byte for byte. Unmentioned IDs stay live.
+A new ID or changed body returns `lexical_upsert_requires_retained_body` before
+staging. Complete `documents` inventories can also edit retained fields. IDs
+omitted from a complete inventory are removed, and a new ID or changed body
+returns `lexical_replacement_requires_retained_bodies`. Semantic sessions keep
+their admitted models available for new or changed content and for queries.
 Each update is one JSON object with these fields:
 
 | Field | Value |
@@ -1813,9 +1813,8 @@ lexical-only server refuses all three model-backed modes with
 The ready frame lists the supported `query_modes`. One-shot search also accepts
 `--mode lexical`; combining `--lexical-only` with a semantic mode is an error.
 
-Lexical startup rejects model options. With `--allow-updates`, it accepts only
-batches whose final operations are deletions, including an empty replacement
-inventory. The complete successor is published and installed with its fixed
+Lexical startup rejects model options. With `--allow-updates`, it can delete
+documents and update titles and metadata while preserving retained bodies. The complete successor is published and installed with its fixed
 source scope before subsequent keyword queries run. Partial coverage changes
 still require explicit `allow_coverage_transition: true`. Source fetching
 remains available, and `--allow-activation` permits a complete newer authority

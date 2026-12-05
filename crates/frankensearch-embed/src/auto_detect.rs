@@ -1,4 +1,4 @@
-//! Embedder auto-detection and fallback stack assembly.
+//! Semantic embedder auto-detection and explicit control stack assembly.
 
 #[cfg(any(feature = "model2vec", feature = "fastembed"))]
 use std::collections::BTreeSet;
@@ -61,8 +61,6 @@ use crate::fastembed_embedder::{
     DEFAULT_HF_ID as MINILM_HF_ID, DEFAULT_MODEL_NAME as MINILM_MODEL_NAME, FastEmbedEmbedder,
     find_model_dir_with_hf_id as find_fastembed_model_dir,
 };
-#[cfg(feature = "hash")]
-use crate::hash_embedder::HashEmbedder;
 #[cfg(all(
     feature = "download",
     any(feature = "model2vec", feature = "fastembed")
@@ -114,7 +112,7 @@ pub enum TwoTierAvailability {
     Full,
     /// Semantic fast embedder available, no quality tier.
     FastOnly,
-    /// Hash-only fallback path.
+    /// Explicit non-semantic hash control stack.
     HashOnly,
 }
 
@@ -310,26 +308,34 @@ impl EmbedderStack {
 
     /// Auto-detect best available embedders from default search paths.
     ///
+    /// A stack requires a semantic fast producer. If neither a verified local
+    /// model nor a policy-authorized lazy semantic loader is available, detection
+    /// returns an error. Hash controls require [`Self::from_parts`].
+    ///
     /// # Errors
     ///
-    /// Returns `SearchError::EmbedderUnavailable` when no usable fast embedder is available.
+    /// Returns `SearchError::EmbedderUnavailable` when no semantic fast embedder is available.
     pub fn auto_detect() -> SearchResult<Self> {
         Self::auto_detect_with(None)
     }
 
     /// Auto-detect embedders with an optional explicit model root override.
     ///
+    /// The quality tier is resolved only after the semantic fast tier is
+    /// admitted. Use [`Self::auto_detect_quality_with_options`] to resolve an
+    /// independent quality-only producer.
+    ///
     /// # Errors
     ///
-    /// Returns `SearchError::EmbedderUnavailable` when no usable fast embedder is available.
+    /// Returns `SearchError::EmbedderUnavailable` when no semantic fast embedder is available.
     pub fn auto_detect_with(model_root: Option<&Path>) -> SearchResult<Self> {
         Self::auto_detect_with_options(model_root, &DetectOptions::default())
     }
 
     /// Auto-detect and refuse a hash-only stack.
     ///
-    /// Use this when the caller asked for semantic search. [`Self::auto_detect`]
-    /// still returns `HashOnly` for tests and explicit control policy.
+    /// Like [`Self::auto_detect`], this requires a semantic fast producer.
+    /// Hash controls remain available only through [`Self::from_parts`].
     ///
     /// # Errors
     ///
@@ -403,17 +409,9 @@ impl EmbedderStack {
             feature = "download",
             any(feature = "model2vec", feature = "fastembed")
         )))]
-        let fast = {
-            let _ = offline;
-            detect_fast_embedder(model_root)
-        };
+        let fast = detect_fast_embedder(model_root);
 
-        let fast = fast.or_else(hash_fallback_embedder).ok_or_else(|| {
-            SearchError::EmbedderUnavailable {
-                model: "fast-tier".to_owned(),
-                reason: "no model2vec/hash embedder available in this build".to_owned(),
-            }
-        })?;
+        let fast = fast.ok_or_else(|| missing_fast_semantic_error(model_root, offline))?;
         let stack = Self::from_parts(fast, None);
         stack.report_readiness();
         stack.require_semantic()
@@ -440,7 +438,7 @@ impl EmbedderStack {
         options: &DetectOptions,
     ) -> SearchResult<(PathBuf, EmbeddingIdentityBundleV1, VerifiedModelArtifactsV1)> {
         let remote_env = RemoteIntentEnv::from_environment();
-        resolve_remote_intent(*options, &remote_env)?;
+        let (offline, _) = resolve_remote_intent(*options, &remote_env)?;
         let registration = RegisteredModel2Vec::potion_128m()?;
         for candidate in fast_model_candidate_directories(model_root) {
             if !missing_manifest_files(registration.download_manifest(), &candidate).is_empty() {
@@ -451,13 +449,9 @@ impl EmbedderStack {
             }
         }
 
-        // Keep the ordinary detection refusal and its provisioning guidance.
-        // Constructing this diagnostic needs no semantic model or inference.
-        let hash = hash_fallback_embedder().ok_or_else(|| SearchError::EmbedderUnavailable {
-            model: "fast-tier".to_owned(),
-            reason: "no model2vec/hash embedder available in this build".to_owned(),
-        })?;
-        Err(Self::from_parts(hash, None).semantic_unavailable_error())
+        // Keep the ordinary detection refusal and its provisioning guidance
+        // without constructing a hash control or depending on the hash feature.
+        Err(missing_fast_semantic_error(model_root, offline))
     }
 
     /// Detect only the quality tier under caller-supplied policy.
@@ -504,9 +498,9 @@ impl EmbedderStack {
 
     /// Fail closed when this stack has no semantic fast embedder.
     ///
-    /// Hash remains available via [`Self::auto_detect`] and
-    /// [`Self::from_parts`]. This method is the typed refusal hosts should
-    /// call instead of checking [`TwoTierAvailability::HashOnly`] themselves.
+    /// Hash remains available via [`Self::from_parts`]. This method is the
+    /// typed refusal for explicitly assembled stacks; automatic detection
+    /// already requires a semantic fast producer.
     ///
     /// # Errors
     ///
@@ -540,7 +534,7 @@ impl EmbedderStack {
     ///
     /// # Errors
     ///
-    /// Returns `SearchError::EmbedderUnavailable` when no usable fast
+    /// Returns `SearchError::EmbedderUnavailable` when no semantic fast
     /// embedder is available or explicit remote intent is prohibited by the
     /// effective offline policy, and `SearchError::UnverifiableRemoteSpace`
     /// when explicit remote configuration cannot be verified. Returns
@@ -566,8 +560,7 @@ impl EmbedderStack {
             any(feature = "model2vec", feature = "fastembed")
         )))]
         {
-            let _ = offline;
-            Self::auto_detect_with_policy(model_root, remote)
+            Self::auto_detect_with_policy(model_root, offline, remote)
         }
     }
 
@@ -580,16 +573,14 @@ impl EmbedderStack {
         policy: DownloadPolicy,
         remote: Option<Arc<dyn Embedder>>,
     ) -> SearchResult<Self> {
+        let fast = detect_fast_embedder(model_root)
+            .or_else(|| maybe_lazy_fast_embedder(model_root, policy))
+            .ok_or_else(|| missing_fast_semantic_error(model_root, policy.offline))?;
+        // A quality model cannot make a missing fast tier semantic. Admit the
+        // required producer before paying for unrelated quality-model startup.
         let quality = detect_quality_embedder(model_root)
             .or_else(|| maybe_lazy_quality_embedder(model_root, policy))
             .or(remote);
-        let fast = detect_fast_embedder(model_root)
-            .or_else(|| maybe_lazy_fast_embedder(model_root, policy))
-            .or_else(hash_fallback_embedder)
-            .ok_or_else(|| SearchError::EmbedderUnavailable {
-                model: "fast-tier".to_owned(),
-                reason: "no model2vec/hash embedder available in this build".to_owned(),
-            })?;
 
         let stack = Self::from_parts(fast, quality);
         stack.report_readiness();
@@ -602,15 +593,12 @@ impl EmbedderStack {
     )))]
     fn auto_detect_with_policy(
         model_root: Option<&Path>,
+        offline: bool,
         remote: Option<Arc<dyn Embedder>>,
     ) -> SearchResult<Self> {
-        let quality = detect_quality_embedder(model_root).or(remote);
         let fast = detect_fast_embedder(model_root)
-            .or_else(hash_fallback_embedder)
-            .ok_or_else(|| SearchError::EmbedderUnavailable {
-                model: "fast-tier".to_owned(),
-                reason: "no model2vec/hash embedder available in this build".to_owned(),
-            })?;
+            .ok_or_else(|| missing_fast_semantic_error(model_root, offline))?;
+        let quality = detect_quality_embedder(model_root).or(remote);
 
         let stack = Self::from_parts(fast, quality);
         stack.report_readiness();
@@ -1392,7 +1380,7 @@ fn maybe_lazy_fast_embedder(
             model = POTION_MODEL_NAME,
             tier = "fast",
             reason = %policy.blocked_reason(),
-            "auto-download disabled; fast tier falling back"
+            "auto-download disabled; fast semantic tier unavailable"
         );
         return None;
     }
@@ -2191,15 +2179,41 @@ fn detect_quality_embedder(_model_root: Option<&Path>) -> Option<Arc<dyn Embedde
     None
 }
 
-#[cfg(feature = "hash")]
-#[allow(clippy::unnecessary_wraps)]
-fn hash_fallback_embedder() -> Option<Arc<dyn Embedder>> {
-    Some(Arc::new(HashEmbedder::default_256()))
-}
-
-#[cfg(not(feature = "hash"))]
-fn hash_fallback_embedder() -> Option<Arc<dyn Embedder>> {
-    None
+/// Detection failures need useful diagnostics even when the hash feature is
+/// absent. Keep the supplied root and resolved policy; re-reading environment
+/// defaults here would describe a different lookup than the one that failed.
+fn missing_fast_semantic_error(model_root: Option<&Path>, offline: bool) -> SearchError {
+    let cache_dir =
+        model_root.map_or_else(crate::model_cache::resolve_cache_root, Path::to_path_buf);
+    let mut reason = String::from(
+        "No verified fast semantic model is available; automatic detection never substitutes \
+         non-semantic hash control embeddings.\n",
+    );
+    let _ = writeln!(reason, "Model cache: {}", cache_dir.display());
+    #[cfg(feature = "model2vec")]
+    if let Some(root) = model_root {
+        reason.push_str("Searched directories:\n");
+        for path in candidate_directories(Some(root), POTION_MODEL_NAME, None) {
+            let _ = writeln!(reason, "  - {}", path.display());
+        }
+    }
+    #[cfg(not(feature = "model2vec"))]
+    reason.push_str("Compile with --features model2vec to enable the fast semantic tier.\n");
+    if offline {
+        reason.push_str(
+            "Offline mode is enabled by the resolved detection policy; no download was attempted. \
+             Provision a verified cache on an online machine and copy it to this root.\n",
+        );
+    }
+    reason.push_str(
+        "Provision the fast model with `fsfs download-models --model potion-multilingual-128M`, \
+         then pass its cache directory as model_root or set FRANKENSEARCH_MODEL_DIR. \
+         Existing hash-built or incompatible indexes must be rebuilt after provisioning.",
+    );
+    SearchError::EmbedderUnavailable {
+        model: "semantic".to_owned(),
+        reason,
+    }
 }
 
 /// Detect API-based embedder from environment variables.
@@ -2573,7 +2587,6 @@ mod tests {
         entries
     }
 
-    #[cfg(feature = "bundled-default-models")]
     fn detect_observationally(model_root: &Path) -> SearchResult<EmbedderStack> {
         #[cfg(all(
             feature = "download",
@@ -2584,7 +2597,7 @@ mod tests {
                 Some(model_root),
                 DownloadPolicy::for_tests(
                     DownloadConsent::denied(Some(ConsentSource::Programmatic)),
-                    false,
+                    true,
                     false,
                 ),
                 None,
@@ -2595,7 +2608,7 @@ mod tests {
             any(feature = "model2vec", feature = "fastembed")
         )))]
         {
-            EmbedderStack::auto_detect_with(Some(model_root))
+            EmbedderStack::auto_detect_with_policy(Some(model_root), true, None)
         }
     }
 
@@ -2605,9 +2618,10 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let model_root = temp.path().join("absent-model-root");
 
-        let stack = detect_observationally(&model_root).expect("observational detection");
-
-        assert_eq!(stack.availability(), TwoTierAvailability::HashOnly);
+        assert!(matches!(
+            detect_observationally(&model_root),
+            Err(SearchError::EmbedderUnavailable { .. })
+        ));
         assert!(
             !model_root.exists(),
             "auto-detection must not create an absent bundled-model cache"
@@ -2633,9 +2647,10 @@ mod tests {
             .expect("write stale quality receipt");
         let before = snapshot_model_tree(&model_root);
 
-        let stack = detect_observationally(&model_root).expect("observational detection");
-
-        assert_eq!(stack.availability(), TwoTierAvailability::HashOnly);
+        assert!(matches!(
+            detect_observationally(&model_root),
+            Err(SearchError::EmbedderUnavailable { .. })
+        ));
         assert_eq!(
             snapshot_model_tree(&model_root),
             before,
@@ -2727,54 +2742,50 @@ mod tests {
         assert!(stack.require_semantic().is_ok());
     }
 
-    #[cfg(feature = "hash")]
     #[test]
-    fn auto_detect_hash_only_when_no_models_present() {
+    fn auto_detect_refuses_missing_models_with_resolved_root_and_offline_guidance() {
         let temp = tempfile::tempdir().unwrap();
-        #[cfg(all(
-            feature = "download",
-            any(feature = "model2vec", feature = "fastembed")
-        ))]
-        let stack = EmbedderStack::auto_detect_with_policy(
-            Some(temp.path()),
-            DownloadPolicy::for_tests(
-                DownloadConsent::denied(Some(ConsentSource::Programmatic)),
-                false,
-                false,
-            ),
+        let error = detect_observationally(temp.path()).unwrap_err();
+        let SearchError::EmbedderUnavailable { model, reason } = error else {
+            panic!("missing producer must have a typed availability refusal: {error:?}");
+        };
+        assert_eq!(model, "semantic");
+        assert!(reason.contains(&temp.path().display().to_string()));
+        assert!(reason.contains("Offline mode"));
+        assert!(reason.contains("never substitutes"));
+        assert!(reason.contains("fsfs download-models --model potion-multilingual-128M"));
+        #[cfg(feature = "model2vec")]
+        assert!(reason.contains(&temp.path().join(POTION_MODEL_NAME).display().to_string()));
+        #[cfg(not(feature = "model2vec"))]
+        assert!(reason.contains("--features model2vec"));
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(all(feature = "hash", not(feature = "model2vec")))]
+    #[test]
+    fn auto_detect_defaults_refuse_when_only_hash_can_fill_the_fast_tier() {
+        let temp = tempfile::tempdir().unwrap();
+        for result in [
+            EmbedderStack::auto_detect(),
+            EmbedderStack::auto_detect_with(Some(temp.path())),
+        ] {
+            assert!(matches!(
+                result,
+                Err(SearchError::EmbedderUnavailable { .. })
+            ));
+        }
+        let control = EmbedderStack::from_parts(
+            Arc::new(crate::hash_embedder::HashEmbedder::default_256()),
             None,
-        )
-        .unwrap();
-        #[cfg(not(all(
-            feature = "download",
-            any(feature = "model2vec", feature = "fastembed")
-        )))]
-        let stack = EmbedderStack::auto_detect_with(Some(temp.path())).unwrap();
-        assert_eq!(stack.availability(), TwoTierAvailability::HashOnly);
-        assert_eq!(stack.fast().category(), ModelCategory::HashEmbedder);
-        assert!(stack.quality().is_none());
+        );
+        assert_eq!(control.availability(), TwoTierAvailability::HashOnly);
         assert!(matches!(
-            stack.require_semantic(),
-            Err(SearchError::EmbedderUnavailable { .. })
-        ));
-        assert!(matches!(
-            EmbedderStack::auto_detect_semantic_with(Some(temp.path())),
-            Err(SearchError::EmbedderUnavailable { .. })
-        ));
-        assert!(matches!(
-            EmbedderStack::auto_detect_semantic_with_options(
-                Some(temp.path()),
-                &DetectOptions::default()
-            ),
+            control.require_semantic(),
             Err(SearchError::EmbedderUnavailable { .. })
         ));
     }
 
-    #[cfg(all(
-        feature = "model2vec",
-        feature = "hash",
-        not(feature = "bundled-default-models")
-    ))]
+    #[cfg(all(feature = "model2vec", not(feature = "bundled-default-models")))]
     #[test]
     fn auto_detect_rejects_unverified_model2vec_layout() {
         let temp = tempfile::tempdir().unwrap();
@@ -2782,64 +2793,25 @@ mod tests {
         fs::create_dir_all(&model_dir).unwrap();
         create_test_model2vec_layout(&model_dir, 16, 8);
 
-        #[cfg(all(
-            feature = "download",
-            any(feature = "model2vec", feature = "fastembed")
-        ))]
-        let stack = EmbedderStack::auto_detect_with_policy(
-            Some(temp.path()),
-            DownloadPolicy::for_tests(
-                DownloadConsent::denied(Some(ConsentSource::Programmatic)),
-                false,
-                false,
-            ),
-            None,
-        )
-        .unwrap();
-        #[cfg(not(all(
-            feature = "download",
-            any(feature = "model2vec", feature = "fastembed")
-        )))]
-        let stack = EmbedderStack::auto_detect_with(Some(temp.path())).unwrap();
-        assert_eq!(stack.availability(), TwoTierAvailability::HashOnly);
-        assert_eq!(stack.fast().category(), ModelCategory::HashEmbedder);
-        assert!(stack.quality().is_none());
+        assert!(matches!(
+            detect_observationally(temp.path()),
+            Err(SearchError::EmbedderUnavailable { .. })
+        ));
     }
 
-    #[cfg(all(
-        feature = "model2vec",
-        feature = "hash",
-        not(feature = "bundled-default-models")
-    ))]
+    #[cfg(all(feature = "model2vec", not(feature = "bundled-default-models")))]
     #[test]
-    fn corrupted_model2vec_falls_back_to_hash() {
+    fn auto_detect_rejects_corrupted_model2vec_without_hash_substitution() {
         let temp = tempfile::tempdir().unwrap();
         let model_dir = temp.path().join(POTION_MODEL_NAME);
         fs::create_dir_all(&model_dir).unwrap();
         fs::write(model_dir.join("tokenizer.json"), "{}").unwrap();
         fs::write(model_dir.join("model.safetensors"), b"not-safetensors").unwrap();
 
-        #[cfg(all(
-            feature = "download",
-            any(feature = "model2vec", feature = "fastembed")
-        ))]
-        let stack = EmbedderStack::auto_detect_with_policy(
-            Some(temp.path()),
-            DownloadPolicy::for_tests(
-                DownloadConsent::denied(Some(ConsentSource::Programmatic)),
-                false,
-                false,
-            ),
-            None,
-        )
-        .unwrap();
-        #[cfg(not(all(
-            feature = "download",
-            any(feature = "model2vec", feature = "fastembed")
-        )))]
-        let stack = EmbedderStack::auto_detect_with(Some(temp.path())).unwrap();
-        assert_eq!(stack.availability(), TwoTierAvailability::HashOnly);
-        assert_eq!(stack.fast().category(), ModelCategory::HashEmbedder);
+        assert!(matches!(
+            detect_observationally(temp.path()),
+            Err(SearchError::EmbedderUnavailable { .. })
+        ));
     }
 
     #[cfg(all(feature = "download", feature = "model2vec", feature = "hash"))]

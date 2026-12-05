@@ -239,9 +239,9 @@ An explicit --retrieval selects exact or default HNSW for every stored tier.\n\
 Concurrent publication refuses the captured old selection; retry explicitly\n\
 from the winning receipt. Rebuild never edits the old generation's images.\n\
 Update applies bounded upsert/delete JSONL to the retained source, with the last\n\
-operation for each ID winning. A batch whose final operations are all deletions\n\
+operation for each ID winning. A batch of deletions and upserts with retained IDs and identical bodies\n\
 loads no embedding models. It copies retained vector bytes, removes the selected\n\
-live rows, and rebuilds the surviving lexical source and any declared graphs.\n\
+live rows marked for deletion, and rebuilds the lexical source and declared graphs.\n\
 Empty deltas and empty replacement inventories also need no models.\n\
 With --replace-source, input instead contains ordinary index documents defining\n\
 the complete successor inventory. Omitted IDs are deleted; duplicate IDs refuse.\n\
@@ -403,10 +403,10 @@ Replies report publication and serving separately. Partial coverage advertises\n
 fast/partial/lexical; full/quality become available only after complete admission.\n\
 Explicit --lexical-only on authority-search/serve runs retained Quill keyword\n\
 search without loading or invoking a model. It excludes model options. With\n\
---allow-updates, it accepts deletion batches and complete replacement inventories\n\
+--allow-updates, it accepts sparse upsert/delete batches and complete inventories\n\
 whose surviving IDs and bodies match retained source. Those inventories may\n\
-replace titles and metadata or omit IDs. Incremental upserts require a semantic\n\
-session. Ready and update replies advertise update_operations for changes.\n\
+replace titles and metadata or omit IDs. Sparse batches preserve unmentioned IDs.\n\
+Ready and update replies advertise the operations and retained-body requirement.\n\
 Source fetch and granted activation remain available. The complete authority\n\
 still must pass component admission. Results report mode/retrieval\n\
 lexical and raw BM25 scores. Warm requests may choose mode=lexical; a lexical\n\
@@ -2827,25 +2827,23 @@ where
     separate_destinations(&[&selected.root, &spec.work, &spec.receipt])?;
     let documents = retained_rebuild_documents(cx, snapshot, spec.limits.max_source_bytes)?;
     let mut edits = read_edits()?;
+    // Count only the final upsert for each ID. Omitted IDs stay live in a
+    // delta and become deletions in a complete replacement inventory.
+    let upserts = edits.values().filter(|edit| edit.is_some()).count();
     let mut retained_bodies = 0;
-    if spec.replace_source {
-        for previous in &documents {
-            checkpoint(cx)?;
-            let edit = edits.entry(previous.id.clone()).or_insert(None);
-            if edit
-                .as_ref()
-                .is_some_and(|document| document.content == previous.content)
-            {
-                retained_bodies += 1;
-            }
+    for previous in &documents {
+        checkpoint(cx)?;
+        let edit = if spec.replace_source {
+            edits.entry(previous.id.clone()).or_insert(None).as_ref()
+        } else {
+            edits.get(&previous.id).and_then(Option::as_ref)
+        };
+        if edit.is_some_and(|document| document.content == previous.content) {
+            retained_bodies += 1;
         }
     }
     let document_count = mutations::validate_final_source(cx, &documents, &edits)?;
-    let requires_models = if spec.replace_source {
-        retained_bodies != document_count
-    } else {
-        edits.values().any(Option::is_some)
-    };
+    let requires_models = retained_bodies != upserts;
     let quality_document_ids = if selected.quality_documents.is_some() {
         let covered = snapshot.partial_quality_document_ids(cx)?;
         let remaining: Vec<_> = covered
@@ -2900,8 +2898,9 @@ async fn build_and_publish_update(
     }
     let built = if !requires_models {
         // Preparation already bounded reads from this pinned predecessor.
-        // Replacement payloads have their own encoded-source limit.
-        let max_source_bytes = if spec.replace_source {
+        // Updated fields have their own complete encoded-source limit, even
+        // when only one survivor's metadata grew beyond the old export budget.
+        let max_source_bytes = if edits.values().any(Option::is_some) {
             spec.limits.max_source_bytes.max(MAX_INPUT_BYTES)
         } else {
             spec.limits.max_source_bytes
@@ -2918,7 +2917,11 @@ async fn build_and_publish_update(
             }
         }
         if !surviving_source.is_empty() {
-            transaction = transaction.replace_surviving_source(cx, surviving_source)?;
+            transaction = if spec.replace_source {
+                transaction.replace_surviving_source(cx, surviving_source)?
+            } else {
+                transaction.update_surviving_source(cx, surviving_source)?
+            };
         }
         if spec.allow_coverage_transition {
             Box::pin(transaction.build_with_realized_coverage(
@@ -4208,11 +4211,11 @@ impl AuthoritySession {
             serde_json::json!(completion && self.update_limits.is_some());
         response["update_operations"] = if self.update_limits.is_none() {
             serde_json::json!([])
-        } else if semantic {
-            serde_json::json!(["upsert", "delete"])
         } else {
-            serde_json::json!(["delete"])
+            serde_json::json!(["upsert", "delete"])
         };
+        response["upsert_requires_retained_body"] =
+            serde_json::json!(self.update_limits.is_some() && !semantic);
         response["coverage_transition_enabled"] = serde_json::json!(
             self.update_limits.is_some()
                 && matches!(topology, NativeGenerationTopology::PartialQuality { .. })
@@ -4523,9 +4526,6 @@ impl AuthoritySession {
             _ => return Err(serve_refused("invalid_update_input")),
         };
         let lexical = self.models.is_lexical();
-        if lexical && !replace_source && edits.values().any(Option::is_some) {
-            return Err(serve_refused("lexical_updates_require_deletions"));
-        }
         // A warm reader can intentionally outlive the head. Confirm that it is
         // still the exact writable base without adopting any refreshed pair.
         // The opener also refuses an unresolved previous publication attempt.
@@ -4565,9 +4565,11 @@ impl AuthoritySession {
             || Ok(edits),
         )?;
         if lexical && prepared.requires_models {
-            return Err(serve_refused(
-                "lexical_replacement_requires_retained_bodies",
-            ));
+            return Err(serve_refused(if replace_source {
+                "lexical_replacement_requires_retained_bodies"
+            } else {
+                "lexical_upsert_requires_retained_body"
+            }));
         }
         // Prepare the entire serving provider selection before any publication.
         // A partial-to-fast transition retires both quality handles while

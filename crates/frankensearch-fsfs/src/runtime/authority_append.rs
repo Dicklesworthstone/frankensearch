@@ -203,9 +203,6 @@ impl FsfsRuntime {
                 "the retained quality tier must stay synchronized; fast-only or deferred-quality policy forbids loading its producer",
             )
         };
-        if quality_models_deferred && !base.replace_source {
-            return Err(quality_policy_error());
-        }
         // Read and validate the entire batch and merged source before loading
         // any producer or creating an inactive work directory.
         let documents = retained_reuse::read_native_append_documents(cx, self).await?;
@@ -490,13 +487,13 @@ fn prepare_documents(
         .collect();
     let mut appended = 0;
     let mut updated = 0;
-    let mut requires_models = !base.replace_source && !documents.is_empty();
+    let mut requires_models = false;
     // An inventory lists unchanged survivors alongside edits. Ordinary upserts
     // count every submitted existing ID as an update.
     for (id, document) in &documents {
         retained_search_checkpoint(cx)?;
         if let Some(retained) = previous_by_id.get(id.as_str()) {
-            let changed_body = base.replace_source && retained.content != document.content;
+            let changed_body = retained.content != document.content;
             if !base.replace_source
                 || changed_body
                 || retained.title != document.title
@@ -614,7 +611,11 @@ fn prepare_build(
             let documents = std::mem::take(&mut prepared.documents)
                 .into_values()
                 .collect();
-            deletion.replace_surviving_source(cx, documents)?
+            if base.replace_source {
+                deletion.replace_surviving_source(cx, documents)?
+            } else {
+                deletion.update_surviving_source(cx, documents)?
+            }
         };
         return Ok((prepared, AppendBuild::Deletion(deletion)));
     }

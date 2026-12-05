@@ -511,8 +511,9 @@ fn authority_append_refuses_invalid_input_limits_and_pause_before_models_or_stag
                     | "embed-deferred"
                     | "configured-fast-only"
             );
-            if policy_refusal {
-                // The policy diagnosis must precede even opening the input.
+            if matches!(case, "paused" | "metadata-only" | "lexical-only") {
+                // These policies forbid the entire operation before input. A
+                // deferred producer is needed only for a new or changed body.
                 runtime.cli_input.input_file =
                     Some(fixture.parent.path().join("must-not-read.jsonl"));
             }
@@ -1229,11 +1230,13 @@ fn authority_source_replacement_edits_single_tier_fields_without_producer_or_del
 }
 
 #[test]
-fn authority_source_replacement_defers_quality_models_and_can_edit_retained_fields() {
+fn authority_field_edits_preserve_deferred_quality_for_sparse_and_complete_inputs() {
     run_test_with_cx(|cx| async move {
-        for (policy, fast_only) in [
-            (DegradationOverrideMode::ForceEmbedDeferred, false),
-            (DegradationOverrideMode::Auto, true),
+        for (policy, fast_only, replace_source) in [
+            (DegradationOverrideMode::ForceEmbedDeferred, false, true),
+            (DegradationOverrideMode::ForceEmbedDeferred, false, false),
+            (DegradationOverrideMode::Auto, true, true),
+            (DegradationOverrideMode::Auto, true, false),
         ] {
             let fixture = Fixture::new(&cx, Topology::Full).await;
             let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
@@ -1250,7 +1253,7 @@ fn authority_source_replacement_defers_quality_models_and_can_edit_retained_fiel
             write_rows(&input, &[edited]);
 
             let mut runtime = append_runtime(&fixture, "deferred-prune", &input);
-            runtime.cli_input.authority_replace_source = true;
+            runtime.cli_input.authority_replace_source = replace_source;
             runtime.config.pressure.degradation_override = policy;
             runtime.config.search.fast_only = fast_only;
             let before = root_files(&fixture.root_path);
@@ -1277,11 +1280,14 @@ fn authority_source_replacement_defers_quality_models_and_can_edit_retained_fiel
             let data = payload(&output);
             assert_eq!(data["publication"], "committed");
             assert_eq!(data["model_execution"], "not_required");
-            assert_eq!(data["deleted"], 3);
+            assert_eq!(data["deleted"], if replace_source { 3 } else { 0 });
             assert_eq!(data["updated"], 1);
             assert_eq!(data["appended"], 0);
-            assert_eq!(data["edited_ids"], 4);
-            assert_eq!(data["quality_documents"], 1);
+            assert_eq!(data["edited_ids"], if replace_source { 4 } else { 1 });
+            assert_eq!(
+                data["quality_documents"],
+                if replace_source { 1 } else { 4 }
+            );
 
             let next = NativeGenerationReceipt::read(
                 runtime.cli_input.authority_output_receipt.as_ref().unwrap(),
@@ -1290,9 +1296,25 @@ fn authority_source_replacement_defers_quality_models_and_can_edit_retained_fiel
             let snapshot = next.open(&cx, IMAGE_BUDGET).unwrap();
             assert_eq!(snapshot.topology(), retained.topology());
             assert_eq!(next.quality_identity, fixture.receipt.quality_identity);
-            let actual = snapshot.source_documents(&cx, IMAGE_BUDGET).unwrap();
-            assert_eq!(actual.len(), 1);
-            assert_eq!(serde_json::to_value(&actual[0]).unwrap(), fields_only);
+            let mut actual = snapshot.source_documents(&cx, IMAGE_BUDGET).unwrap();
+            let mut original = retained.source_documents(&cx, IMAGE_BUDGET).unwrap();
+            actual.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+            original.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+            let expected: Vec<_> = original
+                .iter()
+                .filter_map(|document| {
+                    let row = serde_json::to_value(document).unwrap();
+                    if row["id"] == fields_only["id"] {
+                        Some(fields_only.clone())
+                    } else {
+                        (!replace_source).then_some(row)
+                    }
+                })
+                .collect();
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::json!(expected)
+            );
             assert_eq!(
                 retained.source_documents(&cx, IMAGE_BUDGET).unwrap().len(),
                 4

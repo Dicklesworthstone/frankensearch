@@ -201,10 +201,13 @@ The exact current snapshot, input, resulting source cohort, and new destinations
 are admitted before loading the required producers. Configure their already
 installed models through the ordinary fsfs configuration. This operation runs
 offline, rejects `--online` and model-acquisition flags, and never falls back to
-a different producer. Fast-only and quality-only generations load their own
-tier; full and partial generations require both independently matching producer
-identities. Unchanged content reuses admitted vectors, including title/metadata
-updates. Changed content is embedded only for the tiers that own that document.
+a different producer. If every final record matches a retained ID and its exact
+body, the batch can change titles and metadata without loading either model.
+This also works under `search.fast_only` or `force_embed_deferred` and preserves
+unmentioned documents. New IDs and changed bodies require the selected
+producers. Fast-only and quality-only generations load their own tier. Full
+and partial generations admit both producers and embed changed content only
+for the tiers that own that document.
 If a new embedding cannot be stored, `source_id_sha256` in the error identifies
 the failing record. It hashes the UTF-8 `id` value without JSON quotes or a newline.
 
