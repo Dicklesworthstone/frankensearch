@@ -51,7 +51,7 @@ const latencyFig = figure({
   name: "latency",
   todo: "Read the median time of each stage.",
   kind: "measured",
-  note: "Medians from the committed receipts library-two-tier-latency-20260903 and fsfs-latency-20260903: release build, AMD Ryzen Threadripper PRO 5975WX, potion-multilingual-128M and all-MiniLM-L6-v2, 1,000 documents (659 KB), 50 timed queries. Log scale.",
+  note: "Medians from the committed receipts library-two-tier-latency-20260903 and fsfs-latency-20260903: release build, AMD Ryzen Threadripper PRO 5975WX, potion-multilingual-128M and all-MiniLM-L6-v2, 1,000 documents (659 KB), 50 timed queries. Refinement ran on 40 of them; keyword search alone answered the 10 short-keyword queries. The RRF row is a benchmark from the performance ledger. Log scale.",
   body: `<div class="lat">${latency
     .map(
       ([what, p50, detail, ms]) =>
@@ -79,7 +79,7 @@ const misses: [date: string, title: string, text: string][] = [
   [
     "2026-06-27",
     "A faster parser that ranked differently",
-    "A shortcut for plain queries was about 20× faster to set up but did not rank exactly like the reference parser. Reverted.",
+    "A shortcut for plain queries was 16 to 20 times faster to set up but did not rank exactly like the reference parser. Reverted.",
   ],
 ];
 
@@ -100,7 +100,7 @@ export const renderEvidence = (ref: Refs) =>
     eyebrow: "Latency",
     title: "Where the *milliseconds* go.",
     kicker:
-      "The first ranking is ready in 0.40 ms. The quality model’s 5 ms embedding is most of the rest. The README’s design budgets were 15 ms and 150 ms; the receipts beat both by a wide margin. A cold `fsfs search` with no daemon spends about 0.75 s loading models, which is why fsfs keeps a query daemon warm for ten idle minutes.",
+      "The first ranking is ready in 0.40 ms. The quality model’s 5 ms embedding is most of the rest. The README’s design budgets were 15 ms and 150 ms; the receipts beat both by a wide margin. With no daemon running, a cold `fsfs search` took a median 0.75 s in a later measurement that has no receipt yet, nearly all of it start-up. So fsfs keeps a query daemon warm for ten idle minutes.",
     more: ["Every receipt", "Baseline Performance Envelope (Reference)"],
     body: latencyFig,
     ref,
@@ -120,7 +120,7 @@ export const renderEvidence = (ref: Refs) =>
     id: "misses",
     eyebrow: "Negative results",
     title: "What *didn’t* work.",
-    kicker: `The repository keeps a log of experiments that lost, with their numbers, so nobody runs them twice. [Read NEGATIVE_EVIDENCE.md](${repo}/blob/main/docs/NEGATIVE_EVIDENCE.md).`,
+    kicker: `Experiments that lost are written down with their numbers, so nobody runs them twice. These four come from the negative-evidence log and the README’s evaluation. [Read NEGATIVE_EVIDENCE.md](${repo}/blob/main/docs/NEGATIVE_EVIDENCE.md).`,
     body: `<ul class="misses">${misses
       .map(
         ([date, t, text]) =>

@@ -39,7 +39,7 @@ export function classify(query: string): { cls: QueryClass; why: string } {
     : { cls: "NaturalLanguage", why: `${words} words: four or more reads as a question in plain language.` };
 }
 
-const NAMES: Record<QueryClass, string> = {
+export const NAMES: Record<QueryClass, string> = {
   Empty: "Empty",
   Identifier: "Identifier",
   ShortKeyword: "Short keyword",
@@ -54,6 +54,11 @@ export const MULTIPLIERS: Record<QueryClass, [number, number]> = {
 };
 /** 10 results × the default candidate multiplier of 3. */
 const BASE = 30;
+/** The largest budget any class sets, which fills a bar. */
+export const FULL = BASE * 2;
+/** [keyword, meaning] candidate counts for a class. */
+export const budgets = (cls: QueryClass) =>
+  MULTIPLIERS[cls].map((m) => (m > 0 ? Math.ceil(BASE * m) : 0)) as [number, number];
 
 export default function mount(root: HTMLElement) {
   const input = $<HTMLInputElement>("[data-q]", root);
@@ -64,15 +69,13 @@ export default function mount(root: HTMLElement) {
   const bars = $$(".bud i", root);
   const update = () => {
     const { cls, why: reason } = classify(input.value);
-    const [l, s] = MULTIPLIERS[cls];
-    const budget = (m: number) => (m > 0 ? Math.ceil(BASE * m) : 0);
+    const [l, s] = budgets(cls);
     name.textContent = NAMES[cls];
-    root.dataset.cls = cls;
     why.textContent = reason;
-    lex.textContent = String(budget(l));
-    sem.textContent = String(budget(s));
-    bars[0]!.style.setProperty("--w", `${(budget(l) / 60) * 100}%`);
-    bars[1]!.style.setProperty("--w", `${(budget(s) / 60) * 100}%`);
+    lex.textContent = String(l);
+    sem.textContent = String(s);
+    bars[0]!.style.setProperty("--w", `${(l / FULL) * 100}%`);
+    bars[1]!.style.setProperty("--w", `${(s / FULL) * 100}%`);
   };
   input.addEventListener("input", update);
   $("[data-examples]", root).addEventListener("click", (e) => {

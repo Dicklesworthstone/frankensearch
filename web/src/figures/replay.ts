@@ -1,14 +1,12 @@
 /**
- * The hero: a recorded fsfs search played back. The Initial ranking lands, then the Refined one
- * reorders it, each at the time fsfs delivered it (slowed down so the reorder can be followed).
+ * The result list of a recorded fsfs search, played back. The Initial ranking lands, then the Refined
+ * one reorders it, each at the time fsfs delivered it (slowed down so the reorder can be followed).
  */
-import { key, row, terms, type Recorded } from "../hits";
+import { key, row, SLOW, terms, type Recorded } from "../hits";
 import data from "../recorded/searches.json";
 import { $, $$, calm, fmt, segment, visible } from "./lib";
 
 const queries = data.queries as Recorded[];
-/** How much slower than real time the replay runs. 22 ms becomes about 1.5 s. */
-const SLOW = 70;
 
 export default function mount(root: HTMLElement) {
   const list = $("ol.hits", root);
@@ -19,7 +17,9 @@ export default function mount(root: HTMLElement) {
   const status = $("[data-status]", root);
   const again = $<HTMLButtonElement>("[data-again]", root);
   const ticks = { initial: $(".tick.initial", root), refined: $(".tick.refined", root) };
-  let current = queries[0]!;
+  // The search the page drew first is the one that plays first.
+  const first = $("[data-seg='query'] [aria-pressed='true']", root)?.dataset.v ?? "0";
+  let current = queries[Number(first)]!;
   let run = 0;
   let playing = false;
 
@@ -59,7 +59,6 @@ export default function mount(root: HTMLElement) {
       }
       return li;
     });
-    for (const [k, li] of old) if (!rows.includes(li)) li.remove();
     list.replaceChildren(...rows);
     if (calm()) return;
     for (const li of rows) {
@@ -127,6 +126,6 @@ export default function mount(root: HTMLElement) {
     if (!shown || started) return;
     started = true;
     io.disconnect();
-    if (!playing) choose("0");
+    if (!playing) choose(first);
   });
 }

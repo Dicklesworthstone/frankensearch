@@ -27,7 +27,8 @@ export const code = {
 /**
  * README § "Baseline Performance Envelope": committed receipts
  * docs/evidence/perf/library-two-tier-latency-20260903-thinkstation1.json and fsfs-latency-20260903-thinkstation1.json,
- * AMD Ryzen Threadripper PRO 5975WX, 1,000 documents / 659 KB.
+ * AMD Ryzen Threadripper PRO 5975WX, 1,000 documents / 659 KB. The receipts win where the README's table
+ * disagrees with them (the daemon's p95). The RRF row is the 2026-07-04 benchmark in docs/PERF_LEDGER.md.
  */
 export const latency: [what: string, p50: string, detail: string, ms: number][] = [
   ["Embed the query, fast model", "0.10 ms", "potion-multilingual-128M, p95 0.17 ms", 0.1],
@@ -37,7 +38,7 @@ export const latency: [what: string, p50: string, detail: string, ms: number][] 
   ["First ranking delivered", "0.40 ms", "library, warm; p95 0.58 ms, p99 2.4 ms", 0.4],
   ["Embed the query, quality model", "5.1 ms", "all-MiniLM-L6-v2, p95 6.1 ms", 5.1],
   ["Refined ranking delivered", "5.5 ms", "library, both phases; p95 6.8 ms", 5.5],
-  ["fsfs search through its daemon", "12.7 ms", "whole command, both phases; p95 13.9 ms", 12.7],
+  ["fsfs search through its daemon", "12.7 ms", "whole command, both phases; p95 14.6 ms", 12.7],
 ];
 
 /** Public projects whose Cargo.toml depends on frankensearch (checked 2026-12-04). */

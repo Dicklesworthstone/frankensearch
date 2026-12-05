@@ -3,10 +3,10 @@
 type Module = { default: (root: HTMLElement) => void };
 const panels = () => import("../figures/panels");
 const figures: Record<string, () => Promise<Module>> = {
+  map: () => import("../figures/map"),
   replay: () => import("../figures/replay"),
   classify: () => import("../figures/classify"),
   fuse: () => import("../figures/fuse"),
-  slope: panels,
   fallback: panels,
   windows: () => import("../figures/windows"),
   identity: panels,

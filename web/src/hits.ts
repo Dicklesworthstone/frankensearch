@@ -18,6 +18,9 @@ export interface Recorded {
   ms: { initial: number; refined: number };
 }
 
+/** How much slower than real time the recorded searches replay. 22 ms becomes about 1.5 s. */
+export const SLOW = 70;
+
 export type Source = "both" | "keyword" | "meaning";
 export const source = (h: Hit): Source => (h.both ? "both" : h.lex !== null && h.lex !== undefined ? "keyword" : "meaning");
 export const key = (h: Hit) => `${h.path}:${h.line ?? ""}`;
@@ -32,18 +35,20 @@ export function terms(q: string) {
 
 /** A snippet with the query's words marked, the way the keyword tier sees them. */
 export function marked(snippet: string, words: string[]) {
-  const text = escape(snippet.replace(/\s+/g, " ").trim());
-  if (!words.length) return text;
-  const pattern = new RegExp(`\\b(${words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`, "gi");
-  return text.replace(pattern, "<mark>$1</mark>");
+  const text = snippet.replace(/\s+/g, " ").trim();
+  if (!words.length) return escape(text);
+  // Matched on the raw text and escaped piece by piece, so a query word such as "amp" can't land inside an entity.
+  const pattern = new RegExp(`\\b(${words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`, "i");
+  return text
+    .split(pattern)
+    .map((part, i) => (i % 2 ? `<mark>${escape(part)}</mark>` : escape(part)))
+    .join("");
 }
-
-const SOURCE_LABEL: Record<Source, string> = { both: "both", keyword: "keyword", meaning: "meaning" };
 
 export function row(h: Hit, rank: number, words: string[]) {
   const slash = h.path.lastIndexOf("/");
   const dir = slash >= 0 ? h.path.slice(0, slash + 1) : "";
   const file = h.path.slice(slash + 1);
   const s = source(h);
-  return `<li class="hit" data-key="${escape(key(h))}" data-src="${s}"><span class="rk num">${rank}</span><div class="hit-main"><p class="hit-path"><span class="dir">${escape(dir)}</span><b>${escape(file)}</b>${h.line ? `<span class="ln">:${h.line}</span>` : ""}</p><p class="hit-snip">${marked(h.snippet, words)}</p></div><span class="src ${s}">${SOURCE_LABEL[s]}</span><span class="mv" data-mv></span></li>`;
+  return `<li class="hit" data-key="${escape(key(h))}" data-src="${s}"><span class="rk num">${rank}</span><div class="hit-main"><p class="hit-path"><span class="dir">${escape(dir)}</span><b>${escape(file)}</b>${h.line ? `<span class="ln">:${h.line}</span>` : ""}</p><p class="hit-snip">${marked(h.snippet, words)}</p></div><span class="src ${s}">${s}</span><span class="mv" data-mv></span></li>`;
 }

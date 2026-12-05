@@ -1,0 +1,390 @@
+/**
+ * The hero: this repository's files, placed by their fsfs embeddings, with a recorded search played
+ * over them. Initial lights the files the first pass returned; Refined re-ranks them, each at the
+ * time fsfs delivered it (slowed down so the change can be followed).
+ */
+import { key, SLOW, source, type Hit, type Recorded, type Source } from "../hits";
+import map from "../recorded/map.json";
+import searches from "../recorded/searches.json";
+import { $, $$, calm, clamp, fmt, segment, visible } from "./lib";
+
+const queries = searches.queries as Recorded[];
+/** How long a finished search stays up before the next one plays, when nobody has picked one. */
+const HOLD = 6500;
+
+type Point = [x: number, y: number, z: number, group: number, windows: number];
+const points = map.points as Point[];
+const edges = map.edges as [number, number][];
+const index = new Map(map.files.map((f, i) => [f, i]));
+/** Crate colours: quiet, so the three search colours stand out against them. */
+const GROUP = ["#8fb8a4", "#9aa7d6", "#c7b28a", "#86b7c9", "#b59ad0", "#a9c38a", "#d39aa6", "#8fc4b2", "#c9a2c8", "#b8bf86", "#9dbad9", "#d2b48c", "#a4c3a0", "#c79a86", "#a0a8b8", "#e4e8de"];
+const SOURCE: Record<Source, string> = { keyword: "#ffb347", meaning: "#5ad7e6", both: "#c4f135" };
+export const short = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+export const crate = (i: number) => map.groups[points[i]![3]]!.name;
+
+/** The files a ranking lit, best rank first, one entry per file. */
+function lit(hits: Hit[]) {
+  const seen = new Map<number, { rank: number; src: Source; hit: Hit }>();
+  hits.forEach((h, rank) => {
+    const i = index.get(h.path);
+    if (i !== undefined && !seen.has(i)) seen.set(i, { rank, src: source(h), hit: h });
+  });
+  return seen;
+}
+
+/** What the console shows once a search has been refined. */
+export function tally(q: Recorded) {
+  const before = new Map(q.initial.map((h, i) => [key(h), i]));
+  const moved = q.refined.map((h, i) => before.get(key(h)) ?? Infinity).map((was, i) => (was === Infinity ? "new" : was > i ? "up" : ""));
+  const by = (s: Source) => q.refined.filter((h) => source(h) === s).length;
+  return {
+    results: q.refined.length,
+    promoted: moved.filter((m) => m === "up").length,
+    added: moved.filter((m) => m === "new").length,
+    keyword: by("keyword"),
+    meaning: by("meaning"),
+    both: by("both"),
+  };
+}
+
+export default function mount(root: HTMLElement) {
+  const scene = $(".scene", root);
+  const canvas = $<HTMLCanvasElement>("canvas", scene);
+  const ctx = canvas.getContext("2d")!;
+  const labels = $(".labels", scene);
+  const tip = $(".tip", scene);
+  const text = $(".q-text", root);
+  const clock = $("[data-clock]", root);
+  const fill = $(".track .fill", root);
+  const ticks = { initial: $(".tick.initial", root), refined: $(".tick.refined", root) };
+  const status = $("[data-status]", root);
+  const pause = $<HTMLButtonElement>("[data-pause]", root);
+  const out = Object.fromEntries($$("[data-tally]", root).map((el) => [el.dataset.tally!, el]));
+  const bars = Object.fromEntries($$("[data-bar]", root).map((el) => [el.dataset.bar!, el]));
+  const still = new URLSearchParams(location.search).get("still");
+
+  /* ---------- Camera ---------- */
+  let width = 0;
+  let height = 0;
+  let ratio = 1;
+  let yaw = 0.6;
+  let pitch = 0.38;
+  let spin = calm() || still ? 0 : 0.045;
+  const resize = () => {
+    const box = scene.getBoundingClientRect();
+    ratio = Math.min(devicePixelRatio || 1, 2);
+    width = box.width;
+    height = box.height;
+    canvas.width = Math.round(width * ratio);
+    canvas.height = Math.round(height * ratio);
+  };
+  new ResizeObserver(() => {
+    resize();
+    draw();
+  }).observe(scene);
+  resize();
+
+  /* ---------- State of the search being shown ---------- */
+  let shown: ReturnType<typeof lit> = new Map();
+  let previous = new Map<number, number>();
+  let phase: "idle" | "waiting" | "initial" | "refined" = "idle";
+  let since = performance.now();
+
+  const projected = new Float32Array(points.length * 4); // x, y, depth, scale
+  const order = points.map((_, i) => i);
+  function project() {
+    const wide = width >= 1000;
+    const cx = wide ? width * 0.69 : width * 0.5;
+    const cy = wide ? height * 0.42 : height * 0.5;
+    const radius = wide ? Math.min(width * 0.27, height * 0.4) : Math.min(width, height) * 0.4;
+    const [sy, cyw, sp, cp] = [Math.sin(yaw), Math.cos(yaw), Math.sin(pitch), Math.cos(pitch)];
+    for (let i = 0; i < points.length; i++) {
+      const [x, y, z] = points[i]!;
+      const x1 = x * cyw + z * sy;
+      const z1 = -x * sy + z * cyw;
+      const y1 = y * cp - z1 * sp;
+      const z2 = y * sp + z1 * cp;
+      const s = 3.4 / (3.4 - z2);
+      projected[i * 4] = cx + x1 * radius * s;
+      projected[i * 4 + 1] = cy + y1 * radius * s;
+      projected[i * 4 + 2] = z2;
+      projected[i * 4 + 3] = s;
+    }
+    order.sort((a, b) => projected[a * 4 + 2]! - projected[b * 4 + 2]!);
+  }
+
+  // A soft round light per colour, drawn once and stamped.
+  const sprites = new Map<string, HTMLCanvasElement>();
+  const glow = (colour: string) => {
+    let c = sprites.get(colour);
+    if (!c) {
+      c = document.createElement("canvas");
+      c.width = c.height = 64;
+      const g = c.getContext("2d")!;
+      const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+      grad.addColorStop(0, colour);
+      grad.addColorStop(0.25, colour + "aa");
+      grad.addColorStop(1, colour + "00");
+      g.fillStyle = grad;
+      g.fillRect(0, 0, 64, 64);
+      sprites.set(colour, c);
+    }
+    return c;
+  };
+
+  function draw(now = performance.now()) {
+    project();
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    const searching = phase !== "idle";
+    const fade = clamp((now - since) / 500, 0, 1);
+
+    // Each file's two nearest neighbours in the original 256 dimensions.
+    ctx.lineWidth = 0.8;
+    ctx.strokeStyle = `rgba(196, 241, 53, ${searching ? 0.09 : 0.13})`;
+    ctx.beginPath();
+    for (const [a, b] of edges) {
+      ctx.moveTo(projected[a * 4]!, projected[a * 4 + 1]!);
+      ctx.lineTo(projected[b * 4]!, projected[b * 4 + 1]!);
+    }
+    ctx.stroke();
+
+    for (const i of order) {
+      const [px, py, depth, s] = [projected[i * 4]!, projected[i * 4 + 1]!, projected[i * 4 + 2]!, projected[i * 4 + 3]!];
+      const hit = shown.get(i);
+      const near = clamp((depth + 1.1) / 2.2, 0, 1);
+      const r = (1.3 + Math.sqrt(points[i]![4]) * 0.38) * s;
+      if (hit) {
+        const colour = SOURCE[hit.src];
+        const size = (26 + (8 - Math.min(hit.rank, 8)) * 3) * s * (0.6 + 0.4 * fade);
+        ctx.globalAlpha = 0.85;
+        ctx.drawImage(glow(colour), px - size / 2, py - size / 2, size, size);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = "#f4f8f0";
+        ctx.beginPath();
+        ctx.arc(px, py, r + 1.6, 0, Math.PI * 2);
+        ctx.fill();
+        // A ring that settles as the phase lands.
+        ctx.strokeStyle = colour;
+        ctx.lineWidth = 1.4;
+        ctx.globalAlpha = 1 - fade * 0.55;
+        ctx.beginPath();
+        ctx.arc(px, py, r + 5 + (1 - fade) * 16, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      } else {
+        ctx.globalAlpha = (0.38 + near * 0.6) * (searching ? 0.72 : 1);
+        ctx.fillStyle = GROUP[points[i]![3] % GROUP.length]!;
+        ctx.beginPath();
+        ctx.arc(px, py, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.globalAlpha = 1;
+    place();
+  }
+
+  /* ---------- Labels that follow their files ---------- */
+  const MAX_LABELS = () => (width < 640 ? 3 : 5);
+  // Sizes are read once per set of labels, so following the files never forces a layout.
+  let tags: { el: HTMLElement; i: number; w: number; h: number }[] = [];
+  function setLabels() {
+    const top = [...shown.entries()].sort((a, b) => a[1].rank - b[1].rank).slice(0, MAX_LABELS());
+    const els = top.map(([i, { rank, src }]) => {
+      const el = document.createElement("div");
+      el.className = `tag ${src}`;
+      const was = previous.get(i);
+      const move = phase === "refined" ? (was === undefined ? "new" : was > rank ? `↑${was - rank}` : "") : "";
+      el.innerHTML = `<b class="num">${rank + 1}</b><span>${short(map.files[i]!)}</span><i></i>${move ? `<em>${move}</em>` : ""}`;
+      return el;
+    });
+    labels.replaceChildren(...els);
+    tags = els.map((el, n) => ({ el, i: top[n]![0], w: el.offsetWidth, h: el.offsetHeight }));
+  }
+  function place() {
+    const boxes: [number, number, number, number][] = [];
+    for (const { el, i, w, h } of tags) {
+      let x = projected[i * 4]! + 14;
+      let y = projected[i * 4 + 1]! - h / 2;
+      if (x + w > width - 8) x = projected[i * 4]! - 14 - w;
+      x = clamp(x, 8, Math.max(8, width - w - 8));
+      // Step down, then up, until the label clears the ones already placed.
+      for (let n = 0; n < 8 && boxes.some(([bx, by, bw, bh]) => x < bx + bw && bx < x + w && y < by + bh + 4 && by < y + h + 4); n++)
+        y += (n % 2 ? -1 : 1) * (n + 1) * (h + 4);
+      boxes.push([x, y, w, h]);
+      el.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+    }
+  }
+
+  /* ---------- The replay ---------- */
+  let current = 0;
+  let run = 0;
+  let auto = !calm() && !still;
+  let held = 0;
+  const scale = (q: Recorded) => q.ms.refined * 1.25;
+  function show(next: typeof phase, q: Recorded) {
+    phase = next;
+    since = performance.now();
+    root.dataset.phase = next;
+    if (next === "initial") {
+      shown = lit(q.initial);
+      previous = new Map();
+    } else if (next === "refined") {
+      previous = new Map([...lit(q.initial)].map(([i, v]) => [i, v.rank]));
+      shown = lit(q.refined);
+    } else {
+      shown = new Map();
+    }
+    setLabels();
+  }
+  function finish(q: Recorded) {
+    const t = tally(q);
+    out.results!.textContent = String(t.results);
+    out.moved!.textContent = [t.promoted && `${t.promoted} promoted`, t.added && `${t.added} new`].filter(Boolean).join(" · ") || "order held";
+    for (const s of ["keyword", "meaning", "both"] as const) {
+      bars[s]!.style.flexGrow = String(t[s]);
+      out[s]!.textContent = String(t[s]);
+    }
+    status.textContent = `Refined at ${fmt(q.ms.refined)} ms: ${out.moved!.textContent}`;
+  }
+  async function play(i: number) {
+    const mine = ++run;
+    current = i;
+    const q = queries[i]!;
+    text.textContent = q.q;
+    const end = scale(q);
+    ticks.initial.style.left = `${(q.ms.initial / end) * 100}%`;
+    ticks.refined.style.left = `${(q.ms.refined / end) * 100}%`;
+    $("b", ticks.initial).textContent = `${fmt(q.ms.initial)} ms`;
+    $("b", ticks.refined).textContent = `${fmt(q.ms.refined)} ms`;
+    show("waiting", q);
+    status.textContent = `Searching for “${q.q}”`;
+    const quick = calm();
+    const start = performance.now();
+    let stage = 0;
+    await new Promise<void>((done) => {
+      const frame = (now: number) => {
+        if (mine !== run) return done();
+        const ms = quick ? end : Math.min(end, (now - start) / SLOW);
+        fill.style.transform = `scaleX(${ms / end})`;
+        clock.textContent = `${fmt(Math.min(ms, q.ms.refined), 1)} ms`;
+        if (stage === 0 && ms >= q.ms.initial) {
+          stage = 1;
+          show("initial", q);
+          status.textContent = `Initial: ${q.initial.length} results at ${fmt(q.ms.initial)} ms`;
+        }
+        if (stage === 1 && ms >= q.ms.refined) {
+          stage = 2;
+          show("refined", q);
+          finish(q);
+        }
+        if (ms >= end) return done();
+        requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
+    });
+    if (mine !== run || !auto) return;
+    clearTimeout(held);
+    held = window.setTimeout(() => {
+      if (mine === run && auto) choose(String((current + 1) % queries.length));
+    }, HOLD);
+  }
+  const choose = segment(root, "query", (v) => void play(Number(v)));
+  // Picking a search by hand ends the tour through the others; the map keeps turning.
+  const stopTour = () => {
+    auto = false;
+    clearTimeout(held);
+  };
+  const group = $("[data-seg='query']", root);
+  group.addEventListener("pointerdown", stopTour);
+  group.addEventListener("keydown", stopTour);
+  // The pause button stops all motion: the turning map and the tour.
+  const setPaused = (paused: boolean) => {
+    pause.setAttribute("aria-pressed", String(paused));
+    pause.setAttribute("aria-label", paused ? "Play the map" : "Pause the map");
+    spin = paused || calm() ? 0 : 0.045;
+  };
+  setPaused(calm());
+  pause.addEventListener("click", () => {
+    const paused = pause.getAttribute("aria-pressed") !== "true";
+    setPaused(paused);
+    auto = !paused && !calm();
+    if (auto) choose(String((current + 1) % queries.length));
+    else clearTimeout(held);
+  });
+  $("[data-again]", root).addEventListener("click", () => void play(current));
+
+  /* ---------- Pointer: a tooltip, and a drag turns the map ---------- */
+  let drag: { x: number; y: number; yaw: number; pitch: number } | null = null;
+  const nearest = (x: number, y: number) => {
+    let best = -1;
+    let bestD = 14 * 14;
+    for (let i = 0; i < points.length; i++) {
+      const d = (projected[i * 4]! - x) ** 2 + (projected[i * 4 + 1]! - y) ** 2;
+      if (d < bestD) [best, bestD] = [i, d];
+    }
+    return best;
+  };
+  canvas.addEventListener("pointerdown", (e) => {
+    drag = { x: e.clientX, y: e.clientY, yaw, pitch };
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener("pointerup", () => (drag = null));
+  canvas.addEventListener("pointercancel", () => (drag = null));
+  canvas.addEventListener("pointermove", (e) => {
+    const box = canvas.getBoundingClientRect();
+    if (drag) {
+      yaw = drag.yaw + (e.clientX - drag.x) * 0.006;
+      pitch = clamp(drag.pitch + (e.clientY - drag.y) * 0.004, -0.2, 1.1);
+      if (!looping) draw();
+      tip.hidden = true;
+      return;
+    }
+    const i = nearest(e.clientX - box.left, e.clientY - box.top);
+    tip.hidden = i < 0;
+    if (i < 0) return;
+    const path = map.files[i]!;
+    tip.innerHTML = `<b>${short(path)}</b><span>${path.slice(0, path.length - short(path).length)}</span><small>${crate(i)} · ${points[i]![4]} window${points[i]![4] === 1 ? "" : "s"}</small>`;
+    const x = clamp(projected[i * 4]! + 16, 8, width - tip.offsetWidth - 8);
+    const y = clamp(projected[i * 4 + 1]! - tip.offsetHeight - 12, 8, height - tip.offsetHeight - 8);
+    tip.style.transform = `translate(${x}px, ${y}px)`;
+  });
+  canvas.addEventListener("pointerleave", () => (tip.hidden = true));
+
+  /* ---------- The loop runs only while the hero is on screen ---------- */
+  let looping = false;
+  let last = performance.now();
+  const loop = (now: number) => {
+    if (!looping) return;
+    yaw += spin * Math.min(0.05, (now - last) / 1000);
+    last = now;
+    draw(now);
+    requestAnimationFrame(loop);
+  };
+  const start = () => {
+    if (looping) return;
+    looping = true;
+    last = performance.now();
+    requestAnimationFrame(loop);
+  };
+  visible(scene, (on) => (on && !document.hidden ? start() : (looping = false)));
+  document.addEventListener("visibilitychange", () => (document.hidden ? (looping = false) : start()));
+
+  // Stills for the share cards and the first frame: ?still=<query>:<phase> holds one picture.
+  if (still) {
+    const [q, p] = still.split(":");
+    const qi = Number(q) || 0;
+    if (p === "initial" || p === "refined") {
+      play(qi);
+      run++;
+      show("initial", queries[qi]!);
+      if (p === "refined") show("refined", queries[qi]!);
+      finish(queries[qi]!);
+    }
+    draw(since + 1000);
+    root.dataset.live = "";
+    return;
+  }
+  root.dataset.live = "";
+  choose("0");
+}

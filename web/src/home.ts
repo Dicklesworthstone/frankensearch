@@ -6,10 +6,12 @@ import { renderTrust, trust } from "./chapters/trust";
 import { renderWindows, windows } from "./chapters/windows";
 import { version } from "./docs";
 import { install } from "./facts";
-import { SLOW } from "./figures/replay";
-import { row, terms, type Recorded } from "./hits";
+import { tally } from "./figures/map";
+import { SLOW, type Recorded } from "./hits";
 import { repo } from "./layout";
+import { media } from "./media";
 import { command, copy, escape, icon, title, type Refs } from "./parts";
+import map from "./recorded/map.json";
 import data from "./recorded/searches.json";
 
 export const chapters = [passes, windows, trust, agents, evidence, start];
@@ -30,42 +32,53 @@ const stats: [n: string, label: string, note: string, to: string][] = [
   ["0.40 ms", "first ranking", "Median, library, 1,000 documents, keyword and meaning merged.", "#latency"],
   ["5.5 ms", "refined ranking", "Median with the quality model re-scoring the leaders.", "#latency"],
   ["3 of 3", "BEIR sets improved", "Refined beats keyword-only search on SciFact, NFCorpus and ArguAna.", "#quality"],
-  ["0", "cloud services or API keys", "Indexing and search run on your machine. Documents never leave it.", "#start"],
+  ["0", "API keys required", "Indexing and search run on your machine. Documents never leave it.", "#start"],
 ];
 
+/** The first frame of the map, drawn by `bun run stills`, shown until the canvas takes over. */
+function poster() {
+  const wide = media("map.webp");
+  const tall = media("map-tall.webp");
+  if (!wide) return "";
+  return `<picture>${tall ? `<source media="(max-width: 999px)" srcset="${tall}">` : ""}<img src="${wide}" alt="" width="1920" height="992" fetchpriority="high" decoding="async"></picture>`;
+}
+
+const t = tally(first);
 const hero = () => `
-<section class="hero" aria-labelledby="hero-title"><div class="lab" aria-hidden="true"></div><div class="wrap hero-grid">
-<div class="hero-copy"><p class="pill"><span class="joint on" aria-hidden="true"></span>Hybrid search for Rust<i></i>fsfs ${version}</p>
+<section class="hero" aria-labelledby="hero-title" data-fig="map" data-phase="refined">
+<div class="scene">${poster()}<canvas aria-hidden="true"></canvas><div class="labels" aria-hidden="true"></div><div class="tip" hidden></div></div>
+<div class="wrap hero-copy"><p class="pill"><span class="joint on" aria-hidden="true"></span>Hybrid search for Rust<i></i>fsfs ${version}</p>
 <h1 class="d1" id="hero-title">${title("Find it without knowing *what it’s called*.")}</h1>
-<p class="lede">frankensearch searches by keyword and by meaning at once, on your own machine. It answers twice: a first ranking right away, then a better one from a stronger model a few milliseconds later. Use it as a Rust library, or point the <code>fsfs</code> command at a folder and search it from a terminal or a coding agent.</p>
+<p class="lede">frankensearch ranks files by their words and their meaning, on your own machine. It answers twice: a first ranking right away, then a better one from a stronger model milliseconds later.</p>
 <div class="cta"><a class="btn go" href="#start">Install fsfs${icon("down")}</a><a class="btn" href="/docs/">${icon("book")}Read the manual</a></div>
 ${command(install, "Copy the install command")}</div>
-<figure class="fig replay" id="fig-replay" data-fig="replay" data-phase="refined">
-<header class="fig-head"><p class="todo">Pick a search to replay it.</p><span class="tagged recorded">Recorded output</span></header>
-<div class="fig-body"><div class="seg chips" role="group" aria-label="Recorded searches" data-seg="query">${queries
+<div class="wrap console-wrap"><div class="console">
+<div class="console-pick"><p class="micro">Replay a recorded search</p><div class="seg chips" role="group" aria-label="Recorded searches" data-seg="query">${queries
   .map((q, i) => `<button type="button" data-v="${i}" aria-pressed="${i === 0}">${escape(q.label)}</button>`)
-  .join("")}</div>
-<div class="qbar">${icon("search")}<span class="q-text">${escape(first.q)}</span><span class="clock num" data-clock>${first.ms.refined.toFixed(1)} ms</span></div>
-<div class="phases"><div class="track"><i class="fill"></i><span class="tick initial" style="left:${(first.ms.initial / (first.ms.refined * 1.25)) * 100}%"><span>Initial</span><b>${Math.round(first.ms.initial)} ms</b></span><span class="tick refined" style="left:${(first.ms.refined / (first.ms.refined * 1.25)) * 100}%"><span>Refined</span><b>${Math.round(first.ms.refined)} ms</b></span></div><button type="button" class="btn sm" data-again>${icon("redo")}Replay</button></div>
-<ol class="hits" aria-label="Results">${first.refined.map((h, i) => row(h, i + 1, terms(first.q))).join("")}</ol>
-<p class="sr" role="status" data-status></p>
-<p class="legend"><span class="src keyword">keyword</span><span class="src meaning">meaning</span><span class="src both">both</span><span class="moved"><span class="mv up">↑2</span> promoted by refinement</span><span class="moved"><span class="mv new">new</span> added by refinement</span></p></div>
-<figcaption class="fig-foot">${copy(
-  `Real fsfs ${data.fsfs} output over ${data.corpus.files} files of this repository, on an ${data.host.replace(", macOS", "")} through fsfs’s warm query daemon. Times are when the calling process received each phase, and that clock moves in steps of about 11 ms. The replay runs ${SLOW}× slower than real time.`,
-)}</figcaption></figure></div>
+  .join("")}</div></div>
+<div class="console-run"><p class="qline">${icon("search")}<span class="q-text">${escape(first.q)}</span><span class="clock num" data-clock>${first.ms.refined.toFixed(1)} ms</span></p>
+<div class="phases"><div class="track"><i class="fill"></i><span class="tick initial" style="left:${(first.ms.initial / (first.ms.refined * 1.25)) * 100}%"><span>Initial</span><b>${Math.round(first.ms.initial)} ms</b></span><span class="tick refined" style="left:${(first.ms.refined / (first.ms.refined * 1.25)) * 100}%"><span>Refined</span><b>${Math.round(first.ms.refined)} ms</b></span></div><button type="button" class="again" data-again aria-label="Replay this search">${icon("redo")}</button></div></div>
+<div class="console-out"><p class="tally"><b class="num" data-tally="results">${t.results}</b> results <span data-tally="moved">${[t.promoted && `${t.promoted} promoted`, t.added && `${t.added} new`].filter(Boolean).join(" · ") || "order held"}</span></p>
+<div class="tallybar" aria-hidden="true"><i data-bar="both" style="flex-grow:${t.both}"></i><i data-bar="keyword" style="flex-grow:${t.keyword}"></i><i data-bar="meaning" style="flex-grow:${t.meaning}"></i></div>
+<p class="tallykeys"><span class="both"><b data-tally="both">${t.both}</b> both</span><span class="keyword"><b data-tally="keyword">${t.keyword}</b> keyword</span><span class="meaning"><b data-tally="meaning">${t.meaning}</b> meaning</span></p></div>
+<button type="button" class="console-pause" data-pause aria-pressed="false" aria-label="Pause the map">${icon("pause")}${icon("play")}</button></div>
+<p class="console-note">${copy(
+  `Every dot is one of the ${map.files.length} files in this repository, placed by its fsfs embedding; colour is the crate it lives in. Drag to turn it. Each search is a recorded fsfs ${data.fsfs} run, replayed ${SLOW}× slower.`,
+)}<span class="sr" role="status" data-status></span></p></div>
+</section>
 <div class="wrap"><ul class="stats">${stats
   .map(([n, label, note, to]) => `<li><a href="${to}"><b class="num">${n}</b><strong>${label}</strong><span>${note}</span></a></li>`)
-  .join("")}</ul></div></section>`;
+  .join("")}</ul></div>`;
 
 const ways: [title: string, text: string, cmd: string][] = [
   [
     "In your Rust app",
-    "Add the crate, index your own documents, and get each search back in two phases: the first ranking, then the refined one. The async API takes the caller’s context and stops cleanly on cancellation. It doesn’t need Tokio.",
+    "Add the crate, index your own documents, and get each search back in two phases: the first ranking, then the refined one. The async API takes the caller’s context and checks it for cancellation between phases. It doesn’t need Tokio.",
     "cargo add frankensearch --features hybrid",
   ],
   [
     "For coding agents",
-    "Agents find code by describing what it does. `--compact` output is about a third the size of full JSON, every hit carries a line number, and `fsfs explain 1` shows why a result ranked where it did.",
+    "Agents find code by describing what it does. `--compact` output is about a third the size of full JSON, a hit gives the line of its match when fsfs can locate it, and `fsfs explain 1` shows why a result ranked where it did.",
     'fsfs search "where do we retry failed uploads" --compact',
   ],
   [
@@ -99,7 +112,7 @@ const fits = (ref: Refs) => `
 )}</p></div></div></section>`;
 
 const close = () => `
-<section class="closer" aria-labelledby="close-title"><div class="lab" aria-hidden="true"></div><div class="wrap reveal"><p class="kick"><span class="joint on" aria-hidden="true"></span>Open source · MIT with an OpenAI/Anthropic rider</p><h2 class="d2" id="close-title">${title("Search your files *by what they mean*.")}</h2><p class="lede">Install fsfs, index a folder, ask it a question in your own words. If you build in Rust, the same engine is one dependency away.</p><div class="cta"><a class="btn go" href="#start">Install fsfs${icon("down")}</a><a class="btn" href="/docs/">${icon("book")}Read the manual</a><a class="btn" href="${repo}">${icon("star")}Star on GitHub</a></div></div></section>`;
+<section class="closer" aria-labelledby="close-title"><div class="lab" aria-hidden="true"></div><div class="wrap reveal"><p class="kick"><span class="joint on" aria-hidden="true"></span>MIT license with an OpenAI/Anthropic rider</p><h2 class="d2" id="close-title">${title("Search your files *by what they mean*.")}</h2><p class="lede">Install fsfs, index a folder, ask it a question in your own words. If you build in Rust, the same engine is one dependency away.</p><div class="cta"><a class="btn go" href="#start">Install fsfs${icon("down")}</a><a class="btn" href="/docs/">${icon("book")}Read the manual</a><a class="btn" href="${repo}">${icon("star")}Star on GitHub</a></div></div></section>`;
 
 export function home(ref: Refs) {
   return (

@@ -1,3 +1,4 @@
+import { version } from "../docs";
 import { install, users } from "../facts";
 import { crate } from "../layout";
 import { chapterClose, chapterOpen, command, copy, escape, figure, icon, section, type Chapter, type Refs } from "../parts";
@@ -8,7 +9,7 @@ export const start: Chapter = {
   label: "Get started",
   short: "Start",
   colour: "#c4f135",
-  title: "Running in *four commands*.",
+  title: "Running in *four steps*.",
   thesis:
     "Install fsfs, fetch and verify the two default models, index a folder, search it. Or add the crate to a Rust project and build the same engine into your own program.",
   sections: [
@@ -33,7 +34,7 @@ const platforms = figure({
   name: "platforms",
   todo: "Check your platform.",
   note: "Full archives include both search models’ loaders; lite archives search by keyword only and are installed only when asked for with `--lite`. Elsewhere, `install.sh --native` builds from source with a Rust nightly toolchain.",
-  body: `<table class="plat"><thead><tr><th scope="col">Platform</th><th scope="col">fsfs 1.13.0 archive</th></tr></thead><tbody><tr><th scope="row">Linux x86-64 (glibc 2.39+, Ubuntu 24.04 and later)</th><td class="yes">Full</td></tr><tr><th scope="row">macOS, Apple Silicon</th><td class="yes">Full</td></tr><tr><th scope="row">Linux x86-64 or ARM64 (musl)</th><td>Lite</td></tr><tr><th scope="row">macOS, Intel</th><td>Lite, or build with <code>--native</code></td></tr><tr><th scope="row">Windows</th><td class="no">No archive yet</td></tr></tbody></table>`,
+  body: `<table class="plat"><thead><tr><th scope="col">Platform</th><th scope="col">fsfs ${version} archive</th></tr></thead><tbody><tr><th scope="row">Linux x86-64 (glibc 2.39+, Ubuntu 24.04 and later)</th><td class="yes">Full</td></tr><tr><th scope="row">macOS, Apple Silicon</th><td class="yes">Full</td></tr><tr><th scope="row">Linux x86-64 or ARM64 (musl)</th><td>Lite</td></tr><tr><th scope="row">macOS, Intel</th><td>Lite, or build with <code>--native</code></td></tr><tr><th scope="row">Windows</th><td class="no">No archive yet</td></tr></tbody></table>`,
 });
 
 const features: [flag: string, what: string][] = [
@@ -41,7 +42,7 @@ const features: [flag: string, what: string][] = [
   ["hybrid", "Embeddings plus the Quill keyword index. Start here."],
   ["persistent", "Hybrid, plus durable metadata and an embedding queue"],
   ["durable", "Persistent, plus repair sidecars for the index files"],
-  ["full", "Everything: reranking, ANN, model download and more"],
+  ["full", "Durable, plus reranking, ANN, model download and more (FTS5 is full-fts5)"],
 ];
 const example = `use frankensearch::{EmbedderStack, IndexBuilder, TwoTierConfig, TwoTierIndex, TwoTierSearcher};
 

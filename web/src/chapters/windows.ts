@@ -11,7 +11,7 @@ export const windows: Chapter = {
   colour: "#5ad7e6",
   title: "Meaning from *every part* of a file.",
   thesis:
-    "Embedding models read about 2,000 characters at a time, so a vector made from the start of a file knows nothing about page twelve. fsfs embeds each file as overlapping windows, up to 128 of them, and ranks the file by its best window. It’s on by default.",
+    "fsfs embeds at most 2,000 characters of text into one vector, so a vector made from the start of a file knows nothing about page twelve. It embeds each file as overlapping windows instead, up to 128 of them, and ranks the file by its best window. It’s on by default.",
   sections: [
     ["planner", "How a file is cut"],
     ["code", "Measured on code"],
@@ -46,7 +46,7 @@ const planner = figure({
   )}</div>
 <div class="filebar" aria-hidden="true"><div class="ruler"><span>0</span><span data-end>${chars}</span></div><div class="lanes${first.gap > 0 ? " gappy" : ""}" data-lanes>${first.windows
     .map((w, i) => `<i class="${i % 2 ? "b" : "a"}" style="${laneStyle(w, EXAMPLE)}"></i>`)
-    .join("")}</div><div class="prefix" data-prefix style="${prefixStyle(EXAMPLE)}"><span>quality model reads this much</span></div></div>
+    .join("")}</div><div class="prefix" data-prefix style="${prefixStyle(EXAMPLE)}"><span>quality model’s prefix</span></div></div>
 <div class="reads">${read("count", "Windows", first.count)}${read("cover", "Characters embedded", first.cover)}${read("gap", "Not embedded", first.missing)}${read("weight", "Quality weight in the blend", first.weight, "of 0.7")}</div>
 <p class="sr" aria-live="polite" data-said></p></div>`,
 });
@@ -79,7 +79,7 @@ export const renderWindows = (ref: Refs) =>
     eyebrow: "Fast windows",
     title: "Up to 128 windows *per file*.",
     kicker:
-      "Windows are 2,000 characters long and overlap by 200. Past the cap, fsfs keeps the first and last windows and spreads the rest evenly; the gaps are recorded, so the index never claims coverage it doesn’t have. The quality model still reads one 2,000-character prefix, so on a long file its share of the blend shrinks to match.",
+      "Windows are 2,000 characters long and overlap by 200. Past the cap, fsfs keeps the first and last windows and spreads the rest evenly; the gaps are recorded, so the index never claims coverage it doesn’t have. The quality model still gets one 2,000-character prefix, so on a long file its share of the blend shrinks to match.",
     more: ["Fast windows in the manual", "Fast semantic windows (on by default)"],
     body: planner,
     ref,

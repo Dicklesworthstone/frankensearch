@@ -67,8 +67,11 @@ export function render() {
   const slug = slugger();
   const headings: Heading[] = [];
   // Slugs for the README's own headings before the cut, so that numbering of repeats matches GitHub.
+  // A `#` line inside a code fence is a comment, not a heading.
+  let fenced = false;
   for (const line of readme.slice(0, readme.indexOf("\n## Install In One Line")).split("\n")) {
-    const m = line.match(/^#{1,6} (.+)$/);
+    if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
+    const m = fenced ? null : line.match(/^#{1,6} (.+)$/);
     if (m) slug(m[1]!.replace(/`/g, ""));
   }
   for (let i = 0; i < tokens.length; i++) {
@@ -92,7 +95,9 @@ export function ref(heading: string) {
   return `/docs/#${id}`;
 }
 
-export const version = readme.match(/fsfs (\d+\.\d+\.\d+) release/)?.[1] ?? "";
+const release = readme.match(/fsfs (\d+\.\d+\.\d+) release/);
+if (!release) throw new Error("README.md no longer names the current fsfs release ('fsfs X.Y.Z release').");
+export const version = release[1]!;
 
 export function docsPage() {
   const toc = manual.headings

@@ -36,18 +36,32 @@ if (menu) {
 }
 
 /* ---------- Copy buttons ---------- */
+// Each button's resting label and pending reset, so a second click before the reset can't make "Copied" stick.
+const resting = new WeakMap();
+let announcer;
+// Screen readers announce a change to a live region, so the text lands a moment after the region
+// exists, and clearing it first lets a second "Copied" be heard too.
+function announce(text) {
+  announcer ??= document.body.appendChild(el("p", { class: "sr", role: "status" }));
+  announcer.textContent = "";
+  setTimeout(() => (announcer.textContent = text), 60);
+}
 async function copyText(button, text) {
   const label = $("span", button) ?? button;
-  const before = label.textContent;
+  const state = resting.get(button) ?? { text: label.textContent, timer: 0 };
+  resting.set(button, state);
+  clearTimeout(state.timer);
   try {
     await navigator.clipboard.writeText(text);
     label.textContent = "Copied";
     button.classList.add("done");
+    announce("Copied to the clipboard");
   } catch {
     label.textContent = "Select and copy";
+    announce("Couldn’t copy. Select the text and copy it.");
   }
-  setTimeout(() => {
-    label.textContent = before;
+  state.timer = setTimeout(() => {
+    label.textContent = state.text;
     button.classList.remove("done");
   }, 1600);
 }
@@ -87,7 +101,12 @@ async function find(term) {
         .map((s) => [s, score(s)])
         .sort((a, b) => b[1] - a[1])
         .map(([s]) => s);
-    return docs.flatMap((d) => (sections(d).length ? sections(d) : [d])).slice(0, 12);
+    return docs
+      .flatMap((d) => {
+        const ranked = sections(d);
+        return ranked.length ? ranked : [d];
+      })
+      .slice(0, 12);
   } catch (error) {
     engine = undefined;
     attempts++;
@@ -289,20 +308,24 @@ if (rail) {
   follow();
 }
 
-// Phones: the manual's contents in a sheet above the dock.
+// Phones: the manual's contents in a sheet above the dock, opened at the section being read.
 let sheet;
 for (const opener of $$("[data-sheet]"))
   opener.addEventListener("click", (e) => {
     e.preventDefault();
     if (!sheet) {
-      const nav = el("nav", { "aria-label": "Contents" }, ...$$(".rail.toc nav a").map((a) => a.cloneNode(true)));
       const close = el("button", { type: "button", class: "btn sm" }, "Close");
-      sheet = el("dialog", { class: "sheet", "aria-label": "Contents" }, el("header", {}, "Contents", close), nav);
+      sheet = el("dialog", { class: "sheet", "aria-label": "Contents" }, el("header", {}, "Contents", close), el("nav", { "aria-label": "Contents" }));
       close.addEventListener("click", () => sheet.close());
       sheet.addEventListener("click", (event) => {
         if (event.target === sheet || event.target.closest("a")) sheet.close();
       });
       document.body.append(sheet);
     }
+    // Copied at each opening, so the current section is marked as it is now.
+    const nav = $("nav", sheet);
+    nav.replaceChildren(...$$(".rail.toc nav a").map((a) => a.cloneNode(true)));
     sheet.showModal();
+    const here = $("a[aria-current]", nav);
+    if (here) nav.scrollTop = here.offsetTop - nav.clientHeight / 2 + here.offsetHeight / 2;
   });

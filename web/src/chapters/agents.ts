@@ -66,13 +66,13 @@ const picture = `<div class="why"><p class="why-doc"><span class="micro">Result 
       `<li><span class="w">${escape(t.term)}</span><span class="bar"><i style="--w:${(t.score / top) * 100}%"></i></span><b class="num">${t.score.toFixed(2)}</b><small class="num">${n(t.doc_freq)} files</small></li>`,
   )
   .join("")}</ul><p class="why-note">Rare words count most: “${escape(rare.term)}” appears in ${n(rare.doc_freq)} files, “${escape(common.term)}” in ${n(common.doc_freq)}.</p></section>
-<section class="why-col mn"><h4>Meaning</h4><dl class="tiers"><div><dt>Fast model</dt><dd><b class="num">${fast.normalized_score!.toFixed(3)}</b><small>weight ${fast.weight.toFixed(3)}</small></dd></div><div><dt>Quality model</dt><dd><b class="num">${quality.normalized_score!.toFixed(3)}</b><small>weight ${quality.weight.toFixed(3)}</small></dd></div><div class="sum"><dt>Blend</dt><dd><b class="num">${r.fusion.semantic_score.toFixed(3)}</b></dd></div></dl><p class="why-note">The quality weight is 0.015 instead of 0.7 because its 2,000-character prefix covers about 2% of what the fast windows read in this long file.</p></section>
+<section class="why-col mn"><h4>Meaning</h4><dl class="tiers"><div><dt>Fast model</dt><dd><b class="num">${fast.normalized_score!.toFixed(3)}</b><small>weight ${fast.weight.toFixed(3)}</small></dd></div><div><dt>Quality model</dt><dd><b class="num">${quality.normalized_score!.toFixed(3)}</b><small>weight ${quality.weight.toFixed(3)}</small></dd></div><div class="sum"><dt>Blend</dt><dd><b class="num">${r.fusion.semantic_score.toFixed(3)}</b></dd></div></dl><p class="why-note">The quality weight is ${quality.weight.toFixed(3)} instead of 0.7: the quality model gets one 2,000-character prefix, about ${Math.round((quality.weight / 0.7) * 100)}% of the text the fast windows cover in this long file.</p></section>
 <section class="why-col fuse"><h4>Merge · RRF, K = ${k}</h4><dl class="tiers"><div><dt>Keyword rank ${r.fusion.lexical_rank + 1}</dt><dd><b class="num">${r.fusion.rrf.lexical.toFixed(6)}</b><small>1 / (${k} + ${r.fusion.lexical_rank + 1})</small></dd></div><div><dt>Meaning rank ${r.fusion.semantic_rank + 1}</dt><dd><b class="num">${r.fusion.rrf.vector.toFixed(6)}</b><small>1 / (${k} + ${r.fusion.semantic_rank + 1})</small></dd></div><div class="sum"><dt>Score</dt><dd><b class="num">${r.fusion.fused_score.toFixed(6)}</b></dd></div></dl><p class="why-note">Found by both searches, so it outranks files that one search placed first.</p></section></div></div>`;
 const explainFig = figure({
   name: "explain",
   todo: "Read how one result was scored.",
   kind: "recorded",
-  note: "Recorded with `fsfs explain 1` after a search for “refuse to mix vectors from two different embedding models”. The picture is drawn from the JSON form of the same explanation.",
+  note: "Recorded with `fsfs explain 1` after a `--limit 10` search for “refuse to mix vectors from two different embedding models”. A larger limit gathers more candidates, which is why its order can differ from the eight-result replay at the top of the page. The picture is drawn from the JSON form of the same explanation.",
   body: `${seg(
     "panel",
     "View",
@@ -115,7 +115,7 @@ export const renderAgents = (ref: Refs) =>
     eyebrow: "Output formats",
     title: "One answer, *six shapes*.",
     kicker:
-      "`--format` picks table, JSON, JSONL, TOON or CSV. `--stream` sends each phase the moment it is ready. `--compact` keeps only an id, the path, score, rank, snippet and line. Each payload carries a version number, so a parser can tell when the shape changes.",
+      "`--format` picks table, JSON, JSONL, TOON or CSV. `--stream` sends each phase the moment it is ready. `--compact` keeps only an id, the path, score, rank, snippet and line. The full payloads carry a version number, `v`, so a parser can tell when the shape changes.",
     more: ["Which format to use", "Which output format should agents use?"],
     body: formatFig,
     ref,
