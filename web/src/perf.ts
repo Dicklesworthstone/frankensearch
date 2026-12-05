@@ -78,22 +78,27 @@ function observe() {
   );
 }
 
-/** Records requestAnimationFrame timestamps until stopped. */
+/**
+ * Records requestAnimationFrame timestamps until stopped. Each recording has its own number: the last
+ * callback of a stopped recording can still be pending when the next one starts, and with a shared flag
+ * it would carry on beside the new one, logging every frame twice.
+ */
 const startFrames = (page: Page) =>
   page.evaluate(() => {
     const w = window as any;
     w.__frames = [];
-    w.__recording = true;
+    const mine = (w.__recording = (w.__recording ?? 0) + 1);
     const tick = (t: number) => {
+      if (w.__recording !== mine) return;
       w.__frames.push(t);
-      if (w.__recording) requestAnimationFrame(tick);
+      requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
   });
 const stopFrames = (page: Page) =>
   page.evaluate(() => {
     const w = window as any;
-    w.__recording = false;
+    w.__recording++;
     const f: number[] = w.__frames;
     return f.slice(1).map((t, i) => t - f[i]!);
   });
