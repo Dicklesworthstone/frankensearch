@@ -6,6 +6,8 @@ import { describe, expect, test } from "bun:test";
 import { users } from "./facts";
 import { budgets, classify, type QueryClass } from "./figures/classify";
 import { rrf } from "./figures/fuse";
+import { tally } from "./figures/map";
+import map from "./recorded/map.json";
 import { EXAMPLE, QUALITY_CHARS, QUALITY_WEIGHT, covered, plan } from "./figures/windows";
 import { key, type Recorded } from "./hits";
 import explain from "./recorded/explain.json";
@@ -71,6 +73,31 @@ describe("query classifier", () => {
     expect(budgets("ShortKeyword")).toEqual([30, 30]);
     expect(budgets("Identifier")).toEqual([60, 15]);
     expect(budgets("NaturalLanguage")).toEqual([15, 60]);
+  });
+});
+
+describe("the meaning map", () => {
+  test("every file a recorded search returned is on the map", () => {
+    const files = new Set(map.files);
+    for (const q of queries) for (const h of [...q.initial, ...q.refined]) expect(files.has(h.path)).toBe(true);
+  });
+
+  test("one point per file, inside the drawing, with real neighbours", () => {
+    expect(map.points.length).toBe(map.files.length);
+    for (const [x, y, z, group, windows] of map.points as number[][]) {
+      expect(Math.hypot(x!, y!, z!)).toBeLessThan(1.5);
+      expect(map.groups[group!]).toBeDefined();
+      expect(windows).toBeGreaterThanOrEqual(1);
+    }
+    for (const [a, b] of map.edges as number[][]) expect(a !== b && a! < map.files.length && b! < map.files.length).toBe(true);
+  });
+
+  test("the console's tally adds up to the refined ranking", () => {
+    for (const q of queries) {
+      const t = tally(q);
+      expect(t.keyword + t.meaning + t.both).toBe(q.refined.length);
+      expect(t.results).toBe(q.refined.length);
+    }
   });
 });
 

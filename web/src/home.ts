@@ -70,44 +70,44 @@ ${command(install, "Copy the install command")}</div>
   .map(([n, label, note, to]) => `<li><a href="${to}"><b class="num">${n}</b><strong>${label}</strong><span>${note}</span></a></li>`)
   .join("")}</ul></div>`;
 
-const ways: [title: string, text: string, cmd: string][] = [
-  [
-    "In your Rust app",
-    "Add the crate, index your own documents, and get each search back in two phases: the first ranking, then the refined one. The async API takes the caller’s context and checks it for cancellation between phases. It doesn’t need Tokio.",
-    "cargo add frankensearch --features hybrid",
-  ],
-  [
-    "For coding agents",
-    "Agents find code by describing what it does. `--compact` output is about a third the size of full JSON, a hit gives the line of its match when fsfs can locate it, and `fsfs explain 1` shows why a result ranked where it did.",
-    'fsfs search "where do we retry failed uploads" --compact',
-  ],
-  [
-    "On your own files",
-    "Index notes, docs and source once, then keep the index current with `fsfs watch`. An edited file is searchable from another shell within seconds.",
-    "fsfs index ~/notes && fsfs search \"that idea about caching\"",
-  ],
+const ways: [icon: Parameters<typeof icon>[0], title: string, text: string, cmd: string][] = [
+  ["box", "In your Rust app", "Index your own documents; every search comes back twice, first and refined. No Tokio needed.", "cargo add frankensearch --features hybrid"],
+  ["terminal", "For coding agents", "Agents describe what code does. `--compact` keeps answers small; `fsfs explain` shows why a file ranked.", 'fsfs search "where do we retry failed uploads" --compact'],
+  ["book", "On your own files", "Index notes, docs and source; `fsfs watch` makes an edit searchable within seconds.", 'fsfs index ~/notes && fsfs search "that idea about caching"'],
 ];
 
-const tools: [tool: string, good: string, gap: string][] = [
-  ["grep, ripgrep", "Exact text and regular expressions, very fast", "No notion that “retry” and “backoff” are related"],
-  ["ctags, an IDE index", "Jumping to a known symbol", "Doesn’t rank documents by relevance"],
-  ["frankensearch", "Ranking by words and meaning, with a first answer at once", "Heavier: about 621 MB of models and an index to keep"],
+/** What each tool finds. A mark is yes, no, or a short qualification. */
+type Mark = true | false | string;
+const TOOLS = ["ripgrep", "ctags, IDE", "fsfs"];
+const CAN: [can: string, marks: [Mark, Mark, Mark]][] = [
+  ["Exact strings and regular expressions", [true, false, "words, not regex"]],
+  ["A symbol by its name", [true, true, true]],
+  ["Related words: “retry” finds “backoff”", [false, false, true]],
+  ["Results ranked by relevance", [false, false, true]],
+  ["Why a result ranked where it did", [false, false, "fsfs explain"]],
+  ["What it needs", ["nothing", "a tags file", "621 MB of models, an index"]],
 ];
+const mark = (m: Mark) =>
+  m === true
+    ? `<span class="m yes">${icon("check")}<span class="sr">yes</span></span>`
+    : m === false
+      ? `<span class="m no">${icon("cross")}<span class="sr">no</span></span>`
+      : `<span class="m note">${escape(m)}</span>`;
 
 const fits = (ref: Refs) => `
-<section class="sec fits" id="fits" aria-labelledby="fits-title"><div class="wrap"><div class="sec-head wide reveal"><div><p class="kick small"><span class="joint on" aria-hidden="true"></span>Who it’s for</p><h2 class="d3" id="fits-title">${title("Where it *fits*.")}</h2><p class="kicker">For software that has to find things in local text: code, notes, chat logs, mail, agent memory. It is already the search engine inside six public tools.</p></div><a class="more" href="#users">See the tools${icon("right")}</a></div>
+<section class="sec fits" id="fits" aria-labelledby="fits-title"><div class="wrap"><div class="sec-head wide reveal"><div><p class="kick small"><span class="joint on" aria-hidden="true"></span>Who it’s for</p><h2 class="d3" id="fits-title">${title("Where it *fits*.")}</h2><p class="kicker">For software that finds things in local text: code, notes, chat logs, mail, agent memory. Already the search inside six public tools.</p></div><a class="more" href="#users">See the tools${icon("right")}</a></div>
 <div class="ways">${ways
   .map(
-    ([t, text, cmd]) =>
-      `<article class="way reveal"><h3>${escape(t)}</h3><p>${copy(text)}</p>${command(cmd)}</article>`,
+    ([ic, t, text, cmd]) =>
+      `<article class="way reveal"><span class="way-icon" aria-hidden="true">${icon(ic)}</span><h3>${escape(t)}</h3><p>${copy(text)}</p>${command(cmd)}</article>`,
   )
   .join("")}</div>
-<div class="tools-table reveal"><p class="micro">Pick the right tool</p><div class="table"><table><thead><tr><th scope="col">Tool</th><th scope="col">Good at</th><th scope="col">Where it stops</th></tr></thead><tbody>${tools
-  .map(
-    ([tool, good, gap], i) =>
-      `<tr${i === tools.length - 1 ? ' class="us"' : ""}><th scope="row">${escape(tool)}</th><td>${escape(good)}</td><td>${escape(gap)}</td></tr>`,
-  )
-  .join("")}</tbody></table></div><p class="aside">${copy(
+<div class="matrix reveal"><p class="micro">Pick the right tool</p><div class="table"><table><thead><tr><th scope="col"><span class="sr">What you need</span></th>${TOOLS.map(
+  (t, i) => `<th scope="col"${i === TOOLS.length - 1 ? ' class="us"' : ""}>${escape(t)}</th>`,
+).join("")}</tr></thead><tbody>${CAN.map(
+  ([can, marks]) =>
+    `<tr><th scope="row">${escape(can)}</th>${marks.map((m, i) => `<td${i === marks.length - 1 ? ' class="us"' : ""}>${mark(m)}</td>`).join("")}</tr>`,
+).join("")}</tbody></table></div><p class="aside">${copy(
   `Keep \`rg\` for exact matches. Use \`fsfs\` when you know what you want but not what it’s called. [The manual compares them](${ref("Why Not Just grep/ripgrep/ctags?")}).`,
 )}</p></div></div></section>`;
 
