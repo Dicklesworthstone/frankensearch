@@ -4,7 +4,7 @@
  */
 import { key, row, SLOW, terms, type Recorded } from "../hits";
 import data from "../recorded/searches.json";
-import { $, $$, calm, fmt, segment, visible } from "./lib";
+import { $, $$, calm, fmt, nearby, segment, visible } from "./lib";
 
 const queries = data.queries as Recorded[];
 
@@ -92,11 +92,11 @@ export default function mount(root: HTMLElement) {
     const start = performance.now();
     let stage = 0;
     await new Promise<void>((done) => {
-      // Far from the view the replay stops drawing (see `far` below). Its first frame back (`caught`) lands
-      // the rankings that came due meanwhile, each dated to when it would have been drawn.
+      // Far from the view the replay stops drawing (see `range` below). Its first frame back (`caught`)
+      // lands the rankings that came due meanwhile, each dated to when it would have been drawn.
       const frame = (now: number, caught = false) => {
         if (mine !== run) return done();
-        if (far) return void (parked = () => frame(performance.now(), true));
+        if (!range.near) return range.wait(() => frame(performance.now(), true));
         const ms = quick ? end : Math.min(end, (now - start) / SLOW);
         fill.style.transform = `scaleX(${ms / end})`;
         clock.textContent = `${fmt(Math.min(ms, q.ms.refined), 1)} ms`;
@@ -126,19 +126,7 @@ export default function mount(root: HTMLElement) {
 
   // A replay running when the reader moves on stops a screen away from the view, and catches up when the
   // figure comes back that close: before it can be seen, so the reader finds it where it would have been.
-  let far = false;
-  let parked: (() => void) | null = null;
-  visible(
-    root,
-    (near) => {
-      far = !near;
-      if (far || !parked) return;
-      const resume = parked;
-      parked = null;
-      resume();
-    },
-    "100% 0px",
-  );
+  const range = nearby(root);
   const choose = segment(root, "query", (v) => void play(queries[Number(v)]!));
   again.addEventListener("click", () => void play(current));
   track.setAttribute("aria-hidden", "true");

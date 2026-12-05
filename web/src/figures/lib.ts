@@ -59,16 +59,55 @@ export function slider(root: HTMLElement, name: string, show: (v: number) => str
   };
 }
 
-/** Runs `on(true)` when the element comes into view and `on(false)` when it leaves. A margin widens the view. */
-export function visible(el: Element, on: (shown: boolean) => void, rootMargin = "0px") {
-  const io = new IntersectionObserver(
-    (entries) => {
-      for (const e of entries) on(e.isIntersecting);
-    },
-    { rootMargin },
-  );
+/** Runs `on(true)` when the element comes into view and `on(false)` when it leaves. */
+export function visible(el: Element, on: (shown: boolean) => void) {
+  const io = new IntersectionObserver((entries) => {
+    for (const e of entries) on(e.isIntersecting);
+  });
   io.observe(el);
   return io;
+}
+
+/**
+ * Whether an element is within a screen of the view. `wait(go)` runs `go` once it is again: as the observer
+ * sees it near, or in the scroll event of a jump straight to it, which comes before that frame is drawn.
+ * Figures use it to stop drawing far from the view and catch up before they can be seen.
+ */
+export function nearby(el: Element) {
+  let near = true;
+  // The scroll positions at which the element is near, taken when it went out of range: no layout to read.
+  let from = 0;
+  let to = 0;
+  let waiting: (() => void) | null = null;
+  const arrive = () => {
+    near = true;
+    removeEventListener("scroll", look);
+    const go = waiting;
+    waiting = null;
+    go?.();
+  };
+  const look = () => {
+    if (scrollY > from && scrollY < to) arrive();
+  };
+  new IntersectionObserver(
+    ([e]) => {
+      if (e!.isIntersecting) return arrive();
+      near = false;
+      const top = e!.boundingClientRect.top + scrollY;
+      from = top - 2 * innerHeight;
+      to = top + e!.boundingClientRect.height + innerHeight;
+    },
+    { rootMargin: "100% 0px" },
+  ).observe(el);
+  return {
+    get near() {
+      return near;
+    },
+    wait(go: () => void) {
+      waiting = go;
+      addEventListener("scroll", look, { passive: true });
+    },
+  };
 }
 
 export const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));

@@ -6,7 +6,7 @@
 import { key, SLOW, source, type Hit, type Recorded, type Source } from "../hits";
 import map from "../recorded/map.json";
 import searches from "../recorded/searches.json";
-import { $, $$, calm, clamp, fmt, segment, visible } from "./lib";
+import { $, $$, calm, clamp, fmt, nearby, segment, visible } from "./lib";
 
 const queries = searches.queries as Recorded[];
 /** How long a finished search stays up before the next one plays, when nobody has picked one. */
@@ -267,11 +267,11 @@ export default function mount(root: HTMLElement) {
     let stage = 0;
     // Resolves with how long ago the replay ended: more than zero only when it ended out of view.
     const overdue = await new Promise<number>((done) => {
-      // Far from the view the replay stops drawing (see `far` below). Its first frame back (`caught`) lands
-      // every phase that came due meanwhile, each dated to when it would have been drawn.
+      // Far from the view the replay stops drawing (see `range` below). Its first frame back (`caught`)
+      // lands every phase that came due meanwhile, each dated to when it would have been drawn.
       const frame = (now: number, caught = false) => {
         if (mine !== run) return done(0);
-        if (far) return void (parked = () => frame(performance.now(), true));
+        if (!range.near) return range.wait(() => frame(performance.now(), true));
         const ms = quick ? end : Math.min(end, (now - start) / SLOW);
         const late = (at: number) => (caught ? Math.max(0, now - start - (quick ? 0 : at * SLOW)) : 0);
         fill.style.transform = `scaleX(${ms / end})`;
@@ -315,19 +315,7 @@ export default function mount(root: HTMLElement) {
   });
   // A replay running when the reader leaves stops a screen away from the view, and catches up when the hero
   // comes back that close: before it can be seen, so the reader finds it where it would have been.
-  let far = false;
-  let parked: (() => void) | null = null;
-  visible(
-    root,
-    (near) => {
-      far = !near;
-      if (far || !parked) return;
-      const resume = parked;
-      parked = null;
-      resume();
-    },
-    "100% 0px",
-  );
+  const range = nearby(root);
   const choose = segment(root, "query", (v) => void play(Number(v)));
   // Picking a search by hand ends the tour through the others; the map keeps turning.
   const stopTour = () => {
