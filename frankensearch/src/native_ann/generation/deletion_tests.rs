@@ -123,6 +123,85 @@ fn deletion_guards_refuse_invalid_plans_before_creating_work_or_changing_authori
 }
 
 #[test]
+fn sparse_source_updates_preserve_omitted_rows_and_enforce_the_complete_budget() {
+    let parent = update_parent("sparse-source");
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let provider = Provider::new();
+        let fixture = fixture(&cx, &provider, EmbedderTierTag::Fast).await;
+        let root = create_root(&parent.join("root"));
+        let retained = publish_fixture(&cx, &root, &fixture);
+        let work = parent.join("sparse-work");
+        let generation = ArtifactGenerationIdentityV1::new(8, [0xe1; 16]).unwrap();
+        let source = retained.source_documents(&cx, BUDGET).unwrap();
+        let source_budget = source.iter().map(source_payload_bytes).sum::<usize>();
+        let prepare = |budget| {
+            retained
+                .begin_deletion(&cx, &work, generation, budget)
+                .unwrap()
+        };
+        let mut expected = source.clone();
+        expected[0].title = Some("x".repeat(source_budget));
+        expected[0].metadata.insert("group".into(), "edited".into());
+        let edit = &expected[0];
+        let final_budget = expected.iter().map(source_payload_bytes).sum::<usize>();
+
+        let mut new_id = edit.clone();
+        new_id.id = "unknown".into();
+        let mut new_body = edit.clone();
+        new_body.content.push(' ');
+        for (edits, reason) in [
+            (vec![new_id], "membership"),
+            (vec![edit.clone(), edit.clone()], "membership"),
+            (vec![new_body], "changed-body"),
+        ] {
+            assert!(matches!(
+                prepare(final_budget).update_surviving_source(&cx, edits),
+                Err(SearchError::InvalidConfig { field, value, .. })
+                    if field == "native_ann.deletion.source_update" && value == reason
+            ));
+        }
+        assert!(
+            prepare(final_budget)
+                .delete_document(edit.id.clone())
+                .update_surviving_source(&cx, vec![edit.clone()])
+                .is_err()
+        );
+        assert!(matches!(
+            prepare(final_budget - 1).update_surviving_source(&cx, vec![edit.clone()]),
+            Err(SearchError::InvalidConfig { value, .. }) if value == "source-budget"
+        ));
+        assert!(!work.exists());
+        let built = prepare(final_budget)
+            .update_surviving_source(&cx, vec![edit.clone()])
+            .unwrap()
+            .build(&cx, CommitRange { low: 1, high: 8 }, BUDGET)
+            .await
+            .unwrap();
+        let candidate = built
+            .candidate(
+                [0xe4; 16],
+                Some(retained.authority()),
+                GenerationAuthorityActionV1::Activate,
+                [0xe5; 32],
+            )
+            .unwrap();
+        let preview = built.preview_candidate(&cx, &candidate).unwrap();
+        let mut actual = preview.source_documents(&cx, BUDGET).unwrap();
+        actual.sort_by(|left, right| left.id.cmp(&right.id));
+        expected.sort_by(|left, right| left.id.cmp(&right.id));
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(retained.source_documents(&cx, BUDGET).unwrap()).unwrap(),
+            serde_json::to_value(source).unwrap()
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
 fn deletion_rejects_a_historical_reader_before_borrowing_the_current_authority_pair() {
     let parent = update_parent("deletion-history");
     asupersync::test_utils::run_test_with_cx(|cx| async move {

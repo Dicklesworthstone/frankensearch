@@ -218,39 +218,71 @@ impl NativeGenerationDeletion {
     /// Refuses cancellation, a different ID or body, or a final source that
     /// exceeds the payload budget supplied when preparing this plan.
     pub fn replace_surviving_source(
+        self,
+        cx: &Cx,
+        documents: Vec<IndexableDocument>,
+    ) -> SearchResult<Self> {
+        self.apply_retained_source_edits(cx, documents, true)
+    }
+
+    /// Replace title and metadata on a subset of the surviving documents.
+    ///
+    /// Each supplied ID must be live, unique, and accompanied by its exact
+    /// retained body. Omitted survivors keep all their fields. The source
+    /// budget covers the complete successor, including those omitted records.
+    ///
+    /// # Errors
+    /// Refuses cancellation, unknown, deleted or repeated IDs, changed bodies,
+    /// and successors that exceed the source budget. No files are created.
+    pub fn update_surviving_source(
+        self,
+        cx: &Cx,
+        documents: Vec<IndexableDocument>,
+    ) -> SearchResult<Self> {
+        self.apply_retained_source_edits(cx, documents, false)
+    }
+
+    fn apply_retained_source_edits(
         mut self,
         cx: &Cx,
         mut documents: Vec<IndexableDocument>,
+        require_all: bool,
     ) -> SearchResult<Self> {
         checkpoint(cx, "native_ann.deletion.replace_source")?;
         let membership_error = || {
             invalid(
                 "deletion.source_update",
                 "membership",
-                "the replacement must contain each surviving document ID exactly once",
+                if require_all {
+                    "the replacement must contain each surviving document ID exactly once"
+                } else {
+                    "each edited ID must identify a distinct surviving document"
+                },
             )
         };
         if documents.len() > self.documents.len() {
             return Err(membership_error());
         }
         documents.sort_unstable_by(|left, right| left.id.cmp(&right.id));
-        let mut survivors = self
-            .documents
-            .iter()
-            .filter(|document| !self.deleted.contains(&document.id));
+        let mut edits = documents.into_iter().peekable();
         let mut remaining = self.max_source_bytes;
-        for document in &documents {
+        for document in &mut self.documents {
             checkpoint(cx, "native_ann.deletion.replace_document")?;
-            let retained = survivors
-                .next()
-                .filter(|retained| retained.id == document.id)
-                .ok_or_else(membership_error)?;
-            if retained.content != document.content {
-                return Err(invalid(
-                    "deletion.source_update",
-                    "changed-body",
-                    "changed document bodies require their retained embedding producer",
-                ));
+            if self.deleted.contains(&document.id) {
+                continue;
+            }
+            if let Some(edit) = edits.next_if(|edit| edit.id == document.id) {
+                if edit.content != document.content {
+                    return Err(invalid(
+                        "deletion.source_update",
+                        "changed-body",
+                        "changed document bodies require their retained embedding producer",
+                    ));
+                }
+                document.title = edit.title;
+                document.metadata = edit.metadata;
+            } else if require_all || edits.peek().is_some_and(|edit| edit.id < document.id) {
+                return Err(membership_error());
             }
             let metadata_bytes = serde_json::to_vec(&document.metadata)
                 .map_err(|error| invalid("deletion.source_update", "metadata", &error.to_string()))?
@@ -271,11 +303,10 @@ impl NativeGenerationDeletion {
                 )
             })?;
         }
-        if survivors.next().is_some() {
+        if edits.next().is_some() {
             return Err(membership_error());
         }
         checkpoint(cx, "native_ann.deletion.replacement_validated")?;
-        self.documents = documents;
         Ok(self)
     }
 
