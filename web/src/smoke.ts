@@ -67,7 +67,23 @@ for (const size of sizes) {
         .slice(0, 5)
         .map((el) => `${el.tagName.toLowerCase()}.${el.className}`),
     }), size.width);
-    const dynamic = ["map", "replay", "classify", "fuse", "fallback", "windows", "identity", "generations", "formats", "explain"];
+    const dynamic = ["map", "live", "replay", "classify", "fuse", "fallback", "windows", "identity", "generations", "formats", "explain"];
+    // The live demo: the engine starts and answers; on the desktop pass, the model loads too.
+    if (path === "/") {
+      const engine = await page
+        .waitForSelector("#fig-live [data-worker].ready", { timeout: 30000 })
+        .then(() => page.locator('#fig-live [data-col="lexical"] li[data-id]').count())
+        .catch(() => -1);
+      if (engine <= 0) problems.push(`${size.name} /: the live engine did not start or returned nothing`);
+      if (size.name === "desktop" && engine > 0) {
+        await page.locator("#fig-live [data-load]").click();
+        const meaning = await page
+          .waitForSelector("#fig-live .live-cols.meaning", { timeout: 60000 })
+          .then(() => page.locator('#fig-live [data-col="semantic"] li[data-id]').count())
+          .catch(() => -1);
+        if (meaning <= 0) problems.push("desktop /: the meaning model did not load or returned nothing");
+      }
+    }
     const notStarted = report.waiting.filter((f) => dynamic.includes(f!));
     if (report.overflow > 0) problems.push(`${size.name} ${path}: scrolls sideways by ${report.overflow}px (${report.wide.join(", ")})`);
     if (notStarted.length) problems.push(`${size.name} ${path}: figures not started: ${notStarted.join(", ")}`);

@@ -1,7 +1,10 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import type { Live } from "./chapters/live";
+import { corpus } from "./corpus";
 import { docsDock, docsPage, manual, readme, ref, version } from "./docs";
 import { home, homeNav } from "./home";
+import { serveModel } from "./models";
 import { origin, shell, type Shell } from "./layout";
 import { icon, title } from "./parts";
 
@@ -40,6 +43,37 @@ for (const file of bundle.outputs) {
   emit(path, new Uint8Array(await file.arrayBuffer()));
 }
 
+/* ---------- The live demo: engine, worker, corpus and model ---------- */
+// The worker is bundled on its own: it shares no chunks with the page.
+const workerBundle = await Bun.build({
+  entrypoints: [join(root, "src/client/engine.ts")],
+  target: "browser",
+  format: "esm",
+  minify: true,
+  naming: { entry: "[name]-[hash].[ext]" },
+});
+if (!workerBundle.success) throw new AggregateError(workerBundle.logs, "The engine worker did not bundle");
+const workerFile = workerBundle.outputs.find((f) => f.kind === "entry-point")!;
+const worker = `/assets/${workerFile.path.replace(/^\.?\//, "")}`;
+emit(worker, new Uint8Array(await workerFile.arrayBuffer()));
+const engineBytes = readFileSync(join(root, "wasm/pkg/engine.wasm"));
+const wasm = `/assets/engine-${hash(engineBytes)}.wasm`;
+emit(wasm, engineBytes);
+const items = corpus();
+const corpusJson = JSON.stringify(items);
+const corpusPath = `/assets/corpus-${hash(corpusJson)}.json`;
+emit(corpusPath, corpusJson);
+const served = await serveModel(emit);
+const liveAssets: Live = {
+  worker,
+  wasm,
+  wasmGzip: Bun.gzipSync(new Uint8Array(engineBytes)).length,
+  corpus: corpusPath,
+  items: items.length,
+  crates: new Set(items.map((i) => i.crate)).size,
+  model: { id: served.id, bytes: served.bytes, files: served.files },
+};
+
 /* ---------- Pages ---------- */
 /** A page's link-preview card (1200×630) and its 1200×600 version for X, drawn by `bun run stills`. */
 const CARDS = {
@@ -62,7 +96,7 @@ const js = `<script>document.documentElement.classList.add("js")</script>`;
 page({
   path: "/",
   title: "frankensearch · Hybrid local search for Rust",
-  body: home(ref),
+  body: home(ref, liveAssets),
   nav: homeNav,
   head: `${js}<link rel="stylesheet" href="${asset("/home.css")}"><link rel="modulepreload" href="${client}"><script type="module" src="${client}" onerror="document.documentElement.classList.remove('js')"></script>`,
 }, "home");
@@ -110,6 +144,9 @@ emit(
     "/assets/*",
     "  Cache-Control: public, max-age=31536000, immutable",
     "/fonts/*",
+    "  Cache-Control: public, max-age=31536000, immutable",
+    // One directory per pinned model revision, whose files never change.
+    "/models/*",
     "  Cache-Control: public, max-age=31536000, immutable",
     "",
   ].join("\n"),

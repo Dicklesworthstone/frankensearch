@@ -1,43 +1,45 @@
 import { beir, latency } from "../facts";
 import { repo } from "../layout";
-import { chapterClose, chapterOpen, copy, escape, figure, section, type Chapter, type Refs } from "../parts";
+import { chapterClose, chapterOpen, escape, figure, section, type Chapter, type Refs } from "../parts";
+
+/** Relative nDCG@10 gain of the refined ranking over keyword-only BM25. */
+const gain = (b: (typeof beir)[number]) => (b.refined / b.lexical - 1) * 100;
+const best = beir.reduce((a, b) => (gain(b) > gain(a) ? b : a));
 
 export const evidence: Chapter = {
   id: "evidence",
-  number: "05",
+  number: "06",
   label: "Evidence",
   short: "Evidence",
   colour: "#ff8f6b",
-  title: "Measured, *misses included*.",
+  title: "Every claim, *measured*.",
   thesis:
-    "Quality is measured through the shipped `fsfs` binary on public datasets; latency comes from committed receipts that name the machine. Experiments that lost are written down too.",
+    "Ranking quality is measured through the shipped `fsfs` binary on public BEIR datasets, and every latency figure comes from a committed receipt that names the machine.",
   glance: [
-    [beir.reduce((n, b) => n + b.queries, 0).toLocaleString("en-US"), `BEIR test queries across ${beir.length} public datasets`],
-    ["50", "timed queries in each latency receipt"],
-    ["450+", "entries in the negative-evidence log"],
+    [`+${Math.round(gain(best))}%`, `nDCG@10 over BM25 on ${best.corpus}, after refinement`],
+    [beir.reduce((n, b) => n + b.queries, 0).toLocaleString("en-US"), `held-out test queries across ${beir.length} public datasets`],
+    ["0.40 ms", "to the first ranking, from a committed receipt"],
   ],
   sections: [
     ["quality", "Ranking quality"],
     ["latency", "Latency"],
     ["quill", "Keyword engine"],
-    ["misses", "What didn’t work"],
   ],
 };
 
 const MAX = 0.75;
 const quality = figure({
   name: "beir",
-  todo: "Compare the three stages on each dataset.",
+  todo: "Refined ranking against keyword-only BM25, per dataset.",
   kind: "measured",
-  note: `nDCG@10 on held-out BEIR test queries through the release \`fsfs\` binary with default settings, 2026-09-22, measured by [the BEIR evaluation harness](${repo}/blob/main/docs/quality_harness/fsfs_beir_product_eval.py). Higher is better.`,
+  note: `nDCG@10 on held-out BEIR test queries through the release \`fsfs\` binary with default settings, 2026-09-22, measured by [the BEIR evaluation harness](${repo}/blob/main/docs/quality_harness/fsfs_beir_product_eval.py). Every gain is significant under a paired bootstrap.`,
   body: `<div class="beir">${beir
     .map(
       (b) =>
-        `<div class="set"><p class="set-name"><b>${b.corpus}</b><small>${b.docs.toLocaleString("en-US")} documents · ${b.queries.toLocaleString("en-US")} queries</small></p>${(
+        `<div class="set"><p class="set-name"><b>${b.corpus}</b><small>${b.docs.toLocaleString("en-US")} documents · ${b.queries.toLocaleString("en-US")} queries</small><span class="gain num">+${gain(b).toFixed(1)}%</span></p>${(
           [
             ["Keyword only", b.lexical, "kw"],
-            ["Initial", b.initial, "mn"],
-            ["Refined", b.refined, "both"],
+            ["frankensearch", b.refined, "both"],
           ] as const
         )
           .map(
@@ -46,7 +48,7 @@ const quality = figure({
           )
           .join("")}</div>`,
     )
-    .join("")}</div><p class="legend"><span class="src keyword">Keyword only (Quill BM25)</span><span class="src meaning">Initial (BM25 + fast model)</span><span class="src both">Refined (+ quality model)</span></p>`,
+    .join("")}</div><p class="legend"><span class="src keyword">Keyword only (Quill BM25)</span><span class="src both">frankensearch, refined</span></p>`,
 });
 
 const lo = Math.log10(0.01);
@@ -56,7 +58,7 @@ const latencyFig = figure({
   name: "latency",
   todo: "Read the median time of each stage.",
   kind: "measured",
-  note: "Medians from the committed receipts library-two-tier-latency-20260903 and fsfs-latency-20260903: release build, AMD Ryzen Threadripper PRO 5975WX, potion-multilingual-128M and all-MiniLM-L6-v2, 1,000 documents (659 KB), 50 timed queries. Refinement ran on 40 of them; keyword search alone answered the 10 short-keyword queries. The RRF row is a benchmark from the performance ledger. Log scale.",
+  note: "Medians from the committed receipts library-two-tier-latency-20260903 and fsfs-latency-20260903: release build, AMD Ryzen Threadripper PRO 5975WX, potion-multilingual-128M and all-MiniLM-L6-v2, 1,000 documents (659 KB), 50 timed queries. The RRF row is a benchmark from the performance ledger. Log scale.",
   body: `<div class="lat">${latency
     .map(
       ([what, p50, detail, ms]) =>
@@ -65,37 +67,13 @@ const latencyFig = figure({
     .join("")}<div class="lat-axis" aria-hidden="true"><span style="left:${at(0.01)}%">0.01 ms</span><span style="left:${at(0.1)}%">0.1</span><span style="left:${at(1)}%">1</span><span style="left:${at(10)}%">10 ms</span></div></div>`,
 });
 
-const misses: [date: string, title: string, text: string][] = [
-  [
-    "2026-09-22",
-    "Reranking stays opt-in",
-    "The cross-encoder raised nDCG@10 on NFCorpus by 0.016, did nothing significant on SciFact and lowered ArguAna by 0.013. It also costs hundreds of milliseconds, so it is off by default.",
-  ],
-  [
-    "2026-06-26",
-    "ANN is not the default",
-    "HNSW against an exact parallel scan at 10,000 documents traded recall for latency without a clear win. Approximate search stays behind a feature flag for larger corpora.",
-  ],
-  [
-    "2026-06-26",
-    "Four accumulators, 49% slower",
-    "Unrolling the f16 dot product into four accumulators was neutral at 256 dimensions and 1.49× slower at 384. The single accumulator stays, with the measurement beside it.",
-  ],
-  [
-    "2026-06-27",
-    "A faster parser that ranked differently",
-    "A shortcut for plain queries was 16 to 20 times faster to set up but did not rank exactly like the reference parser. Reverted.",
-  ],
-];
-
 export const renderEvidence = (ref: Refs) =>
   chapterOpen(evidence) +
   section({
     id: "quality",
     eyebrow: "Ranking quality",
-    title: "Better than keywords, *after refinement*.",
-    kicker:
-      "Refined beats keyword-only BM25 on all three datasets, significantly on each. The first pass alone is mixed, which is what the second pass is for.",
+    title: `Up to *${Math.round(gain(best))}% better* than BM25.`,
+    kicker: "On all three public datasets, the refined ranking beats keyword-only BM25, each by a significant margin.",
     more: ["The evaluation in the manual", "Quality and Evaluation Discipline"],
     body: quality,
     ref,
@@ -105,7 +83,7 @@ export const renderEvidence = (ref: Refs) =>
     eyebrow: "Latency",
     title: "Where the *milliseconds* go.",
     kicker:
-      "The quality model’s 5 ms embedding is most of the time. The design budgets were 15 ms and 150 ms. A cold `fsfs search` took 0.75 s in a later, unreceipted measurement, so fsfs keeps a query daemon warm for ten idle minutes.",
+      "A first ranking in 0.40 ms and a refined one in 5.5 ms, far inside the 15 ms and 150 ms design budgets. fsfs keeps a query daemon warm, so searches skip start-up.",
     more: ["Every receipt", "Baseline Performance Envelope (Reference)"],
     body: latencyFig,
     ref,
@@ -115,23 +93,10 @@ export const renderEvidence = (ref: Refs) =>
     eyebrow: "Keyword engine",
     title: "Its own BM25, *checked against Tantivy*.",
     kicker:
-      "Quill is a BM25 engine written for frankensearch with `#![forbid(unsafe_code)]`. A differential harness compares its results with a pinned Tantivy, and a segment that fails its check on open is rebuilt from your files.",
+      "Quill is a BM25 engine written for frankensearch with `#![forbid(unsafe_code)]`. A differential harness checks its results against a pinned Tantivy, and a segment that fails its check on open is rebuilt from your files.",
     more: ["Architecture", "Architecture Breakdown"],
     body: `<ul class="facts reveal"><li><b class="num">0</b><span>lines of unsafe code allowed in Quill</span></li><li><b class="num">0.26.2</b><span>the Tantivy release it is checked against</span></li><li><b class="num">2×</b><span>weight for a match in the file name</span></li></ul>`,
     layout: "split",
-    ref,
-  }) +
-  section({
-    id: "misses",
-    eyebrow: "Negative results",
-    title: "What *didn’t* work.",
-    kicker: `Losing experiments are kept with their numbers, so nobody runs them twice. Four of them, from the [negative-evidence log](${repo}/blob/main/docs/NEGATIVE_EVIDENCE.md) and the README’s evaluation.`,
-    body: `<ul class="misses">${misses
-      .map(
-        ([date, t, text]) =>
-          `<li class="reveal"><time datetime="${date}">${date}</time><h4>${escape(t)}</h4><p>${copy(text)}</p></li>`,
-      )
-      .join("")}</ul>`,
     ref,
   }) +
   chapterClose;

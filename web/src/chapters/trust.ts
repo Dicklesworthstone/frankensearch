@@ -2,7 +2,7 @@ import { chapterClose, chapterOpen, copy, escape, figure, icon, section, seg, ty
 
 export const trust: Chapter = {
   id: "trust",
-  number: "03",
+  number: "04",
   label: "Index integrity",
   short: "Integrity",
   colour: "#b49cff",
@@ -36,8 +36,8 @@ const candidates: Candidate[] = [
   { id: "same", label: "potion-multilingual-128M", what: "The model that built the index.", differs: [], dim: 256 },
   {
     id: "older",
-    label: "Same model, fsfs 1.9 adapter",
-    what: "Identical weights read through the adapter of an older release. fsfs 1.10.0 changed it, and old indexes needed a rebuild.",
+    label: "Same weights, other adapter",
+    what: "Identical weights read through a different input adapter. The vectors look right and would rank wrong, so they are refused.",
     differs: ["input"],
     dim: 256,
   },

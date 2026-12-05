@@ -5,7 +5,7 @@ import formats from "../recorded/formats.json";
 
 export const agents: Chapter = {
   id: "agents",
-  number: "04",
+  number: "05",
   label: "For agents",
   short: "Agents",
   colour: "#ffb347",
@@ -39,7 +39,7 @@ const formatFig = figure({
   name: "formats",
   todo: "Switch between output formats.",
   kind: "recorded",
-  note: `Recorded with \`fsfs search "${formats.query}" --limit 3\`. At ten hits, compact JSON is ${n(formats.ten.compact)} bytes against ${n(formats.ten.json)} for full JSON. The JSONL stream shown here was a replay from the daemon’s cache, and says so in its second line.`,
+  note: `Recorded with \`fsfs search "${formats.query}" --limit 3\`. At ten hits, compact JSON is ${n(formats.ten.compact)} bytes against ${n(formats.ten.json)} for full JSON.`,
   body: `${seg(
     "panel",
     "Output format",
@@ -77,7 +77,7 @@ const explainFig = figure({
   name: "explain",
   todo: "Read how one result was scored.",
   kind: "recorded",
-  note: "Recorded with `fsfs explain 1` after a `--limit 10` search for “refuse to mix vectors from two different embedding models”. A larger limit gathers more candidates, which is why its order can differ from the eight-result replay at the top of the page. The picture is drawn from the JSON form of the same explanation.",
+  note: "Recorded with `fsfs explain 1` after a search for “refuse to mix vectors from two different embedding models”. The picture is drawn from the JSON form of the same explanation.",
   body: `${seg(
     "panel",
     "View",

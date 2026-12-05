@@ -7,10 +7,12 @@
     "test": "tsc && bun test src",
     "dev": "bun run build && wrangler dev",
     "stills": "bun src/stills.ts",
+    "wasm": "bun src/wasm.ts",
     "smoke": "bun src/smoke.ts",
     "deploy": "bun run build && wrangler deploy"
   },
   "dependencies": {
+    "@bjorn3/browser_wasi_shim": "0.4.2",
     "@fontsource-variable/inter": "5.2.8",
     "@fontsource-variable/jetbrains-mono": "5.2.8",
     "markdown-it": "15.0.3"

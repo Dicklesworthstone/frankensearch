@@ -1,4 +1,5 @@
 import { agents, renderAgents } from "./chapters/agents";
+import { live, renderLive, type Live } from "./chapters/live";
 import { evidence, renderEvidence } from "./chapters/evidence";
 import { passes, renderPasses } from "./chapters/passes";
 import { renderStart, start } from "./chapters/start";
@@ -14,7 +15,7 @@ import { command, copy, escape, icon, title, type Refs } from "./parts";
 import map from "./recorded/map.json";
 import data from "./recorded/searches.json";
 
-export const chapters = [passes, windows, trust, agents, evidence, start];
+export const chapters = [live, passes, windows, trust, agents, evidence, start];
 
 export const homeNav = chapters
   .map(
@@ -50,7 +51,7 @@ const hero = () => `
 <div class="wrap hero-copy"><p class="pill"><span class="joint on" aria-hidden="true"></span>Hybrid search for Rust<i></i>fsfs ${version}</p>
 <h1 class="d1" id="hero-title">${title("Find it without knowing *what it’s called*.")}</h1>
 <p class="lede">frankensearch ranks files by their words and their meaning, on your own machine. It answers twice: a first ranking right away, then a better one from a stronger model milliseconds later.</p>
-<div class="cta"><a class="btn go" href="#start">Install fsfs${icon("down")}</a><a class="btn" href="/docs/">${icon("book")}Read the manual</a></div>
+<div class="cta"><a class="btn go" href="#live">Try it in your browser${icon("down")}</a><a class="btn" href="#start">${icon("terminal")}Install fsfs</a></div>
 ${command(install, "Copy the install command")}</div>
 <div class="wrap console-wrap"><div class="console">
 <div class="console-pick"><p class="micro">Replay a recorded search</p><div class="seg chips" role="group" aria-label="Recorded searches" data-seg="query">${queries
@@ -80,12 +81,12 @@ const ways: [icon: Parameters<typeof icon>[0], title: string, text: string, cmd:
 type Mark = true | false | string;
 const TOOLS = ["ripgrep", "ctags, IDE", "fsfs"];
 const CAN: [can: string, marks: [Mark, Mark, Mark]][] = [
-  ["Exact strings and regular expressions", [true, false, "words, not regex"]],
-  ["A symbol by its name", [true, true, true]],
+  ["Exact words and identifiers", [true, "symbols", true]],
   ["Related words: “retry” finds “backoff”", [false, false, true]],
+  ["A question in plain English", [false, false, true]],
   ["Results ranked by relevance", [false, false, true]],
   ["Why a result ranked where it did", [false, false, "fsfs explain"]],
-  ["What it needs", ["nothing", "a tags file", "621 MB of models, an index"]],
+  ["Output built for agents", ["--json", false, "JSON, stream, TOON"]],
 ];
 const mark = (m: Mark) =>
   m === true
@@ -114,9 +115,10 @@ const fits = (ref: Refs) => `
 const close = () => `
 <section class="closer" aria-labelledby="close-title"><div class="lab" aria-hidden="true"></div><div class="wrap reveal"><p class="kick"><span class="joint on" aria-hidden="true"></span>MIT license with an OpenAI/Anthropic rider</p><h2 class="d2" id="close-title">${title("Search your files *by what they mean*.")}</h2><p class="lede">Install fsfs, index a folder, ask it a question in your own words. If you build in Rust, the same engine is one dependency away.</p><div class="cta"><a class="btn go" href="#start">Install fsfs${icon("down")}</a><a class="btn" href="/docs/">${icon("book")}Read the manual</a><a class="btn" href="${repo}">${icon("star")}Star on GitHub</a></div></div></section>`;
 
-export function home(ref: Refs) {
+export function home(ref: Refs, l: Live) {
   return (
     hero() +
+    renderLive(ref, l) +
     fits(ref) +
     renderPasses(ref) +
     renderWindows(ref) +

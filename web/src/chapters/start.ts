@@ -5,7 +5,7 @@ import { chapterClose, chapterOpen, command, copy, escape, figure, icon, section
 
 export const start: Chapter = {
   id: "start",
-  number: "06",
+  number: "07",
   label: "Get started",
   short: "Start",
   colour: "#c4f135",
@@ -13,7 +13,7 @@ export const start: Chapter = {
   thesis:
     "Install fsfs, fetch the two models, index a folder, search it. Or add the crate and build the same engine into your own program.",
   glance: [
-    ["621 MB", "of models, fetched and checked once"],
+    ["5", "commands from install to a first search"],
     ["2", "platforms with full archives: Linux x86-64, Apple Silicon"],
     [String(users.length), "public tools already built on it"],
   ],
@@ -39,7 +39,7 @@ const platforms = figure({
   name: "platforms",
   todo: "Check your platform.",
   note: "Full archives include both search models’ loaders; lite archives search by keyword only and are installed only when asked for with `--lite`. Elsewhere, `install.sh --native` builds from source with a Rust nightly toolchain.",
-  body: `<table class="plat"><thead><tr><th scope="col">Platform</th><th scope="col">fsfs ${version} archive</th></tr></thead><tbody><tr><th scope="row">Linux x86-64 (glibc 2.39+, Ubuntu 24.04 and later)</th><td class="yes">Full</td></tr><tr><th scope="row">macOS, Apple Silicon</th><td class="yes">Full</td></tr><tr><th scope="row">Linux x86-64 or ARM64 (musl)</th><td>Lite</td></tr><tr><th scope="row">macOS, Intel</th><td>Lite, or build with <code>--native</code></td></tr><tr><th scope="row">Windows</th><td class="no">No archive yet</td></tr></tbody></table>`,
+  body: `<table class="plat"><thead><tr><th scope="col">Platform</th><th scope="col">fsfs ${version} archive</th></tr></thead><tbody><tr><th scope="row">Linux x86-64 (glibc 2.39+, Ubuntu 24.04 and later)</th><td class="yes">Full</td></tr><tr><th scope="row">macOS, Apple Silicon</th><td class="yes">Full</td></tr><tr><th scope="row">Linux x86-64 or ARM64 (musl)</th><td>Lite</td></tr><tr><th scope="row">macOS, Intel</th><td>Lite, or build with <code>--native</code></td></tr></tbody></table>`,
 });
 
 const features: [flag: string, what: string][] = [

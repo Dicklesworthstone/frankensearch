@@ -1,3 +1,7 @@
 node_modules/
 out/
 .wrangler/
+# The live demo's model, downloaded and hash-checked by src/models.ts.
+.models/
+# Working state of an optimisation loop.
+.skill-loop-progress.md

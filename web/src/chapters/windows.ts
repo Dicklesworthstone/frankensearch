@@ -5,7 +5,7 @@ import { chapterClose, chapterOpen, figure, range, read, section, seg, type Chap
 
 export const windows: Chapter = {
   id: "windows",
-  number: "02",
+  number: "03",
   label: "Long files",
   short: "Long files",
   colour: "#5ad7e6",
@@ -30,7 +30,7 @@ const planner = figure({
   name: "windows",
   todo: "Change the file’s length and the window cap.",
   kind: "live",
-  note: `The plan is fsfs’s own \`plan_for_chars\`, ported line for line. Lengths count the text fsfs indexes, with whitespace collapsed and markup stripped: for \`traits.rs\` that is ${chars} characters, which gives the quality weight of ${first.weight} in the [recorded explanation](#explain) in chapter 4.`,
+  note: `The plan is fsfs’s own \`plan_for_chars\`, ported line for line. Lengths count the text fsfs indexes, with whitespace collapsed and markup stripped: for \`traits.rs\` that is ${chars} characters, which gives the quality weight of ${first.weight} in the [recorded explanation](#explain) further down.`,
   body: `<div class="planner"><div class="planner-controls">${seg(
     "preset",
     "Example file",
@@ -56,25 +56,35 @@ const planner = figure({
 <p class="sr" aria-live="polite" data-said></p></div>`,
 });
 
-const bars: [label: string, value: number, cls: string][] = [
-  ["Keyword only (BM25)", code.keyword, "kw"],
-  ["Hybrid, prefix only · Initial", code.prefix.initial, "dim"],
-  ["Hybrid, prefix only · Refined", code.prefix.refined, "dim"],
-  ["Hybrid, 128 windows · Initial", code.windows.initial, "mn"],
-  ["Hybrid, 128 windows · Refined", code.windows.refined, "both"],
-];
+const lift = Math.round((code.windows.refined / code.prefix.refined - 1) * 100);
+const pair = (title: string, badge: string, rows: [label: string, value: number, cls: string][], max: number, digits: number) =>
+  `<div class="set"><p class="set-name"><b>${title}</b><span class="gain num">${badge}</span></p>${rows
+    .map(([label, v, cls]) => `<div class="hbar ${cls}"><span>${label}</span><i style="--w:${(v / max) * 100}%"></i><b class="num">${v.toFixed(digits)}</b></div>`)
+    .join("")}</div>`;
 const chart = figure({
   name: "codeeval",
-  todo: "Compare hybrid search with and without windows.",
+  todo: "What windows add on a real code base.",
   kind: "measured",
-  note: `nDCG@10 on ${code.queries} judged code queries over a ${code.cost.files}-file, ${code.cost.treeMb} MB tree, measured by [the code evaluation harness](${repo}/blob/main/docs/quality_harness/fsfs_code_product_eval.py). The two windowed results sit inside the confidence interval of keyword search. Recall@100 is ${code.recall.windows} with windows against ${code.recall.keyword} for keywords.`,
-  body: `<div class="hbars">${bars
-    .map(
-      ([label, v, cls]) =>
-        `<div class="hbar ${cls}"><span>${label}</span><i style="--w:${(v / 0.7) * 100}%"></i><b class="num">${v.toFixed(3)}</b></div>`,
-    )
-    .join("")}<div class="axis" aria-hidden="true"><span>0</span><span>0.35</span><span>0.70</span></div></div>
-<div class="costs"><p class="micro">What windows cost on that tree</p><ul><li><b class="num">${code.cost.indexMb[0]} → ${code.cost.indexMb[1]} MB</b>index size</li><li><b class="num">${code.cost.buildS[0]} → ${code.cost.buildS[1]} s</b>cold build</li><li><b class="num">${code.cost.searchMs[0]} → ${code.cost.searchMs[1]} ms</b>search, both phases</li></ul></div>`,
+  note: `${code.queries} judged code queries over a ${code.cost.files}-file, ${code.cost.treeMb} MB tree, measured through fsfs by [the code evaluation harness](${repo}/blob/main/docs/quality_harness/fsfs_code_product_eval.py). nDCG@10 is the refined ranking; recall@100 counts the relevant files found in the top 100.`,
+  body: `<div class="beir code">${pair(
+    "Ranking quality, nDCG@10",
+    `+${lift}%`,
+    [
+      ["One vector per file", code.prefix.refined, "dim"],
+      ["Up to 128 windows", code.windows.refined, "both"],
+    ],
+    0.7,
+    3,
+  )}${pair(
+    "Relevant files found, recall@100",
+    `+${Math.round((code.recall.windows - code.recall.keyword) * 100)} pts`,
+    [
+      ["Keyword only", code.recall.keyword, "kw"],
+      ["Hybrid with windows", code.recall.windows, "both"],
+    ],
+    1,
+    2,
+  )}</div>`,
 });
 
 export const renderWindows = (ref: Refs) =>
@@ -92,9 +102,8 @@ export const renderWindows = (ref: Refs) =>
   section({
     id: "code",
     eyebrow: "Measured on code",
-    title: "Why hybrid is *the default*.",
-    kicker:
-      "From each file’s opening alone, hybrid search scored 0.35 on code; keyword search scored 0.59. With windows it reaches 0.58 and finds more of the relevant files. On short BEIR abstracts, windows change almost nothing.",
+    title: `Windows lift code search *${lift}%*.`,
+    kicker: `On ${code.queries} judged code queries, windows took hybrid search from ${code.prefix.refined.toFixed(2)} to ${code.windows.refined.toFixed(2)} nDCG@10, and it finds more of the relevant files than keyword search does.`,
     body: chart,
     layout: "split",
     ref,

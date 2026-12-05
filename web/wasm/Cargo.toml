@@ -14,8 +14,12 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 frankensearch-core = { path = "../../crates/frankensearch-core" }
-frankensearch-quill = { path = "../../crates/frankensearch-quill" }
+frankensearch-embed = { path = "../../crates/frankensearch-embed", default-features = false, features = ["model2vec"] }
 frankensearch-fusion = { path = "../../crates/frankensearch-fusion" }
+frankensearch-index = { path = "../../crates/frankensearch-index" }
+frankensearch-quill = { path = "../../crates/frankensearch-quill" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # wasm32 builds of asupersync need exactly one browser profile; the minimal one adds no I/O.
 # `test-internals` provides `Cx::for_testing`: the demos drive in-memory work to completion
 # themselves, without a runtime that would need the browser's JavaScript bindings.
