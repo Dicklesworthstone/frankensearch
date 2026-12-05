@@ -458,7 +458,7 @@ fn model_free_partial_updates_require_explicit_truthful_coverage_transitions() {
 }
 
 #[test]
-fn model_free_update_routing_still_requires_providers_for_the_last_upsert_and_honors_preflight() {
+fn changed_or_new_final_upserts_require_providers_and_honor_preflight() {
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         let parent = private_parent();
         let fast = provider(false);
@@ -476,7 +476,7 @@ fn model_free_update_routing_still_requires_providers_for_the_last_upsert_and_ho
                 false,
                 concat!(
                     "{\"op\":\"delete\",\"id\":\"garden\"}\n",
-                    "{\"op\":\"upsert\",\"id\":\"garden\",\"content\":\"garden flowers\"}\n",
+                    "{\"op\":\"upsert\",\"id\":\"garden\",\"content\":\"garden flowers changed\"}\n",
                 ),
             ),
             (
@@ -484,11 +484,7 @@ fn model_free_update_routing_still_requires_providers_for_the_last_upsert_and_ho
                 true,
                 r#"{"id":"garden","content":"garden flowers "}"#,
             ),
-            (
-                "new-id",
-                true,
-                r#"{"id":"new","content":"garden flowers"}"#,
-            ),
+            ("new-id", true, r#"{"id":"new","content":"garden flowers"}"#),
         ] {
             fs::write(&input, jsonl).unwrap();
             let mut options = update_options(&parent, &initial.receipt, label, &input, 8);
@@ -728,7 +724,7 @@ fn lexical_sessions_replace_retained_fields_and_refresh_the_fixed_scope() {
             assert_eq!(responses[1]["serving"], "activated");
             assert_eq!(
                 responses[1]["update_operations"],
-                serde_json::json!(["delete"])
+                serde_json::json!(["upsert", "delete"])
             );
             assert_eq!(responses[1]["scope"]["eligible_documents"], 1);
             assert_eq!(responses[1]["edited_ids"], 3);
@@ -758,6 +754,83 @@ fn lexical_sessions_replace_retained_fields_and_refresh_the_fixed_scope() {
                 original_source
             );
         }
+    });
+}
+
+#[test]
+fn lexical_sessions_apply_sparse_retained_updates_and_refresh_scope() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let parent = private_parent();
+        let fast = provider(false);
+        let quality = provider(true);
+        let (_, selected) =
+            publish_deletion_fixture(&cx, &parent, &fast, &quality, "partial", true).await;
+        let root = admit_root(&selected.root).unwrap();
+        let retained = Arc::new(
+            selected
+                .open_on_root(&cx, &root, DEFAULT_IMAGE_BYTES)
+                .unwrap(),
+        );
+        let mut session = AuthoritySession::new(
+            &cx,
+            root,
+            selected.clone(),
+            Arc::clone(&retained),
+            AuthorityModels::Lexical,
+            (10, DEFAULT_IMAGE_BYTES),
+            false,
+        )
+        .unwrap()
+        .with_filter(
+            &cx,
+            Some(Filter::parse(r#"{"metadata":{"group":"keep"}}"#).unwrap()),
+            MAX_INPUT_BYTES,
+        )
+        .unwrap()
+        .with_updates(2, MAX_INPUT_BYTES)
+        .unwrap();
+        let before = calls(&fast, &quality);
+        let responses = exchange(
+            &cx,
+            &mut session,
+            &[
+                serde_json::json!({
+                    "op":"update", "expected_authority":selected.authority,
+                    "work_dir":parent.join("sparse-work"), "new_receipt":parent.join("sparse.json"),
+                    "source_low":2, "source_high":8,
+                    "changes":[
+                        {"op":"upsert", "id":"fast-only", "content":"superseded"},
+                        {"op":"upsert", "id":"fast-only", "content":"retry retained fast document",
+                         "title":"Copperlark", "metadata":{"group":"keep"}},
+                        {"op":"delete", "id":"garden"}
+                    ]
+                }),
+                serde_json::json!({"query":"Copperlark"}),
+            ],
+        )
+        .await;
+        assert_eq!(responses[0]["upsert_requires_retained_body"], true);
+        assert_eq!(responses[1]["publication"], "committed");
+        assert_eq!(responses[1]["edited_ids"], 2);
+        assert_eq!(responses[1]["scope"]["eligible_documents"], 2);
+        assert_eq!(responses[2]["results"][0]["doc_id"], "fast-only");
+        let next = Receipt::read(&parent.join("sparse.json")).unwrap();
+        let reopened = next.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+        assert_eq!(
+            reopened.partial_quality_document_ids(&cx).unwrap(),
+            ["quality"]
+        );
+        let old = retained.source_documents(&cx, MAX_INPUT_BYTES).unwrap();
+        let current = reopened.source_documents(&cx, MAX_INPUT_BYTES).unwrap();
+        assert_eq!(current.len(), 2);
+        let unchanged = |docs: &[IndexableDocument]| {
+            serde_json::to_value(docs.iter().find(|doc| doc.id == "quality").unwrap()).unwrap()
+        };
+        assert_eq!(unchanged(&current), unchanged(&old));
+        assert!(old.iter().any(|document| document.id == "garden"));
+        assert_eq!(next.identity, selected.identity);
+        assert_eq!(next.quality_identity, selected.quality_identity);
+        assert_eq!(calls(&fast, &quality), before);
     });
 }
 
@@ -819,7 +892,7 @@ fn lexical_sessions_delete_full_and_partial_cohorts_without_models_and_keep_thei
             assert_eq!(responses[0]["updates_enabled"], true);
             assert_eq!(
                 responses[0]["update_operations"],
-                serde_json::json!(["delete"])
+                serde_json::json!(["upsert", "delete"])
             );
             assert_eq!(
                 responses[0]["coverage_transition_enabled"],
@@ -827,7 +900,10 @@ fn lexical_sessions_delete_full_and_partial_cohorts_without_models_and_keep_thei
             );
             assert_eq!(responses[1]["results"][0]["doc_id"], "garden");
             assert_eq!(responses[2]["event"], "failed");
-            assert_eq!(responses[2]["code"], "lexical_updates_require_deletions");
+            assert_eq!(
+                responses[2]["code"],
+                "lexical_upsert_requires_retained_body"
+            );
             assert_eq!(responses[3]["results"][0]["doc_id"], "quality");
             assert!(!rejected_work.exists());
             assert!(!rejected_receipt.exists());
@@ -861,7 +937,7 @@ fn lexical_sessions_delete_full_and_partial_cohorts_without_models_and_keep_thei
             assert_eq!(responses[1]["publication"], "committed");
             assert_eq!(
                 responses[1]["update_operations"],
-                serde_json::json!(["delete"])
+                serde_json::json!(["upsert", "delete"])
             );
             assert_eq!(responses[1]["scope"]["eligible_documents"], 1);
             assert!(responses[2]["results"].as_array().unwrap().is_empty());
