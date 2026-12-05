@@ -2,7 +2,8 @@
 //!
 //! Status admits the exact retained component closure. Doctor additionally
 //! decodes every retained source document under an aggregate payload budget.
-//! Neither operation discovers a legacy catalog, loads models, infers vectors,
+//! Export serializes that authenticated inventory for a later replacement.
+//! These operations never discover a legacy catalog, load models, infer vectors,
 //! writes an explanation/cache, repairs artifacts, or changes the selection.
 
 use std::io::{self, Write};
@@ -21,6 +22,10 @@ use frankensearch_core::{SearchError, SearchResult};
 use serde::Serialize;
 
 use super::authority_search::{DEFAULT_IMAGE_BYTES, DEFAULT_SOURCE_BYTES};
+use super::retained_reuse::{
+    NATIVE_INVENTORY_MAX_BYTES, NATIVE_INVENTORY_MAX_DOCUMENTS, encode_native_inventory,
+    inventory_export_error,
+};
 use super::{FsfsRuntime, iso_timestamp_now, retained_search_checkpoint, sha256_digest_hex};
 use crate::adapters::format_emitter::{emit_envelope, meta_for_format, with_buffered_output};
 use crate::output_schema::OutputEnvelope;
@@ -266,12 +271,62 @@ impl FsfsRuntime {
             CliCommand::Delete => self.run_authority_delete(cx).await,
             CliCommand::Recover => self.run_authority_recover(cx),
             CliCommand::Rollback => self.run_authority_rollback(cx),
+            CliCommand::Export => {
+                self.run_authority_export_with_writer(cx, &mut io::stdout())
+                    .await
+            }
             CliCommand::Status | CliCommand::Doctor => {
                 self.run_authority_diagnostics_with_writer(cx, &mut io::stdout())
                     .await
             }
             _ => Err(refused("unsupported authority command")),
         }
+    }
+
+    #[allow(clippy::future_not_send)]
+    pub(super) async fn run_authority_export_with_writer<W: Write>(
+        &self,
+        cx: &Cx,
+        writer: &mut W,
+    ) -> SearchResult<()> {
+        self.cli_input.validate_authority_selection()?;
+        retained_search_checkpoint(cx)?;
+        let path =
+            self.cli_input.authority_receipt.clone().ok_or_else(|| {
+                inventory_export_error("export requires --authority-receipt PATH")
+            })?;
+        let current = self.cli_input.authority_current_receipt.clone();
+        let max_image_bytes = self
+            .cli_input
+            .authority_max_image_bytes
+            .unwrap_or(DEFAULT_IMAGE_BYTES);
+        let max_source_bytes = self
+            .cli_input
+            .authority_max_source_bytes
+            .unwrap_or(DEFAULT_SOURCE_BYTES)
+            .min(NATIVE_INVENTORY_MAX_BYTES);
+        let context = cx.clone();
+        let export = move || {
+            let receipt = NativeGenerationReceipt::read(&path)?;
+            if receipt.documents > NATIVE_INVENTORY_MAX_DOCUMENTS {
+                return Err(inventory_export_error(
+                    "source exceeds the inventory document limit",
+                ));
+            }
+            let (_root, snapshot) =
+                receipt.open_read_selection(&context, current.as_deref(), max_image_bytes)?;
+            let documents = snapshot.source_documents(&context, max_source_bytes)?;
+            encode_native_inventory(&context, &documents, max_source_bytes)
+        };
+        let inventory = if cx.blocking_pool_handle().is_some() {
+            Self::search_blocking(cx, export).await??
+        } else {
+            export()?
+        };
+        retained_search_checkpoint(cx)?;
+        writer.write_all(&inventory)?;
+        writer.flush()?;
+        Ok(())
     }
 
     #[allow(clippy::future_not_send)]

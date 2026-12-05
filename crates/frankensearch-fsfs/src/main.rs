@@ -362,6 +362,7 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
                 | CliCommand::Doctor
                 | CliCommand::Delete
                 | CliCommand::AppendBatch
+                | CliCommand::Export
                 | CliCommand::Recover
                 | CliCommand::Rollback
         );
@@ -432,6 +433,7 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
                 | CliCommand::Watch
                 | CliCommand::AppendBatch
                 | CliCommand::Delete
+                | CliCommand::Export
                 | CliCommand::Compact
                 | CliCommand::Flush
                 | CliCommand::Download
@@ -1002,6 +1004,7 @@ const fn cli_command_name(command: CliCommand) -> &'static str {
         CliCommand::Serve => "serve",
         CliCommand::AppendBatch => "append-batch",
         CliCommand::Delete => "delete",
+        CliCommand::Export => "export",
         CliCommand::Compact => "compact",
         CliCommand::Daemon => "daemon",
     }
@@ -1068,6 +1071,12 @@ where
         )
     });
     let primary_summary = format!("error: [{}] {}", primary_error.code, primary_error.message);
+    // Export stdout is replacement input. Even a structured error would turn
+    // a failed or interrupted inventory into a stream containing non-documents.
+    if context.command == "export" {
+        let _ = writeln!(stderr, "{primary_summary}");
+        return code;
+    }
     if context.stream {
         use frankensearch_fsfs::adapters::format_emitter::emit_stream_frame;
         use frankensearch_fsfs::stream_protocol::{
@@ -1553,6 +1562,29 @@ mod tests {
             assert_eq!(terminal.exit_code, expected.exit_code);
             assert_eq!(terminal.error.as_ref(), Some(&expected));
         }
+    }
+
+    #[test]
+    fn authority_export_errors_stay_off_stdout_even_in_jsonl_mode() {
+        let args = ["export", "--authority-receipt", "--format", "jsonl"].map(str::to_owned);
+        let error = frankensearch_fsfs::parse_cli_args(args.iter().cloned()).unwrap_err();
+        let context = ProcessErrorContext::from_args(&args, false);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = report_process_error(
+            &error,
+            &context,
+            &mut stdout,
+            &mut stderr,
+            "2026-12-05T00:00:00Z".to_owned(),
+        );
+        assert_ne!(code, 0);
+        assert!(stdout.is_empty());
+        assert!(
+            String::from_utf8(stderr)
+                .unwrap()
+                .contains("--authority-receipt")
+        );
     }
 
     #[test]
