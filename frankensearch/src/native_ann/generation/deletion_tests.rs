@@ -68,10 +68,36 @@ fn deletion_guards_refuse_invalid_plans_before_creating_work_or_changing_authori
                 .is_err()
         );
         assert!(!work.exists());
+        let source = retained.source_documents(&cx, BUDGET).unwrap();
+        let source_budget = source.iter().map(source_payload_bytes).sum();
+        let mut changed_body = source.clone();
+        changed_body[0].content.push(' ');
+        let mut changed_id = source.clone();
+        changed_id[0].id = "other-document".to_owned();
+        let mut oversized = source.clone();
+        oversized[0].title = Some("x".repeat(source_budget));
+        for (replacement, expected) in [
+            (changed_body, "changed-body"),
+            (changed_id, "membership"),
+            (vec![source[0].clone(); source.len()], "membership"),
+            (vec![source[0].clone()], "membership"),
+            (oversized, "source-budget"),
+        ] {
+            let plan = retained
+                .begin_deletion(&cx, &work, newer, source_budget)
+                .unwrap();
+            assert!(matches!(
+                plan.replace_surviving_source(&cx, replacement),
+                Err(SearchError::InvalidConfig { field, value, .. })
+                    if field == "native_ann.deletion.source_update" && value == expected
+            ));
+            assert!(!work.exists());
+        }
         let pending = retained
             .begin_deletion(&cx, &work, newer, BUDGET)
             .unwrap()
             .delete_document("alpha");
+        let update = retained.begin_deletion(&cx, &work, newer, BUDGET).unwrap();
         cx.set_cancel_requested(true);
         assert!(matches!(
             retained.begin_deletion(&cx, &work, newer, BUDGET),
@@ -81,6 +107,10 @@ fn deletion_guards_refuse_invalid_plans_before_creating_work_or_changing_authori
             pending
                 .build(&cx, CommitRange { low: 1, high: 8 }, BUDGET)
                 .await,
+            Err(SearchError::Cancelled { .. })
+        ));
+        assert!(matches!(
+            update.replace_surviving_source(&cx, source),
             Err(SearchError::Cancelled { .. })
         ));
         cx.set_cancel_requested(false);

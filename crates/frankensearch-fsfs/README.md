@@ -261,11 +261,11 @@ Existing readers keep their original source and vectors after publication.
 The report counts new, changed, and omitted records in `appended`, `updated`,
 and `deleted`, respectively. `edited_ids` is their sum.
 
-If every supplied record has the same ID, content, title, and metadata as a
-retained record, replacement removes the omitted IDs without loading models.
-This works with `search.fast_only` or `force_embed_deferred` because the
+If each supplied record has a retained ID and byte-identical content,
+replacement can edit titles and metadata and remove omitted IDs without loading
+models. This works with `search.fast_only` or `force_embed_deferred` because the
 successor copies the retained vectors for each surviving tier.
-An empty inventory removes every retained document. New and changed records
+An empty inventory removes every retained document. New IDs and changed bodies
 require matching installed producers. Omitting `--file` reads the inventory
 from stdin, where an empty stream clears the inventory. Use the bare
 `--authority-replace-source` flag once with an authority receipt.

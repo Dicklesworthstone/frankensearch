@@ -490,24 +490,26 @@ fn prepare_documents(
         .collect();
     let mut appended = 0;
     let mut updated = 0;
+    let mut requires_models = !base.replace_source && !documents.is_empty();
     // An inventory lists unchanged survivors alongside edits. Ordinary upserts
     // count every submitted existing ID as an update.
     for (id, document) in &documents {
         retained_search_checkpoint(cx)?;
-        match previous_by_id.get(id.as_str()) {
-            None => appended += 1,
-            Some(retained)
-                if !base.replace_source
-                    || retained.content != document.content
-                    || retained.title != document.title
-                    || retained.metadata != document.metadata =>
+        if let Some(retained) = previous_by_id.get(id.as_str()) {
+            let changed_body = base.replace_source && retained.content != document.content;
+            if !base.replace_source
+                || changed_body
+                || retained.title != document.title
+                || retained.metadata != document.metadata
             {
                 updated += 1;
             }
-            Some(_) => {}
+            requires_models |= changed_body;
+        } else {
+            appended += 1;
+            requires_models = true;
         }
     }
-    let requires_models = appended != 0 || updated != 0;
     let removed_ids: BTreeSet<_> = if base.replace_source {
         previous_by_id
             .keys()
@@ -601,11 +603,19 @@ fn prepare_build(
     let base = &prepared.base;
     let generation = new_generation(base.sequence)?;
     if !prepared.requires_models {
-        prepared.documents.clear();
         let deletion = base
             .snapshot
             .begin_deletion(cx, &base.work, generation, max_source_bytes)?
             .delete_documents(prepared.removed_ids.iter().cloned());
+        let deletion = if prepared.updated == 0 {
+            prepared.documents.clear();
+            deletion
+        } else {
+            let documents = std::mem::take(&mut prepared.documents)
+                .into_values()
+                .collect();
+            deletion.replace_surviving_source(cx, documents)?
+        };
         return Ok((prepared, AppendBuild::Deletion(deletion)));
     }
     let primary = primary.ok_or_else(|| {
