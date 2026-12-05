@@ -68,6 +68,8 @@ export interface Chapter {
   colour: string;
   title: string;
   thesis: string;
+  /** The chapter in three numbers: [value, what it measures], each one sourced in the chapter below. */
+  glance: [value: string, label: string][];
   sections: [id: string, label: string][];
 }
 
@@ -76,6 +78,7 @@ export const chapterOpen = (c: Chapter) => `
 <section class="opener" aria-labelledby="${c.id}-title"><div class="wrap" id="${c.id}"><div class="reveal">
 <p class="kick"><span class="joint on" aria-hidden="true"></span><span class="num">${c.number}</span>${escape(c.label)}</p>
 <h2 class="d2" id="${c.id}-title">${title(c.title)}</h2><p class="lede">${copy(c.thesis)}</p>
+<ul class="glance">${c.glance.map(([v, label]) => `<li><b class="num">${escape(v)}</b><span>${copy(label)}</span></li>`).join("")}</ul>
 <ul class="opener-index">${c.sections.map(([id, label]) => `<li><a href="#${id}">${escape(label)}</a></li>`).join("")}</ul></div><span class="opener-num" aria-hidden="true">${c.number}</span></div></section>`;
 export const chapterClose = "</div>";
 

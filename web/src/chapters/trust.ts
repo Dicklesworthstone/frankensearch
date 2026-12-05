@@ -8,7 +8,12 @@ export const trust: Chapter = {
   colour: "#b49cff",
   title: "It refuses *to guess*.",
   thesis:
-    "Vectors from two different models look alike and mean nothing together. A half-written index looks fine until a search reads the missing half. frankensearch records exactly which model produced every vector, publishes an index only as a complete set of files, and keeps repair data beside the vectors.",
+    "Vectors from two models look alike and mean nothing together; a half-written index looks fine until a search reads the missing half. frankensearch refuses the first and never shows you the second.",
+  glance: [
+    ["8+", "identity fields checked, from tokenizer to pooling"],
+    ["0", "half-built indexes a search can open"],
+    ["2", "repair sidecars, one per vector tier"],
+  ],
   sections: [
     ["identity", "Model identity"],
     ["generations", "Complete generations"],
@@ -61,12 +66,12 @@ const candidates: Candidate[] = [
 const panel = (c: Candidate, i: number) => {
   const refused = c.differs.length > 0;
   const dimOnly = c.dim === 256;
-  return `<div class="idcheck" data-panel="${c.id}"${i ? " hidden" : ""}><p class="who">${copy(c.what)}</p><table class="fields"><thead><tr><th scope="col">Field</th><th scope="col">Index</th><th scope="col">Query model</th></tr></thead><tbody>${FIELDS.map(
+  return `<div class="idcheck" data-panel="${c.id}"${i ? " hidden" : ""}><p class="who">${copy(c.what)}</p><ul class="fields" aria-label="Identity fields, query model against the index">${FIELDS.map(
     ([id, label]) => {
       const bad = c.differs.includes(id);
-      return `<tr class="${bad ? "bad" : "ok"}"><th scope="row">${label}</th><td>${icon("check")}<span class="sr">recorded</span></td><td>${bad ? `${icon("cross")}<span>differs</span>` : `${icon("check")}<span>matches</span>`}</td></tr>`;
+      return `<li class="${bad ? "bad" : "ok"}">${bad ? icon("cross") : icon("check")}<span>${label}</span><small>${bad ? "differs" : "matches"}</small></li>`;
     },
-  ).join("")}</tbody></table><div class="verdicts"><p class="v ${dimOnly ? "pass" : "fail"}"><small>A dimension check alone</small><b>${dimOnly ? "Accepts" : "Rejects"}</b></p><p class="v ${refused ? "fail" : "pass"} ours"><small>frankensearch</small><b>${refused ? "Refuses" : "Searches"}</b></p></div>${
+  ).join("")}</ul><div class="verdicts"><p class="v ${dimOnly ? "pass" : "fail"}"><small>A dimension check alone</small><b>${dimOnly ? "Accepts" : "Rejects"}</b></p><p class="v ${refused ? "fail" : "pass"} ours"><small>frankensearch</small><b>${refused ? "Refuses" : "Searches"}</b></p></div>${
     refused
       ? `<p class="err">${escape(`${c.differs.length} of ${FIELDS.length} fields differ. The search returns a typed error and the index is left untouched; rebuild it with the new model to switch.`)}</p>`
       : `<p class="err ok">Every field matches, so the query vector and the index share one vector space.</p>`
@@ -184,7 +189,7 @@ export const renderTrust = (ref: Refs) =>
     eyebrow: "Model identity",
     title: "The exact model, *or no search*.",
     kicker:
-      "Each vector file records the full identity of the model that wrote it: name, revision, tokenizer, vocabulary, pooling, normalization, dimension and the input rules around it. A query vector is compared with the index only when every field matches. A model with the same dimension but different weights produces numbers that look valid and rank nonsense, so it is refused.",
+      "Each vector file records the full identity of the model that wrote it. A query is compared with the index only when every field matches: same-size vectors from other weights look valid and rank nonsense.",
     more: ["Model choices in the manual", "Opt-in smaller fast models"],
     body: identity,
     ref,
@@ -194,7 +199,7 @@ export const renderTrust = (ref: Refs) =>
     eyebrow: "Complete generations",
     title: "A whole index, *or the last one*.",
     kicker:
-      "An index is published as one sealed bundle: keyword segments, both vector tiers and the catalog. A pointer file switches to a new bundle only after it is complete, so a search running in another process during `fsfs watch` always sees one consistent generation, and a crash mid-build leaves the previous one in service.",
+      "Keyword segments, both vector tiers and the catalog are sealed as one bundle, and a pointer switches to it only when it is complete. A crash mid-build leaves the previous bundle in service.",
     more: ["Complete generations", "Complete generations (the default for new indexes)"],
     body: generations,
     ref,

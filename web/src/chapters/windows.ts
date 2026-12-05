@@ -11,7 +11,12 @@ export const windows: Chapter = {
   colour: "#5ad7e6",
   title: "Meaning from *every part* of a file.",
   thesis:
-    "fsfs embeds at most 2,000 characters of text into one vector, so a vector made from the start of a file knows nothing about page twelve. It embeds each file as overlapping windows instead, up to 128 of them, and ranks the file by its best window. It’s on by default.",
+    "One vector holds at most 2,000 characters, so a vector made from a file’s opening knows nothing about page twelve. fsfs embeds every part of a long file and ranks it by its best window. On by default.",
+  glance: [
+    ["128", "overlapping windows per file, at most"],
+    [`${code.prefix.refined.toFixed(2)} → ${code.windows.refined.toFixed(2)}`, "nDCG@10 on code, refined: one opening vector → windows"],
+    [code.recall.windows.toFixed(2), `recall@100 with windows; keywords alone ${code.recall.keyword.toFixed(2)}`],
+  ],
   sections: [
     ["planner", "How a file is cut"],
     ["code", "Measured on code"],
@@ -79,7 +84,7 @@ export const renderWindows = (ref: Refs) =>
     eyebrow: "Fast windows",
     title: "Up to 128 windows *per file*.",
     kicker:
-      "Windows are 2,000 characters long and overlap by 200. Past the cap, fsfs keeps the first and last windows and spreads the rest evenly; the gaps are recorded, so the index never claims coverage it doesn’t have. The quality model still gets one 2,000-character prefix, so on a long file its share of the blend shrinks to match.",
+      "Windows are 2,000 characters with 200 of overlap. Past the cap, the first and last stay and the rest spread evenly, with any gap recorded. The quality model still sees one prefix, so its share of the blend shrinks on long files.",
     more: ["Fast windows in the manual", "Fast semantic windows (on by default)"],
     body: planner,
     ref,
@@ -89,7 +94,7 @@ export const renderWindows = (ref: Refs) =>
     eyebrow: "Measured on code",
     title: "Why hybrid is *the default*.",
     kicker:
-      "With one vector per file, made from its opening, hybrid search scored 0.35 on code against 0.59 for keyword search alone. With windows it scores 0.58, level with keyword search, and finds more of the relevant files. On BEIR’s abstract-length documents, windows move Refined by less than 0.002.",
+      "From each file’s opening alone, hybrid search scored 0.35 on code; keyword search scored 0.59. With windows it reaches 0.58 and finds more of the relevant files. On short BEIR abstracts, windows change almost nothing.",
     body: chart,
     layout: "split",
     ref,

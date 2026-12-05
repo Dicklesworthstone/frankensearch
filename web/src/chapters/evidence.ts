@@ -10,7 +10,12 @@ export const evidence: Chapter = {
   colour: "#ff8f6b",
   title: "Measured, *misses included*.",
   thesis:
-    "Ranking quality is measured through the shipped `fsfs` binary on public BEIR datasets, with paired bootstrap confidence intervals. Latency comes from committed receipts that name the machine and the corpus. Experiments that lost are written down too: the negative-evidence log has more than 450 entries.",
+    "Quality is measured through the shipped `fsfs` binary on public datasets; latency comes from committed receipts that name the machine. Experiments that lost are written down too.",
+  glance: [
+    [beir.reduce((n, b) => n + b.queries, 0).toLocaleString("en-US"), `BEIR test queries across ${beir.length} public datasets`],
+    ["50", "timed queries in each latency receipt"],
+    ["450+", "entries in the negative-evidence log"],
+  ],
   sections: [
     ["quality", "Ranking quality"],
     ["latency", "Latency"],
@@ -90,7 +95,7 @@ export const renderEvidence = (ref: Refs) =>
     eyebrow: "Ranking quality",
     title: "Better than keywords, *after refinement*.",
     kicker:
-      "Refined beats keyword-only BM25 on all three datasets, significantly on each. The first pass alone is mixed: worse on SciFact, level on NFCorpus, better on ArguAna. That is what the second pass is for.",
+      "Refined beats keyword-only BM25 on all three datasets, significantly on each. The first pass alone is mixed, which is what the second pass is for.",
     more: ["The evaluation in the manual", "Quality and Evaluation Discipline"],
     body: quality,
     ref,
@@ -100,7 +105,7 @@ export const renderEvidence = (ref: Refs) =>
     eyebrow: "Latency",
     title: "Where the *milliseconds* go.",
     kicker:
-      "The first ranking is ready in 0.40 ms. The quality model’s 5 ms embedding is most of the rest. The README’s design budgets were 15 ms and 150 ms; the receipts beat both by a wide margin. With no daemon running, a cold `fsfs search` took a median 0.75 s in a later measurement that has no receipt yet, nearly all of it start-up. So fsfs keeps a query daemon warm for ten idle minutes.",
+      "The quality model’s 5 ms embedding is most of the time. The design budgets were 15 ms and 150 ms. A cold `fsfs search` took 0.75 s in a later, unreceipted measurement, so fsfs keeps a query daemon warm for ten idle minutes.",
     more: ["Every receipt", "Baseline Performance Envelope (Reference)"],
     body: latencyFig,
     ref,
@@ -110,7 +115,7 @@ export const renderEvidence = (ref: Refs) =>
     eyebrow: "Keyword engine",
     title: "Its own BM25, *checked against Tantivy*.",
     kicker:
-      "Keyword search runs on Quill, a BM25 engine written for frankensearch in Rust with `#![forbid(unsafe_code)]`. Tantivy stays in the repository as the reference: a differential harness, the Quill gauntlet, compares Quill’s results with a pinned Tantivy 0.26.2. Keyword segments are verified when opened, and one that fails is quarantined and rebuilt from your files.",
+      "Quill is a BM25 engine written for frankensearch with `#![forbid(unsafe_code)]`. A differential harness compares its results with a pinned Tantivy, and a segment that fails its check on open is rebuilt from your files.",
     more: ["Architecture", "Architecture Breakdown"],
     body: `<ul class="facts reveal"><li><b class="num">0</b><span>lines of unsafe code allowed in Quill</span></li><li><b class="num">0.26.2</b><span>the Tantivy release it is checked against</span></li><li><b class="num">2×</b><span>weight for a match in the file name</span></li></ul>`,
     layout: "split",
@@ -120,7 +125,7 @@ export const renderEvidence = (ref: Refs) =>
     id: "misses",
     eyebrow: "Negative results",
     title: "What *didn’t* work.",
-    kicker: `Experiments that lost are written down with their numbers, so nobody runs them twice. These four come from the negative-evidence log and the README’s evaluation. [Read NEGATIVE_EVIDENCE.md](${repo}/blob/main/docs/NEGATIVE_EVIDENCE.md).`,
+    kicker: `Losing experiments are kept with their numbers, so nobody runs them twice. Four of them, from the [negative-evidence log](${repo}/blob/main/docs/NEGATIVE_EVIDENCE.md) and the README’s evaluation.`,
     body: `<ul class="misses">${misses
       .map(
         ([date, t, text]) =>

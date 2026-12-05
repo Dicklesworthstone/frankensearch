@@ -11,7 +11,12 @@ export const agents: Chapter = {
   colour: "#ffb347",
   title: "Output an agent *can act on*.",
   thesis:
-    "Coding agents call `fsfs` like any other command. They get stable JSON field names, a stream that delivers the first ranking before the second exists, a compact shape about a third the size, and an `explain` command that shows the arithmetic behind any result.",
+    "Coding agents call `fsfs` like any other command and get stable field names, a stream that delivers the first ranking before the second exists, and the arithmetic behind any result.",
+  glance: [
+    ["6", "output shapes, from a terminal table to compact TOON"],
+    [`${Math.round((formats.ten.compact / formats.ten.json) * 100)}%`, "the size of full JSON that `--compact` sends, at ten hits"],
+    ["4", "error fields an agent can act on: code, setting, exit status, next step"],
+  ],
   sections: [
     ["formats", "Output formats"],
     ["explain", "Explanations"],
@@ -115,7 +120,7 @@ export const renderAgents = (ref: Refs) =>
     eyebrow: "Output formats",
     title: "One answer, *six shapes*.",
     kicker:
-      "`--format` picks table, JSON, JSONL, TOON or CSV. `--stream` sends each phase the moment it is ready. `--compact` keeps only an id, the path, score, rank, snippet and line. The full payloads carry a version number, `v`, so a parser can tell when the shape changes.",
+      "`--format` picks table, JSON, JSONL, TOON or CSV; `--stream` sends each phase as it lands; `--compact` keeps only id, path, score, rank, snippet and line. Full payloads carry a version, `v`.",
     more: ["Which format to use", "Which output format should agents use?"],
     body: formatFig,
     ref,
@@ -125,7 +130,7 @@ export const renderAgents = (ref: Refs) =>
     eyebrow: "Explanations",
     title: "Every score, *taken apart*.",
     kicker:
-      "`fsfs explain 1` reports how the last search scored a result: each query word’s BM25 contribution, both models’ similarity and weight, and the merge arithmetic. `fsfs search --explain` attaches the same evidence to every hit.",
+      "`fsfs explain 1` takes a result apart: each word’s BM25 share, both models’ similarity and weight, and the merge. `fsfs search --explain` attaches it to every hit.",
     more: ["Explain in the manual", "CLI At A Glance"],
     body: explainFig,
     ref,
@@ -134,7 +139,7 @@ export const renderAgents = (ref: Refs) =>
     id: "errors",
     eyebrow: "Errors",
     title: "Failures that say *what to do next*.",
-    kicker: `Errors arrive in the same envelope as results, with a stable code, the setting at fault, an exit status and the next command to try. There is a [tutorial for searching from Claude Code](${repo}/blob/main/docs/tutorials/searching-from-claude-code.md).`,
+    kicker: `Errors come in the same envelope as results, so an agent can branch on the code and run the suggested next command. See the [Claude Code tutorial](${repo}/blob/main/docs/tutorials/searching-from-claude-code.md).`,
     body: errorFig,
     layout: "split",
     ref,

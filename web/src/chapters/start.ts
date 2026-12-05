@@ -11,7 +11,12 @@ export const start: Chapter = {
   colour: "#c4f135",
   title: "Running in *four steps*.",
   thesis:
-    "Install fsfs, fetch and verify the two default models, index a folder, search it. Or add the crate to a Rust project and build the same engine into your own program.",
+    "Install fsfs, fetch the two models, index a folder, search it. Or add the crate and build the same engine into your own program.",
+  glance: [
+    ["621 MB", "of models, fetched and checked once"],
+    ["2", "platforms with full archives: Linux x86-64, Apple Silicon"],
+    [String(users.length), "public tools already built on it"],
+  ],
   sections: [
     ["install", "Install fsfs"],
     ["library", "Use the library"],
@@ -75,7 +80,7 @@ export const renderStart = (ref: Refs) =>
     id: "install",
     eyebrow: "fsfs, the command-line tool",
     title: "Install, index, *search*.",
-    kicker: "One script installs fsfs and configures the model cache. Searches after the first are served by a background daemon that exits after ten idle minutes.",
+    kicker: "One script installs fsfs and sets up the model cache. After the first search, a background daemon answers, and exits after ten idle minutes.",
     more: ["Install options", "Install In One Line"],
     body: `<ol class="quick reveal">${steps
       .map(
@@ -89,7 +94,7 @@ export const renderStart = (ref: Refs) =>
     id: "library",
     eyebrow: "frankensearch, the Rust crate",
     title: "The same engine, *in your program*.",
-    kicker: `The crate is [frankensearch on crates.io](${crate}). It runs on asupersync rather than Tokio: your program owns the runtime and passes a context that carries cancellation into every phase.`,
+    kicker: `[frankensearch on crates.io](${crate}) runs on asupersync rather than Tokio: your program owns the runtime and passes in a context that carries cancellation.`,
     more: ["Library quickstart", "Library Integration Quickstart (Rust)"],
     body: library,
     ref,

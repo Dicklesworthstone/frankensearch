@@ -67,7 +67,7 @@ for (const size of sizes) {
         .slice(0, 5)
         .map((el) => `${el.tagName.toLowerCase()}.${el.className}`),
     }), size.width);
-    const dynamic = ["replay", "classify", "fuse", "slope", "fallback", "windows", "identity", "generations", "formats", "explain"];
+    const dynamic = ["map", "replay", "classify", "fuse", "fallback", "windows", "identity", "generations", "formats", "explain"];
     const notStarted = report.waiting.filter((f) => dynamic.includes(f!));
     if (report.overflow > 0) problems.push(`${size.name} ${path}: scrolls sideways by ${report.overflow}px (${report.wide.join(", ")})`);
     if (notStarted.length) problems.push(`${size.name} ${path}: figures not started: ${notStarted.join(", ")}`);
