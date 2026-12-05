@@ -71,7 +71,8 @@ for (const size of sizes) {
     // The live demo: the engine starts and answers; on the desktop pass, the model loads too.
     if (path === "/") {
       const engine = await page
-        .waitForSelector("#fig-live [data-worker].ready", { timeout: 30000 })
+        // Not pending: the rows are the engine's own drawing, not the build's unseen first answer.
+        .waitForSelector("#fig-live [data-worker].ready:not([data-pending])", { timeout: 30000 })
         .then(() => page.locator('#fig-live [data-col="lexical"] li[data-id]').count())
         .catch(() => -1);
       if (engine <= 0) problems.push(`${size.name} /: the live engine did not start or returned nothing`);

@@ -286,9 +286,25 @@ export default function mount(root: HTMLElement) {
     if (mine !== run || !auto) return;
     clearTimeout(held);
     held = window.setTimeout(() => {
-      if (mine === run && auto) choose(String((current + 1) % queries.length));
+      const next = () => {
+        if (mine === run && auto) choose(String((current + 1) % queries.length));
+      };
+      if (away) queued = next;
+      else next();
     }, HOLD);
   }
+  // On a phone a query takes one line or two, so a new search can change the hero's height and move
+  // the page under a reader further down. While the hero is out of view the next search waits, and
+  // starts when the hero is back.
+  let away = false;
+  let queued: (() => void) | null = null;
+  visible(root, (on) => {
+    away = !on;
+    if (!on || !queued) return;
+    const next = queued;
+    queued = null;
+    next();
+  });
   const choose = segment(root, "query", (v) => void play(Number(v)));
   // Picking a search by hand ends the tour through the others; the map keeps turning.
   const stopTour = () => {

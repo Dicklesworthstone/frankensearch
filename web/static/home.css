@@ -944,7 +944,8 @@ ol.hits {
   margin: 0;
   padding: 0;
   list-style: none;
-  min-height: calc(8 * 58px);
+  /* Eight rows and the top rule, so emptying the list between phases leaves what follows where it was. */
+  min-height: calc(8 * 58px + 1px);
   border-top: 1px solid var(--line);
 }
 .hit {
@@ -1058,7 +1059,7 @@ ol.hits {
     display: none;
   }
   ol.hits {
-    min-height: calc(8 * 56px);
+    min-height: calc(8 * 56px + 1px);
   }
   .hit-path {
     border-left: 3px solid var(--line-2);
@@ -1760,6 +1761,28 @@ ol.hits {
 }
 .live-sum b {
   color: var(--lime);
+}
+/* Until the engine has drawn its first answer, the page holds the same answer, drawn at build time and
+   unseen, and the engine's report laid out unseen under "Starting the engine": the demo already has the
+   size it will have, so nothing below it moves when the engine starts. Without scripts they stay out. */
+.live[data-pending] :is(.lcol ol, .lcol .lt, .live-sum),
+.reserve > .ghost {
+  visibility: hidden;
+}
+.js .reserve {
+  display: grid;
+}
+.js .reserve > * {
+  grid-area: 1 / 1;
+  align-self: center;
+}
+html:not(.js) .live[data-pending] :is(.lcol li, .live-sum > *),
+html:not(.js) .reserve > .ghost {
+  display: none;
+}
+/* The column's time stays an empty slot, as it was before anything was drawn. */
+html:not(.js) .live[data-pending] .lcol .lt {
+  font-size: 0;
 }
 @media (max-width: 860px) {
   .live-tabs {

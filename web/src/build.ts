@@ -1,8 +1,11 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { Live } from "./chapters/live";
+import { ConsoleStdout, File, OpenFile, PreopenDirectory, WASI } from "@bjorn3/browser_wasi_shim";
+import { EXAMPLES, type Live } from "./chapters/live";
+import { caller, index, search, type Exports } from "./client/bridge";
 import { corpus } from "./corpus";
 import { docsDock, docsPage, manual, readme, ref, version } from "./docs";
+import { LIMIT, RRF_K } from "./figures/live";
 import { home, homeNav } from "./home";
 import { serveModel } from "./models";
 import { origin, shell, type Shell } from "./layout";
@@ -64,6 +67,20 @@ const corpusJson = JSON.stringify(items);
 const corpusPath = `/assets/corpus-${hash(corpusJson)}.json`;
 emit(corpusPath, corpusJson);
 const served = await serveModel(emit);
+/**
+ * The demo's first question, asked now of the same engine.wasm, corpus and WASI shim the page uses. The page
+ * draws this answer unseen, so the demo already has its final size while the engine starts in the browser;
+ * the engine then draws the same answer over it (see figures/live.ts).
+ */
+function firstAnswer(wasm: BufferSource) {
+  const wasi = new WASI([], [], [new OpenFile(new File([])), ConsoleStdout.lineBuffered(() => {}), ConsoleStdout.lineBuffered(() => {}), new PreopenDirectory("/model", new Map())], { debug: false });
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(wasm), { wasi_snapshot_preview1: wasi.wasiImport });
+  wasi.initialize(instance as never);
+  const call = caller(instance.exports as Exports);
+  index(call, items);
+  return search(call, items, EXAMPLES[0]!, LIMIT, RRF_K);
+}
+const first = firstAnswer(engineBytes);
 const liveAssets: Live = {
   worker,
   wasm,
@@ -72,6 +89,7 @@ const liveAssets: Live = {
   items: items.length,
   crates: new Set(items.map((i) => i.crate)).size,
   model: { id: served.id, bytes: served.bytes, files: served.files },
+  first,
 };
 
 /* ---------- Pages ---------- */
