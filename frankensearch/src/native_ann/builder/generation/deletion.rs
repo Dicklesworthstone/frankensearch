@@ -1,4 +1,4 @@
-//! Successor generations derived only by removing retained live documents.
+//! Successor generations derived from retained vectors and exact source bodies.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -36,11 +36,11 @@ use crate::native_ann::generation::{
 use crate::native_ann::{NativeGenerationSnapshot, NativeGenerationTopology, NativeWorker};
 use crate::{Cx, IndexableDocument, SearchResult};
 
-/// Remove documents from an admitted native generation without loading models.
+/// Remove documents or edit their title and metadata without loading models.
 ///
-/// Only an authenticated retained snapshot can create this plan. No provider,
-/// replacement vector, storage override or source upsert can be supplied. Each
-/// tier preserves its complete frozen identity. When source documents remain,
+/// Only an authenticated retained snapshot can create this plan. Surviving
+/// documents keep their exact IDs and bodies. Each tier preserves its complete
+/// frozen identity and storage policy. When source documents remain,
 /// deletions tombstone matching live rows without rewriting stored vectors.
 /// An empty source instead has a zero-row vector image per required tier. The
 /// new Quill image contains only surviving source records, including titles and
@@ -60,6 +60,7 @@ pub struct NativeGenerationDeletion {
     primary: Arc<ValidatedFsviBytes>,
     quality: Option<Arc<ValidatedFsviBytes>>,
     documents: Vec<IndexableDocument>,
+    max_source_bytes: usize,
     deleted: BTreeSet<String>,
     tier: EmbedderTierTag,
     retrieval: NativeBuildRetrieval,
@@ -143,6 +144,7 @@ impl NativeGenerationDeletion {
             primary,
             quality,
             documents,
+            max_source_bytes,
             deleted: BTreeSet::new(),
             tier: snapshot.tier(),
             retrieval: snapshot.retrieval_configuration(),
@@ -204,6 +206,77 @@ impl NativeGenerationDeletion {
         S: Into<String>,
     {
         ids.into_iter().fold(self, Self::delete_document)
+    }
+
+    /// Replace the titles and metadata of the complete surviving source.
+    ///
+    /// Call after selecting deletions. Each surviving ID must occur exactly once
+    /// with byte-identical content. The original snapshot and planned vector
+    /// membership remain pinned while the successor lexical image is rebuilt.
+    ///
+    /// # Errors
+    /// Refuses cancellation, a different ID or body, or a final source that
+    /// exceeds the payload budget supplied when preparing this plan.
+    pub fn replace_surviving_source(
+        mut self,
+        cx: &Cx,
+        mut documents: Vec<IndexableDocument>,
+    ) -> SearchResult<Self> {
+        checkpoint(cx, "native_ann.deletion.replace_source")?;
+        let membership_error = || {
+            invalid(
+                "deletion.source_update",
+                "membership",
+                "the replacement must contain each surviving document ID exactly once",
+            )
+        };
+        if documents.len() > self.documents.len() {
+            return Err(membership_error());
+        }
+        documents.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        let mut survivors = self
+            .documents
+            .iter()
+            .filter(|document| !self.deleted.contains(&document.id));
+        let mut remaining = self.max_source_bytes;
+        for document in &documents {
+            checkpoint(cx, "native_ann.deletion.replace_document")?;
+            let retained = survivors
+                .next()
+                .filter(|retained| retained.id == document.id)
+                .ok_or_else(membership_error)?;
+            if retained.content != document.content {
+                return Err(invalid(
+                    "deletion.source_update",
+                    "changed-body",
+                    "changed document bodies require their retained embedding producer",
+                ));
+            }
+            let metadata_bytes = serde_json::to_vec(&document.metadata)
+                .map_err(|error| invalid("deletion.source_update", "metadata", &error.to_string()))?
+                .len();
+            remaining = [
+                document.id.len(),
+                document.content.len(),
+                document.title.as_ref().map_or(0, String::len),
+                metadata_bytes,
+            ]
+            .into_iter()
+            .try_fold(remaining, usize::checked_sub)
+            .ok_or_else(|| {
+                invalid(
+                    "deletion.source_update",
+                    "source-budget",
+                    "the replacement exceeds the complete source payload budget",
+                )
+            })?;
+        }
+        if survivors.next().is_some() {
+            return Err(membership_error());
+        }
+        checkpoint(cx, "native_ann.deletion.replacement_validated")?;
+        self.documents = documents;
+        Ok(self)
     }
 
     /// Build a successor while preserving the selected tier topology.

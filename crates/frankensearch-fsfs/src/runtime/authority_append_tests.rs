@@ -1176,7 +1176,60 @@ fn authority_source_replacement_can_remove_omitted_documents_without_loading_mod
 }
 
 #[test]
-fn authority_source_replacement_defers_quality_models_and_can_prune_retained_rows() {
+fn authority_source_replacement_edits_single_tier_fields_without_producer_or_deletion() {
+    run_test_with_cx(|cx| async move {
+        for topology in [Topology::Fast, Topology::Quality] {
+            let fixture = append_fixture(&cx, topology, true).await;
+            let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+            let source = retained.source_documents(&cx, IMAGE_BUDGET).unwrap();
+            let original = serde_json::to_value(&source).unwrap();
+            let mut inventory = source;
+            let document = inventory
+                .iter_mut()
+                .find(|document| document.id == "fast-leader")
+                .unwrap();
+            assert!(document.title.take().is_some());
+            document.metadata.clear();
+            let inventory: Vec<_> = inventory
+                .into_iter()
+                .map(|document| serde_json::to_value(document).unwrap())
+                .collect();
+            let input = fixture.parent.path().join("field-update.jsonl");
+            write_rows(&input, &inventory);
+            let mut runtime = append_runtime(&fixture, "field-update", &input);
+            runtime.cli_input.authority_replace_source = true;
+            let mut output = Vec::new();
+            let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+            result.unwrap();
+            assert!(loads.is_empty());
+            let data = payload(&output);
+            assert_eq!(data["updated"], 1);
+            assert_eq!(data["deleted"], 0);
+            assert_eq!(data["model_execution"], "not_required");
+            let next = NativeGenerationReceipt::read(
+                runtime.cli_input.authority_output_receipt.as_ref().unwrap(),
+            )
+            .unwrap();
+            let snapshot = next.open(&cx, IMAGE_BUDGET).unwrap();
+            assert_eq!(next.identity, fixture.receipt.identity);
+            assert_eq!(snapshot.topology(), retained.topology());
+            assert_eq!(
+                serde_json::to_value(snapshot.source_documents(&cx, IMAGE_BUDGET).unwrap())
+                    .unwrap(),
+                serde_json::json!(inventory)
+            );
+            assert_eq!(
+                serde_json::to_value(retained.source_documents(&cx, IMAGE_BUDGET).unwrap())
+                    .unwrap(),
+                original
+            );
+            assert_no_legacy_files(&fixture);
+        }
+    });
+}
+
+#[test]
+fn authority_source_replacement_defers_quality_models_and_can_edit_retained_fields() {
     run_test_with_cx(|cx| async move {
         for (policy, fast_only) in [
             (DegradationOverrideMode::ForceEmbedDeferred, false),
@@ -1213,15 +1266,21 @@ fn authority_source_replacement_defers_quality_models_and_can_prune_retained_row
             assert_no_new_outputs(&runtime);
             assert_eq!(root_files(&fixture.root_path), before);
 
-            write_rows(&input, std::slice::from_ref(&unchanged));
+            let mut fields_only = unchanged.clone();
+            fields_only["title"] = serde_json::json!("Zircontrace revised title");
+            fields_only["metadata"] = serde_json::json!({"edition": "revised"});
+            write_rows(&input, std::slice::from_ref(&fields_only));
             let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
-            result.expect("quality deferral permits copying retained vectors during pruning");
+            result.expect("quality deferral permits copying vectors for source field edits");
             assert!(loads.is_empty());
             assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
             let data = payload(&output);
             assert_eq!(data["publication"], "committed");
             assert_eq!(data["model_execution"], "not_required");
             assert_eq!(data["deleted"], 3);
+            assert_eq!(data["updated"], 1);
+            assert_eq!(data["appended"], 0);
+            assert_eq!(data["edited_ids"], 4);
             assert_eq!(data["quality_documents"], 1);
 
             let next = NativeGenerationReceipt::read(
@@ -1233,7 +1292,7 @@ fn authority_source_replacement_defers_quality_models_and_can_prune_retained_row
             assert_eq!(next.quality_identity, fixture.receipt.quality_identity);
             let actual = snapshot.source_documents(&cx, IMAGE_BUDGET).unwrap();
             assert_eq!(actual.len(), 1);
-            assert_eq!(serde_json::to_value(&actual[0]).unwrap(), unchanged);
+            assert_eq!(serde_json::to_value(&actual[0]).unwrap(), fields_only);
             assert_eq!(
                 retained.source_documents(&cx, IMAGE_BUDGET).unwrap().len(),
                 4
@@ -1407,7 +1466,7 @@ fn authority_source_replacement_partial_boundaries_require_consent_and_retain_su
             runtime.cli_input.authority_allow_coverage_transition = true;
             let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
             result.unwrap();
-            assert_eq!(loads, [EmbedderTierTag::Fast, EmbedderTierTag::Quality]);
+            assert!(loads.is_empty());
             assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
             let data = payload(&output);
             assert_eq!(data["source_replaced"], true);
@@ -1416,7 +1475,7 @@ fn authority_source_replacement_partial_boundaries_require_consent_and_retain_su
             assert_eq!(data["appended"], 0);
             assert_eq!(data["edited_ids"], 4);
             assert_eq!(data["documents"], 1);
-            assert_eq!(data["model_execution"], "admitted");
+            assert_eq!(data["model_execution"], "not_required");
             let next = NativeGenerationReceipt::read(
                 runtime.cli_input.authority_output_receipt.as_ref().unwrap(),
             )
