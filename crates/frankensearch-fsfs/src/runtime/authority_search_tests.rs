@@ -7,7 +7,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::future::{Future as _, ready};
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -408,6 +408,7 @@ impl Fixture {
             .expect("a qualified test directory or HOME is required");
         let parent = tempfile::Builder::new()
             .prefix("frankensearch-fsfs-authority-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(base)
             .unwrap();
         let root_path = parent.path().join("root");
