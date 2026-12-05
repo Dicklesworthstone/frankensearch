@@ -59,11 +59,14 @@ export function slider(root: HTMLElement, name: string, show: (v: number) => str
   };
 }
 
-/** Runs `on(true)` when the element comes into view and `on(false)` when it leaves. */
-export function visible(el: Element, on: (shown: boolean) => void) {
-  const io = new IntersectionObserver((entries) => {
-    for (const e of entries) on(e.isIntersecting);
-  });
+/** Runs `on(true)` when the element comes into view and `on(false)` when it leaves. A margin widens the view. */
+export function visible(el: Element, on: (shown: boolean) => void, rootMargin = "0px") {
+  const io = new IntersectionObserver(
+    (entries) => {
+      for (const e of entries) on(e.isIntersecting);
+    },
+    { rootMargin },
+  );
   io.observe(el);
   return io;
 }

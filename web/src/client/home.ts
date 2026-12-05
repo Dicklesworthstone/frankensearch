@@ -55,6 +55,14 @@ const shown = new IntersectionObserver(
 );
 for (const el of document.querySelectorAll(".reveal, .fig")) shown.observe(el);
 
+// Endless animations hold still while out of view (data-away, see home.css) and go on from there when they
+// come back. Off screen, the browser would still restyle and lay out the pipeline's pulses every frame, and
+// restyle the demo's loading light in every frame the hero draws.
+const loops = new IntersectionObserver((entries) => {
+  for (const e of entries) e.target.toggleAttribute("data-away", !e.isIntersecting);
+});
+for (const el of document.querySelectorAll(".pipe-map, .live-state")) loops.observe(el);
+
 // Marks the chapter being read in the header.
 const spies = [...document.querySelectorAll<HTMLElement>("[data-spy]")];
 const chapters = [...document.querySelectorAll<HTMLElement>("[data-chapter]")];

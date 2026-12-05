@@ -1516,6 +1516,11 @@ ol.hits {
   background: var(--lime);
   animation: blink 1.1s ease-in-out infinite;
 }
+/* Out of view the light holds still (src/client/home.ts), so it costs no restyles while the hero turns,
+   and blinks on from there when it comes back. */
+.live-state[data-away] .lstep.on i {
+  animation-play-state: paused;
+}
 .lstep.done i {
   background: var(--lime);
   box-shadow: 0 0 10px var(--lime);
@@ -1928,6 +1933,11 @@ html:not(.js) .live[data-pending] .lcol .lt {
   .pipe-map .pulse.mn {
     animation-delay: 0.25s;
   }
+}
+/* Out of view the pulses hold still (src/client/home.ts): the browser would otherwise restyle and lay
+   them out every frame. They run on from the same point when the map comes back. */
+.pipe-map[data-away] .pulse {
+  animation-play-state: paused;
 }
 @keyframes pulse-run {
   0% {

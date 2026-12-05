@@ -32,7 +32,8 @@ export default function mount(root: HTMLElement) {
     $("b", ticks.refined).textContent = `${fmt(q.ms.refined)} ms`;
   }
 
-  function draw(hits: Recorded["initial"], words: string[], before?: Map<string, number>) {
+  /** `late`: how long ago this ranking landed, when a replay catches up after the figure was out of view. */
+  function draw(hits: Recorded["initial"], words: string[], before?: Map<string, number>, late = 0) {
     const old = new Map($$("li.hit", list).map((li) => [li.dataset.key!, li]));
     const first = new Map([...old].map(([k, li]) => [k, li.getBoundingClientRect().top]));
     const rows = hits.map((h, i) => {
@@ -43,6 +44,8 @@ export default function mount(root: HTMLElement) {
         t.innerHTML = row(h, i + 1, words);
         li = t.content.firstElementChild as HTMLElement;
         if (before) li.classList.add("entered");
+        // Drawn late, a newcomer is as far into its highlight as it would have been.
+        if (before && late) li.style.animationDelay = `${-late}ms`;
       }
       $(".rk", li).textContent = String(i + 1);
       const mv = $("[data-mv]", li);
@@ -69,6 +72,7 @@ export default function mount(root: HTMLElement) {
       li.animate([{ transform: `translateY(${dy}px)` }, { transform: "none" }], {
         duration: 620,
         easing: "cubic-bezier(.2,.8,.2,1)",
+        delay: -late,
       });
     }
   }
@@ -88,8 +92,11 @@ export default function mount(root: HTMLElement) {
     const start = performance.now();
     let stage = 0;
     await new Promise<void>((done) => {
-      const frame = (now: number) => {
+      // Far from the view the replay stops drawing (see `far` below). Its first frame back (`caught`) lands
+      // the rankings that came due meanwhile, each dated to when it would have been drawn.
+      const frame = (now: number, caught = false) => {
         if (mine !== run) return done();
+        if (far) return void (parked = () => frame(performance.now(), true));
         const ms = quick ? end : Math.min(end, (now - start) / SLOW);
         fill.style.transform = `scaleX(${ms / end})`;
         clock.textContent = `${fmt(Math.min(ms, q.ms.refined), 1)} ms`;
@@ -103,7 +110,7 @@ export default function mount(root: HTMLElement) {
           stage = 2;
           root.dataset.phase = "refined";
           const before = new Map(q.initial.map((h, i) => [key(h), i]));
-          draw(q.refined, words, before);
+          draw(q.refined, words, before, caught ? Math.max(0, now - start - (quick ? 0 : q.ms.refined * SLOW)) : 0);
           const up = q.refined.filter((h, i) => (before.get(key(h)) ?? Infinity) > i).length;
           status.textContent = up
             ? `Refined at ${fmt(q.ms.refined)} ms: ${up} result${up === 1 ? "" : "s"} promoted or new`
@@ -117,6 +124,21 @@ export default function mount(root: HTMLElement) {
     if (mine === run) playing = false;
   }
 
+  // A replay running when the reader moves on stops a screen away from the view, and catches up when the
+  // figure comes back that close: before it can be seen, so the reader finds it where it would have been.
+  let far = false;
+  let parked: (() => void) | null = null;
+  visible(
+    root,
+    (near) => {
+      far = !near;
+      if (far || !parked) return;
+      const resume = parked;
+      parked = null;
+      resume();
+    },
+    "100% 0px",
+  );
   const choose = segment(root, "query", (v) => void play(queries[Number(v)]!));
   again.addEventListener("click", () => void play(current));
   track.setAttribute("aria-hidden", "true");

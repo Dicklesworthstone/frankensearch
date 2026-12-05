@@ -188,11 +188,13 @@ export default function mount(root: HTMLElement) {
   const MAX_LABELS = () => (width < 640 ? 3 : 5);
   // Sizes are read once per set of labels, so following the files never forces a layout.
   let tags: { el: HTMLElement; i: number; w: number; h: number }[] = [];
-  function setLabels() {
+  function setLabels(late = 0) {
     const top = [...shown.entries()].sort((a, b) => a[1].rank - b[1].rank).slice(0, MAX_LABELS());
     const els = top.map(([i, { rank, src }]) => {
       const el = document.createElement("div");
       el.className = `tag ${src}`;
+      // Labels drawn late, as a replay catches up, are as far into their entrance as they would have been.
+      if (late) el.style.animationDelay = `${-late}ms`;
       const was = previous.get(i);
       const move = phase === "refined" ? (was === undefined ? "new" : was > rank ? `↑${was - rank}` : "") : "";
       el.innerHTML = `<b class="num">${rank + 1}</b><span>${short(map.files[i]!)}</span><i></i>${move ? `<em>${move}</em>` : ""}`;
@@ -222,9 +224,10 @@ export default function mount(root: HTMLElement) {
   let auto = !calm() && !still;
   let held = 0;
   const scale = (q: Recorded) => q.ms.refined * 1.25;
-  function show(next: typeof phase, q: Recorded) {
+  /** `late`: how long ago the phase began, when a replay catches up after the hero was out of view. */
+  function show(next: typeof phase, q: Recorded, late = 0) {
     phase = next;
-    since = performance.now();
+    since = performance.now() - late;
     root.dataset.phase = next;
     if (next === "initial") {
       shown = lit(q.initial);
@@ -235,7 +238,7 @@ export default function mount(root: HTMLElement) {
     } else {
       shown = new Map();
     }
-    setLabels();
+    setLabels(late);
   }
   function finish(q: Recorded) {
     const t = tally(q);
@@ -262,23 +265,28 @@ export default function mount(root: HTMLElement) {
     const quick = calm();
     const start = performance.now();
     let stage = 0;
-    await new Promise<void>((done) => {
-      const frame = (now: number) => {
-        if (mine !== run) return done();
+    // Resolves with how long ago the replay ended: more than zero only when it ended out of view.
+    const overdue = await new Promise<number>((done) => {
+      // Far from the view the replay stops drawing (see `far` below). Its first frame back (`caught`) lands
+      // every phase that came due meanwhile, each dated to when it would have been drawn.
+      const frame = (now: number, caught = false) => {
+        if (mine !== run) return done(0);
+        if (far) return void (parked = () => frame(performance.now(), true));
         const ms = quick ? end : Math.min(end, (now - start) / SLOW);
+        const late = (at: number) => (caught ? Math.max(0, now - start - (quick ? 0 : at * SLOW)) : 0);
         fill.style.transform = `scaleX(${ms / end})`;
         clock.textContent = `${fmt(Math.min(ms, q.ms.refined), 1)} ms`;
         if (stage === 0 && ms >= q.ms.initial) {
           stage = 1;
-          show("initial", q);
+          show("initial", q, late(q.ms.initial));
           status.textContent = `Initial: ${q.initial.length} results at ${fmt(q.ms.initial)} ms`;
         }
         if (stage === 1 && ms >= q.ms.refined) {
           stage = 2;
-          show("refined", q);
+          show("refined", q, late(q.ms.refined));
           finish(q);
         }
-        if (ms >= end) return done();
+        if (ms >= end) return done(late(end));
         requestAnimationFrame(frame);
       };
       requestAnimationFrame(frame);
@@ -291,7 +299,7 @@ export default function mount(root: HTMLElement) {
       };
       if (away) queued = next;
       else next();
-    }, HOLD);
+    }, HOLD - overdue);
   }
   // On a phone a query takes one line or two, so a new search can change the hero's height and move
   // the page under a reader further down. While the hero is out of view the next search waits, and
@@ -305,6 +313,21 @@ export default function mount(root: HTMLElement) {
     queued = null;
     next();
   });
+  // A replay running when the reader leaves stops a screen away from the view, and catches up when the hero
+  // comes back that close: before it can be seen, so the reader finds it where it would have been.
+  let far = false;
+  let parked: (() => void) | null = null;
+  visible(
+    root,
+    (near) => {
+      far = !near;
+      if (far || !parked) return;
+      const resume = parked;
+      parked = null;
+      resume();
+    },
+    "100% 0px",
+  );
   const choose = segment(root, "query", (v) => void play(Number(v)));
   // Picking a search by hand ends the tour through the others; the map keeps turning.
   const stopTour = () => {
