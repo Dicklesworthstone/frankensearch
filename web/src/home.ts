@@ -6,6 +6,7 @@ import { renderTrust, trust } from "./chapters/trust";
 import { renderWindows, windows } from "./chapters/windows";
 import { version } from "./docs";
 import { install } from "./facts";
+import { SLOW } from "./figures/replay";
 import { row, terms, type Recorded } from "./hits";
 import { repo } from "./layout";
 import { command, copy, escape, icon, title, type Refs } from "./parts";
@@ -29,7 +30,7 @@ const stats: [n: string, label: string, note: string, to: string][] = [
   ["0.40 ms", "first ranking", "Median, library, 1,000 documents, keyword and meaning merged.", "#latency"],
   ["5.5 ms", "refined ranking", "Median with the quality model re-scoring the leaders.", "#latency"],
   ["3 of 3", "BEIR sets improved", "Refined beats keyword-only search on SciFact, NFCorpus and ArguAna.", "#quality"],
-  ["0", "servers or API keys", "Indexing and search run on your machine. Documents never leave it.", "#start"],
+  ["0", "cloud services or API keys", "Indexing and search run on your machine. Documents never leave it.", "#start"],
 ];
 
 const hero = () => `
@@ -50,7 +51,7 @@ ${command(install, "Copy the install command")}</div>
 <p class="sr" role="status" data-status></p>
 <p class="legend"><span class="src keyword">keyword</span><span class="src meaning">meaning</span><span class="src both">both</span><span class="moved"><span class="mv up">↑2</span> promoted by refinement</span><span class="moved"><span class="mv new">new</span> added by refinement</span></p></div>
 <figcaption class="fig-foot">${copy(
-  `Real fsfs ${data.fsfs} output over ${data.corpus.files} files of this repository, on an ${data.host.replace(", macOS", "")} through fsfs’s warm query daemon. Times are when the calling process received each phase, and that clock moves in steps of about 11 ms. The replay runs ${70}× slower than real time.`,
+  `Real fsfs ${data.fsfs} output over ${data.corpus.files} files of this repository, on an ${data.host.replace(", macOS", "")} through fsfs’s warm query daemon. Times are when the calling process received each phase, and that clock moves in steps of about 11 ms. The replay runs ${SLOW}× slower than real time.`,
 )}</figcaption></figure></div>
 <div class="wrap"><ul class="stats">${stats
   .map(([n, label, note, to]) => `<li><a href="${to}"><b class="num">${n}</b><strong>${label}</strong><span>${note}</span></a></li>`)
@@ -59,7 +60,7 @@ ${command(install, "Copy the install command")}</div>
 const ways: [title: string, text: string, cmd: string][] = [
   [
     "In your Rust app",
-    "Add the crate, build an index from your own documents, and receive results as a stream that improves. The async API takes the caller’s context and stops cleanly on cancellation. It doesn’t need Tokio.",
+    "Add the crate, index your own documents, and get each search back in two phases: the first ranking, then the refined one. The async API takes the caller’s context and stops cleanly on cancellation. It doesn’t need Tokio.",
     "cargo add frankensearch --features hybrid",
   ],
   [

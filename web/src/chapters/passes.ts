@@ -1,4 +1,6 @@
-import { key, source, terms, type Hit, type Recorded } from "../hits";
+import { budgets, classify as classifyQuery, FULL, NAMES } from "../figures/classify";
+import { order, readout, type Doc } from "../figures/fuse";
+import { key, source, type Hit, type Recorded } from "../hits";
 import { chapterClose, chapterOpen, copy, escape, figure, range, read, section, seg, type Chapter, type Refs } from "../parts";
 import data from "../recorded/searches.json";
 
@@ -10,7 +12,7 @@ export const passes: Chapter = {
   colour: "#c4f135",
   title: "Fast first, *better second*.",
   thesis:
-    "Every search runs twice. The first pass merges a keyword index with a small, quick embedding model and returns. The second asks a larger model about the leaders and re-ranks them. If the second pass is slow or broken, you still have the first.",
+    "Every search has two passes. The first merges what a keyword index and a small, quick embedding model found, and returns it. The second asks a larger model about the leaders and re-ranks them. If the second pass is slow or broken, you still have the first.",
   sections: [
     ["classify", "Read the query"],
     ["fuse", "Merge two rankings"],
@@ -32,24 +34,25 @@ const examples = [
   "how does retry backoff work",
   "fn search",
 ];
+// First paint shows what the figure computes for the first example, so nothing changes when it starts.
+const firstClass = classifyQuery(examples[0]!);
+const [firstLex, firstSem] = budgets(firstClass.cls);
 const classify = figure({
   name: "classify",
   todo: "Type a query, or pick one.",
   kind: "live",
   note: "The same rules as `QueryClass::classify` in frankensearch-core, run in your browser. The budgets assume a 10-result search and the default candidate multiplier of 3.",
-  body: `<div class="classify"><label class="qfield"><span class="sr">Query to classify</span><input type="text" value="TwoTierSearcher" maxlength="120" autocomplete="off" spellcheck="false" data-q></label>
+  body: `<div class="classify"><label class="qfield"><span class="sr">Query to classify</span><input type="text" value="${escape(examples[0]!)}" maxlength="120" autocomplete="off" spellcheck="false" data-q></label>
 <div class="chips seg" role="group" aria-label="Example queries" data-examples>${examples
     .map((q) => `<button type="button" data-q="${escape(q)}">${escape(q)}</button>`)
     .join("")}</div>
-<div class="verdict" aria-live="polite"><p class="micro">Class</p><p class="class" data-class>Identifier</p><p class="why" data-why>No spaces, and it mixes upper and lower case.</p></div>
-<div class="budget"><div class="bud keyword"><span>Keyword candidates</span><b class="num" data-lex>60</b><i style="--w:100%"></i></div><div class="bud meaning"><span>Meaning candidates</span><b class="num" data-sem>15</b><i style="--w:25%"></i></div></div></div>`,
+<div class="verdict" aria-live="polite"><p class="micro">Class</p><p class="class" data-class>${NAMES[firstClass.cls]}</p><p class="why" data-why>${escape(firstClass.why)}</p></div>
+<div class="budget"><div class="bud keyword"><span>Keyword candidates</span><b class="num" data-lex>${firstLex}</b><i style="--w:${(firstLex / FULL) * 100}%"></i></div><div class="bud meaning"><span>Meaning candidates</span><b class="num" data-sem>${firstSem}</b><i style="--w:${(firstSem / FULL) * 100}%"></i></div></div></div>`,
 });
 
 /* ---------- RRF ---------- */
 const fuseQuery = queries.find((q) => q.label === "Merging two rankings")!;
 const fuseHits = fuseQuery.initial;
-const fused = (h: Hit, k: number) =>
-  (h.lex !== null ? 1 / (k + h.lex + 1) : 0) + (h.sem !== null ? 1 / (k + h.sem + 1) : 0);
 const listOf = (side: "lex" | "sem") =>
   fuseHits
     .filter((h) => h[side] !== null)
@@ -59,24 +62,27 @@ const listOf = (side: "lex" | "sem") =>
         `<li data-key="${escape(key(h))}" class="${h.both ? "both" : ""}"><span class="num">${h[side]! + 1}</span><span class="name" title="${escape(h.path)}">${escape(short(h.path))}</span></li>`,
     )
     .join("");
+// The figure's data, and its first paint at K = 60, from the same functions it runs in the browser.
+const fuseDocs: Doc[] = fuseHits.map((h) => ({ k: key(h), p: short(h.path), l: h.lex, s: h.sem }));
+const merged = order(fuseDocs, 60);
+const top = merged[0]!.v;
+/** A list's part of a bar, as a percentage of the leader's whole score. */
+const part = (rank: number | null) => (rank !== null ? (1 / (60 + rank + 1) / top) * 100 : 0);
 const fuse = figure({
   name: "fuse",
   todo: "Drag K and watch the merged order.",
   kind: "live",
   note: `The eight documents fsfs returned for “${fuseQuery.q}”, with their real positions in each list; gaps in a list belong to files that didn’t make the final eight. At K = 60, these merged scores equal fsfs’s own to six decimal places.`,
-  body: `<div class="fuse" data-hits='${escape(JSON.stringify(fuseHits.map((h) => ({ k: key(h), p: short(h.path), l: h.lex, s: h.sem }))))}'>
+  body: `<div class="fuse" data-hits="${escape(JSON.stringify(fuseDocs))}">
 <div class="fuse-controls">${range("k", "K", 1, 200, 1, 60, "60")}<p class="formula">score = <span class="kw">1 / (K + keyword rank)</span> + <span class="mn">1 / (K + meaning rank)</span></p></div>
 <div class="fuse-grid"><div class="col"><p class="micro kw">Keyword ranking</p><ol class="ranks">${listOf("lex")}</ol></div><div class="col"><p class="micro mn">Meaning ranking</p><ol class="ranks">${listOf("sem")}</ol></div>
-<div class="col merged"><p class="micro">Merged</p><ol class="bars" data-merged>${[...fuseHits]
-    .sort((a, b) => fused(b, 60) - fused(a, 60))
-    .map((h, i) => {
-      const lex = h.lex !== null ? 1 / (61 + h.lex) : 0;
-      const sem = h.sem !== null ? 1 / (61 + h.sem) : 0;
-      const max = fused(fuseHits[0]!, 60);
-      return `<li data-key="${escape(key(h))}"><span class="num rk">${i + 1}</span><span class="name">${escape(short(h.path))}</span><span class="bar"><i class="kw" style="width:${(lex / max) * 100}%"></i><i class="mn" style="width:${(sem / max) * 100}%"></i></span><b class="num">${fused(h, 60).toFixed(6)}</b></li>`;
-    })
+<div class="col merged"><p class="micro">Merged</p><ol class="bars" data-merged>${merged
+    .map(
+      ({ d, v }, i) =>
+        `<li data-key="${escape(d.k)}"><span class="num rk">${i + 1}</span><span class="name">${escape(d.p)}</span><span class="bar"><i class="kw" style="width:${part(d.l)}%"></i><i class="mn" style="width:${part(d.s)}%"></i></span><b class="num">${v.toFixed(6)}</b></li>`,
+    )
     .join("")}</ol></div></div>
-<p class="readout" data-readout>Documents found by both searches take the top three places.</p></div>`,
+<p class="readout" data-readout aria-live="polite">${readout(fuseDocs, 60)}</p></div>`,
 });
 
 /* ---------- Refine: Initial against Refined ---------- */
@@ -106,7 +112,7 @@ function slope(q: Recorded, shown: boolean) {
         return `<li class="${fresh ? "fresh" : ""}${gone ? "gone" : ""}"><span class="dot ${s}" title="${s}"></span><span class="name">${escape(short(h.path))}</span>${fresh ? '<span class="tagnew">new</span>' : ""}</li>`;
       })
       .join("");
-  return `<div class="slope" data-panel="${escape(q.label)}"${shown ? "" : " hidden"}><div class="slope-col"><p class="micro">Initial · ${Math.round(q.ms.initial)} ms</p><ol style="--row:${ROW}px">${side(q.initial, after, false)}</ol></div><svg viewBox="0 0 100 ${height}" preserveAspectRatio="none" aria-hidden="true">${lines}</svg><div class="slope-col"><p class="micro">Refined · ${Math.round(q.ms.refined)} ms</p><ol style="--row:${ROW}px">${side(q.refined, before, true)}</ol></div></div>`;
+  return `<div class="slope" data-panel="${escape(q.label)}"${shown ? "" : " hidden"}><div class="slope-col"><p class="micro">Initial · ${Math.round(q.ms.initial)} ms</p><ol style="--row:${ROW}px">${side(q.initial, after, false)}</ol></div><svg viewBox="0 0 100 ${height}" preserveAspectRatio="none" style="--rows:${n}" aria-hidden="true">${lines}</svg><div class="slope-col"><p class="micro">Refined · ${Math.round(q.ms.refined)} ms</p><ol style="--row:${ROW}px">${side(q.refined, before, true)}</ol></div></div>`;
 }
 const changed = queries.filter((q) => q.refined.some((h, i) => key(h) !== key(q.initial[i] ?? h)));
 const refine = figure({
@@ -132,7 +138,7 @@ const scenarios: [id: string, label: string, events: Event[], outcome: string][]
       ["0.4 ms", "Initial", "Keyword and fast-model rankings merged with RRF.", "ok"],
       ["5.5 ms", "Refined", "MiniLM re-scored the leaders; blended 0.7 quality, 0.3 fast; merged again.", "ok"],
     ],
-    "Two rankings, the second better on every BEIR set we measured.",
+    "Two rankings. On all three BEIR sets the second scores higher than the first.",
   ],
   [
     "slow",
@@ -168,7 +174,7 @@ const scenarios: [id: string, label: string, events: Event[], outcome: string][]
       ["", "Initial", "The vector tiers answer alone; the keyword source contributes nothing.", "warn"],
       ["", "Refined", "Refinement proceeds on the vector candidates.", "ok"],
     ],
-    "A broken keyword index costs ranking quality, not the search.",
+    "A broken keyword index lowers ranking quality, and the search still answers.",
   ],
   [
     "vectors",
@@ -210,7 +216,7 @@ export const renderPasses = (ref: Refs) =>
     eyebrow: "Step 1 · Read the query",
     title: "Names get keywords. *Questions get meaning.*",
     kicker:
-      "Before searching, frankensearch decides what kind of query it has. An identifier such as `TwoTierSearcher` or `bd-123` doubles the keyword budget and halves the meaning budget; a question of four or more words does the reverse. The rules are string checks with no model involved, so they cost nothing.",
+      "Before searching, frankensearch decides what kind of query it has. An identifier such as `TwoTierSearcher` or `bd-123` doubles the keyword budget and halves the meaning budget; a question of four or more words does the reverse. The rules are plain string checks; no model is involved.",
     more: ["Query lifecycle", "Query Lifecycle (Detailed)"],
     body: classify,
     layout: "split",
@@ -219,9 +225,9 @@ export const renderPasses = (ref: Refs) =>
   section({
     id: "fuse",
     eyebrow: "Step 2 · Merge two rankings",
-    title: "Positions, *not raw scores*.",
+    title: "Merge by *position*.",
     kicker:
-      "A BM25 score of 15 and a cosine similarity of 0.83 can’t be compared. Reciprocal rank fusion ignores both numbers and uses positions: each list a document appears in adds 1 / (K + rank + 1). Documents that both searches found rise to the top, and ties break the same way every time.",
+      "A BM25 score of 15 and a cosine similarity of 0.83 can’t be compared. Reciprocal rank fusion ignores both numbers and uses positions: each list a document appears in adds `1 / (K + rank)`, with ranks counted from 1. Documents that both searches found rise to the top, and ties break the same way every time.",
     more: ["Reciprocal rank fusion", "1. Reciprocal Rank Fusion (RRF)"],
     body: fuse,
     ref,
@@ -248,5 +254,3 @@ export const renderPasses = (ref: Refs) =>
     ref,
   }) +
   chapterClose;
-
-export const forTests = { fused, terms };

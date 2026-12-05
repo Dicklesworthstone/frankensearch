@@ -1,0 +1,86 @@
+/**
+ * The page presents some numbers as exact reproductions of fsfs. These tests hold it to that:
+ * if a port drifts from the Rust code or a recording changes, the build that ships the claim fails.
+ */
+import { describe, expect, test } from "bun:test";
+import { users } from "./facts";
+import { budgets, classify, type QueryClass } from "./figures/classify";
+import { rrf } from "./figures/fuse";
+import { EXAMPLE, QUALITY_CHARS, QUALITY_WEIGHT, covered, plan } from "./figures/windows";
+import { key, type Recorded } from "./hits";
+import explain from "./recorded/explain.json";
+import data from "./recorded/searches.json";
+
+const queries = data.queries as Recorded[];
+
+describe("reciprocal rank fusion", () => {
+  test("K = 60 reproduces every recorded first-pass score to six decimals", () => {
+    let checked = 0;
+    for (const q of queries)
+      for (const h of q.initial) {
+        expect(rrf({ k: key(h), p: h.path, l: h.lex, s: h.sem }, 60)).toBeCloseTo(h.score, 6);
+        checked++;
+      }
+    expect(checked).toBeGreaterThan(20);
+  });
+
+  test("the explained result's merge arithmetic matches 1 / (K + rank), ranks from 1", () => {
+    const f = explain.ranking.fusion;
+    expect(f.rrf.k).toBe(60);
+    expect(1 / (60 + f.lexical_rank + 1)).toBeCloseTo(f.rrf.lexical, 9);
+    expect(1 / (60 + f.semantic_rank + 1)).toBeCloseTo(f.rrf.vector, 9);
+    expect(f.rrf.lexical + f.rrf.vector).toBeCloseTo(f.fused_score, 9);
+  });
+});
+
+describe("fast windows", () => {
+  test("traits.rs gets 51 windows and exactly the recorded quality weight", () => {
+    const windows = plan(EXAMPLE, 128);
+    expect(windows.length).toBe(51);
+    expect(covered(windows)).toBe(EXAMPLE);
+    // fsfs computes the share and the weight in f32; the recording pins the length to the character.
+    const f = Math.fround;
+    const weight = f(f(QUALITY_CHARS / covered(windows)) * f(QUALITY_WEIGHT));
+    const quality = explain.ranking.components.find((c) => c.source === "semantic_quality")!;
+    expect(weight).toBe(quality.weight);
+  });
+
+  test("a long file is capped, keeping the first and last windows", () => {
+    const windows = plan(1_200_000, 128);
+    expect(windows.length).toBe(128);
+    expect(windows[0]!.start).toBe(0);
+    expect(windows.at(-1)!.end).toBe(1_200_000);
+  });
+});
+
+describe("query classifier", () => {
+  const cases: [string, QueryClass][] = [
+    ["TwoTierSearcher", "Identifier"],
+    ["src/retry.rs", "Identifier"],
+    ["bd-123", "Identifier"],
+    ["quality_timeout_ms", "Identifier"],
+    ["fn search", "Identifier"],
+    ["Hello", "ShortKeyword"],
+    ["rank fusion", "ShortKeyword"],
+    ["how does retry backoff work", "NaturalLanguage"],
+    ["   ", "Empty"],
+  ];
+  for (const [q, cls] of cases) test(`"${q}" is ${cls}`, () => expect(classify(q).cls).toBe(cls));
+
+  test("an identifier doubles the keyword budget and halves the meaning budget", () => {
+    expect(budgets("ShortKeyword")).toEqual([30, 30]);
+    expect(budgets("Identifier")).toEqual([60, 15]);
+    expect(budgets("NaturalLanguage")).toEqual([15, 60]);
+  });
+});
+
+describe("statements in the copy", () => {
+  test("refinement puts rrf.rs fourth after the first pass missed it", () => {
+    const q = queries.find((q) => q.label === "Merging two rankings")!;
+    const isRrf = (h: { path: string }) => h.path.endsWith("/rrf.rs");
+    expect(q.initial.some(isRrf)).toBe(false);
+    expect(q.refined.findIndex(isRrf)).toBe(3);
+  });
+
+  test("six public tools are listed", () => expect(users.length).toBe(6));
+});

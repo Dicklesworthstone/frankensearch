@@ -72,7 +72,7 @@ page({
   head: js,
   solid: true,
 });
-const missing = `<div class="wrap simple"><p class="kick"><span class="joint" aria-hidden="true"></span>404</p><h1 class="d2">${title("No such *page*.")}</h1><p class="lede">This address doesn’t exist. The manual has everything the overview links to.</p><div class="cta"><a class="btn go" href="/">Overview</a><a class="btn" href="/docs/">${icon("book")}Manual</a></div></div>`;
+const missing = `<div class="wrap simple"><p class="kick"><span class="joint" aria-hidden="true"></span>404</p><h1 class="d2">${title("No such *page*.")}</h1><p class="lede">Nothing is published at this address. Start from the overview or the manual.</p><div class="cta"><a class="btn go" href="/">Overview</a><a class="btn" href="/docs/">${icon("book")}Manual</a></div></div>`;
 emit("404.html", shell({ path: "/404/", share: share(), title: "Page not found", body: missing, head: js, solid: true, version: asset }));
 
 /* ---------- Files ---------- */
@@ -95,6 +95,20 @@ emit(
     .join("")}</urlset>`,
 );
 emit("robots.txt", `User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`);
-// Read by hosts that take a headers file; everything under these paths has a hash in its name.
-emit("_headers", "/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n");
+// Read by hosts that take a headers file. Scripts under /assets have a content hash in their names;
+// the fonts change only when the pinned @fontsource versions in package.json do.
+emit(
+  "_headers",
+  [
+    "/*",
+    "  X-Content-Type-Options: nosniff",
+    "  Referrer-Policy: strict-origin-when-cross-origin",
+    "  Content-Security-Policy: frame-ancestors 'none'",
+    "/assets/*",
+    "  Cache-Control: public, max-age=31536000, immutable",
+    "/fonts/*",
+    "  Cache-Control: public, max-age=31536000, immutable",
+    "",
+  ].join("\n"),
+);
 console.log(`Built the overview and the manual (fsfs ${version}, ${manual.headings.length} headings).`);

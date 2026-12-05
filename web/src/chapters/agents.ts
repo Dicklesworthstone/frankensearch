@@ -55,15 +55,19 @@ const fast = r.components.find((c) => c.source === "semantic_fast")!;
 const quality = r.components.find((c) => c.source === "semantic_quality")!;
 const words = (lexical.terms ?? []).filter((t) => t.field === "content" && t.score > 0);
 const top = Math.max(...words.map((t) => t.score));
-const picture = `<div class="why"><p class="why-doc"><span class="micro">Result 1</span><b>${escape(r.doc_id)}</b><span class="num">final score ${r.final_score.toFixed(6)}</span></p><div class="why-grid">
+const byFreq = [...words].sort((a, b) => a.doc_freq - b.doc_freq);
+const rare = byFreq[0]!;
+const common = byFreq.at(-1)!;
+const k = r.fusion.rrf.k;
+const picture = `<div class="why"><p class="why-doc"><span class="micro">Result ID 1</span><b>${escape(r.doc_id)}</b><span class="num">final score ${r.final_score.toFixed(6)}</span></p><div class="why-grid">
 <section class="why-col kw"><h4>Keyword · BM25 <b class="num">${lexical.raw_score.toFixed(2)}</b></h4><ul class="terms">${words
   .map(
     (t) =>
       `<li><span class="w">${escape(t.term)}</span><span class="bar"><i style="--w:${(t.score / top) * 100}%"></i></span><b class="num">${t.score.toFixed(2)}</b><small class="num">${n(t.doc_freq)} files</small></li>`,
   )
-  .join("")}</ul><p class="why-note">Rare words count most: “mix” appears in 32 files, “to” in 503.</p></section>
+  .join("")}</ul><p class="why-note">Rare words count most: “${escape(rare.term)}” appears in ${n(rare.doc_freq)} files, “${escape(common.term)}” in ${n(common.doc_freq)}.</p></section>
 <section class="why-col mn"><h4>Meaning</h4><dl class="tiers"><div><dt>Fast model</dt><dd><b class="num">${fast.normalized_score!.toFixed(3)}</b><small>weight ${fast.weight.toFixed(3)}</small></dd></div><div><dt>Quality model</dt><dd><b class="num">${quality.normalized_score!.toFixed(3)}</b><small>weight ${quality.weight.toFixed(3)}</small></dd></div><div class="sum"><dt>Blend</dt><dd><b class="num">${r.fusion.semantic_score.toFixed(3)}</b></dd></div></dl><p class="why-note">The quality weight is 0.015 instead of 0.7 because its 2,000-character prefix covers about 2% of what the fast windows read in this long file.</p></section>
-<section class="why-col fuse"><h4>Merge · RRF, K = ${r.fusion.rrf.k}</h4><dl class="tiers"><div><dt>Keyword rank ${r.fusion.lexical_rank + 1}</dt><dd><b class="num">${r.fusion.rrf.lexical.toFixed(6)}</b><small>1 / (60 + ${r.fusion.lexical_rank} + 1)</small></dd></div><div><dt>Meaning rank ${r.fusion.semantic_rank + 1}</dt><dd><b class="num">${r.fusion.rrf.vector.toFixed(6)}</b><small>1 / (60 + ${r.fusion.semantic_rank} + 1)</small></dd></div><div class="sum"><dt>Score</dt><dd><b class="num">${r.fusion.fused_score.toFixed(6)}</b></dd></div></dl><p class="why-note">Found by both searches, so it outranks files that one search placed first.</p></section></div></div>`;
+<section class="why-col fuse"><h4>Merge · RRF, K = ${k}</h4><dl class="tiers"><div><dt>Keyword rank ${r.fusion.lexical_rank + 1}</dt><dd><b class="num">${r.fusion.rrf.lexical.toFixed(6)}</b><small>1 / (${k} + ${r.fusion.lexical_rank + 1})</small></dd></div><div><dt>Meaning rank ${r.fusion.semantic_rank + 1}</dt><dd><b class="num">${r.fusion.rrf.vector.toFixed(6)}</b><small>1 / (${k} + ${r.fusion.semantic_rank + 1})</small></dd></div><div class="sum"><dt>Score</dt><dd><b class="num">${r.fusion.fused_score.toFixed(6)}</b></dd></div></dl><p class="why-note">Found by both searches, so it outranks files that one search placed first.</p></section></div></div>`;
 const explainFig = figure({
   name: "explain",
   todo: "Read how one result was scored.",
@@ -82,11 +86,12 @@ const explainFig = figure({
 
 /* ---------- Errors ---------- */
 const error = JSON.parse(formats.error) as { error: Record<string, string | number> };
-const callouts: [field: string, text: string][] = [
-  ["code", "A stable code to branch on."],
-  ["field", "The setting at fault."],
-  ["exit_code", "The process exit status, for scripts."],
-  ["suggestion", "What to run next."],
+// A suggestion is advice ending in a command; the callout shows the command.
+const callouts: [field: string, text: string, line: "first" | "last"][] = [
+  ["code", "A stable code to branch on.", "first"],
+  ["field", "The setting at fault.", "first"],
+  ["exit_code", "The process exit status, for scripts.", "first"],
+  ["suggestion", "What to run next.", "last"],
 ];
 const errorFig = figure({
   name: "errors",
@@ -94,10 +99,12 @@ const errorFig = figure({
   kind: "recorded",
   note: "Recorded by searching a directory with no index in it, with `--format json`.",
   body: `<div class="errshow"><pre class="out wrap" tabindex="0"><code>${escape(formats.error.trimEnd())}</code></pre><ul class="callouts">${callouts
-    .map(
-      ([f, text]) =>
-        `<li><code>${f}</code><b>${escape(String(error.error[f]).split("\n")[0]!)}</b><span>${escape(text)}</span></li>`,
-    )
+    .map(([f, text, line]) => {
+      const value = error.error[f];
+      if (value === undefined) throw new Error(`The recorded error has no "${f}" field.`);
+      const lines = String(value).split("\n");
+      return `<li><code>${f}</code><b>${escape((line === "last" ? lines.at(-1) : lines[0])!)}</b><span>${escape(text)}</span></li>`;
+    })
     .join("")}</ul></div>`,
 });
 

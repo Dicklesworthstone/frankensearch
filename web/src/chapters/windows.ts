@@ -1,4 +1,5 @@
 import { code } from "../facts";
+import { EXAMPLE, laneStyle, posOf, prefixStyle, readings } from "../figures/windows";
 import { repo } from "../layout";
 import { chapterClose, chapterOpen, figure, range, read, section, seg, type Chapter, type Refs } from "../parts";
 
@@ -17,26 +18,24 @@ export const windows: Chapter = {
   ],
 };
 
-/** The file-length slider is logarithmic: 0..100 maps to 500..2,000,000 characters. */
-export const LENGTH = { min: 500, max: 2_000_000 };
-const lengthAt = (p: number) => Math.round(LENGTH.min * (LENGTH.max / LENGTH.min) ** (p / 100));
-const posOf = (chars: number) => (Math.log(chars / LENGTH.min) / Math.log(LENGTH.max / LENGTH.min)) * 100;
-
+// First paint: the traits.rs example at the full cap, drawn with the figure's own functions.
+const first = readings(EXAMPLE, 128);
+const chars = EXAMPLE.toLocaleString("en-US");
 const planner = figure({
   name: "windows",
   todo: "Change the file’s length and the window cap.",
   kind: "live",
-  note: "The plan is fsfs’s own `plan_for_chars`, ported line for line. Lengths count the file’s text after whitespace is collapsed: for `traits.rs` that is 90,873 characters, which gives the same quality weight, 0.015, as the [recorded explanation](#explain) in chapter 4.",
+  note: `The plan is fsfs’s own \`plan_for_chars\`, ported line for line. Lengths count the text fsfs indexes, with whitespace collapsed and markup stripped: for \`traits.rs\` that is ${chars} characters, which gives the quality weight of ${first.weight} in the [recorded explanation](#explain) in chapter 4.`,
   body: `<div class="planner"><div class="planner-controls">${seg(
     "preset",
     "Example file",
     [
       ["1800", "A short note"],
-      ["90873", "traits.rs"],
+      [String(EXAMPLE), "traits.rs"],
       ["1200000", "A 1.2 MB design doc"],
     ],
-    "90873",
-  )}${range("length", "File length", 0, 100, 0.1, Number(posOf(90873).toFixed(1)), "90,873 characters")}${range(
+    String(EXAMPLE),
+  )}${range("length", "File length", 0, 100, 0.1, Number(posOf(EXAMPLE).toFixed(1)), `${chars} characters`)}${range(
     "cap",
     "Window cap",
     1,
@@ -45,8 +44,10 @@ const planner = figure({
     128,
     "128 windows",
   )}</div>
-<div class="filebar" aria-hidden="true"><div class="ruler"><span>0</span><span data-end>90,873</span></div><div class="lanes" data-lanes></div><div class="prefix" data-prefix><span>quality model reads this much</span></div></div>
-<div class="reads">${read("count", "Windows", "51")}${read("cover", "Characters embedded", "100%")}${read("gap", "Not embedded", "0")}${read("weight", "Quality weight in the blend", "0.015", "of 0.7")}</div>
+<div class="filebar" aria-hidden="true"><div class="ruler"><span>0</span><span data-end>${chars}</span></div><div class="lanes${first.gap > 0 ? " gappy" : ""}" data-lanes>${first.windows
+    .map((w, i) => `<i class="${i % 2 ? "b" : "a"}" style="${laneStyle(w, EXAMPLE)}"></i>`)
+    .join("")}</div><div class="prefix" data-prefix style="${prefixStyle(EXAMPLE)}"><span>quality model reads this much</span></div></div>
+<div class="reads">${read("count", "Windows", first.count)}${read("cover", "Characters embedded", first.cover)}${read("gap", "Not embedded", first.missing)}${read("weight", "Quality weight in the blend", first.weight, "of 0.7")}</div>
 <p class="sr" aria-live="polite" data-said></p></div>`,
 });
 
@@ -88,11 +89,9 @@ export const renderWindows = (ref: Refs) =>
     eyebrow: "Measured on code",
     title: "Why hybrid is *the default*.",
     kicker:
-      "With vectors of file openings only, hybrid search scored far below plain keyword search on code. With windows it matches keyword search and finds more of the relevant files. On BEIR’s abstract-length documents, windows move Refined by less than 0.002.",
+      "With one vector per file, made from its opening, hybrid search scored 0.35 on code against 0.59 for keyword search alone. With windows it scores 0.58, level with keyword search, and finds more of the relevant files. On BEIR’s abstract-length documents, windows move Refined by less than 0.002.",
     body: chart,
     layout: "split",
     ref,
   }) +
   chapterClose;
-
-export const forTests = { lengthAt, posOf };
