@@ -1914,7 +1914,7 @@ enum Bucket {
     Many(Vec<BucketEntry>),
 }
 
-pub(crate) const TERM_BUCKET_BYTES_ESTIMATE: usize = 8 + std::mem::size_of::<Bucket>() + 8;
+pub(crate) const TERM_BUCKET_BYTES_ESTIMATE: usize = 40;
 
 // Flush-accounting contract (byte-identity obligation): the estimate feeds
 // `running_bytes_used` — the shard flush trigger — and delta.rs's seal
@@ -1923,8 +1923,13 @@ pub(crate) const TERM_BUCKET_BYTES_ESTIMATE: usize = 8 + std::mem::size_of::<Buc
 // The niche layout keeps `Bucket` at 24 bytes with `BucketEntry` inline
 // (16-byte payload beside the `Vec` niche), the same size as the pre-P8
 // `One(u32) | Many(Vec<u32>)` shape. If this assert fires, do NOT relax it:
-// pin the constant to 40 and re-derive flush parity evidence.
-const _: () = assert!(TERM_BUCKET_BYTES_ESTIMATE == 40);
+// keep the constant at 40 and re-derive flush parity evidence.
+//
+// The constant is pinned rather than derived so that 32-bit targets (wasm32),
+// where `Bucket` is smaller, flush at the same boundaries and write the same
+// bytes as 64-bit hosts. The layout witness below holds where it was measured.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(8 + std::mem::size_of::<Bucket>() + 8 == TERM_BUCKET_BYTES_ESTIMATE);
 
 /// Identity [`Hasher`] for the interner's `buckets` map.
 ///
