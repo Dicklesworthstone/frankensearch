@@ -6,7 +6,9 @@
 //! - **`FastEmbed`** (`fastembed` feature): MiniLM-L6-v2 ONNX embedder, quality tier (~128ms).
 //!
 //! The `EmbedderStack` auto-detection probes for available models and configures
-//! the best fast+quality pair automatically.
+//! the best fast+quality pair automatically. It requires a verified fast model
+//! or a policy-authorized lazy semantic loader; non-semantic hash controls
+//! require explicit construction.
 
 // The download-capable lazy loader needs deeper auto-trait analysis.
 #![recursion_limit = "256"]

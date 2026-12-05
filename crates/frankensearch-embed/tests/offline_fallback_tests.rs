@@ -1,12 +1,12 @@
-//! Integration tests for offline fallback and degradation behavior.
+//! Integration tests for offline refusal and explicit degradation behavior.
 //!
-//! These tests verify that the embedder stack degrades gracefully when
-//! models are missing, features are disabled, or offline mode is active.
+//! Automatic detection must refuse absent semantic models. Explicit control
+//! stacks retain truthful diagnostics when a caller deliberately selects hash.
 //! They exercise the `TwoTierAvailability`, `EmbedderStack`, and
 //! `ModelAvailabilityDiagnostic` types.
 
 use frankensearch_embed::{
-    EmbedderStack, ModelAvailabilityDiagnostic, ModelStatus, TwoTierAvailability,
+    DetectOptions, EmbedderStack, ModelAvailabilityDiagnostic, ModelStatus, TwoTierAvailability,
 };
 
 // ---------------------------------------------------------------------------
@@ -225,63 +225,60 @@ fn diagnostic_no_suggestions_when_fully_available() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn auto_detect_with_empty_cache_classifies_availability_consistently() {
+fn auto_detect_with_empty_offline_cache_refuses_implicit_hash() {
     let tmp = tempfile::tempdir().unwrap();
-
-    // Use auto_detect_with to avoid env mutation.
-    let stack = EmbedderStack::auto_detect_with(Some(tmp.path())).unwrap();
-    let availability = stack.availability();
-    let has_quality = stack.quality_arc().is_some();
-    if has_quality {
-        assert_eq!(
-            availability,
-            TwoTierAvailability::Full,
-            "quality embedder present should classify as full availability"
-        );
-    } else {
-        assert!(
-            availability.is_degraded(),
-            "missing quality embedder should classify as degraded availability"
-        );
+    let options = DetectOptions {
+        offline: Some(true),
+    };
+    for result in [
+        EmbedderStack::auto_detect_with_options(Some(tmp.path()), &options),
+        EmbedderStack::auto_detect_semantic_with_options(Some(tmp.path()), &options),
+        EmbedderStack::auto_detect_fast_semantic_with_options(Some(tmp.path()), &options),
+    ] {
+        let error = result.expect_err("automatic detection requires a semantic fast producer");
+        let frankensearch_core::SearchError::EmbedderUnavailable { model, reason } = error else {
+            panic!("expected typed availability refusal, got {error:?}");
+        };
+        assert_eq!(model, "semantic");
+        assert!(reason.contains(&tmp.path().display().to_string()));
+        assert!(reason.contains("Offline mode"));
+        assert!(reason.contains("fsfs download-models --model potion-multilingual-128M"));
     }
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
 }
 
+#[cfg(feature = "hash")]
 #[test]
-fn auto_detect_fast_embedder_is_always_available() {
-    let tmp = tempfile::tempdir().unwrap();
-
-    let stack = EmbedderStack::auto_detect_with(Some(tmp.path())).unwrap();
-
-    // A fast embedder should always be available (hash or model2vec fallback).
-    let id = stack.fast().id();
-    assert!(
-        !id.is_empty(),
-        "fast embedder should have a non-empty id, got: {id}"
+fn explicit_hash_control_remains_available_without_models() {
+    let stack = EmbedderStack::from_parts(
+        std::sync::Arc::new(frankensearch_embed::HashEmbedder::default_256()),
+        None,
     );
+    assert_eq!(stack.availability(), TwoTierAvailability::HashOnly);
+    assert!(!stack.fast().is_semantic());
+    assert!(stack.require_semantic().is_err());
 }
 
+#[cfg(feature = "hash")]
 #[test]
 fn embedder_stack_degradation_message_present_when_degraded() {
-    let tmp = tempfile::tempdir().unwrap();
-
-    let stack = EmbedderStack::auto_detect_with(Some(tmp.path())).unwrap();
-    let msg = stack.degradation_message();
-
-    if stack.availability().is_degraded() {
-        assert!(
-            msg.is_some(),
-            "degraded stack should produce a degradation message"
-        );
-        let text = msg.unwrap();
-        assert!(!text.is_empty(), "degradation message should not be empty");
-    }
+    let stack = EmbedderStack::from_parts(
+        std::sync::Arc::new(frankensearch_embed::HashEmbedder::default_256()),
+        None,
+    );
+    let text = stack
+        .degradation_message()
+        .expect("explicit control stacks must report their degraded state");
+    assert!(text.contains("not semantic search"));
 }
 
+#[cfg(feature = "hash")]
 #[test]
 fn embedder_stack_diagnose_returns_valid_diagnostic() {
-    let tmp = tempfile::tempdir().unwrap();
-
-    let stack = EmbedderStack::auto_detect_with(Some(tmp.path())).unwrap();
+    let stack = EmbedderStack::from_parts(
+        std::sync::Arc::new(frankensearch_embed::HashEmbedder::default_256()),
+        None,
+    );
     let diag = stack.diagnose();
 
     // Diagnostic should be displayable without panicking.

@@ -1302,8 +1302,8 @@ use frankensearch::{
 
 asupersync::test_utils::run_test_with_cx(|cx| async move {
     // 1) Resolve a verified semantic embedder. HashEmbedder is a control
-    // double, not a semantic engine; auto_detect without models still
-    // returns that control stack.
+    // double, not a semantic engine; automatic detection refuses missing
+    // semantic models instead of substituting a control stack.
     let stack = EmbedderStack::auto_detect_semantic_with(Some(Path::new("./models")))
         .expect("production search needs a verified semantic embedder");
 
@@ -1359,7 +1359,7 @@ asupersync::test_utils::run_test_with_cx(|cx| async move {
 ```
 
 Notes:
-- Use `EmbedderStack::auto_detect_semantic_with` (or explicit `model2vec` + `fastembed`). `auto_detect` / `auto_detect_with` still return a hash-only stack when no model is present; that is a control policy, not a working semantic engine. `IndexBuilder` without an explicit stack already refuses that hash-only fallback.
+- Use `EmbedderStack::auto_detect_semantic_with` (or explicit `model2vec` + `fastembed`). All automatic stack detectors, including `auto_detect` and `auto_detect_with`, require a verified fast semantic model or an explicitly authorized lazy semantic download. Otherwise they return an availability error. Hash controls require an explicit `HashEmbedder` passed to `EmbedderStack::from_parts`; installing a semantic model later still requires rebuilding any hash-written index.
 - Enable `quill` for the native bulk-built lexical index; use `lexical-tantivy` only for the explicit Tantivy oracle/comparator lane during migration.
 - Enable `cass-compat` to interoperate with the external CASS tool's Tantivy
   index at `<base>/index/v9-unicode/`. Rebuild from the original session data
