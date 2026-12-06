@@ -31,6 +31,12 @@ const tint = points.map(([x, y, z, group, windows], i) => {
   return GROUP[group % GROUP.length]!;
 });
 const pairs = Int32Array.from(edges.flat());
+/** How far the eye is from the map's centre on a wide screen, in map units. Near enough that the near side of the map
+ * comes forward and the far side falls back: a dot at the front is drawn about 2.6 times the size of one at the back. */
+const EYE = 2.6;
+/** The neighbour lines' colour, and its quieter form while a search is lit. */
+const EDGE = "rgba(196, 241, 53, 0.13)";
+const EDGE_SEARCHING = "rgba(196, 241, 53, 0.09)";
 export const short = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 export const crate = (i: number) => map.groups[points[i]![3]]!.name;
 
@@ -82,6 +88,11 @@ export default function mount(root: HTMLElement) {
   let yaw = 0.6;
   let pitch = 0.38;
   let spin = calm() || still ? 0 : 0.045;
+  // On a wide screen the map fills the hero, behind the copy, the header and the console. Labels keep out of those
+  // places (see place()): in scene pixels, left of `left`, above `top` and below `bottom`.
+  const copy = $(".hero-copy", root);
+  const panel = $(".console", root);
+  const keep = { left: -Infinity, top: -Infinity, bottom: Infinity };
   const resize = () => {
     const box = scene.getBoundingClientRect();
     ratio = Math.min(devicePixelRatio || 1, 2);
@@ -89,6 +100,26 @@ export default function mount(root: HTMLElement) {
     height = box.height;
     canvas.width = Math.round(width * ratio);
     canvas.height = Math.round(height * ratio);
+    if (width < 1000) {
+      [keep.left, keep.top, keep.bottom] = [-Infinity, -Infinity, Infinity];
+      return;
+    }
+    // The headline's own box is as wide as its widest allowed line; its words end sooner.
+    let right = 0;
+    for (const el of copy.children) {
+      const r = el.tagName === "H1" ? measureText(el) : el.getBoundingClientRect();
+      right = Math.max(right, r.right);
+    }
+    // (A copy or console that isn't shown, as in the stills, keeps nothing out.)
+    const bar = panel.getBoundingClientRect();
+    keep.left = right ? right - box.left + 16 : -Infinity;
+    keep.top = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--top")) + 10 || 74;
+    keep.bottom = bar.height ? bar.top - box.top - 10 : Infinity;
+  };
+  const measureText = (el: Element) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return range.getBoundingClientRect();
   };
   new ResizeObserver(() => {
     resize();
@@ -104,11 +135,20 @@ export default function mount(root: HTMLElement) {
 
   const projected = new Float32Array(points.length * 4); // x, y, depth, scale
   const order = points.map((_, i) => i);
+  /** How much larger the dots and lines are drawn: on a wide screen in step with the map's radius (against 360 px), on a
+   * phone a little. */
+  let zoom = 1;
   function project() {
     const wide = width >= 1000;
-    const cx = wide ? width * 0.69 : width * 0.5;
-    const cy = wide ? height * 0.42 : height * 0.5;
-    const radius = wide ? Math.min(width * 0.27, height * 0.4) : Math.min(width, height) * 0.4;
+    // Wide: the centre sits right of middle, where the poster's crop puts it (object-position in home.css), and the
+    // map spans most of the hero's height, passing behind the copy's edge and the console.
+    const cx = wide ? width * 0.62 : width * 0.5;
+    const cy = wide ? height * 0.43 : height * 0.5;
+    // A phone keeps its map's depth and nearly its old size (0.4): the faster a label's file crosses the screen, the
+    // more often the label moves to a new whole pixel, and on a phone each move rebuilds the page's layers.
+    const radius = wide ? Math.min(width * 0.36, height * 0.5) : Math.min(width, height) * 0.44;
+    const eye = wide ? EYE : 3.4;
+    zoom = wide ? clamp((radius / 360) ** 0.8, 1, 1.45) : 1.05;
     const [sy, cyw, sp, cp] = [Math.sin(yaw), Math.cos(yaw), Math.sin(pitch), Math.cos(pitch)];
     for (let i = 0; i < points.length; i++) {
       const x = xyz[i * 3]!;
@@ -118,7 +158,7 @@ export default function mount(root: HTMLElement) {
       const z1 = -x * sy + z * cyw;
       const y1 = y * cp - z1 * sp;
       const z2 = y * sp + z1 * cp;
-      const s = 3.4 / (3.4 - z2);
+      const s = eye / (eye - z2);
       projected[i * 4] = cx + x1 * radius * s;
       projected[i * 4 + 1] = cy + y1 * radius * s;
       projected[i * 4 + 2] = z2;
@@ -184,9 +224,11 @@ export default function mount(root: HTMLElement) {
     drawn.searching = searching;
     drawn.fade = fade;
 
-    // Each file's two nearest neighbours in the original 256 dimensions.
-    ctx.lineWidth = 0.8;
-    ctx.strokeStyle = `rgba(196, 241, 53, ${searching ? 0.09 : 0.13})`;
+    // Each file's two nearest neighbours in the original 256 dimensions, as one path. (Drawn in three bands of depth,
+    // fainter at the back, the lines cost a phone 10 to 14 ms of script a second more, as three strokes or as three
+    // paths; the dots carry the depth instead.)
+    ctx.lineWidth = 0.8 * zoom;
+    ctx.strokeStyle = searching ? EDGE_SEARCHING : EDGE;
     ctx.beginPath();
     for (let e = 0; e < pairs.length; e += 2) {
       const a = pairs[e]!;
@@ -204,10 +246,10 @@ export default function mount(root: HTMLElement) {
       const py = projected[i * 4 + 1]!;
       const s = projected[i * 4 + 3]!;
       const hit = shown.get(i);
-      const r = dot[i]! * s;
+      const r = dot[i]! * s * zoom;
       if (hit) {
         const colour = SOURCE[hit.src];
-        const size = (26 + (8 - Math.min(hit.rank, 8)) * 3) * s * (0.6 + 0.4 * fade);
+        const size = (26 + (8 - Math.min(hit.rank, 8)) * 3) * s * zoom * (0.6 + 0.4 * fade);
         ctx.globalAlpha = 0.85;
         ctx.drawImage(glow(colour), px - size / 2, py - size / 2, size, size);
         ctx.globalAlpha = 1;
@@ -224,8 +266,9 @@ export default function mount(root: HTMLElement) {
         ctx.stroke();
         ctx.globalAlpha = 1;
       } else {
+        // Depth fog: the far side of the map dims.
         const near = clamp((projected[i * 4 + 2]! + 1.1) / 2.2, 0, 1);
-        ctx.globalAlpha = (0.38 + near * 0.6) * (searching ? 0.72 : 1);
+        ctx.globalAlpha = (0.24 + near * 0.76) * (searching ? 0.72 : 1);
         if (tint[i] !== fill) ctx.fillStyle = fill = tint[i]!;
         ctx.beginPath();
         ctx.arc(px, py, r, 0, TAU);
@@ -242,8 +285,8 @@ export default function mount(root: HTMLElement) {
   // browser has laid the new labels out anyway: a ResizeObserver reports them after the frame's layout and before
   // it is painted, and they are placed then, in the frame they appear in. (Read straight after the labels were
   // added, the sizes made the browser lay out the page early, in the middle of the replay's frame.)
-  /** Each label, its file, its size, and the whole-pixel place it was last given. */
-  let tags: { el: HTMLElement; i: number; w: number; h: number; x: number; y: number }[] = [];
+  /** Each label, its file, its size, the whole-pixel place it was last given, and whether it is hidden. */
+  let tags: { el: HTMLElement; i: number; w: number; h: number; x: number; y: number; off: boolean }[] = [];
   let sized = false;
   const measure = new ResizeObserver(() => {
     measure.disconnect();
@@ -264,7 +307,7 @@ export default function mount(root: HTMLElement) {
       return el;
     });
     labels.replaceChildren(...els);
-    tags = els.map((el, n) => ({ el, i: top[n]![0], w: 0, h: 0, x: NaN, y: NaN }));
+    tags = els.map((el, n) => ({ el, i: top[n]![0], w: 0, h: 0, x: NaN, y: NaN, off: false }));
     measure.disconnect();
     sized = !els.length;
     for (const el of els) measure.observe(el);
@@ -281,6 +324,11 @@ export default function mount(root: HTMLElement) {
       // Step down, then up, until the label clears the ones already placed.
       for (let n = 0; n < 8 && boxes.some(([bx, by, bw, bh]) => x < bx + bw && bx < x + w && y < by + bh + 4 && by < y + h + 4); n++)
         y += (n % 2 ? -1 : 1) * (n + 1) * (h + 4);
+      // A file that has turned behind the copy, or a label that would sit under the header or the console, waits
+      // hidden until it comes back out. The class changes only when that does.
+      const off = projected[i * 4]! < keep.left || x < keep.left - 6 || y < keep.top || y + h > keep.bottom;
+      if (off !== tag.off) el.classList.toggle("off", (tag.off = off));
+      if (off) continue;
       boxes.push([x, y, w, h]);
       // A label sits on whole pixels, so in most frames it hasn't moved: then nothing is written (a write would
       // still be parsed, though the browser would see the same value and do nothing more).

@@ -37,7 +37,9 @@
   --chapter: var(--lime);
   --sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  --wrap: 1200px;
+  /* The content measure the sister sites use (84rem): 48 px side margins on a 1440 screen. Running text keeps its
+     own narrower measures (ledes and kickers at 42 to 46rem). */
+  --wrap: 84rem;
   --gutter: clamp(18px, 4vw, 40px);
   --top: 64px;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -186,25 +188,47 @@ code.long,
   text-wrap: balance;
 }
 .d1 {
-  font-size: clamp(2.6rem, 6.4vw, 5.1rem);
-  line-height: 0.98;
-  letter-spacing: -0.052em;
+  font-size: clamp(2.6rem, 6.4vw, 5.9rem);
+  line-height: 0.96;
+  letter-spacing: -0.054em;
 }
 .d2 {
-  font-size: clamp(2.1rem, 5vw, 3.9rem);
-  line-height: 1.02;
-  letter-spacing: -0.046em;
+  font-size: clamp(2.1rem, 5vw, 4.5rem);
+  line-height: 1;
+  letter-spacing: -0.048em;
 }
 .d3 {
-  font-size: clamp(1.6rem, 3.2vw, 2.45rem);
-  line-height: 1.08;
-  letter-spacing: -0.036em;
+  font-size: clamp(1.6rem, 3.2vw, 2.75rem);
+  line-height: 1.06;
+  letter-spacing: -0.04em;
 }
+/* The picked-out phrase of a title, in its chapter's colour. Where the browser can derive colours, the colour runs as
+   a gradient: a lighter, warmer tint of the chapter's hue into the hue itself and on towards its neighbour. Every
+   chapter gets the same treatment from its one colour, as the hero's phrase runs lime into cyan. */
 em.g {
   font-style: normal;
   color: var(--chapter);
 }
-.d1 em.g {
+@supports (color: oklch(from red l c h)) {
+  em.g {
+    background: linear-gradient(
+      100deg,
+      oklch(from var(--chapter) calc(l + 0.06) c calc(h - 9)) 0%,
+      var(--chapter) 46%,
+      oklch(from var(--chapter) calc(l - 0.02) c calc(h + 38)) 125%
+    );
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    /* Each line of a wrapped phrase gets the whole gradient, and descenders keep their paint. */
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+    padding-bottom: 0.08em;
+  }
+}
+/* The hero's phrase, and the closing line that answers it, run lime into cyan. */
+.d1 em.g,
+.closer em.g {
   background: linear-gradient(100deg, #dcff6a 0%, var(--lime) 45%, #5ad7e6 120%);
   -webkit-background-clip: text;
   background-clip: text;
@@ -457,43 +481,52 @@ body.solid .top {
   stroke: var(--mn);
   stroke-width: 1.3;
 }
+/* The chapters, as a row of links: each with its chapter's joint, the one being read lit. */
 .chapters {
   display: flex;
   gap: 2px;
-  padding: 4px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: rgba(10, 13, 9, 0.6);
 }
 .chapters a {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 7px 12px;
-  border-radius: 999px;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: 11px;
   color: var(--mute);
   font-size: 13.5px;
   font-weight: 600;
+  letter-spacing: -0.01em;
   white-space: nowrap;
   transition:
     color 0.2s,
     background 0.2s;
 }
 .chapters a .joint {
-  width: 6px;
-  height: 6px;
+  position: relative;
+  width: 10px;
+  height: 10px;
   color: var(--chapter, var(--lime));
+  opacity: 0.6;
+}
+.chapters a .joint::after {
+  content: "";
+  position: absolute;
+  inset: 1.5px;
+  border-radius: 50%;
+  background: currentColor;
 }
 .chapters a:hover {
   color: var(--text);
+  background: rgba(214, 255, 190, 0.04);
 }
 .chapters a[aria-current] {
-  color: var(--text);
+  color: #fff;
   background: rgba(214, 255, 190, 0.07);
 }
+.chapters a:hover .joint,
 .chapters a[aria-current] .joint {
-  background: var(--chapter, var(--lime));
-  border-color: var(--chapter, var(--lime));
+  opacity: 1;
+  box-shadow: 0 0 12px color-mix(in srgb, var(--chapter, var(--lime)) 65%, transparent);
 }
 .tools {
   display: flex;
@@ -689,6 +722,13 @@ footer.end a:not(.brand):hover {
 footer.end > .wrap > span {
   margin-right: auto;
 }
+/* On a phone the line about the project takes a row of its own, and the links start together under it. */
+@media (max-width: 600px) {
+  footer.end > .wrap > span {
+    flex-basis: 100%;
+    margin-right: 0;
+  }
+}
 body.docked footer.end {
   padding-bottom: calc(96px + env(safe-area-inset-bottom));
 }
@@ -844,9 +884,16 @@ dialog::backdrop {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 250px;
   gap: 56px;
-  max-width: calc(var(--wrap) + 2 * var(--gutter));
+  /* The manual keeps a reading width of its own, centred: one column of text and its contents rail. At the home
+     page's wider measure the rail stood a long way off from the text. */
+  max-width: calc(75rem + 2 * var(--gutter));
   margin: 0 auto;
   padding: calc(var(--top) + 48px) var(--gutter) 40px;
+}
+/* The manual's header lines up with its reading width. */
+body.docked .top .bar,
+body.docked footer.end .wrap {
+  max-width: calc(75rem + 2 * var(--gutter));
 }
 .reading {
   min-width: 0;

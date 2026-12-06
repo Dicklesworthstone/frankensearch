@@ -124,7 +124,7 @@ const liveAssets: Live = {
 /* ---------- Pages ---------- */
 /** A page's link-preview card (1200×630) and its 1200×600 version for X, drawn by `bun run stills`. */
 const CARDS = {
-  home: "frankensearch: Find it without knowing what it’s called. A map of this repository’s files, placed by meaning, with one recorded search lit up and ranked.",
+  home: "frankensearch: Find it without knowing what it’s called. Two questions about the Rust standard library, one in plain words and one an exact name, each with where keyword, meaning and hybrid search ranked the right answer; beside them, a map of this repository’s files with one recorded search lit up and ranked.",
   docs: "The frankensearch manual: every command, flag and receipt, with a searchable contents list.",
 };
 function share(card: keyof typeof CARDS): Shell["share"] {

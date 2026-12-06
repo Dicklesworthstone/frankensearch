@@ -62,15 +62,20 @@
   flex-direction: column;
   overflow: clip;
   background:
-    radial-gradient(52rem 40rem at 70% 40%, rgba(196, 241, 53, 0.07), transparent 65%),
-    radial-gradient(40rem 30rem at 92% 12%, rgba(90, 215, 230, 0.07), transparent 60%),
+    radial-gradient(56rem 44rem at 64% 42%, rgba(196, 241, 53, 0.075), transparent 66%),
+    radial-gradient(44rem 32rem at 94% 8%, rgba(90, 215, 230, 0.08), transparent 62%),
+    radial-gradient(36rem 28rem at 40% 96%, rgba(180, 156, 255, 0.05), transparent 64%),
     var(--ink);
 }
+/* On a phone the map has its own box between the copy and the console. It tucks up under the install command, and
+   its edges fade by a mask: an overlay in the page's colour drew a seam where the hero's light is brighter. */
 .scene {
   position: relative;
   order: 2;
   aspect-ratio: 1 / 0.92;
-  margin-top: 4px;
+  margin-top: -18px;
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 15%, #000 84%, transparent);
+  mask-image: linear-gradient(to bottom, transparent, #000 15%, #000 84%, transparent);
 }
 .scene img,
 .scene canvas {
@@ -97,15 +102,6 @@
 }
 .hero[data-live] .scene img {
   opacity: 0;
-}
-.scene::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background:
-    linear-gradient(to bottom, var(--ink) 0%, transparent 16%),
-    linear-gradient(to top, var(--ink) 0%, transparent 18%);
 }
 /* Labels and the tooltip ride above the canvas and follow their files. */
 .labels {
@@ -135,6 +131,11 @@
   white-space: nowrap;
   will-change: transform;
   animation: tag-in 0.5s var(--ease) both;
+  transition: opacity 0.35s;
+}
+/* A label whose file has turned behind the copy (see place() in figures/map.ts). */
+.tag.off {
+  opacity: 0;
 }
 .tag.keyword {
   --c: var(--kw);
@@ -235,11 +236,29 @@
   height: 12px;
   background: var(--line-3);
 }
+/* On the narrowest phones the pill keeps to one line: the version gives way (the manual states it). */
+@media (max-width: 359px) {
+  .pill i,
+  .pill-v {
+    display: none;
+  }
+}
 .hero .lede {
   font-size: clamp(1.05rem, 1.5vw, 1.22rem);
 }
 .hero .cmd {
   margin-top: 22px;
+}
+/* On a phone the two buttons can't share a row; full width, they line up with the install command under them. */
+@media (max-width: 479px) {
+  .hero .cta {
+    display: grid;
+    gap: 10px;
+    margin-top: 26px;
+  }
+  .hero .cmd {
+    margin-top: 16px;
+  }
 }
 
 /* The console: pick a search, watch its two phases, read the outcome. */
@@ -252,6 +271,9 @@
 .console {
   position: relative;
   display: grid;
+  /* One column no wider than the console: an automatic column grew to the width of the unwrapped search chips on a
+     phone, and the track and the tally bar ran past the console's edge. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 18px;
   padding: 16px 18px 18px;
   border: 1px solid var(--line-2);
@@ -417,21 +439,39 @@
   .hero {
     min-height: max(46rem, min(100svh, 62rem));
   }
+  /* The map fills the whole hero, behind the copy too. A scrim from the left keeps the copy crisp and lets the far
+     side of the map show through it, dimmed. */
   .scene {
     position: absolute;
     inset: 0;
     margin: 0;
     aspect-ratio: auto;
+    -webkit-mask-image: none;
+    mask-image: none;
   }
-  /* The poster is cropped about the map's centre, where the live canvas puts it. */
+  /* The poster is cropped about the map's centre, where the live canvas puts it (see project() in figures/map.ts). */
   .scene img {
-    object-position: 69% 42%;
+    object-position: 62% 43%;
   }
+  /* The scrim is set by where the copy ends (the page's left edge plus the copy's 34rem and a little for the
+     headline), so it covers the copy at 1080 px, where the copy is half the screen, as at 1920, where it is 40%. */
   .scene::after {
+    --copy: calc(max(0px, (100% - var(--wrap) - 2 * var(--gutter)) / 2) + var(--gutter) + 35rem);
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
     background:
-      linear-gradient(90deg, var(--ink) 0%, rgba(6, 8, 6, 0.94) 24%, rgba(6, 8, 6, 0.62) 38%, rgba(6, 8, 6, 0.08) 52%, transparent 60%),
-      linear-gradient(to bottom, rgba(6, 8, 6, 0.85), transparent 14%),
-      linear-gradient(to top, var(--ink) 2%, rgba(6, 8, 6, 0.55) 16%, transparent 32%);
+      linear-gradient(
+        90deg,
+        rgba(6, 8, 6, 0.96) 0,
+        rgba(6, 8, 6, 0.88) calc(var(--copy) * 0.5),
+        rgba(6, 8, 6, 0.72) calc(var(--copy) * 0.9),
+        rgba(6, 8, 6, 0.3) calc(var(--copy) * 1.12),
+        transparent calc(var(--copy) * 1.32)
+      ),
+      linear-gradient(to bottom, rgba(6, 8, 6, 0.86), rgba(6, 8, 6, 0.4) 9%, transparent 17%),
+      linear-gradient(to top, var(--ink) 1%, rgba(6, 8, 6, 0.5) 14%, transparent 30%);
   }
   .hero-copy {
     flex: 1;
@@ -447,6 +487,30 @@
   }
   .hero-copy > .cmd {
     width: 100%;
+  }
+  /* A laptop screen 800 px tall or less: the copy closes up so the console stays on the first screen. Below 820 px
+     the install line gives way to the Install button, which opens the same command. */
+  @media (max-height: 880px) {
+    .hero-copy {
+      padding-top: calc(var(--top) + 18px);
+    }
+    .hero .pill {
+      margin-bottom: 18px;
+    }
+    .hero .lede {
+      margin-top: 16px;
+    }
+    .hero .cta {
+      margin-top: 24px;
+    }
+    .hero .cmd {
+      margin-top: 16px;
+    }
+  }
+  @media (max-height: 820px) {
+    .hero-copy > .cmd {
+      display: none;
+    }
   }
   .console {
     grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr) 15rem;
@@ -1059,13 +1123,19 @@ ol.hits {
   .replay .chips button {
     flex: none;
   }
+  /* Two lines at most. The space around them is margin: padding sits inside the clipped box and showed the top of a
+     third line. */
   .q-text {
     white-space: normal;
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     line-height: 1.35;
-    padding: 8px 0;
+    margin: 8px 0;
+  }
+  /* The console keeps room for two lines, so a one-line search and a two-line one leave the console the same height. */
+  .console .qline {
+    min-height: calc(2 * 1.35 * 15px + 16px);
   }
   .hit {
     grid-template-columns: 20px minmax(0, 1fr) 30px;
@@ -1315,7 +1385,7 @@ ol.hits {
   position: absolute;
   left: 50%;
   top: clamp(36px, 5vw, 64px);
-  width: min(1200px, 100%);
+  width: min(var(--wrap), 100%);
   height: 1px;
   transform: translateX(-50%);
   background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--chapter) 45%, transparent), transparent);
@@ -1413,22 +1483,25 @@ ol.hits {
   padding: 0;
   list-style: none;
 }
+/* The chapter's sections, in the chapter's colour. */
 .opener-index a {
   display: inline-flex;
   align-items: center;
-  min-height: 36px;
-  padding: 0 14px;
+  min-height: 38px;
+  padding: 0 15px;
   border-radius: 999px;
-  border: 1px solid var(--line-2);
+  border: 1px solid color-mix(in srgb, var(--chapter) 26%, transparent);
   font-size: 13.5px;
-  color: var(--soft);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: color-mix(in srgb, var(--chapter) 32%, #fff);
   transition:
     border-color 0.2s,
-    color 0.2s;
+    background-color 0.2s;
 }
 .opener-index a:hover {
   border-color: var(--chapter);
-  color: var(--text);
+  background: color-mix(in srgb, var(--chapter) 10%, transparent);
 }
 @media (max-width: 700px) {
   .opener-num {
@@ -3960,6 +4033,13 @@ table.plat {
 }
 .closer .kick {
   justify-content: center;
+  text-wrap: balance;
+}
+/* On a phone the licence line takes two lines, and its dot was left at the edge of the screen. */
+@media (max-width: 600px) {
+  .closer .kick .joint {
+    display: none;
+  }
 }
 .closer .lede {
   margin-left: auto;
