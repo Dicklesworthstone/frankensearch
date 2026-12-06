@@ -16,6 +16,14 @@
     opacity: 1;
     transform: none;
   }
+  /* A figure ends its entrance at translateY(0) rather than none: the same place and the same motion (none
+     is read as translateY(0) for the transition anyway), but the figure keeps the transform it moved with.
+     Dropping it would move everything inside onto new coordinates, and the browser would lay out and repaint
+     the whole figure again. Only figures: they are positioned already, so keeping a transform leaves them where
+     they were in the painting order. A text block would rise above a figure's shadow that falls across it. */
+  .js .fig.seen {
+    transform: translateY(0);
+  }
   .js .hero .fig {
     opacity: 1;
     transform: none;

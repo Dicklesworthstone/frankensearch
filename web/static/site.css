@@ -606,6 +606,23 @@ body.solid .top {
   transform: scaleX(0);
   transform-origin: left;
 }
+/* Where the browser can tie an animation to the scroll, the bar runs as one, measuring what site.js measures
+   (how far down the page's scroll range the reader is). Set by the script in every frame, the bar's transform
+   was a change the browser rebuilt its compositing layers for, in every frame of a scroll. */
+@supports (animation-timeline: scroll()) {
+  .progress i {
+    animation: progress linear both;
+    animation-timeline: scroll(root);
+  }
+}
+@keyframes progress {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
 @media (max-width: 1080px) {
   .top .bar {
     grid-template-columns: 1fr auto;

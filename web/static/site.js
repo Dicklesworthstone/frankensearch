@@ -13,12 +13,23 @@ const SEARCH_ICON =
 
 /* ---------- Header ---------- */
 const bar = $(".progress i");
+// Where the browser ties the bar to the scroll (site.css), the script sets the same value only once the page
+// has been still for a moment: under the animation, setting it in every frame (or after every wheel step) cost a
+// style pass for nothing seen. That value is what shows wherever the animation doesn't run, screenshots taken
+// with animations switched off included.
+const tied = CSS.supports("animation-timeline", "scroll()");
 let queued = 0;
+let still = 0;
+function progress() {
+  const room = document.documentElement.scrollHeight - innerHeight;
+  if (bar) bar.style.transform = `scaleX(${room > 0 ? Math.min(1, scrollY / room) : 0})`;
+}
 function scrolled() {
   queued = 0;
   document.body.classList.toggle("scrolled", scrollY > 24);
-  const room = document.documentElement.scrollHeight - innerHeight;
-  if (bar) bar.style.transform = `scaleX(${room > 0 ? Math.min(1, scrollY / room) : 0})`;
+  if (!tied) return progress();
+  clearTimeout(still);
+  still = setTimeout(progress, 100);
 }
 addEventListener("scroll", () => (queued ||= requestAnimationFrame(scrolled)), { passive: true });
 scrolled();
