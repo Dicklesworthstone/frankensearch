@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ConsoleStdout, File, OpenFile, PreopenDirectory, WASI } from "@bjorn3/browser_wasi_shim";
 import { caller, embed, explain, index, ranks, search, type Exports } from "./client/bridge";
-import { asText, fromFile, fromSource, fromStd, windowsOf } from "./client/collections";
+import { asText, fromFile, fromSource, fromStd, leftOut, windowsOf } from "./client/collections";
 import { BOARD, boardRows, EXAMPLES, OWN_SET } from "./client/examples";
 import { corpus } from "./corpus";
 import { LIMIT, RRF_K } from "./figures/live";
@@ -106,6 +106,21 @@ describe("your own files", () => {
     expect(asText(new TextEncoder().encode("\uFEFFplain text, ok"))).toBe("plain text, ok");
     expect(asText(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x1a]))).toBeNull();
     expect(asText(new Uint8Array([0x66, 0xff, 0xfe, 0x67]))).toBeNull();
+  });
+
+  test("keep no U+0001 or U+0002 of their own: the engine marks matched words with them", () => {
+    // A FIX log separates its fields with U+0001. Each becomes a space, so the windows fall where they did.
+    const log = "8=FIX.4.2\u00019=65\u000135=A\u0002".repeat(300);
+    const docs = fromFile("orders.log", log);
+    expect(docs.map((d) => d.text).join("")).not.toMatch(/[\u0001\u0002]/);
+    expect(docs.length).toBe(windowsOf(log).length);
+    expect(docs[0]!.text.slice(0, 18)).toBe("8=FIX.4.2 9=65 35=");
+  });
+
+  test("leave out version control, dependencies and build output inside a chosen folder, not the folder itself", () => {
+    for (const path of ["notes/.git/HEAD", "app/node_modules/x/index.js", "crate/target/debug/out.txt", "a/b/.cache/c.txt"]) expect(leftOut(path)).toBe(true);
+    // A folder the reader chose is read whatever its name; so is a single file.
+    for (const path of [".notes/today.md", "target/report.txt", "node_modules/readme.md", "notes/plan.md", ".env", "Pasted text"]) expect(leftOut(path)).toBe(false);
   });
 });
 
@@ -208,5 +223,14 @@ describe("the engine", () => {
     const hit = windowsOf(text)[Number(r.fused[0]!.id)]!;
     expect(hit.start <= at && at < hit.end).toBe(true);
     expect(r.fused[0]!.tag).toMatch(/^part \d+ of \d+$/);
+  });
+
+  test("marks only the matched words in a snippet of a file that had control characters of its own", () => {
+    const docs = fromFile("orders.log", "8=FIX.4.2\u000135=D\u000158=lighthouse order\u0002\u000110=128\u0001");
+    index(call, "files", docs);
+    const r = search(call, "files", docs, "lighthouse", LIMIT, RRF_K);
+    const snippet = r.fused[0]!.snippet!;
+    expect([...snippet.matchAll(/\u0001([^\u0001\u0002]*)\u0002/g)].map((m) => m[1])).toEqual(["lighthouse"]);
+    expect(snippet.replace(/\u0001lighthouse\u0002/, "")).not.toMatch(/[\u0001\u0002]/);
   });
 });

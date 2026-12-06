@@ -9,9 +9,9 @@ export const windows: Chapter = {
   label: "Long files",
   short: "Long files",
   colour: "#5ad7e6",
-  title: "Meaning from *every part* of a file.",
+  title: "Meaning from *all through* a file.",
   thesis:
-    "fsfs embeds every part of a long file and ranks it by its best window, so page twelve is as findable as page one. On by default.",
+    "fsfs embeds a long file in up to 128 windows, from its first page to its last, and ranks it by its best one. Page twelve is as findable as page one. On by default.",
   glance: [
     ["128", "overlapping windows per file, at most"],
     [`${code.prefix.refined.toFixed(2)} → ${code.windows.refined.toFixed(2)}`, "nDCG@10 on code, refined: one opening vector → windows"],

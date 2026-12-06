@@ -2494,6 +2494,20 @@ html:not(.js) .live[data-pending] .lcol .lt {
     font-size: 12.5px;
   }
 }
+/* On the narrowest phones the collections' short names and the model's button keep inside their boxes. */
+@media (max-width: 359px) {
+  .live-coll button {
+    padding-inline: 7px;
+  }
+  .gate {
+    padding-inline: 16px;
+  }
+  .gate .btn {
+    gap: 7px;
+    padding-inline: 14px;
+    font-size: 14px;
+  }
+}
 
 /* ---------- The whole path ---------- */
 .pipe-map {

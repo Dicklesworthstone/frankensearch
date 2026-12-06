@@ -73,6 +73,11 @@ export const FILES = {
 };
 /** Folders a picked or dropped folder's walk leaves out: version control, dependencies and build output. */
 export const SKIP_DIR = /(^|\/)(\.[^/]*|node_modules|target)\//;
+/**
+ * Whether a picked file sits in a folder the walk leaves out. `path` starts with the folder the reader chose, which
+ * is read whatever its name (`.notes`, `target`): only the folders inside it are tested.
+ */
+export const leftOut = (path: string) => SKIP_DIR.test(path.slice(path.indexOf("/") + 1));
 
 /**
  * A file's windows, cut as fsfs cuts a file for its fast model (`plan_for_chars`: 2,000 characters, 200 of
@@ -89,7 +94,9 @@ export function windowsOf(text: string): (Range & { text: string })[] {
 
 /** One file's documents: one per window, titled with the file's path. */
 export function fromFile(path: string, text: string): Doc[] {
-  const parts = windowsOf(text);
+  // The engine marks the words a snippet matched with U+0001 and U+0002 (figures/live.ts draws them): a file's own
+  // (a FIX log separates its fields with U+0001) would be drawn as marks. They become spaces, one for one.
+  const parts = windowsOf(text.replace(/[\u0001\u0002]/g, " "));
   const name = path.split("/").pop()!;
   const ext = name.includes(".") ? name.split(".").pop()!.toLowerCase().slice(0, 6) : "txt";
   return parts.map((w, i) => ({

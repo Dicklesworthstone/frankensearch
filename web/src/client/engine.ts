@@ -32,7 +32,12 @@ export type Request =
 /** What indexing a collection reports; `embedMs` once the model has embedded it. */
 export type Loaded = { docs: number; fetchMs: number; indexMs: number; embedMs: number | null };
 /** What reading the reader's files reports. */
-export type Read = Loaded & { files: number; chars: number; skipped: { binary: number; large: number; over: number } };
+export type Read = Loaded & {
+  files: number;
+  chars: number;
+  /** Not text; over the size of one file; past the total size; past the number of files. */
+  skipped: { binary: number; large: number; over: number; many: number };
+};
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const model = new Directory(new Map());
@@ -40,6 +45,9 @@ const docs: Partial<Record<CollectionId, Doc[]>> = {};
 let modelLoaded = false;
 /** One engine call: text in, JSON out (see bridge.ts). */
 let call: Call;
+/** The engine's start. The model and the reader's files can arrive before it has finished, so they wait for it. */
+let booting: Promise<unknown> | undefined;
+const booted = () => booting ?? Promise.reject(new Error("the engine has not been started"));
 
 async function boot(wasm: string) {
   const started = performance.now();
@@ -54,8 +62,10 @@ async function boot(wasm: string) {
 
 /** Indexes a collection, and embeds it at once if the model is already loaded. */
 function put(collection: CollectionId, list: Doc[], fetchMs: number): Loaded {
-  docs[collection] = list;
+  // Recorded once the engine holds it: the rows a search reply names are looked up here, and the model embeds
+  // every collection recorded.
   const indexed = index(call, collection, list);
+  docs[collection] = list;
   const embedded = modelLoaded ? embed(call, collection) : null;
   return { docs: list.length, fetchMs, indexMs: indexed.ms, embedMs: embedded?.ms ?? null };
 }
@@ -66,13 +76,14 @@ async function load(collection: "source" | "std", url: string) {
   if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
   const raw = await res.json();
   const list = collection === "source" ? (raw as SourceItem[]).map(fromSource) : (raw as StdItem[]).map(fromStd);
+  await booted();
   return put(collection, list, performance.now() - started);
 }
 
 /** Reads the reader's text files, cuts them into windows and indexes them as the "files" collection. */
 async function readFiles(files: Picked[]): Promise<Read> {
   const started = performance.now();
-  const skipped = { binary: 0, large: 0, over: 0 };
+  const skipped = { binary: 0, large: 0, over: 0, many: 0 };
   const list: Doc[] = [];
   let total = 0;
   let read = 0;
@@ -82,7 +93,11 @@ async function readFiles(files: Picked[]): Promise<Read> {
       skipped.large++;
       continue;
     }
-    if (read >= FILES.maxFiles || total + file.size > FILES.maxTotalBytes) {
+    if (read >= FILES.maxFiles) {
+      skipped.many++;
+      continue;
+    }
+    if (total + file.size > FILES.maxTotalBytes) {
       skipped.over++;
       continue;
     }
@@ -99,7 +114,9 @@ async function readFiles(files: Picked[]): Promise<Read> {
   }
   // Nothing readable: the files already indexed, if any, stay.
   if (!list.length) return { docs: 0, fetchMs: performance.now() - started, indexMs: 0, embedMs: null, files: 0, chars: 0, skipped };
-  return { ...put("files", list, performance.now() - started), files: read, chars, skipped };
+  const readMs = performance.now() - started;
+  await booted();
+  return { ...put("files", list, readMs), files: read, chars, skipped };
 }
 
 async function loadModel(files: ModelFile[], progress: (loaded: number, total: number) => void) {
@@ -125,6 +142,7 @@ async function loadModel(files: ModelFile[], progress: (loaded: number, total: n
     model.contents.set(file.name, new File(bytes, { readonly: true }));
   }
   const fetchMs = performance.now() - started;
+  await booted();
   const admitted = call("fs_load_model", "/model") as { id: string; dimension: number; ms: number };
   modelLoaded = true;
   // Every collection indexed so far is embedded now; any indexed later embeds itself (put).
@@ -143,7 +161,7 @@ scope.addEventListener("message", async (event: MessageEvent<{ id: number; reque
   const { id, request: r } = event.data;
   try {
     let result: unknown;
-    if (r.op === "boot") result = await boot(r.wasm);
+    if (r.op === "boot") result = await (booting = boot(r.wasm));
     else if (r.op === "load") result = await load(r.collection, r.url);
     else if (r.op === "files") result = await readFiles(r.files);
     else if (r.op === "model") result = await loadModel(r.files, (loaded, total) => scope.postMessage({ id, progress: { loaded, total } }));

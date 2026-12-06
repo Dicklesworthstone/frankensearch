@@ -6,7 +6,7 @@
  */
 import { escape, icon } from "../parts";
 import type { Explained, Hit, Ranks, Reply } from "../client/bridge";
-import { SKIP_DIR, type CollectionId } from "../client/collections";
+import { COLLECTIONS, FILES, leftOut, SKIP_DIR, type CollectionId } from "../client/collections";
 import type { Loaded, ModelFile, Picked, Read, Request } from "../client/engine";
 import { BOARD, boardRows, EXAMPLES, type Row } from "../client/examples";
 import { $, $$, fmt, segment, visible } from "./lib";
@@ -57,8 +57,17 @@ function connect(url: string) {
     waiting.delete(id);
     ok ? w.resolve(result) : w.reject(new Error(error));
   });
+  // A worker whose script did not load, or that died, answers nothing: every request, waiting or new, fails instead.
+  let dead: Error | null = null;
+  worker.addEventListener("error", (e: ErrorEvent) => {
+    e.preventDefault();
+    dead ??= new Error(e.message || "the engine’s worker did not load");
+    for (const w of waiting.values()) w.reject(dead);
+    waiting.clear();
+  });
   return <T>(request: Request, progress?: (p: { loaded: number; total: number }) => void) =>
     new Promise<T>((resolve, reject) => {
+      if (dead) return reject(dead);
       const id = next++;
       waiting.set(id, { resolve, reject, progress });
       worker.postMessage({ id, request });
@@ -112,7 +121,7 @@ export function summary(r: Reply, meaning: boolean) {
   const total = r.ms.lexical + r.ms.embed + r.ms.vector + r.ms.fuse;
   return meaning
     ? missed
-      ? `<b>${missed} of the top ${r.fused.length}</b> came from meaning alone; keyword search did not return them. The whole search took <b>${time(total)}</b> in your browser. Open any hybrid result to see its score taken apart.`
+      ? `<b>${missed} of the top ${r.fused.length}</b> came from meaning alone; keyword search did not return ${missed === 1 ? "it" : "them"}. The whole search took <b>${time(total)}</b> in your browser. Open any hybrid result to see its score taken apart.`
       : `Keyword and meaning agree on this one. The whole search took <b>${time(total)}</b> in your browser. Open any hybrid result to see its score taken apart.`
     : `Keyword search took <b>${time(r.ms.lexical)}</b> over ${plural(r.lexicalTotal, "candidate")}. Load the meaning model to search by intent.`;
 }
@@ -236,7 +245,8 @@ export default function mount(root: HTMLElement) {
   function showStatus() {
     const s = status[collection];
     msg("engine", s.engine[0], s.engine[1]);
-    if (meaning) msg("model", s.model || `${modelId} loaded`, s.model ? "done" : "on");
+    // The model's light blinks only while this collection is still on its way to being embedded.
+    if (meaning) msg("model", s.model || `${modelId} loaded`, s.model || s.engine[1] !== "on" ? "done" : "on");
   }
   const embedded = (c: CollectionId, docs: number, ms: number) => {
     const what = c === "files" ? plural(docs, "window") : plural(docs, "item");
@@ -300,7 +310,14 @@ export default function mount(root: HTMLElement) {
     } catch {
       return;
     }
-    const r = await ask<Reply>({ op: "search", collection: c, q, limit: LIMIT, k: RRF_K });
+    let r: Reply;
+    try {
+      r = await ask<Reply>({ op: "search", collection: c, q, limit: LIMIT, k: RRF_K });
+    } catch (error) {
+      // The last answer was to another question: it goes.
+      if (mine === asked && c === collection) clear(`The search did not run: ${(error as Error).message}`);
+      return;
+    }
     if (mine === asked && c === collection) draw(r);
   }
   let timer = 0;
@@ -337,22 +354,34 @@ export default function mount(root: HTMLElement) {
 
   /* ---------- Your own files ---------- */
   const inputs = { files: $<HTMLInputElement>('[data-pick-input="files"]', box), folder: $<HTMLInputElement>('[data-pick-input="folder"]', box) };
+  /**
+   * Why nothing was read. The drop zone says it; while it is hidden behind files read before, which stay, the
+   * status line says it instead.
+   */
+  function nothing(text: string) {
+    dropMsg.textContent = text;
+    status.files.engine = files ? [text, "bad"] : ["Drop text files here: your browser reads them, nothing is uploaded", ""];
+    showStatus();
+  }
   async function read(list: Picked[], from: string) {
     if (collection !== "files") pick("files");
-    const usable = list.filter((p) => !SKIP_DIR.test(p.path));
-    if (!usable.length) return void (dropMsg.textContent = `Nothing to read in ${from}.`);
+    const usable = list.filter((p) => !leftOut(p.path));
+    if (!usable.length) return nothing(`Nothing to read in ${from}.`);
     box.classList.add("ingesting");
     status.files.engine = [`Reading ${plural(usable.length, "file")} in this tab…`, "on"];
     showStatus();
     try {
       const r = await ask<Read>({ op: "files", files: usable });
-      const skipped = r.skipped.binary + r.skipped.large + r.skipped.over;
-      const skips = [r.skipped.binary && `${fmt(r.skipped.binary)} not text`, r.skipped.large && `${fmt(r.skipped.large)} over 1 MB`, r.skipped.over && `${fmt(r.skipped.over)} past the 10 MB total`].filter(Boolean).join(", ");
-      if (!r.docs) {
-        dropMsg.textContent = `None of ${from} could be read as text${skips ? ` (${skips})` : ""}.`;
-        status.files.engine = [files ? status.files.engine[0] : "Drop text files here: your browser reads them, nothing is uploaded", files ? "done" : ""];
-        return showStatus();
-      }
+      const skipped = r.skipped.binary + r.skipped.large + r.skipped.over + r.skipped.many;
+      const skips = [
+        r.skipped.binary && `${fmt(r.skipped.binary)} not text`,
+        r.skipped.large && `${fmt(r.skipped.large)} over 1 MB`,
+        r.skipped.over && `${fmt(r.skipped.over)} past the 10 MB total`,
+        r.skipped.many && `${fmt(r.skipped.many)} past the first ${fmt(FILES.maxFiles)} files`,
+      ]
+        .filter(Boolean)
+        .join(", ");
+      if (!r.docs) return nothing(`None of ${from} could be read as text${skips ? ` (${skips})` : ""}.`);
       files = r.files;
       status.files.engine = [`${plural(r.files, "file")} cut into ${plural(r.docs, "window")} and indexed by Quill in ${fmt(r.indexMs)} ms`, "done"];
       settle("files", r);
@@ -428,7 +457,13 @@ export default function mount(root: HTMLElement) {
     if (open) return;
     const r = shown;
     const h = r.fused.find((x) => x.id === b.dataset.why)!;
-    const x = await ask<Explained>({ op: "explain", collection: r.collection, q: r.q, id: h.id });
+    let x: Explained;
+    try {
+      x = await ask<Explained>({ op: "explain", collection: r.collection, q: r.q, id: h.id });
+    } catch {
+      // Only a stopped engine fails here, and the status line says so.
+      return;
+    }
     if (shown !== r) return;
     panel.innerHTML = why(h, x, r, meaning);
     panel.hidden = false;
@@ -489,18 +524,26 @@ export default function mount(root: HTMLElement) {
   void (async () => {
     try {
       await ask<{ loadMs: number }>({ op: "boot", wasm: box.dataset.wasm! });
-      booted = true;
-      box.classList.add("ready");
-      await ensure("source");
-      await run();
     } catch (error) {
+      // Every collection says so, whichever the reader turns to, and there is nothing to load the model into.
+      for (const c of COLLECTIONS) status[c].engine = [`The engine did not start: ${(error as Error).message}`, "bad"];
+      load.disabled = true;
       clear();
-      msg("engine", `The engine did not start: ${(error as Error).message}`, "bad");
+      return showStatus();
     }
+    booted = true;
+    box.classList.add("ready");
+    try {
+      // A collection that does not load says so itself (ensure).
+      await ensure(collection);
+    } catch {
+      return clear();
+    }
+    await run();
   })();
 }
 
-/** Walks a dropped folder, leaving out what SKIP_DIR names, into files with their paths. */
+/** Walks a dropped folder, leaving out the folders inside it that SKIP_DIR names, into files with their paths. */
 async function walk(entry: FileSystemEntry, path: string, out: Picked[]): Promise<void> {
   if (out.length > 5_000) return;
   if (entry.isFile) {
@@ -508,7 +551,8 @@ async function walk(entry: FileSystemEntry, path: string, out: Picked[]): Promis
     out.push({ path: path + file.name, file });
     return;
   }
-  if (!entry.isDirectory || SKIP_DIR.test(`${path}${entry.name}/`)) return;
+  // The dropped folder itself is read whatever its name; below it, each folder's own name is tested (its parents were).
+  if (!entry.isDirectory || (path && SKIP_DIR.test(`${entry.name}/`))) return;
   const reader = (entry as FileSystemDirectoryEntry).createReader();
   for (;;) {
     const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject));

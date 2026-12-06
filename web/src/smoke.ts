@@ -5,7 +5,7 @@
  */
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { chromium } from "playwright-core";
+import { chromium, type Page } from "playwright-core";
 
 const root = resolve(import.meta.dir, "..");
 const out = join(root, "out");
@@ -106,6 +106,57 @@ for (const size of sizes) {
     }
     await page.close();
   }
+  await context.close();
+}
+
+/* ---------- The live demo when something fails, or arrives out of order ---------- */
+{
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const engineLine = '#fig-live [data-msg="engine"]';
+  const open = async (route?: (page: Page) => Promise<unknown>) => {
+    const page = await context.newPage();
+    page.on("pageerror", (e) => problems.push(`live demo: ${e.message}`));
+    await route?.(page);
+    await page.goto(base + "/", { waitUntil: "load" });
+    await page.evaluate(() => document.querySelector("#fig-live")!.scrollIntoView());
+    return page;
+  };
+  const said = (page: Page) => page.locator(engineLine).innerText();
+
+  // The worker's script does not load: the demo says the engine did not start, in whichever collection is open.
+  let page = await open((p) => p.route(/\/assets\/engine-[^/]+\.js$/, (r) => r.fulfill({ status: 404, body: "" })));
+  if (!(await page.waitForSelector('#fig-live [data-stage="engine"].bad', { timeout: 15000 }).catch(() => null)))
+    problems.push(`live demo: a worker that did not load left "${await said(page)}"`);
+  await page.locator('#fig-live [data-seg="collection"] [data-v="std"]').click();
+  if (!/did not start/.test(await said(page))) problems.push(`live demo: after a failed start, the standard library says "${await said(page)}"`);
+  await page.close();
+
+  // The model arrives before the engine has started (a cached model, a new engine): it waits for the engine.
+  page = await open((p) =>
+    p.route(/\/assets\/engine-[^/]+\.wasm$/, async (r) => {
+      await Bun.sleep(2500);
+      await r.continue();
+    }),
+  );
+  await page.locator("#fig-live [data-load]").click();
+  const meaning = await page
+    .waitForSelector('#fig-live .live-cols.meaning [data-col="semantic"] li[data-id]', { timeout: 60000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!meaning) problems.push(`live demo: the model, loaded before the engine started, said "${await page.locator('#fig-live [data-msg="model"]').innerText()}"`);
+
+  // The reader's files: read, then a second pick with nothing readable in it says so where it can be seen.
+  const pickFiles = (files: { name: string; buffer: Buffer }[]) =>
+    page.setInputFiles('#fig-live [data-pick-input="files"]', files.map((f) => ({ ...f, mimeType: "application/octet-stream" })));
+  await page.locator('#fig-live [data-seg="collection"] [data-v="files"]').click();
+  await pickFiles([{ name: "notes.md", buffer: Buffer.from("The lighthouse keeper logs every passing ship in a red ledger.") }]);
+  await page.waitForFunction((sel) => /indexed by Quill/.test(document.querySelector(sel)!.textContent!), engineLine, { timeout: 15000 }).catch(() => null);
+  await pickFiles([{ name: "picture.png", buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 13]) }]);
+  await page.waitForFunction((sel) => !/^Reading/.test(document.querySelector(sel)!.textContent!), engineLine, { timeout: 15000 }).catch(() => null);
+  if (!/could be read as text/.test(await said(page))) problems.push(`live demo: a pick with nothing readable left "${await said(page)}"`);
+  await page.locator("#fig-live [data-input]").fill("lighthouse");
+  if (!(await page.waitForSelector('#fig-live [data-col="fused"] li[data-id]', { timeout: 15000 }).catch(() => null)))
+    problems.push("live demo: the files read first were no longer searchable");
   await context.close();
 }
 await browser.close();

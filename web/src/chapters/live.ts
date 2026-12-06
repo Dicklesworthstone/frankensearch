@@ -30,7 +30,7 @@ export const live: Chapter = {
   colour: "#c4f135",
   title: "The real engine, *right here*.",
   thesis:
-    "This is frankensearch itself, compiled to WebAssembly: the same Quill index, model loader and fusion that ship in the crate. Ask its own source, the Rust standard library or your own files a question, by name or in plain words, and open any result to see how it scored.",
+    "This is frankensearch itself, compiled to WebAssembly: the same Quill index, model loader and fusion that ship in the crate. Ask its own source, the Rust standard library or your own files a question, by name or in plain words, and open any hybrid result to see how it scored.",
   glance: [],
   sections: [],
 };
