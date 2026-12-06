@@ -1,6 +1,7 @@
 import type { Ranks, Reply } from "../client/bridge";
 import { COLLECTIONS, FILES } from "../client/collections";
 import { BOARD, EXAMPLES, OWN_SET } from "../client/examples";
+import type { Config } from "../client/connection";
 import { boardBody, COLL, list, running, summary, took, type Column } from "../figures/live";
 import { chapterClose, chapterOpen, escape, figure, icon, type Chapter, type Refs } from "../parts";
 
@@ -69,7 +70,7 @@ export const renderLive = (ref: Refs, l: Live) => {
     className: "livefig",
     note: `Everything above runs on this page, in a Web Worker: the real Quill engine indexes each collection, and the registered potion-base-8M model, loaded through the same manifest check as the native build, embeds it. frankensearch’s source is ${fmt(l.items)} documented functions and types from ${l.crates} of its crates. The standard library is ${fmt(l.std.items)} stable methods and functions, each with the first paragraph of its docs. Your own files never leave your browser. This is the first pass; fsfs adds the quality model’s refinement on top. Rust standard library documentation excerpts © The Rust Project Developers, [MIT](https://github.com/rust-lang/rust/blob/master/LICENSE-MIT) or [Apache-2.0](https://github.com/rust-lang/rust/blob/master/LICENSE-APACHE).`,
     ref,
-    body: `<div class="live" data-worker="${escape(l.worker)}" data-wasm="${escape(l.wasm)}" data-corpus="${escape(l.corpus)}" data-std="${escape(l.std.url)}" data-model="${escape(JSON.stringify(l.model))}" data-collection="source" data-pending>
+    body: `<div class="live" data-worker data-collection="source" data-pending>
 ${collections}
 <div class="live-q"><label class="qbox">${icon("search")}<span class="sr" data-label>${escape(COLL.source.label)}</span><input type="search" value="${escape(EXAMPLES.source[0]!.q)}" placeholder="${escape(COLL.source.placeholder)}" maxlength="160" autocomplete="off" spellcheck="false" enterkeyhint="search" data-input></label><span class="qclass" data-class aria-live="polite"></span></div>
 ${chips("source", true)}${chips("std", false)}${pickers}
@@ -105,8 +106,13 @@ ${dropzone}</div>
     [`${(l.wasmGzip / 1e6).toFixed(1)} MB`, "of WebAssembly: Quill, the model loader, vector search and fusion"],
     ["0", "servers involved: every search runs in your browser"],
   ];
+  // Where the page's one engine connection finds the worker, the engine, the collections and the model
+  // (client/connection.ts). Every figure that asks the engine something reads it.
+  const config: Config = { worker: l.worker, wasm: l.wasm, corpus: l.corpus, std: l.std.url, model: l.model };
+  const engine = `<script type="application/json" id="engine-config">${JSON.stringify(config).replaceAll("<", "\\u003c")}</script>`;
   // The demo follows the opener directly: this chapter is the thing itself, not an explanation of it.
   return (
+    engine +
     chapterOpen({ ...live, glance }) +
     `<section class="sec live-sec" id="try" aria-label="Search with frankensearch"><div class="wrap">${demo}${board}</div></section>` +
     chapterClose

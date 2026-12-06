@@ -1,0 +1,137 @@
+/**
+ * The page's one connection to frankensearch's engine: one Web Worker (engine.ts) running one engine.wasm, shared by
+ * every figure that asks it something. The build writes where the worker, the engine, the collections and the model
+ * are served into one JSON element (#engine-config, see chapters/live.ts).
+ *
+ * Starting the engine fetches and compiles several megabytes, so nothing here starts it on its own. The live demo
+ * starts it as it mounts, which is when it comes near the view (client/home.ts); another figure starts it only when
+ * the reader works one of its controls. Figures that only need an engine someone else started wait on `ready`,
+ * which never starts it, and draw what the build drew until then.
+ */
+import type { Loaded, ModelFile, Request } from "./engine";
+
+export type Progress = (p: { loaded: number; total: number }) => void;
+export type Ask = <T>(request: Request, progress?: Progress) => Promise<T>;
+export interface Config {
+  worker: string;
+  wasm: string;
+  /** frankensearch's source and the Rust standard library, each fetched the first time it is needed. */
+  corpus: string;
+  std: string;
+  model: { id: string; bytes: number; files: ModelFile[] };
+}
+/** What loading the model reports: the model, how long each step took, and the collections it embedded. */
+export type ModelLoaded = {
+  id: string;
+  dimension: number;
+  ms: number;
+  fetchMs: number;
+  embedded: Partial<Record<"source" | "std" | "files", { docs: number; ms: number }>>;
+};
+export type ModelEvent =
+  | { type: "start" }
+  | { type: "progress"; loaded: number; total: number }
+  | { type: "done"; result: ModelLoaded }
+  | { type: "error"; error: Error };
+
+let settings: Config | undefined;
+export const config = (): Config => (settings ??= JSON.parse(document.getElementById("engine-config")!.textContent!) as Config);
+
+/** A message channel to the worker, one promise per request. */
+function connect(url: string): Ask {
+  const worker = new Worker(url, { type: "module" });
+  let next = 0;
+  const waiting = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; progress?: Progress }>();
+  worker.addEventListener("message", (e: MessageEvent) => {
+    const { id, ok, result, error, progress } = e.data;
+    const w = waiting.get(id);
+    if (!w) return;
+    if (progress) return w.progress?.(progress);
+    waiting.delete(id);
+    ok ? w.resolve(result) : w.reject(new Error(error));
+  });
+  // A worker whose script did not load, or that died, answers nothing: every request, waiting or new, fails instead.
+  let dead: Error | null = null;
+  worker.addEventListener("error", (e: ErrorEvent) => {
+    e.preventDefault();
+    dead ??= new Error(e.message || "the engine’s worker did not load");
+    for (const w of waiting.values()) w.reject(dead);
+    waiting.clear();
+  });
+  return <T>(request: Request, progress?: Progress) =>
+    new Promise<T>((resolve, reject) => {
+      if (dead) return reject(dead);
+      const id = next++;
+      waiting.set(id, { resolve, reject, progress });
+      worker.postMessage({ id, request });
+    });
+}
+
+let booting: Promise<{ loadMs: number }> | undefined;
+let booted: (ask: Ask) => void;
+/** The engine, once it has started; never starts it. A figure that waits here keeps the build's drawing until then. */
+export const ready = new Promise<Ask>((resolve) => (booted = resolve));
+/** Whether anything has started the engine yet. */
+export const started = () => booting !== undefined;
+
+/** Starts the worker and the engine in it, once: every later call returns the first one's promise. */
+export function start() {
+  return (booting ??= (async () => {
+    const ask = connect(config().worker);
+    const r = await ask<{ loadMs: number }>({ op: "boot", wasm: config().wasm });
+    booted(ask);
+    return r;
+  })());
+}
+
+const collections: Partial<Record<"source" | "std", Promise<Loaded>>> = {};
+/** Indexes one of the ready collections the first time anything needs it; a failed load can be asked again. */
+export function collection(c: "source" | "std") {
+  return (collections[c] ??= ready
+    .then((ask) => ask<Loaded>({ op: "load", collection: c, url: c === "source" ? config().corpus : config().std }))
+    .catch((error: Error) => {
+      delete collections[c];
+      throw error;
+    }));
+}
+
+/* ---------- The meaning model: loaded once, for every figure, by whichever the reader asks first ---------- */
+let loading: Promise<ModelLoaded> | undefined;
+let last: ModelEvent | undefined;
+let progressed: ModelEvent | undefined;
+const listeners = new Set<(e: ModelEvent) => void>();
+const emit = (e: ModelEvent) => {
+  if (e.type === "progress") progressed = e;
+  else last = e;
+  for (const l of listeners) l(e);
+};
+/**
+ * Calls `listener` with every step of the model's load from now on, after catching it up: a load under way reports
+ * its start and its latest progress, a finished one its result.
+ */
+export function onModel(listener: (e: ModelEvent) => void) {
+  listeners.add(listener);
+  if (last) listener(last);
+  if (last?.type === "start" && progressed) listener(progressed);
+}
+/** The model, once it is loaded; never loads it. */
+export const model = new Promise<ModelLoaded>((resolve) => onModel((e) => e.type === "done" && resolve(e.result)));
+
+/** Loads the meaning model, once (the reader asked for it, so it starts the engine if nothing has). A failed load can be asked again. */
+export function loadModel() {
+  return (loading ??= (async () => {
+    emit({ type: "start" });
+    progressed = undefined;
+    try {
+      await start();
+      const ask = await ready;
+      const result = await ask<ModelLoaded>({ op: "model", files: config().model.files }, ({ loaded, total }) => emit({ type: "progress", loaded, total }));
+      emit({ type: "done", result });
+      return result;
+    } catch (error) {
+      loading = undefined;
+      emit({ type: "error", error: error as Error });
+      throw error;
+    }
+  })());
+}

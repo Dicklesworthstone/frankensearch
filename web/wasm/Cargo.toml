@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "frankensearch.com's live demos: the workspace's own Quill index, query classifier and fusion, compiled to WebAssembly."
+description = "frankensearch.com's live demos: the workspace's own Quill index, query classifier, fusion, vector index and identity checks, compiled to WebAssembly."
 
 # Its own workspace: the root workspace lists its members explicitly and does not claim this crate.
 [workspace]
@@ -14,7 +14,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 frankensearch-core = { path = "../../crates/frankensearch-core" }
-frankensearch-embed = { path = "../../crates/frankensearch-embed", default-features = false, features = ["model2vec"] }
+# `hash`: the FNV hashing control, one of the identities the trust chapter compares (src/figures.rs).
+frankensearch-embed = { path = "../../crates/frankensearch-embed", default-features = false, features = ["model2vec", "hash"] }
 frankensearch-fusion = { path = "../../crates/frankensearch-fusion" }
 frankensearch-index = { path = "../../crates/frankensearch-index" }
 frankensearch-quill = { path = "../../crates/frankensearch-quill" }

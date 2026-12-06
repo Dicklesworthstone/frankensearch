@@ -92,6 +92,50 @@ export type Explained = { score: number; terms: { term: string; field: string; s
 export const explain = (call: Call, collection: CollectionId, q: string, id: string) =>
   call("fs_explain", JSON.stringify({ collection, q, id })) as Explained;
 
+/* ---------- The smaller figures' calls (web/wasm/src/figures.rs) ---------- */
+
+/** One entry of a ranked list, best first. */
+export type Ranked = { id: string; score: number };
+/** One fused document: its reciprocal-rank-fusion score and its place in each list (0-based, null when absent). */
+export type FusedRank = { id: string; score: number; lexicalRank: number | null; semanticRank: number | null };
+/** frankensearch's `rrf_fuse` over two ranked lists at this K: the merged order, best first. */
+export const fuse = (call: Call, lexical: Ranked[], semantic: Ranked[], limit: number, k: number) =>
+  call("fs_fuse", JSON.stringify({ lexical, semantic, limit, k })) as { hits: FusedRank[]; ms: number };
+
+/**
+ * Two registered models compared as frankensearch compares them before a query may search an index: every field of
+ * each one's `EmbeddingSpaceIdentityV1`, the ones that differ, each space's fingerprint, and the admission verdict.
+ */
+export type Identity = {
+  fields: string[];
+  differs: string[];
+  dimension: { index: number; query: number };
+  space: { index: string; query: string };
+  verdict: { admitted: true; basis: string } | { admitted: false; code: string; field?: string; reason: string };
+  ms: number;
+};
+export const identity = (call: Call, index: string, query: string) => call("fs_identity", JSON.stringify({ index, query })) as Identity;
+
+/** The precisions the vector figure compares, from the model's own to the smallest first scan. */
+export const FORMATS = ["f32", "f16", "int8", "fourBit"] as const;
+export type Format = (typeof FORMATS)[number];
+/** One question's top results from each precision (document ids, best first), with each result's name. */
+export type Precision = {
+  q: string;
+  top: Record<Format, string[]>;
+  names: Record<string, string>;
+  /** The collection's vectors at each precision. */
+  bytes: Record<Format, number>;
+  ms: { embed: number } & Record<Format, number>;
+};
+export function precision(call: Call, collection: CollectionId, docs: Doc[], q: string, limit = 10): Precision {
+  const r = call("fs_quantization", JSON.stringify({ collection, q, limit }));
+  const top = { f32: r.f32, f16: r.f16, int8: r.int8, fourBit: r.fourBit } as Record<Format, string[]>;
+  const names: Record<string, string> = {};
+  for (const id of FORMATS.flatMap((f) => top[f])) names[id] ??= docs[Number(id)]!.title;
+  return { q, top, names, bytes: r.bytes, ms: r.ms };
+}
+
 /** Where one question's right answer ranks in each list: 1-based, or null when it is not in the top `limit`. */
 export type Ranks = { keyword: number | null; meaning: number | null; hybrid: number | null };
 export function ranks(call: Call, collection: CollectionId, docs: Doc[], rows: { q: string; target: string }[], limit: number, k: number) {

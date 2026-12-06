@@ -14,7 +14,7 @@
 import { ConsoleStdout, Directory, File, OpenFile, PreopenDirectory, WASI } from "@bjorn3/browser_wasi_shim";
 import type { Item as SourceItem } from "../corpus";
 import type { StdItem } from "../std";
-import { caller, embed, explain, index, ranks, search, type Call, type Exports } from "./bridge";
+import { caller, embed, explain, fuse, identity, index, precision, ranks, search, type Call, type Exports, type Ranked } from "./bridge";
 import { asText, fromFile, fromSource, fromStd, FILES, type CollectionId, type Doc } from "./collections";
 
 export type ModelFile = { name: string; size: number; parts: string[] };
@@ -27,7 +27,10 @@ export type Request =
   | { op: "model"; files: ModelFile[] }
   | { op: "search"; collection: CollectionId; q: string; limit: number; k: number }
   | { op: "explain"; collection: CollectionId; q: string; id: string }
-  | { op: "ranks"; collection: CollectionId; rows: { q: string; target: string }[]; limit: number; k: number };
+  | { op: "ranks"; collection: CollectionId; rows: { q: string; target: string }[]; limit: number; k: number }
+  | { op: "fuse"; lexical: Ranked[]; semantic: Ranked[]; limit: number; k: number }
+  | { op: "identity"; index: string; query: string }
+  | { op: "precision"; collection: CollectionId; q: string };
 
 /** What indexing a collection reports; `embedMs` once the model has embedded it. */
 export type Loaded = { docs: number; fetchMs: number; indexMs: number; embedMs: number | null };
@@ -167,7 +170,10 @@ scope.addEventListener("message", async (event: MessageEvent<{ id: number; reque
     else if (r.op === "model") result = await loadModel(r.files, (loaded, total) => scope.postMessage({ id, progress: { loaded, total } }));
     else if (r.op === "search") result = search(call, r.collection, listOf(r.collection), r.q, r.limit, r.k);
     else if (r.op === "explain") result = explain(call, r.collection, r.q, r.id);
-    else result = ranks(call, r.collection, listOf(r.collection), r.rows, r.limit, r.k);
+    else if (r.op === "ranks") result = ranks(call, r.collection, listOf(r.collection), r.rows, r.limit, r.k);
+    else if (r.op === "fuse") result = fuse(call, r.lexical, r.semantic, r.limit, r.k);
+    else if (r.op === "identity") result = identity(call, r.index, r.query);
+    else result = precision(call, r.collection, listOf(r.collection), r.q);
     scope.postMessage({ id, ok: true, result });
   } catch (error) {
     scope.postMessage({ id, ok: false, error: error instanceof Error ? error.message : String(error) });

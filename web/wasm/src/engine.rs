@@ -22,17 +22,21 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 /// One collection: its keyword index, its texts, and its vectors once the model has embedded them.
-struct Collection {
+pub(crate) struct Collection {
     lexical: QuillIndex,
-    ids: Vec<String>,
+    pub(crate) ids: Vec<String>,
     texts: HashMap<String, String>,
-    vectors: Option<InMemoryVectorIndex>,
+    /// The f16 vector index searches run against.
+    pub(crate) vectors: Option<InMemoryVectorIndex>,
+    /// The same vectors as the model wrote them (f32), which the index quantizes: the precision
+    /// figure ranks against them (figures.rs).
+    pub(crate) fast: Option<Vec<Vec<f32>>>,
 }
 
 /// The collections by name and the meaning model they share.
-struct Engine {
-    collections: BTreeMap<String, Collection>,
-    model: Option<Model2VecEmbedder>,
+pub(crate) struct Engine {
+    pub(crate) collections: BTreeMap<String, Collection>,
+    pub(crate) model: Option<Model2VecEmbedder>,
 }
 
 static ENGINE: Mutex<Engine> = Mutex::new(Engine { collections: BTreeMap::new(), model: None });
@@ -67,15 +71,15 @@ fn finish<F: Future>(future: F) -> Result<F::Output, String> {
     Err("the engine did not finish".to_owned())
 }
 
-fn ms(started: Instant) -> f64 {
+pub(crate) fn ms(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1_000.0
 }
 
-fn engine() -> std::sync::MutexGuard<'static, Engine> {
+pub(crate) fn engine() -> std::sync::MutexGuard<'static, Engine> {
     ENGINE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn missing(name: &str) -> String {
+pub(crate) fn missing(name: &str) -> String {
     if name.is_empty() { "nothing is indexed yet".to_owned() } else { format!("nothing is indexed in {name}") }
 }
 
@@ -120,6 +124,7 @@ pub fn index(input: &str) -> Result<Value, String> {
             ids: docs.iter().map(|d| d.id.clone()).collect(),
             texts: docs.into_iter().map(|d| (d.id, d.text)).collect(),
             vectors: None,
+            fast: None,
         },
     );
     Ok(json!({ "docs": batch.len(), "ms": took }))
@@ -153,6 +158,7 @@ pub fn load_model(dir: &str) -> Result<Value, String> {
     engine.model = Some(model);
     for collection in engine.collections.values_mut() {
         collection.vectors = None;
+        collection.fast = None;
     }
     Ok(reply)
 }
@@ -175,8 +181,9 @@ pub fn embed_all(input: &str) -> Result<Value, String> {
     let texts: Vec<&str> = collection.ids.iter().map(|id| collection.texts[id].as_str()).collect();
     let vectors = model.embed_batch_sync(&texts).map_err(|e| e.to_string())?;
     let dim = frankensearch_core::Embedder::dimension(model);
-    let index = InMemoryVectorIndex::from_vectors(collection.ids.clone(), vectors, dim).map_err(|e| e.to_string())?;
+    let index = InMemoryVectorIndex::from_vectors(collection.ids.clone(), vectors.clone(), dim).map_err(|e| e.to_string())?;
     collection.vectors = Some(index);
+    collection.fast = Some(vectors);
     Ok(json!({ "docs": collection.ids.len(), "ms": ms(started) }))
 }
 

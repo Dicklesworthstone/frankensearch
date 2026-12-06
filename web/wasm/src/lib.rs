@@ -3,10 +3,13 @@
 //! Nothing here re-implements search. Each export converts the page's JSON, calls a workspace
 //! crate, and hands its answer back:
 //! - `frankensearch-quill`: the in-memory BM25 index, its snippets and its score explanations;
-//! - `frankensearch-core`: the query classifier and its candidate budgets;
+//! - `frankensearch-core`: the query classifier and its candidate budgets, and the identity check a
+//!   query embedding must pass before it may search an index;
 //! - `frankensearch-embed`: the registered `potion-base-8M` Model2Vec embedder, admitted by the
-//!   same pinned manifest and golden-vector certificate as a native build;
-//! - `frankensearch-index`: the in-memory f16 vector index and its exact top-k search;
+//!   same pinned manifest and golden-vector certificate as a native build, and the registered
+//!   models' declared identities;
+//! - `frankensearch-index`: the in-memory f16 vector index, its exact top-k search and its int8 and
+//!   4-bit two-pass searches;
 //! - `frankensearch-fusion`: reciprocal rank fusion.
 //!
 //! **Calling convention.** Every export takes and returns scalars. Text travels through two
@@ -22,6 +25,7 @@
 #![deny(unsafe_code)]
 
 mod engine;
+mod figures;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -46,7 +50,7 @@ fn call(f: impl FnOnce(&str) -> Result<serde_json::Value, String>) -> i32 {
 /// The named entry points: one-line wrappers, since `#[unsafe(no_mangle)]` counts as unsafe code.
 #[allow(unsafe_code)]
 mod exports {
-    use super::{INPUT, OUTPUT, call, engine, lock};
+    use super::{INPUT, OUTPUT, call, engine, figures, lock};
 
     #[unsafe(no_mangle)]
     pub extern "C" fn fs_input(len: u32) -> u32 {
@@ -92,5 +96,20 @@ mod exports {
     #[unsafe(no_mangle)]
     pub extern "C" fn fs_explain(_: u32) -> i32 {
         call(engine::explain)
+    }
+    /// `{"lexical", "semantic", "limit", "k"}`: reciprocal rank fusion of two ranked lists.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn fs_fuse(_: u32) -> i32 {
+        call(figures::fuse)
+    }
+    /// `{"index", "query"}`: two registered models' identities, compared, and the admission verdict.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn fs_identity(_: u32) -> i32 {
+        call(figures::identity)
+    }
+    /// `{"collection", "q", "limit", "mult"}`: one question's top results from f32, f16, int8 and 4-bit vectors.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn fs_quantization(_: u32) -> i32 {
+        call(figures::quantization)
     }
 }

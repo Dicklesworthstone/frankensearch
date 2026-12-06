@@ -2,12 +2,14 @@
  * The live demo: frankensearch's own engine, in a Web Worker, searching one of three collections (its own
  * source, the Rust standard library, the reader's own files), with any hybrid result taken apart on request.
  * It also runs the examples board under the demo once the model is loaded.
- * See src/client/engine.ts for the worker and web/wasm for the engine.
+ * It starts the page's engine as it mounts (client/connection.ts); the worker is src/client/engine.ts and the
+ * engine web/wasm.
  */
 import { escape, icon } from "../parts";
 import type { Explained, Hit, Ranks, Reply } from "../client/bridge";
 import { COLLECTIONS, FILES, leftOut, SKIP_DIR, type CollectionId } from "../client/collections";
-import type { Loaded, ModelFile, Picked, Read, Request } from "../client/engine";
+import { collection as indexed, config, loadModel, onModel, ready, start, type Ask } from "../client/connection";
+import type { Loaded, Picked, Read } from "../client/engine";
 import { BOARD, boardRows, EXAMPLES, type Row } from "../client/examples";
 import { $, $$, fmt, segment, visible } from "./lib";
 
@@ -44,36 +46,6 @@ export const COLL: Record<CollectionId, { name: string; short: string; todo: str
   },
 };
 
-/** A message channel to the worker, one promise per request. */
-function connect(url: string) {
-  const worker = new Worker(url, { type: "module" });
-  let next = 0;
-  const waiting = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; progress?: (p: { loaded: number; total: number }) => void }>();
-  worker.addEventListener("message", (e: MessageEvent) => {
-    const { id, ok, result, error, progress } = e.data;
-    const w = waiting.get(id);
-    if (!w) return;
-    if (progress) return w.progress?.(progress);
-    waiting.delete(id);
-    ok ? w.resolve(result) : w.reject(new Error(error));
-  });
-  // A worker whose script did not load, or that died, answers nothing: every request, waiting or new, fails instead.
-  let dead: Error | null = null;
-  worker.addEventListener("error", (e: ErrorEvent) => {
-    e.preventDefault();
-    dead ??= new Error(e.message || "the engine’s worker did not load");
-    for (const w of waiting.values()) w.reject(dead);
-    waiting.clear();
-  });
-  return <T>(request: Request, progress?: (p: { loaded: number; total: number }) => void) =>
-    new Promise<T>((resolve, reject) => {
-      if (dead) return reject(dead);
-      const id = next++;
-      waiting.set(id, { resolve, reject, progress });
-      worker.postMessage({ id, request });
-    });
-}
-
 /** Quill escapes a snippet's text and marks matched terms with U+0001…U+0002. */
 const NAMED: Record<string, string> = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
 const unescape = (s: string) =>
@@ -85,8 +57,8 @@ const highlight = (s: string) =>
     .replace(/\u0001/g, "<mark>")
     .replace(/\u0002/g, "</mark>");
 // The browser's clock steps in tenths of a millisecond on most pages, so faster work reads as zero.
-const time = (ms: number) => (ms < 0.1 ? "< 0.1 ms" : ms < 1 ? `${fmt(ms, 2)} ms` : `${fmt(ms, 1)} ms`);
-const plural = (n: number, one: string, many = `${one}s`) => `${fmt(n)} ${n === 1 ? one : many}`;
+export const time = (ms: number) => (ms < 0.1 ? "< 0.1 ms" : ms < 1 ? `${fmt(ms, 2)} ms` : `${fmt(ms, 1)} ms`);
+export const plural = (n: number, one: string, many = `${one}s`) => `${fmt(n)} ${n === 1 ? one : many}`;
 
 // What the demo draws for an answer. The build draws its first answer with these too (chapters/live.ts),
 // so that the page holds the same rows, at the same size, before the engine has started.
@@ -221,9 +193,9 @@ export default function mount(root: HTMLElement) {
     $(`[data-msg="${step}"]`, box).textContent = text;
     $(`[data-stage="${step}"]`, box).className = `lstep ${state}`;
   };
-  const ask = connect(box.dataset.worker!);
-  const model = JSON.parse(box.dataset.model!) as { id: string; bytes: number; files: ModelFile[] };
-  const urls: Record<"source" | "std", string> = { source: box.dataset.corpus!, std: box.dataset.std! };
+  // Requests wait for the engine, which this demo starts below.
+  const ask: Ask = (request, progress) => ready.then((a) => a(request, progress));
+  const model = config().model;
   /** Each collection's two status lines: the engine's and the model's. */
   const status: Record<CollectionId, { engine: [string, "on" | "done" | "bad" | ""]; model: string }> = {
     // The build's message sits in a slot sized for the engine's report (see chapters/live.ts): its visible half.
@@ -256,10 +228,10 @@ export default function mount(root: HTMLElement) {
     if (r.embedMs != null) embedded(c, r.docs, r.embedMs);
   }
 
-  /** Indexes a collection the first time it is needed. */
+  /** Indexes a collection the first time it is needed (another figure may have asked for it first). */
   function ensure(c: CollectionId) {
     if (c === "files") return Promise.resolve();
-    return (loading[c] ??= ask<Loaded>({ op: "load", collection: c, url: urls[c] }).then(
+    return (loading[c] ??= indexed(c).then(
       (r) => {
         status[c].engine = [c === "source" ? running(r.docs, r.indexMs) : `${fmt(r.docs)} items from the Rust standard library indexed by Quill in ${fmt(r.indexMs)} ms`, "done"];
         settle(c, r);
@@ -490,21 +462,25 @@ export default function mount(root: HTMLElement) {
 
   /* ---------- The model ---------- */
   const board = examples(document.getElementById("fig-board"), ask, ensure);
-  load.addEventListener("click", async () => {
-    load.disabled = true;
-    gate.classList.add("busy");
-    msg("model", `Fetching ${model.id}…`, "on");
-    try {
-      const r = await ask<{ id: string; dimension: number; ms: number; fetchMs: number; embedded: Partial<Record<CollectionId, { docs: number; ms: number }>> }>(
-        { op: "model", files: model.files },
-        ({ loaded, total }) => {
-          bar.style.transform = `scaleX(${loaded / total})`;
-          $('[data-msg="model"]', box).textContent = `Fetching ${model.id}: ${fmt(loaded / 1e6, 1)} of ${fmt(total / 1e6, 1)} MB`;
-        },
-      );
+  // The page loads the model once, for every figure: whichever the reader asks first, this demo follows along.
+  load.addEventListener("click", () => void loadModel().catch(() => {}));
+  onModel((e) => {
+    if (e.type === "start") {
+      load.disabled = true;
+      gate.classList.add("busy");
+      msg("model", `Fetching ${model.id}…`, "on");
+    } else if (e.type === "progress") {
+      bar.style.transform = `scaleX(${e.loaded / e.total})`;
+      $('[data-msg="model"]', box).textContent = `Fetching ${model.id}: ${fmt(e.loaded / 1e6, 1)} of ${fmt(e.total / 1e6, 1)} MB`;
+    } else if (e.type === "error") {
+      msg("model", `The model did not load: ${e.error.message}`, "bad");
+      load.disabled = false;
+      gate.classList.remove("busy");
+    } else {
+      const r = e.result;
       meaning = true;
       modelId = r.id;
-      for (const [c, e] of Object.entries(r.embedded) as [CollectionId, { docs: number; ms: number }][]) embedded(c, e.docs, e.ms);
+      for (const [c, x] of Object.entries(r.embedded) as [CollectionId, { docs: number; ms: number }][]) embedded(c, x.docs, x.ms);
       // The first report says how the model got in.
       const first = r.embedded[collection];
       if (first) status[collection].model = `${r.id} admitted by its pinned manifest in ${fmt(r.ms)} ms; ${collection === "files" ? plural(first.docs, "window") : plural(first.docs, "item")} embedded in ${fmt(first.ms)} ms`;
@@ -512,18 +488,13 @@ export default function mount(root: HTMLElement) {
       cols.classList.add("meaning");
       gate.hidden = true;
       showStatus();
-      await run();
-      board?.ready();
-    } catch (error) {
-      msg("model", `The model did not load: ${(error as Error).message}`, "bad");
-      load.disabled = false;
-      gate.classList.remove("busy");
+      void run().then(() => board?.ready());
     }
   });
 
   void (async () => {
     try {
-      await ask<{ loadMs: number }>({ op: "boot", wasm: box.dataset.wasm! });
+      await start();
     } catch (error) {
       // Every collection says so, whichever the reader turns to, and there is nothing to load the model into.
       for (const c of COLLECTIONS) status[c].engine = [`The engine did not start: ${(error as Error).message}`, "bad"];
@@ -565,7 +536,7 @@ async function walk(entry: FileSystemEntry, path: string, out: Picked[]): Promis
  * The examples board: the build drew the engine's ranks; once the model is loaded and the board comes near, the
  * reader's own engine asks the same questions of the Rust standard library and draws its answers over them.
  */
-function examples(fig: HTMLElement | null, ask: ReturnType<typeof connect>, ensure: (c: CollectionId) => Promise<void>) {
+function examples(fig: HTMLElement | null, ask: Ask, ensure: (c: CollectionId) => Promise<void>) {
   if (!fig) return null;
   const el = $("[data-board]", fig);
   const state = $("[data-board-state] .now", fig);
