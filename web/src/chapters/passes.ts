@@ -139,7 +139,7 @@ const refine = figure({
   body: `<div class="seg chips" role="group" aria-label="Recorded searches" data-seg="query">${queries
     .map((q, i) => `<button type="button" data-v="${i}" aria-pressed="${i === shown}">${escape(q.label)}</button>`)
     .join("")}</div>
-<div class="qbar">${icon("search")}<span class="q-text">${escape(listed.q)}</span><span class="clock num" data-clock>${listed.ms.refined.toFixed(1)} ms</span></div>
+<div class="qbar">${icon("search")}<span class="q-text">${escape(listed.q)}</span><span class="clock num" data-clock><span>${listed.ms.refined.toFixed(1)} ms</span></span></div>
 <div class="phases"><div class="track"><i class="fill"></i><span class="tick initial" style="left:${(listed.ms.initial / (listed.ms.refined * 1.25)) * 100}%"><span>Initial</span><b>${Math.round(listed.ms.initial)} ms</b></span><span class="tick refined" style="left:${(listed.ms.refined / (listed.ms.refined * 1.25)) * 100}%"><span>Refined</span><b>${Math.round(listed.ms.refined)} ms</b></span></div><button type="button" class="btn sm" data-again>${icon("redo")}Replay</button></div>
 <ol class="hits" aria-label="Results">${listed.refined.map((h, i) => row(h, i + 1, words)).join("")}</ol>
 <p class="sr" role="status" data-status></p>

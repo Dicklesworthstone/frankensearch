@@ -875,6 +875,18 @@
   min-width: 64px;
   text-align: right;
 }
+/* A replay's clock reads anew in every frame. Its digits sit in a box one line high that keeps its size and
+   layout to itself, so the browser lays out that box alone for each reading instead of the page from the
+   top. The clock is as wide as its 64 px floor: the longest reading takes about 50. */
+.clock > span {
+  display: block;
+}
+@supports (height: 1lh) {
+  .clock > span {
+    height: 1lh;
+    contain: size layout;
+  }
+}
 .phases {
   display: flex;
   align-items: flex-end;

@@ -57,7 +57,7 @@ ${command(install, "Copy the install command")}</div>
 <div class="console-pick"><p class="micro">Replay a recorded search</p><div class="seg chips" role="group" aria-label="Recorded searches" data-seg="query">${queries
   .map((q, i) => `<button type="button" data-v="${i}" aria-pressed="${i === 0}">${escape(q.label)}</button>`)
   .join("")}</div></div>
-<div class="console-run"><p class="qline">${icon("search")}<span class="q-text">${escape(first.q)}</span><span class="clock num" data-clock>${first.ms.refined.toFixed(1)} ms</span></p>
+<div class="console-run"><p class="qline">${icon("search")}<span class="q-text">${escape(first.q)}</span><span class="clock num" data-clock><span>${first.ms.refined.toFixed(1)} ms</span></span></p>
 <div class="phases"><div class="track"><i class="fill"></i><span class="tick initial" style="left:${(first.ms.initial / (first.ms.refined * 1.25)) * 100}%"><span>Initial</span><b>${Math.round(first.ms.initial)} ms</b></span><span class="tick refined" style="left:${(first.ms.refined / (first.ms.refined * 1.25)) * 100}%"><span>Refined</span><b>${Math.round(first.ms.refined)} ms</b></span></div><button type="button" class="again" data-again aria-label="Replay this search">${icon("redo")}</button></div></div>
 <div class="console-out"><p class="tally"><b class="num" data-tally="results">${t.results}</b> results <span data-tally="moved">${[t.promoted && `${t.promoted} promoted`, t.added && `${t.added} new`].filter(Boolean).join(" · ") || "order held"}</span></p>
 <div class="tallybar" aria-hidden="true"><i data-bar="both" style="flex-grow:${t.both}"></i><i data-bar="keyword" style="flex-grow:${t.keyword}"></i><i data-bar="meaning" style="flex-grow:${t.meaning}"></i></div>

@@ -13,7 +13,7 @@ export default function mount(root: HTMLElement) {
   const text = $(".q-text", root);
   const track = $(".track", root);
   const fill = $(".track .fill", root);
-  const clock = $("[data-clock]", root);
+  const clock = $("[data-clock] > span", root);
   const status = $("[data-status]", root);
   const again = $<HTMLButtonElement>("[data-again]", root);
   const ticks = { initial: $(".tick.initial", root), refined: $(".tick.refined", root) };

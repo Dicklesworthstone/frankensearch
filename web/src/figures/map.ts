@@ -54,7 +54,7 @@ export default function mount(root: HTMLElement) {
   const labels = $(".labels", scene);
   const tip = $(".tip", scene);
   const text = $(".q-text", root);
-  const clock = $("[data-clock]", root);
+  const clock = $("[data-clock] > span", root);
   const fill = $(".track .fill", root);
   const ticks = { initial: $(".tick.initial", root), refined: $(".tick.refined", root) };
   const status = $("[data-status]", root);
