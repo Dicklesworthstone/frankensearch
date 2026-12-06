@@ -1,7 +1,8 @@
 /// <reference lib="webworker" />
 /**
- * The live demo's worker: frankensearch's own engine (web/wasm, compiled to wasm32-wasip1) behind a
- * message channel, so indexing, reading files and loading the model never block the page.
+ * The page's engine worker: frankensearch's own engine (web/wasm, compiled to wasm32-wasip1) behind a
+ * message channel, so indexing, reading files and loading the model never block the page. The page runs one,
+ * shared by every figure that asks the engine something (client/connection.ts).
  *
  * The engine keeps each collection apart (frankensearch's source, the Rust standard library, the reader's
  * own files), so switching between them costs nothing once each is indexed. The reader's files are read

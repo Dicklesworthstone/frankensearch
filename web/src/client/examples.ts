@@ -107,3 +107,40 @@ export const OWN_SET = {
   /** At limit 10, how many answers each search put first. */
   first: { hybrid: 9, keyword: 5, meaning: 5 },
 };
+
+/**
+ * The vector-precision figure's measured line (chapters/windows.ts): 91 questions, each ranked from the model's own
+ * f32 vectors and from f16, int8 and 4-bit ones. The 17 about frankensearch's source are the fifteen above and two
+ * more asked while this page was written; the 74 about the Rust standard library mix plain descriptions, how-to
+ * questions, short phrases and exact names, the board's twelve among them. src/live.test.ts asks all of them again.
+ */
+export const PRECISION_SET = {
+  // Written out rather than built from OWN_SET, so that the page's scripts, which never read this, leave it out.
+  source: [
+    "stop work when the caller cancels", "combine keyword and vector results", "make sure two processes don't write at once",
+    "retry with a growing delay", "give newer files a higher score", "let a language model rewrite the search query",
+    "check a file for corruption using its sidecar", "map each float to a single byte", "decide whether a query looks like a name or a sentence",
+    "is the index out of date", "how do I cancel queued work", "inverse document frequency", "with_cancellation", "backoff_delay", "embed_sync",
+    "recover after a crash", "rrf_fuse",
+  ],
+  std: [
+    "remove repeated items from a sorted list", "split text on spaces", "check if a number is a power of two", "read a whole file into a string",
+    "wait for a thread to finish", "sort by a key", "get the last element", "turn a string into a number", "pause the current thread for a while",
+    "measure how long something took", "keep only the elements that pass a test", "find an item in a sorted list quickly",
+    "swap the values of two variables", "add up all the numbers", "walk two lists side by side", "create a folder and all of its parents",
+    "stop the program with an exit code", "cut a list into pieces of equal size", "use a fallback value when there is nothing",
+    "reverse the order of a list", "remove an element quickly without keeping the order", "add two numbers but get None on overflow",
+    "run a program and capture what it prints", "take the value out and leave nothing behind", "append text to the end of a string",
+    "glue a list of strings together with a separator", "how do I join paths", "how do I get the command line arguments",
+    "how do I write bytes to a file", "how do I remove a prefix from a string", "how do I open a file for appending",
+    "how do I go through a file line by line", "how do I find the index of the first matching element", "how do I run code on another thread",
+    "how do I read an environment variable", "dedup", "HashMap::entry", "split_whitespace", "is_power_of_two", "saturating_sub", "char_indices",
+    "create_dir_all", "BTreeMap::range", "trim whitespace", "uppercase a string", "remove duplicates", "string to int", "flatten nested lists",
+    "strip trailing newline", "delay execution", "square root", "absolute value", "round down", "round up", "biggest item", "smallest item",
+    "empty the list", "terminate the program", "delete a file", "list a directory", "make a deep copy", "convert to text", "ascending order",
+    "delete a folder and everything in it", "extend_from_slice", "chunks_exact", "rsplit_once", "trim_start_matches", "checked_div",
+    "leading_zeros", "swap_remove", "Vec::with_capacity", "Path::extension", "fs::metadata",
+  ],
+  /** At limit 10, how many questions kept f32's ten results (in any order), and its first result. */
+  kept: { f16: { ten: 91, first: 91 }, int8: { ten: 91, first: 91 }, fourBit: { ten: 90, first: 91 } },
+};

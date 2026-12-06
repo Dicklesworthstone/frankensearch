@@ -6,7 +6,7 @@
 import type { FusedRank, Ranked } from "../client/bridge";
 import { ready, start, type Ask } from "../client/connection";
 import { escape } from "../parts";
-import { $, $$, calm, fmt, slider } from "./lib";
+import { $, $$, calm, slider, time } from "./lib";
 
 /** A recorded hit: its key, its short path, and its 0-based place in the keyword and meaning lists. */
 export type Doc = { k: string; p: string; l: number | null; s: number | null };
@@ -35,7 +35,7 @@ export function merged(docs: Doc[], hits: FusedRank[]): Merged[] {
 /** One list's share of a fused score: 1 / (K + rank), ranks counted from 1. */
 export const share = (place: number | null, k: number) => (place !== null ? 1 / (k + place + 1) : 0);
 /**
- * The same merge in JavaScript, for the moments before the engine has started: `rrf_fuse`'s scores and its order
+ * The same merge in JavaScript, drawn only when the page's engine could not start: `rrf_fuse`'s scores and its order
  * (higher score, then found by both lists, then the higher keyword score, then the id). src/live.test.ts holds it to
  * the engine at every K the slider offers.
  */
@@ -63,9 +63,15 @@ export function readout(ranked: Merged[], k: number) {
 
 /** A merged row's bar: each list's share of the leader's score, as the scale of its segment. */
 export const parts = ({ d }: Merged, k: number, top: number) => `--a:${(share(d.l, k) / top).toFixed(4)};--b:${(share(d.s, k) / top).toFixed(4)}`;
-/** Who merged the lists on show: the engine in this browser, or the same engine when the page was built. */
-export const merger = (ms: number | null) =>
-  ms === null ? "<code>rrf_fuse</code> at build time" : `<code>rrf_fuse</code> in your browser · ${ms < 0.1 ? "&lt; 0.1" : fmt(ms, 2)} ms`;
+/** Who merged the lists on show: the engine in this browser, the same engine when the page was built, or neither. */
+export const merger = (ms: number | null | "starting" | "js") =>
+  ms === null
+    ? "Merged by <code>rrf_fuse</code> when this page was built"
+    : ms === "starting"
+      ? "Starting the engine…"
+      : ms === "js"
+        ? "Merged in JavaScript: the engine did not start"
+        : `Merged by <code>rrf_fuse</code> in your browser in ${escape(time(ms))}`;
 
 export default function mount(root: HTMLElement) {
   const box = $(".fuse", root);
@@ -73,7 +79,7 @@ export default function mount(root: HTMLElement) {
   const { lexical, semantic } = lists(docs);
   const list = $("[data-merged]", root);
   const said = $("[data-readout]", root);
-  const by = $("[data-by] > span", root);
+  const by = $("[data-by] .now", root);
   const rows = new Map($$("li", list).map((li) => [li.dataset.key!, li]));
   let shown = [...rows.keys()];
   const highlight = (key: string | null) => {
@@ -82,7 +88,7 @@ export default function mount(root: HTMLElement) {
   box.addEventListener("pointerover", (e) => highlight((e.target as HTMLElement).closest<HTMLElement>("[data-key]")?.dataset.key ?? null));
   box.addEventListener("pointerleave", () => highlight(null));
 
-  const draw = (ranked: Merged[], k: number, ms: number | null) => {
+  const draw = (ranked: Merged[], k: number, ms: number | "js") => {
     const top = ranked[0]!.v;
     ranked.forEach((m, i) => {
       const li = rows.get(m.d.k)!;
@@ -105,33 +111,48 @@ export default function mount(root: HTMLElement) {
     by.innerHTML = merger(ms);
   };
 
-  // One merge in flight at a time; a drag that outruns the engine merges its latest K next.
+  // Every merge the reader asks for is rrf_fuse's, run by the page's engine: one in flight at a time, and a drag that
+  // outruns the engine merges its latest K next. Until the engine is up, the list waits for it (the reader moving K
+  // starts it, if nothing has); only an engine that could not start leaves the merge to JavaScript.
   let ask: Ask | null = null;
+  let failed = false;
   let busy = false;
   let wanted: number | null = null;
   const merge = async (k: number) => {
-    if (!ask) return draw(order(docs, k), k, null);
-    if (busy) return void (wanted = k);
+    if (failed) return draw(order(docs, k), k, "js");
+    if (!ask || busy) {
+      wanted = k;
+      if (!ask) by.textContent = merger("starting");
+      return;
+    }
     busy = true;
     try {
       const r = await ask<{ hits: FusedRank[]; ms: number }>({ op: "fuse", lexical, semantic, limit: lexical.length + semantic.length, k });
       draw(merged(docs, r.hits), k, r.ms);
     } catch {
-      draw(order(docs, k), k, null);
+      draw(order(docs, k), k, "js");
     }
     busy = false;
     if (wanted !== null) {
-      const k2 = wanted;
+      const next = wanted;
       wanted = null;
-      void merge(k2);
+      void merge(next);
     }
   };
-  const k = slider(root, "k", (v) => String(v), (v) => void merge(v));
-  // The reader is working the figure: the engine may start now, if nothing has started it yet.
-  k.input.addEventListener("pointerdown", () => void start().catch(() => {}), { once: true });
-  k.input.addEventListener("keydown", () => void start().catch(() => {}), { once: true });
+  const begin = () =>
+    void start().catch(() => {
+      failed = true;
+      if (wanted !== null) void merge(wanted);
+    });
+  const k = slider(root, "k", (v) => String(v), (v) => {
+    begin();
+    void merge(v);
+  });
+  // Once the engine is up, it merges the K on show again (the build's, or one picked while it started), so what the
+  // figure shows is this browser's own merge.
   void ready.then((a) => {
     ask = a;
+    wanted = null;
     void merge(Number(k.input.value));
   });
 }

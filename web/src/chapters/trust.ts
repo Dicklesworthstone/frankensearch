@@ -1,3 +1,5 @@
+import type { Identity } from "../client/bridge";
+import { CANDIDATES, checker, FIELDS, panelBody } from "../figures/identity";
 import { chapterClose, chapterOpen, copy, escape, figure, icon, section, seg, type Chapter, type Refs } from "../parts";
 
 export const trust: Chapter = {
@@ -10,7 +12,7 @@ export const trust: Chapter = {
   thesis:
     "Every search uses the exact model that built its index and reads a complete index. A new build goes live in one step, once every part of it is sealed.",
   glance: [
-    ["8+", "identity fields checked, from tokenizer to pooling"],
+    [String(FIELDS.length), "identity fields checked, from tokenizer to pooling"],
     ["0", "half-built indexes a search can open"],
     ["2", "repair sidecars, one per vector tier"],
   ],
@@ -21,74 +23,20 @@ export const trust: Chapter = {
 };
 
 /* ---------- Identity ---------- */
-const FIELDS: [id: string, label: string][] = [
-  ["model", "Model ID"],
-  ["revision", "Revision"],
-  ["tokenizer", "Tokenizer"],
-  ["vocabulary", "Vocabulary"],
-  ["pooling", "Pooling and normalization"],
-  ["dimension", "Dimension"],
-  ["input", "Input contract (adapter)"],
-  ["kind", "Kind"],
-];
-type Candidate = { id: string; label: string; what: string; differs: string[]; dim: number };
-const candidates: Candidate[] = [
-  { id: "same", label: "potion-multilingual-128M", what: "The model that built the index.", differs: [], dim: 256 },
-  {
-    id: "older",
-    label: "Same weights, other adapter",
-    what: "Identical weights read through a different input adapter. The vectors look right and would rank wrong, so they are refused.",
-    differs: ["input"],
-    dim: 256,
-  },
-  {
-    id: "base8",
-    label: "potion-base-8M",
-    what: "A smaller registered Model2Vec model with the same 256 dimensions.",
-    differs: ["model", "revision", "tokenizer", "vocabulary"],
-    dim: 256,
-  },
-  {
-    id: "base32",
-    label: "potion-base-32M",
-    what: "Another registered fast model, with 512 dimensions.",
-    differs: ["model", "revision", "tokenizer", "vocabulary", "dimension"],
-    dim: 512,
-  },
-  {
-    id: "hash",
-    label: "A 256-dimension hash embedder",
-    what: "The FNV hashing control used in tests. It has no notion of meaning.",
-    differs: ["model", "revision", "tokenizer", "vocabulary", "pooling", "input", "kind"],
-    dim: 256,
-  },
-];
-const panel = (c: Candidate, i: number) => {
-  const refused = c.differs.length > 0;
-  const dimOnly = c.dim === 256;
-  return `<div class="idcheck" data-panel="${c.id}"${i ? " hidden" : ""}><p class="who">${copy(c.what)}</p><ul class="fields" aria-label="Identity fields, query model against the index">${FIELDS.map(
-    ([id, label]) => {
-      const bad = c.differs.includes(id);
-      return `<li class="${bad ? "bad" : "ok"}">${bad ? icon("cross") : icon("check")}<span>${label}</span><small>${bad ? "differs" : "matches"}</small></li>`;
-    },
-  ).join("")}</ul><div class="verdicts"><p class="v ${dimOnly ? "pass" : "fail"}"><small>A dimension check alone</small><b>${dimOnly ? "Accepts" : "Rejects"}</b></p><p class="v ${refused ? "fail" : "pass"} ours"><small>frankensearch</small><b>${refused ? "Refuses" : "Searches"}</b></p></div>${
-    refused
-      ? `<p class="err">${escape(`${c.differs.length} of ${FIELDS.length} fields differ. The search returns a typed error and the index is left untouched; rebuild it with the new model to switch.`)}</p>`
-      : `<p class="err ok">Every field matches, so the query vector and the index share one vector space.</p>`
-  }</div>`;
-};
-const identity = figure({
-  name: "identity",
-  todo: "Point a different model at an index built with potion-multilingual-128M.",
-  kind: "example",
-  note: "Field names follow `EmbeddingSpaceIdentityV1` in frankensearch-core, which also fingerprints the artifact files and the query and document instructions. Its rule: equality is exact, and names, folder names and dimension-only matches never establish compatibility.",
-  body: `${seg(
-    "panel",
-    "Query model",
-    candidates.map((c) => [c.id, c.label]),
-    "same",
-  )}${candidates.map(panel).join("")}`,
-});
+/** Every panel, drawn from frankensearch-core's answer for each candidate, which the build asks of the engine (src/build.ts). */
+const identity = (answers: Record<string, Identity>) =>
+  figure({
+    name: "identity",
+    todo: "Point a different model at an index built with potion-multilingual-128M.",
+    kind: "live",
+    note: "Every field and every verdict comes from frankensearch-core’s own check, compiled to WebAssembly and run on each model’s registered identity. The fields are those of `EmbeddingSpaceIdentityV1`; together they make the space fingerprint, and a query searches only an index whose fingerprint it matches exactly. Names, folder names and a matching dimension never count.",
+    body: `${seg(
+      "panel",
+      "Query model",
+      CANDIDATES.map((c) => [c.id, c.label]),
+      CANDIDATES[0]!.id,
+    )}${CANDIDATES.map((c, i) => `<div class="idcheck" data-panel="${c.id}"${i ? " hidden" : ""}>${panelBody(c, answers[c.id]!)}</div>`).join("")}<p class="by" data-by><span class="reserve"><span class="now">${checker(null)}</span><span class="ghost" aria-hidden="true">${checker(0.55)}</span></span></p>`,
+  });
 
 /* ---------- Generations ---------- */
 type Gen = { id: string; state: "sealed" | "building" | "abandoned" | "gone" | "repaired"; reader?: string; current?: boolean; prev?: boolean; hurt?: boolean };
@@ -182,7 +130,7 @@ const generations = figure({
     .join("")}<div class="step-nav"><button type="button" class="btn sm" data-prev disabled>${icon("left")}Back</button><span class="num" data-where>1 / ${steps.length}</span><button type="button" class="btn sm go" data-next>Next${icon("right")}</button></div></div></div>`,
 });
 
-export const renderTrust = (ref: Refs) =>
+export const renderTrust = (ref: Refs, identities: Record<string, Identity>) =>
   chapterOpen(trust) +
   section({
     id: "identity",
@@ -191,7 +139,7 @@ export const renderTrust = (ref: Refs) =>
     kicker:
       "Each vector file records the full identity of the model that wrote it, and a query must match every field. Query and index always share one vector space.",
     more: ["Model choices in the manual", "Opt-in smaller fast models"],
-    body: identity,
+    body: identity(identities),
     ref,
   }) +
   section({

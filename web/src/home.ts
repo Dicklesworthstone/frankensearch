@@ -120,9 +120,9 @@ export function home(ref: Refs, l: Live) {
     hero() +
     renderLive(ref, l) +
     fits(ref) +
-    renderPasses(ref) +
-    renderWindows(ref) +
-    renderTrust(ref) +
+    renderPasses(ref, l.ahead.fuse) +
+    renderWindows(ref, l.ahead.precision, l.std.items, Math.round(l.model.bytes / 1e6)) +
+    renderTrust(ref, l.ahead.identity) +
     renderAgents(ref) +
     renderEvidence(ref) +
     renderStart(ref) +

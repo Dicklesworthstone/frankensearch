@@ -1,4 +1,4 @@
-import type { Ranks, Reply } from "../client/bridge";
+import type { FusedRank, Identity, Precision, Ranks, Reply } from "../client/bridge";
 import { COLLECTIONS, FILES } from "../client/collections";
 import { BOARD, EXAMPLES, OWN_SET } from "../client/examples";
 import type { Config } from "../client/connection";
@@ -21,6 +21,8 @@ export interface Live {
   first: Reply;
   /** The examples board's ranks, asked at build time with the model loaded, in boardRows() order. */
   board: Ranks[];
+  /** What the other figures draw first, asked of the same engine at build time (src/build.ts). */
+  ahead: { fuse: FusedRank[]; identity: Record<string, Identity>; precision: Precision[] };
 }
 
 export const live: Chapter = {

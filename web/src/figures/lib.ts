@@ -14,6 +14,8 @@ export const fmt = (v: number, digits = 0) => {
   if (!f) formats.set(digits, (f = new Intl.NumberFormat("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })));
   return f.format(v);
 };
+// The browser's clock steps in tenths of a millisecond on most pages, so faster work reads as zero.
+export const time = (ms: number) => (ms < 0.1 ? "< 0.1 ms" : ms < 1 ? `${fmt(ms, 2)} ms` : `${fmt(ms, 1)} ms`);
 
 /**
  * Sets the text of an element that holds one text node by rewriting that node, as a replay's clock does in every

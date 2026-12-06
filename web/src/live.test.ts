@@ -2,14 +2,22 @@
  * The live demo runs frankensearch's own engine on the page. These tests run that same engine.wasm, through
  * the same WASI shim and bridge the page uses, over the same collections and model, and hold the page's
  * examples to it: every chip's answer, every row of the examples board, and the count in the board's footnote.
+ * The smaller figures ask the same engine too, and so do their tests: the fusion figure's merge, the identity
+ * figure's fields and verdicts, and the precision figure's sizes and its 91 questions.
  */
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ConsoleStdout, File, OpenFile, PreopenDirectory, WASI } from "@bjorn3/browser_wasi_shim";
-import { caller, embed, explain, index, ranks, search, type Exports } from "./client/bridge";
+import { caller, embed, explain, FORMATS, fuse, identity, index, precision, ranks, search, SCAN, type Exports } from "./client/bridge";
 import { asText, fromFile, fromSource, fromStd, leftOut, windowsOf } from "./client/collections";
-import { BOARD, boardRows, EXAMPLES, OWN_SET } from "./client/examples";
+import { BOARD, boardRows, EXAMPLES, OWN_SET, PRECISION_SET } from "./client/examples";
+import { fuseDocs } from "./chapters/passes";
+import { lists, merged, order, readout, type Doc } from "./figures/fuse";
+import { CANDIDATES, FIELDS, INDEX_MODEL } from "./figures/identity";
+import { against, PRECISION_CHIPS, PRECISION_COLLECTION } from "./figures/precision";
+import { key, type Recorded } from "./hits";
+import recorded from "./recorded/searches.json";
 import { corpus } from "./corpus";
 import { LIMIT, RRF_K } from "./figures/live";
 import { OVERLAP, plan, WINDOW } from "./figures/windows";
@@ -232,5 +240,134 @@ describe("the engine", () => {
     const snippet = r.fused[0]!.snippet!;
     expect([...snippet.matchAll(/\u0001([^\u0001\u0002]*)\u0002/g)].map((m) => m[1])).toEqual(["lighthouse"]);
     expect(snippet.replace(/\u0001lighthouse\u0002/, "")).not.toMatch(/[\u0001\u0002]/);
+  });
+});
+
+describe("the fusion figure", () => {
+  // rrf_fuse over the figure's two lists, the eight documents back in its order.
+  const real = (docs: Doc[], k: number) => {
+    const { lexical, semantic } = lists(docs);
+    return merged(docs, fuse(call, lexical, semantic, lexical.length + semantic.length, k).hits);
+  };
+  const docsOf = (q: Recorded) => q.initial.map((h) => ({ k: key(h), p: h.path, l: h.lex, s: h.sem }));
+
+  test("at K = 60, rrf_fuse puts every recorded search's first ranking in fsfs's order, with fsfs's scores to six decimals", () => {
+    for (const q of recorded.queries as Recorded[]) {
+      const got = real(docsOf(q), 60);
+      expect(got.map((m) => m.d.k)).toEqual(q.initial.map(key));
+      got.forEach((m, i) => expect(m.v).toBeCloseTo(q.initial[i]!.score, 6));
+    }
+  });
+
+  test("its JavaScript stand-in, drawn before the engine starts, merges exactly as rrf_fuse at every K the slider offers", () => {
+    for (const q of recorded.queries as Recorded[])
+      for (let k = 1; k <= 200; k++) {
+        const docs = docsOf(q);
+        const got = real(docs, k);
+        const js = order(docs, k);
+        expect(js.map((m) => m.d.k)).toEqual(got.map((m) => m.d.k));
+        js.forEach((m, i) => expect(m.v).toBe(got[i]!.v));
+      }
+  });
+
+  test("dragging K reorders the figure's eight: a small K lets a single first place climb", () => {
+    expect(readout(real(fuseDocs, 60), 60)).toContain("the 3 documents found by both searches hold the top 3 places");
+    const climbs = Array.from({ length: 200 }, (_, i) => i + 1).filter((k) => readout(real(fuseDocs, k), k).includes("climbs above"));
+    expect(climbs.length).toBeGreaterThan(0);
+    expect(climbs[0]).toBe(1);
+  });
+});
+
+describe("the identity figure", () => {
+  const check = (query: string) => identity(call, INDEX_MODEL, query);
+
+  test("lists every field of EmbeddingSpaceIdentityV1 a model records: the 16 the chapter's opener counts", () => {
+    const fields = check(INDEX_MODEL).fields.filter((f) => f !== "schema_version");
+    expect(FIELDS.map(([f]) => f).sort()).toEqual([...fields].sort());
+    expect(FIELDS.length).toBe(16);
+  });
+
+  test("the same model is admitted as the same producer", () => {
+    const r = check(INDEX_MODEL);
+    expect(r.differs).toEqual([]);
+    expect(r.verdict).toEqual({ admitted: true, basis: "same_producer" });
+  });
+
+  test("the same weights through another adapter: three fingerprints differ, the dimension matches, and it is refused", () => {
+    const r = check("other-adapter");
+    expect([...r.differs].sort()).toEqual(["artifact_manifest_fingerprint", "input_contract_fingerprint", "model_config_fingerprint"]);
+    expect(r.dimension).toEqual({ index: 256, query: 256 });
+    expect(r.verdict.admitted).toBe(false);
+  });
+
+  test("potion-base-8M, the live demo's model, has the same 256 dimensions and is refused", () => {
+    const r = check("potion-base-8m");
+    expect(r.dimension).toEqual({ index: 256, query: 256 });
+    expect(r.differs).toContain("tokenizer_fingerprint");
+    expect(r.differs).not.toContain("dimension");
+    expect(r.verdict.admitted).toBe(false);
+    expect(loaded.id).toBe("potion-base-8m");
+  });
+
+  test("potion-base-32M has 512 dimensions, so even a dimension check rejects it", () => {
+    const r = check("potion-base-32m");
+    expect(r.dimension.query).toBe(512);
+    expect(r.differs).toContain("dimension");
+    expect(r.verdict.admitted).toBe(false);
+  });
+
+  test("the hash embedder takes text in through the same input adapter, and everything that makes a model differs", () => {
+    const r = check("hash-256");
+    expect(r.differs).not.toContain("input_contract_fingerprint");
+    for (const f of ["kind", "logical_model_id", "pooling", "tokenizer_fingerprint", "artifacts"]) expect(r.differs).toContain(f);
+    expect(r.dimension.query).toBe(256);
+    expect(r.verdict.admitted).toBe(false);
+  });
+
+  test("every refusal is the typed space-identity error, naming two different space fingerprints", () => {
+    for (const c of CANDIDATES.slice(1)) {
+      const r = check(c.id);
+      expect(r.verdict).toMatchObject({ admitted: false, code: "invalid_config", field: "query_embedding.fast.space_identity" });
+      expect(r.space.query).not.toBe(r.space.index);
+    }
+  });
+});
+
+describe("the precision figure", () => {
+  test("f16 vectors take half the bytes of f32, int8 a quarter and 4-bit an eighth, at 256 numbers each", () => {
+    const p = precision(call, PRECISION_COLLECTION, std, PRECISION_CHIPS[0]!);
+    expect(p.dimension).toBe(256);
+    expect(p.bytes.f32).toBe(std.length * 256 * 4);
+    expect(p.bytes.f16 * 2).toBe(p.bytes.f32);
+    expect(p.bytes.int8 * 4).toBe(p.bytes.f32);
+    expect(p.bytes.fourBit * 8).toBe(p.bytes.f32);
+    for (const f of FORMATS) expect(p.top[f].length).toBe(SCAN.limit);
+  });
+
+  test("its 91 questions: the fifteen about frankensearch's source, two more, and 74 about the Rust standard library", () => {
+    expect(PRECISION_SET.source).toEqual([...OWN_SET.questions.map((x) => x.q), "recover after a crash", "rrf_fuse"]);
+    expect(PRECISION_SET.std.length).toBe(74);
+    expect(new Set(PRECISION_SET.std).size).toBe(74);
+    for (const row of boardRows()) expect(PRECISION_SET.std).toContain(row.q);
+  });
+
+  test("on all 91, each smaller precision keeps f32's ten results and its first one as often as the figure says", () => {
+    const kept = { f16: { ten: 0, first: 0 }, int8: { ten: 0, first: 0 }, fourBit: { ten: 0, first: 0 } };
+    for (const [c, docs, qs] of [["source", source, PRECISION_SET.source], ["std", std, PRECISION_SET.std]] as const)
+      for (const q of qs) {
+        const p = precision(call, c, docs, q);
+        for (const f of ["f16", "int8", "fourBit"] as const) {
+          const a = against(p, f);
+          if (a.ten === SCAN.limit) kept[f].ten++;
+          if (a.first) kept[f].first++;
+        }
+      }
+    expect(kept).toEqual(PRECISION_SET.kept);
+    // The section's kicker: f16 kept the ten results, and the first one, every time.
+    const asked = PRECISION_SET.source.length + PRECISION_SET.std.length;
+    expect(asked).toBe(91);
+    expect(PRECISION_SET.kept.f16).toEqual({ ten: asked, first: asked });
+    // The figure's tally: the same first result at all three smaller precisions, on every question.
+    expect(Math.min(...Object.values(PRECISION_SET.kept).map((x) => x.first))).toBe(asked);
   });
 });

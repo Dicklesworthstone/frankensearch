@@ -124,16 +124,19 @@ export type Precision = {
   q: string;
   top: Record<Format, string[]>;
   names: Record<string, string>;
-  /** The collection's vectors at each precision. */
+  /** How many numbers each vector holds, and the collection's vectors at each precision in bytes. */
+  dimension: number;
   bytes: Record<Format, number>;
   ms: { embed: number } & Record<Format, number>;
 };
-export function precision(call: Call, collection: CollectionId, docs: Doc[], q: string, limit = 10): Precision {
-  const r = call("fs_quantization", JSON.stringify({ collection, q, limit }));
+/** How many results each precision returns, and how many candidates per result the int8 and 4-bit first scans keep. */
+export const SCAN = { limit: 10, mult: 5 };
+export function precision(call: Call, collection: CollectionId, docs: Doc[], q: string): Precision {
+  const r = call("fs_quantization", JSON.stringify({ collection, q, ...SCAN }));
   const top = { f32: r.f32, f16: r.f16, int8: r.int8, fourBit: r.fourBit } as Record<Format, string[]>;
   const names: Record<string, string> = {};
   for (const id of FORMATS.flatMap((f) => top[f])) names[id] ??= docs[Number(id)]!.title;
-  return { q, top, names, bytes: r.bytes, ms: r.ms };
+  return { q, top, names, dimension: r.dimension, bytes: r.bytes, ms: r.ms };
 }
 
 /** Where one question's right answer ranks in each list: 1-based, or null when it is not in the top `limit`. */

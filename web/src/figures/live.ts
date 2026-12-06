@@ -11,7 +11,7 @@ import { COLLECTIONS, FILES, leftOut, SKIP_DIR, type CollectionId } from "../cli
 import { collection as indexed, config, loadModel, onModel, ready, start, type Ask } from "../client/connection";
 import type { Loaded, Picked, Read } from "../client/engine";
 import { BOARD, boardRows, EXAMPLES, type Row } from "../client/examples";
-import { $, $$, fmt, segment, visible } from "./lib";
+import { $, $$, fmt, segment, time, visible } from "./lib";
 
 export type { Reply };
 export type Column = "lexical" | "semantic" | "fused";
@@ -56,9 +56,7 @@ const highlight = (s: string) =>
   escape(unescape(s).replace(/\s+/g, " ").trim())
     .replace(/\u0001/g, "<mark>")
     .replace(/\u0002/g, "</mark>");
-// The browser's clock steps in tenths of a millisecond on most pages, so faster work reads as zero.
-export const time = (ms: number) => (ms < 0.1 ? "< 0.1 ms" : ms < 1 ? `${fmt(ms, 2)} ms` : `${fmt(ms, 1)} ms`);
-export const plural = (n: number, one: string, many = `${one}s`) => `${fmt(n)} ${n === 1 ? one : many}`;
+const plural = (n: number, one: string, many = `${one}s`) => `${fmt(n)} ${n === 1 ? one : many}`;
 
 // What the demo draws for an answer. The build draws its first answer with these too (chapters/live.ts),
 // so that the page holds the same rows, at the same size, before the engine has started.

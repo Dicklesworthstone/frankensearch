@@ -2836,11 +2836,25 @@ html:not(.js) .live[data-pending] .lcol .lt {
   gap: 18px 28px;
   margin-bottom: 20px;
 }
+.fuse-how {
+  display: grid;
+  justify-items: end;
+  gap: 8px;
+}
 .formula {
   margin: 0;
   font-family: var(--mono);
   font-size: 12.5px;
   color: var(--mute);
+}
+/* Who drew what a figure shows: the engine in this browser, or the same engine when the page was built. */
+.by {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--dim);
+}
+.by code {
+  font-size: 0.92em;
 }
 .formula .kw {
   color: var(--kw);
@@ -2927,21 +2941,27 @@ html:not(.js) .live[data-pending] .lcol .lt {
   white-space: nowrap;
 }
 .bars .bar {
-  display: flex;
+  position: relative;
   height: 10px;
   border-radius: 3px;
   overflow: hidden;
   background: rgba(214, 255, 190, 0.05);
 }
+/* Each list's share of the leader's score (--a keyword, --b meaning) scales a full-width segment, so a new K moves
+   transforms only: nothing is laid out again while the bars glide. */
 .bars .bar i {
-  height: 100%;
-  transition: width 0.35s var(--ease);
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 50%;
+  transition: transform 0.35s var(--ease);
 }
 .bars .bar i.kw {
   background: var(--kw);
+  transform: scaleX(var(--a));
 }
 .bars .bar i.mn {
   background: var(--mn);
+  transform: translateX(calc(var(--a) * 100%)) scaleX(var(--b));
 }
 .bars b {
   font-family: var(--mono);
@@ -2969,6 +2989,9 @@ html:not(.js) .live[data-pending] .lcol .lt {
 @media (max-width: 860px) {
   .fuse-controls {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .fuse-how {
+    justify-items: start;
   }
   .fuse-grid {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -3187,62 +3210,365 @@ html:not(.js) .live[data-pending] .lcol .lt {
   }
 }
 
+/* ---------- Precision: the same answers from smaller vectors ---------- */
+.prec-q {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.prec .qbox {
+  height: 56px;
+  border-color: color-mix(in srgb, var(--chapter) 40%, transparent);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--chapter) 7%, transparent);
+}
+.prec .qbox:focus-within {
+  border-color: var(--chapter);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--chapter) 14%, transparent);
+}
+.prec .qbox svg {
+  color: var(--chapter);
+}
+.prec .qbox input {
+  font-size: 17px;
+}
+.prec [data-load] {
+  flex: none;
+  min-height: 44px;
+}
+.prec [data-load][hidden] {
+  display: none;
+}
+.prec [data-load] .sm {
+  display: none;
+}
+.prec-state {
+  margin: 12px 0 0;
+  font-size: 13px;
+  color: var(--mute);
+}
+.prec-table {
+  margin-top: 18px;
+}
+/* Name · bytes bar · bytes · ten dots · verdict, in the header and in every row. */
+.prec-head,
+.prow {
+  display: grid;
+  grid-template-columns: 19rem minmax(0, 1fr) 4.4rem auto 10.5rem;
+  align-items: center;
+  column-gap: 18px;
+}
+.prec-head {
+  margin: 0 0 8px;
+  padding: 0 14px;
+  font-size: 12px;
+  color: var(--dim);
+}
+.prec-head > span:first-child + span {
+  grid-column: 2 / 4;
+}
+.prec-head > span:last-child {
+  grid-column: 4 / -1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.prec-head [data-asked] {
+  color: var(--soft);
+}
+.prec-rows {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.prow {
+  min-height: 58px;
+  padding: 8px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--ink-1);
+}
+.pname b {
+  font-family: var(--mono);
+  font-size: 15px;
+  color: var(--text);
+}
+.pname small {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--mute);
+}
+.pbar {
+  position: relative;
+  height: 12px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: rgba(214, 255, 190, 0.05);
+}
+.pbar i {
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 50%;
+  transform: scaleX(var(--s));
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--chapter) 60%, transparent);
+}
+.prow.f32 .pbar i {
+  background: var(--line-3);
+}
+.prow.f16 .pbar i {
+  background: var(--chapter);
+}
+.pbytes {
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--soft);
+  text-align: right;
+}
+.pdots {
+  display: flex;
+  gap: 5px;
+}
+.pdots i,
+.prec-key i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--chapter);
+}
+.pdots i.ref {
+  background: var(--line-3);
+}
+.pdots i.moved,
+.prec-key i.moved {
+  background: var(--kw);
+}
+.pdots i.new,
+.prec-key i.new {
+  background: var(--rose);
+}
+.pverdict {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.pv {
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--kw);
+  white-space: nowrap;
+}
+.pv.ok {
+  color: var(--chapter);
+  border-color: color-mix(in srgb, var(--chapter) 40%, transparent);
+}
+.pv.ref {
+  border-color: transparent;
+  color: var(--dim);
+}
+.prec-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin: 12px 0 0;
+  font-size: 12px;
+  color: var(--mute);
+}
+.prec-key span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.prec-key i {
+  width: 8px;
+  height: 8px;
+}
+.prec-tally {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 20px 0 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid color-mix(in srgb, var(--chapter) 30%, transparent);
+}
+.prec-tally li {
+  padding: 14px 18px 0 0;
+}
+.prec-tally li + li {
+  padding-left: 18px;
+  border-left: 1px solid var(--line);
+}
+.prec-tally b {
+  display: block;
+  font-size: clamp(1.4rem, 2.4vw, 1.9rem);
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  line-height: 1.05;
+  color: var(--chapter);
+  white-space: nowrap;
+}
+.prec-tally span {
+  display: block;
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--mute);
+}
+@media (max-width: 960px) {
+  .prec-head {
+    display: none;
+  }
+  /* Name and bytes, the bar, then the dots with the verdict at the far end of their line. The verdict spans the
+     whole line so that its width never narrows the name above it. */
+  .prow {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 9px;
+    padding: 11px 13px;
+  }
+  .pname {
+    grid-area: 1 / 1;
+  }
+  .pbytes {
+    grid-area: 1 / 2;
+    align-self: start;
+  }
+  .pbar {
+    grid-area: 2 / 1 / 3 / 3;
+    height: 8px;
+  }
+  .pdots {
+    grid-area: 3 / 1;
+  }
+  .pverdict {
+    grid-area: 3 / 1 / 4 / 3;
+    justify-self: end;
+  }
+}
+@media (max-width: 600px) {
+  .prec .qbox {
+    height: 50px;
+    padding: 0 14px;
+  }
+  .prec .qbox input {
+    font-size: 16px;
+  }
+  .prec [data-load] .lg {
+    display: none;
+  }
+  .prec [data-load] .sm {
+    display: inline;
+  }
+  .prec-tally {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .prec-tally li,
+  .prec-tally li + li {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    padding: 11px 0;
+    border-left: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .prec-tally b {
+    flex: none;
+    min-width: 5.4rem;
+    font-size: 1.35rem;
+  }
+  .prec-tally span {
+    margin: 0;
+  }
+}
+@media (max-width: 600px) {
+  .pdots {
+    gap: 4px;
+  }
+  .pverdict {
+    gap: 4px;
+  }
+  .pv {
+    padding: 2px 6px;
+    font-size: 11px;
+  }
+}
+/* Too narrow for the dots and the verdict side by side: the verdict takes a line of its own. */
+@media (max-width: 380px) {
+  .pverdict {
+    grid-area: 4 / 1 / 5 / 3;
+    justify-self: start;
+  }
+}
+
 /* ---------- Identity check ---------- */
 .idcheck .who {
   margin: 0 0 14px;
   color: var(--soft);
   font-size: 15px;
 }
-/* Eight identity fields as chips: lit where the query model matches the index, red where it doesn't. */
-.fields {
+/* The identity's fields in three groups, each field a chip: lit where the query model matches the index, red where
+   it doesn't. Every panel holds the same chips in the same places, so changing model moves nothing. */
+.idgroups {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  margin: 0 0 14px;
+  gap: 12px;
+}
+.idgroup {
+  display: grid;
+  grid-template-columns: 7.5rem minmax(0, 1fr);
+  align-items: start;
+  gap: 8px 14px;
+}
+.idgroup .micro {
+  margin: 0;
+  padding-top: 8px;
+}
+.fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
   padding: 0;
   list-style: none;
 }
 .fields li {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  display: inline-flex;
   align-items: center;
-  column-gap: 9px;
-  padding: 11px 12px;
-  border-radius: 12px;
+  gap: 7px;
+  min-height: 32px;
+  padding: 0 11px 0 9px;
+  border-radius: 9px;
   border: 1px solid color-mix(in srgb, var(--lime) 26%, transparent);
   background: color-mix(in srgb, var(--lime) 6%, transparent);
-  transition:
-    border-color 0.3s,
-    background 0.3s;
-}
-.fields svg {
-  grid-row: span 2;
-  width: 18px;
-  height: 18px;
-  color: var(--lime);
-}
-.fields span {
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text);
-  line-height: 1.3;
+  white-space: nowrap;
 }
-.fields small {
-  font-family: var(--mono);
-  font-size: 11px;
-  color: var(--mute);
+.fields svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  color: var(--lime);
 }
 .fields li.bad {
   border-color: rgba(255, 107, 122, 0.5);
   background: rgba(255, 107, 122, 0.09);
 }
-.fields li.bad svg,
-.fields li.bad small {
+.fields li.bad svg {
   color: var(--rose);
 }
 @media (max-width: 760px) {
-  .fields {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .idgroup {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .idgroup .micro {
+    padding-top: 0;
   }
 }
 .verdicts {
@@ -3280,6 +3606,14 @@ html:not(.js) .live[data-pending] .lcol .lt {
   margin: 12px 0 0;
   font-size: 14px;
   color: var(--soft);
+}
+.err code {
+  font-size: 0.86em;
+}
+.idcheck ~ .by {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
 }
 
 /* ---------- Generations ---------- */

@@ -2,12 +2,16 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } fr
 import { dirname, join, resolve } from "node:path";
 import { ConsoleStdout, File, OpenFile, PreopenDirectory, WASI } from "@bjorn3/browser_wasi_shim";
 import type { Live } from "./chapters/live";
-import { caller, embed, index, ranks, search, type Exports } from "./client/bridge";
+import { caller, embed, fuse, identity, index, precision, ranks, search, type Exports } from "./client/bridge";
 import { fromSource, fromStd } from "./client/collections";
 import { BOARD, boardRows, EXAMPLES } from "./client/examples";
 import { corpus } from "./corpus";
 import { docsDock, docsPage, manual, readme, ref, version } from "./docs";
+import { fuseDocs } from "./chapters/passes";
+import { lists } from "./figures/fuse";
+import { CANDIDATES, INDEX_MODEL } from "./figures/identity";
 import { LIMIT, RRF_K } from "./figures/live";
+import { PRECISION_CHIPS, PRECISION_COLLECTION } from "./figures/precision";
 import { home, homeNav } from "./home";
 import { hashed } from "./media";
 import { fetchModel, serveModel } from "./models";
@@ -82,7 +86,9 @@ const served = await serveModel(emit);
  * - the demo's first question, before any model is loaded, as the page first answers it. The page draws this
  *   answer unseen, so the demo already has its final size while the engine starts in the browser; the engine
  *   then draws the same answer over it (see figures/live.ts);
- * - the examples board, with the model loaded, which the page shows until the reader's own engine has run it.
+ * - the examples board, with the model loaded, which the page shows until the reader's own engine has run it;
+ * - what the smaller figures draw first: the fusion figure's merge at K = 60, every identity panel's comparison and
+ *   verdict, and the precision figure's rankings of its example questions.
  */
 async function askAhead(wasm: BufferSource) {
   const files = new Map();
@@ -93,6 +99,9 @@ async function askAhead(wasm: BufferSource) {
   const source = items.map(fromSource);
   index(call, "source", source);
   const first = search(call, "source", source, EXAMPLES.source[0]!.q, LIMIT, RRF_K);
+  const merge = lists(fuseDocs);
+  const fused = fuse(call, merge.lexical, merge.semantic, merge.lexical.length + merge.semantic.length, RRF_K).hits;
+  const identities = Object.fromEntries(CANDIDATES.map((c) => [c.id, identity(call, INDEX_MODEL, c.id)]));
   for (const { file, bytes } of (await fetchModel()).files) files.set(file.name, new File(bytes, { readonly: true }));
   call("fs_load_model", "/model");
   const std = stdItems.map(fromStd);
@@ -107,7 +116,8 @@ async function askAhead(wasm: BufferSource) {
     if (got.hybrid === null || got.hybrid > 3 || !weak(words ? got.keyword : got.meaning))
       throw new Error(`The examples board no longer holds for "${row.q}": ${JSON.stringify(got)}`);
   });
-  return { first, board };
+  const precise = PRECISION_CHIPS.map((q) => precision(call, PRECISION_COLLECTION, std, q));
+  return { first, board, ahead: { fuse: fused, identity: identities, precision: precise } };
 }
 const ahead = await askAhead(engineBytes);
 const liveAssets: Live = {
@@ -121,6 +131,7 @@ const liveAssets: Live = {
   model: { id: served.id, bytes: served.bytes, files: served.files },
   first: ahead.first,
   board: ahead.board,
+  ahead: ahead.ahead,
 };
 
 /* ---------- Pages ---------- */

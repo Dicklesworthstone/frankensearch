@@ -1,7 +1,10 @@
+import { SCAN, type Precision } from "../client/bridge";
+import { PRECISION_SET } from "../client/examples";
 import { code } from "../facts";
+import { PRECISION_CHIPS, rows, STATE } from "../figures/precision";
 import { EXAMPLE, laneStyle, posOf, readings } from "../figures/windows";
 import { repo } from "../layout";
-import { chapterClose, chapterOpen, figure, range, read, section, seg, type Chapter, type Refs } from "../parts";
+import { chapterClose, chapterOpen, escape, figure, icon, range, read, section, seg, type Chapter, type Refs } from "../parts";
 
 export const windows: Chapter = {
   id: "windows",
@@ -20,6 +23,7 @@ export const windows: Chapter = {
   sections: [
     ["planner", "How a file is cut"],
     ["code", "Measured on code"],
+    ["precision", "Smaller vectors"],
   ],
 };
 
@@ -87,7 +91,32 @@ const chart = figure({
   )}</div>`,
 });
 
-export const renderWindows = (ref: Refs) =>
+/* ---------- Precision: the same answers from smaller vectors ---------- */
+const asked = PRECISION_SET.source.length + PRECISION_SET.std.length;
+const { kept } = PRECISION_SET;
+/** The figure, first drawn from the build's rankings of its example questions (src/build.ts). */
+const precision = (answers: Precision[], items: number, modelMb: number) => {
+  const first = answers[0]!;
+  // JSON in a script element: only "<" could end it early.
+  const data = JSON.stringify(answers.map(({ q, top, names, bytes }) => ({ q, top, names, bytes }))).replaceAll("<", "\\u003c");
+  const firsts = Math.min(kept.f16.first, kept.int8.first, kept.fourBit.first);
+  return figure({
+    name: "precision",
+    todo: "Ask a question, then compare the four precisions.",
+    kind: "live",
+    note: `The Rust standard library’s ${items.toLocaleString("en-US")} items, each embedded as ${first.dimension} numbers by potion-base-8M. The f32 row ranks the vectors exactly as the model wrote them. The f16 row is frankensearch-index’s own search over the vectors it stores. The int8 and 4-bit rows scan one-byte and half-byte copies first, then score the ${SCAN.limit * SCAN.mult} leaders in f16. Each dot is one of the top 10: lit when f32 has that result in the same place, amber when f32 ranks it elsewhere, red when f32’s top 10 lacks it.`,
+    body: `<div class="prec"><script type="application/json" data-answers>${data}</script>
+<div class="prec-q"><label class="qbox">${icon("search")}<span class="sr">A question for the Rust standard library</span><input type="search" value="${escape(first.q)}" placeholder="Ask the Rust standard library" maxlength="160" autocomplete="off" spellcheck="false" enterkeyhint="search" data-q></label><button type="button" class="btn go sm" data-load>${icon("down")}<span class="lg">Load the model · ${modelMb} MB</span><span class="sm">Load · ${modelMb} MB</span></button></div>
+<div class="chips seg live-chips" role="group" aria-label="Example questions" data-examples>${PRECISION_CHIPS.map((q) => `<button type="button" data-q="${escape(q)}">${escape(q)}</button>`).join("")}</div>
+<p class="prec-state" data-state aria-live="polite"><span class="reserve"><span class="now">${STATE.built}</span><span class="ghost" aria-hidden="true">${STATE.built}</span></span></p>
+<div class="prec-table"><p class="prec-head" aria-hidden="true"><span>Each number</span><span>The ${items.toLocaleString("en-US")} vectors</span><span>Top 10 for “<span data-asked>${escape(first.q)}</span>”, against f32</span></p>
+<ol class="prec-rows" data-rows>${rows(first)}</ol></div>
+<p class="prec-key" aria-hidden="true"><span><i class="same"></i>Same place as f32</span><span><i class="moved"></i>Another place</span><span><i class="new"></i>Not in f32’s top 10</span></p>
+<ul class="prec-tally"><li><b class="num">${kept.f16.ten} / ${asked}</b><span>questions where f16 returned the same ten results as f32</span></li><li><b class="num">${firsts} / ${asked}</b><span>with the same first result, at all three smaller precisions</span></li><li><b class="num">½</b><span>the bytes, stored in f16</span></li></ul></div>`,
+  });
+};
+
+export const renderWindows = (ref: Refs, answers: Precision[], items: number, modelMb: number) =>
   chapterOpen(windows) +
   section({
     id: "planner",
@@ -106,6 +135,15 @@ export const renderWindows = (ref: Refs) =>
     kicker: `On ${code.queries} judged code queries, windows took hybrid search from ${code.prefix.refined.toFixed(2)} to ${code.windows.refined.toFixed(2)} nDCG@10, and it finds more of the relevant files than keyword search does.`,
     body: chart,
     layout: "split",
+    ref,
+  }) +
+  section({
+    id: "precision",
+    eyebrow: "Smaller vectors",
+    title: "Smaller vectors, *same answers*.",
+    // src/live.test.ts holds "every time": f16 kept the ten results and the first one on every question.
+    kicker: `Windows mean more vectors to keep. frankensearch stores each number in 2 bytes instead of 4, so its vectors take half the space, and the answers hold: on ${asked} questions, f16 returned the same ten results as full precision every time, with the same one first.`,
+    body: precision(answers, items, modelMb),
     ref,
   }) +
   chapterClose;

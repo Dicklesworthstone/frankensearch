@@ -1,5 +1,6 @@
 import { budgets, classify as classifyQuery, FULL, NAMES } from "../figures/classify";
-import { order, readout, type Doc } from "../figures/fuse";
+import type { FusedRank } from "../client/bridge";
+import { merged, merger, parts, readout, type Doc } from "../figures/fuse";
 import { key, row, SLOW, terms, type Recorded } from "../hits";
 import { chapterClose, chapterOpen, escape, figure, icon, range, section, type Chapter, type Refs } from "../parts";
 import data from "../recorded/searches.json";
@@ -102,28 +103,29 @@ const listOf = (side: "lex" | "sem") =>
         `<li data-key="${escape(key(h))}" class="${h.both ? "both" : ""}"><span class="num">${h[side]! + 1}</span><span class="name" title="${escape(h.path)}">${escape(short(h.path))}</span></li>`,
     )
     .join("");
-// The figure's data, and its first paint at K = 60, from the same functions it runs in the browser.
-const fuseDocs: Doc[] = fuseHits.map((h) => ({ k: key(h), p: short(h.path), l: h.lex, s: h.sem }));
-const merged = order(fuseDocs, 60);
-const top = merged[0]!.v;
-/** A list's part of a bar, as a percentage of the leader's whole score. */
-const part = (rank: number | null) => (rank !== null ? (1 / (60 + rank + 1) / top) * 100 : 0);
-const fuse = figure({
-  name: "fuse",
-  todo: "Drag K and watch the merged order.",
-  kind: "live",
-  note: `The eight documents fsfs returned for “${fuseQuery.q}”, with their real positions in each list; gaps in a list belong to files that didn’t make the final eight. At K = 60, these merged scores equal fsfs’s own to six decimal places.`,
-  body: `<div class="fuse" data-hits="${escape(JSON.stringify(fuseDocs))}">
-<div class="fuse-controls">${range("k", "K", 1, 200, 1, 60, "60")}<p class="formula">score = <span class="kw">1 / (K + keyword rank)</span> + <span class="mn">1 / (K + meaning rank)</span></p></div>
+/** The figure's eight documents: fsfs's first ranking for one recorded search, with each one's places in its two lists. */
+export const fuseDocs: Doc[] = fuseHits.map((h) => ({ k: key(h), p: short(h.path), l: h.lex, s: h.sem }));
+/** The fusion figure, first drawn at K = 60 from `rrf_fuse`'s answer, which the build asks of the engine (src/build.ts). */
+const fuse = (hits: FusedRank[]) => {
+  const ranked = merged(fuseDocs, hits);
+  const top = ranked[0]!.v;
+  return figure({
+    name: "fuse",
+    todo: "Drag K and watch the merged order.",
+    kind: "live",
+    note: `The eight documents fsfs returned for “${fuseQuery.q}”, at their real places in each list; gaps in a list belong to files that didn’t make the final eight. Each K is merged by frankensearch’s own \`rrf_fuse\`, compiled to WebAssembly and run in your browser. At K = 60, its scores equal fsfs’s own to six decimal places.`,
+    body: `<div class="fuse" data-hits="${escape(JSON.stringify(fuseDocs))}">
+<div class="fuse-controls">${range("k", "K", 1, 200, 1, 60, "60")}<div class="fuse-how"><p class="formula">score = <span class="kw">1 / (K + keyword rank)</span> + <span class="mn">1 / (K + meaning rank)</span></p><p class="by" data-by><span class="reserve"><span class="now">${merger(null)}</span><span class="ghost" aria-hidden="true">${merger(0.55)}</span></span></p></div></div>
 <div class="fuse-grid"><div class="col"><p class="micro kw">Keyword ranking</p><ol class="ranks">${listOf("lex")}</ol></div><div class="col"><p class="micro mn">Meaning ranking</p><ol class="ranks">${listOf("sem")}</ol></div>
-<div class="col merged"><p class="micro">Merged</p><ol class="bars" data-merged>${merged
+<div class="col merged"><p class="micro">Merged</p><ol class="bars" data-merged>${ranked
     .map(
-      ({ d, v }, i) =>
-        `<li data-key="${escape(d.k)}"><span class="num rk">${i + 1}</span><span class="name">${escape(d.p)}</span><span class="bar"><i class="kw" style="width:${part(d.l)}%"></i><i class="mn" style="width:${part(d.s)}%"></i></span><b class="num">${v.toFixed(6)}</b></li>`,
+      (m, i) =>
+        `<li data-key="${escape(m.d.k)}"><span class="num rk">${i + 1}</span><span class="name">${escape(m.d.p)}</span><span class="bar" style="${parts(m, 60, top)}"><i class="kw"></i><i class="mn"></i></span><b class="num">${m.v.toFixed(6)}</b></li>`,
     )
     .join("")}</ol></div></div>
-<p class="readout" data-readout aria-live="polite">${readout(fuseDocs, 60)}</p></div>`,
-});
+<p class="readout" data-readout aria-live="polite">${readout(ranked, 60)}</p></div>`,
+  });
+};
 
 /* ---------- Refine: the result list, as it changes ---------- */
 const shown = queries.findIndex((q) => q.label === "Merging two rankings");
@@ -145,7 +147,7 @@ const refine = figure({
 <p class="legend"><span class="src keyword">keyword</span><span class="src meaning">meaning</span><span class="src both">both</span><span class="moved"><span class="mv up">↑2</span> promoted by refinement</span><span class="moved"><span class="mv new">new</span> added by refinement</span></p>`,
 });
 
-export const renderPasses = (ref: Refs) =>
+export const renderPasses = (ref: Refs, fused: FusedRank[]) =>
   chapterOpen(passes) +
   section({
     id: "pipeline",
@@ -174,7 +176,7 @@ export const renderPasses = (ref: Refs) =>
     kicker:
       "A BM25 score of 15 and a cosine of 0.83 can’t be compared, so reciprocal rank fusion uses positions: each list adds `1 / (K + rank)`. Files both searches found rise to the top.",
     more: ["Reciprocal rank fusion", "1. Reciprocal Rank Fusion (RRF)"],
-    body: fuse,
+    body: fuse(fused),
     ref,
   }) +
   section({

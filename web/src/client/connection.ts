@@ -67,6 +67,7 @@ function connect(url: string): Ask {
     });
 }
 
+let channel: Ask | undefined;
 let booting: Promise<{ loadMs: number }> | undefined;
 let booted: (ask: Ask) => void;
 /** The engine, once it has started; never starts it. A figure that waits here keeps the build's drawing until then. */
@@ -77,7 +78,7 @@ export const started = () => booting !== undefined;
 /** Starts the worker and the engine in it, once: every later call returns the first one's promise. */
 export function start() {
   return (booting ??= (async () => {
-    const ask = connect(config().worker);
+    const ask = (channel = connect(config().worker));
     const r = await ask<{ loadMs: number }>({ op: "boot", wasm: config().wasm });
     booted(ask);
     return r;
@@ -120,12 +121,15 @@ export const model = new Promise<ModelLoaded>((resolve) => onModel((e) => e.type
 /** Loads the meaning model, once (the reader asked for it, so it starts the engine if nothing has). A failed load can be asked again. */
 export function loadModel() {
   return (loading ??= (async () => {
-    emit({ type: "start" });
     progressed = undefined;
+    emit({ type: "start" });
     try {
-      await start();
-      const ask = await ready;
-      const result = await ask<ModelLoaded>({ op: "model", files: config().model.files }, ({ loaded, total }) => emit({ type: "progress", loaded, total }));
+      // Sent right behind the engine's start, not after it: the worker fetches the model while the engine compiles,
+      // and admits it once the engine is up (an engine that fails to start fails this too).
+      const engine = start();
+      engine.catch(() => {});
+      const result = await channel!<ModelLoaded>({ op: "model", files: config().model.files }, ({ loaded, total }) => emit({ type: "progress", loaded, total }));
+      await engine;
       emit({ type: "done", result });
       return result;
     } catch (error) {

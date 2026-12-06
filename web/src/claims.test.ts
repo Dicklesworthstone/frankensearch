@@ -5,22 +5,22 @@
 import { describe, expect, test } from "bun:test";
 import { users } from "./facts";
 import { budgets, classify, type QueryClass } from "./figures/classify";
-import { rrf } from "./figures/fuse";
+import { share } from "./figures/fuse";
 import { tally } from "./figures/map";
 import map from "./recorded/map.json";
 import { EXAMPLE, QUALITY_CHARS, QUALITY_WEIGHT, covered, plan, readings, wholeUpTo } from "./figures/windows";
-import { key, type Recorded } from "./hits";
+import type { Recorded } from "./hits";
 import explain from "./recorded/explain.json";
 import data from "./recorded/searches.json";
 
 const queries = data.queries as Recorded[];
 
 describe("reciprocal rank fusion", () => {
-  test("K = 60 reproduces every recorded first-pass score to six decimals", () => {
+  test("K = 60 reproduces every recorded first-pass score to six decimals (the figure's JavaScript merge)", () => {
     let checked = 0;
     for (const q of queries)
       for (const h of q.initial) {
-        expect(rrf({ k: key(h), p: h.path, l: h.lex, s: h.sem }, 60)).toBeCloseTo(h.score, 6);
+        expect(share(h.lex, 60) + share(h.sem, 60)).toBeCloseTo(h.score, 6);
         checked++;
       }
     expect(checked).toBeGreaterThan(20);

@@ -67,7 +67,7 @@ for (const size of sizes) {
         .slice(0, 5)
         .map((el) => `${el.tagName.toLowerCase()}.${el.className}`),
     }), size.width);
-    const dynamic = ["map", "live", "replay", "classify", "fuse", "windows", "identity", "generations", "formats", "explain"];
+    const dynamic = ["map", "live", "replay", "classify", "fuse", "windows", "precision", "identity", "generations", "formats", "explain"];
     // The live demo: the engine starts and answers; on the desktop pass, the model loads too.
     if (path === "/") {
       const engine = await page
@@ -83,6 +83,18 @@ for (const size of sizes) {
           .then(() => page.locator('#fig-live [data-col="semantic"] li[data-id]').count())
           .catch(() => -1);
         if (meaning <= 0) problems.push("desktop /: the meaning model did not load or returned nothing");
+        // The other figures share that engine and that model: each now answers from this browser.
+        for (const [fig, sel] of [
+          ["fuse", "#fig-fuse [data-by] .now"],
+          ["identity", "#fig-identity [data-by] .now"],
+          ["precision", "#fig-precision [data-state] .now"],
+        ] as const) {
+          const answered = await page
+            .waitForFunction((s) => /in your browser/.test(document.querySelector(s)?.textContent ?? ""), sel, { timeout: 30000 })
+            .then(() => true)
+            .catch(() => false);
+          if (!answered) problems.push(`desktop /: the ${fig} figure did not answer from the page's engine`);
+        }
       }
     }
     const notStarted = report.waiting.filter((f) => dynamic.includes(f!));
