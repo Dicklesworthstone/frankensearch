@@ -7,8 +7,6 @@
 //! vector bits and Quill bytes. Either route can build independently seeded
 //! graphs; reusing the selected ANN object address is refused before publication.
 
-#[cfg(test)]
-use frankensearch::native_ann::NativeGenerationVectorSource;
 use frankensearch::native_ann::{
     NativeGenerationQualityCompletionSource, NativeGenerationSource, NativeGenerationTopology,
 };
@@ -17,8 +15,6 @@ use frankensearch_index::generation_root::generation_reader::OpenedGenerationSou
 use frankensearch_index::vector_cohort::VectorCohortCoverage;
 use sha2::{Digest as _, Sha256};
 
-#[cfg(test)]
-use super::PROFILE;
 use super::{
     Arc, BlockingPoolHandle, Cx, Embedder, EmbedderTierTag, FrozenEmbeddingIdentityBundleV1,
     FsviV2IdentityBinding, GenerationAuthorityActionV1, MAX_RECORD_BYTES, Models,

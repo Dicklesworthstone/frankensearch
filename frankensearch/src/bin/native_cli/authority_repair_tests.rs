@@ -1,4 +1,6 @@
-use super::super::{Command, is_command};
+use frankensearch::native_ann::NativeGenerationVectorSource;
+
+use super::super::{Command, PROFILE, is_command};
 use super::*;
 
 fn arguments() -> Vec<String> {
@@ -2493,8 +2495,10 @@ mod lifecycle {
                 let damaged = damage(&cx, &fixture, GenerationComponentRole::Ann, missing);
                 assert!(fixture.selected.open(&cx, DEFAULT_IMAGE_BYTES).is_err());
                 let root = admit_root(&fixture.selected.root).unwrap();
-                let source =
-                    open_vector_source(&cx, &root, &fixture.selected, DEFAULT_IMAGE_BYTES).unwrap();
+                let source = fixture
+                    .selected
+                    .open_recovery_vectors_on_root(&cx, &root, DEFAULT_IMAGE_BYTES)
+                    .unwrap();
                 assert_eq!(source.source().topology(), partial_topology());
                 // Healthy vector membership authorizes this path. Ordinary
                 // complete-coverage source and vector admission must still
@@ -2742,8 +2746,10 @@ mod lifecycle {
             let complete =
                 self::fixture(&cx, NativeGenerationTopology::FullProgressive, true, false).await;
             let root = admit_root(&complete.selected.root).unwrap();
-            let source =
-                open_vector_source(&cx, &root, &complete.selected, DEFAULT_IMAGE_BYTES).unwrap();
+            let source = complete
+                .selected
+                .open_recovery_vectors_on_root(&cx, &root, DEFAULT_IMAGE_BYTES)
+                .unwrap();
             assert!(
                 NativeGenerationVectorSource::admit_partial_quality(
                     &cx,
@@ -2821,8 +2827,10 @@ mod lifecycle {
                 let fixture = fixture(&cx, topology, true, false).await;
                 damage(&cx, &fixture, GenerationComponentRole::Ann, false);
                 let root = admit_root(&fixture.selected.root).unwrap();
-                let source =
-                    open_vector_source(&cx, &root, &fixture.selected, DEFAULT_IMAGE_BYTES).unwrap();
+                let source = fixture
+                    .selected
+                    .open_recovery_vectors_on_root(&cx, &root, DEFAULT_IMAGE_BYTES)
+                    .unwrap();
                 let original_pair = source.source().retained_source().authority_pair();
                 let quality_policy = source
                     .source()
