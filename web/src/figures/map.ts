@@ -186,8 +186,18 @@ export default function mount(root: HTMLElement) {
 
   /* ---------- Labels that follow their files ---------- */
   const MAX_LABELS = () => (width < 640 ? 3 : 5);
-  // Sizes are read once per set of labels, so following the files never forces a layout.
+  // Sizes are read once per set of labels, so following the files never forces a layout. They are read when the
+  // browser has laid the new labels out anyway: a ResizeObserver reports them after the frame's layout and before
+  // it is painted, and they are placed then, in the frame they appear in. (Read straight after the labels were
+  // added, the sizes made the browser lay out the page early, in the middle of the replay's frame.)
   let tags: { el: HTMLElement; i: number; w: number; h: number }[] = [];
+  let sized = false;
+  const measure = new ResizeObserver(() => {
+    measure.disconnect();
+    for (const t of tags) [t.w, t.h] = [t.el.offsetWidth, t.el.offsetHeight];
+    sized = true;
+    place();
+  });
   function setLabels(late = 0) {
     const top = [...shown.entries()].sort((a, b) => a[1].rank - b[1].rank).slice(0, MAX_LABELS());
     const els = top.map(([i, { rank, src }]) => {
@@ -201,9 +211,13 @@ export default function mount(root: HTMLElement) {
       return el;
     });
     labels.replaceChildren(...els);
-    tags = els.map((el, n) => ({ el, i: top[n]![0], w: el.offsetWidth, h: el.offsetHeight }));
+    tags = els.map((el, n) => ({ el, i: top[n]![0], w: 0, h: 0 }));
+    measure.disconnect();
+    sized = !els.length;
+    for (const el of els) measure.observe(el);
   }
   function place() {
+    if (!sized) return;
     const boxes: [number, number, number, number][] = [];
     for (const { el, i, w, h } of tags) {
       let x = projected[i * 4]! + 14;
@@ -358,6 +372,23 @@ export default function mount(root: HTMLElement) {
   });
   canvas.addEventListener("pointerup", () => (drag = null));
   canvas.addEventListener("pointercancel", () => (drag = null));
+  // The tip sits by its file, kept inside the scene, so placing it needs its size. That is the size the browser last
+  // laid it out at, which a ResizeObserver reports after layout and before paint: when new text changes the size, the
+  // tip is placed again before that frame is drawn. (Read straight after the text was set, the size made the browser
+  // lay out the page early, in every pointer move.)
+  let tipW = 0;
+  let tipH = 0;
+  let tipAt = [0, 0];
+  const placeTip = () => {
+    const x = clamp(tipAt[0]! + 16, 8, width - tipW - 8);
+    const y = clamp(tipAt[1]! - tipH - 12, 8, height - tipH - 8);
+    tip.style.transform = `translate(${x}px, ${y}px)`;
+  };
+  new ResizeObserver(() => {
+    if (tip.hidden) return;
+    [tipW, tipH] = [tip.offsetWidth, tip.offsetHeight];
+    placeTip();
+  }).observe(tip);
   canvas.addEventListener("pointermove", (e) => {
     const box = canvas.getBoundingClientRect();
     if (drag) {
@@ -372,9 +403,8 @@ export default function mount(root: HTMLElement) {
     if (i < 0) return;
     const path = map.files[i]!;
     tip.innerHTML = `<b>${short(path)}</b><span>${path.slice(0, path.length - short(path).length)}</span><small>${crate(i)} · ${points[i]![4]} window${points[i]![4] === 1 ? "" : "s"}</small>`;
-    const x = clamp(projected[i * 4]! + 16, 8, width - tip.offsetWidth - 8);
-    const y = clamp(projected[i * 4 + 1]! - tip.offsetHeight - 12, 8, height - tip.offsetHeight - 8);
-    tip.style.transform = `translate(${x}px, ${y}px)`;
+    tipAt = [projected[i * 4]!, projected[i * 4 + 1]!];
+    placeTip();
   });
   canvas.addEventListener("pointerleave", () => (tip.hidden = true));
 

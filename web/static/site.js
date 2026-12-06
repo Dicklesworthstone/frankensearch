@@ -21,18 +21,24 @@ const tied = CSS.supports("animation-timeline", "scroll()");
 let queued = 0;
 let still = 0;
 function progress() {
+  queued = 0;
   const room = document.documentElement.scrollHeight - innerHeight;
   if (bar) bar.style.transform = `scaleX(${room > 0 ? Math.min(1, scrollY / room) : 0})`;
 }
-function scrolled() {
-  queued = 0;
-  document.body.classList.toggle("scrolled", scrollY > 24);
-  if (!tied) return progress();
+function settle() {
   clearTimeout(still);
   still = setTimeout(progress, 100);
 }
-addEventListener("scroll", () => (queued ||= requestAnimationFrame(scrolled)), { passive: true });
-scrolled();
+if (tied) settle();
+else progress();
+addEventListener("scroll", tied ? settle : () => (queued ||= requestAnimationFrame(progress)), { passive: true });
+// The header turns solid once the page is scrolled more than 24 px. A pixel placed just above that line tells, as it
+// leaves the view or comes back, so nothing reads the scroll position while the page scrolls: read in each frame,
+// it made the browser restyle and lay out the page early whenever an animation or a figure had just changed it.
+document.body.classList.toggle("scrolled", scrollY > 24);
+const edge = el("i", { "aria-hidden": "true", style: "position:absolute;top:23px;left:0;width:1px;height:1px;visibility:hidden;pointer-events:none" });
+document.body.append(edge);
+new IntersectionObserver(([e]) => document.body.classList.toggle("scrolled", !e.isIntersecting)).observe(edge);
 
 const menu = $(".menu");
 if (menu) {
@@ -296,27 +302,53 @@ if (rail) {
   const links = $$("a", rail);
   const marks = links.map((a) => document.getElementById(decodeURIComponent(a.hash.slice(1))));
   let now = -1;
-  let waiting = 0;
-  const keep = (link) => {
-    const b = rail.getBoundingClientRect();
-    const l = link.getBoundingClientRect();
-    if (l.top < b.top + 40 || l.bottom > b.bottom - 60) rail.scrollTop += l.top - b.top - b.height * 0.35;
-  };
-  const follow = () => {
-    waiting = 0;
-    let i = -1;
-    for (let j = 0; j < marks.length; j++) {
-      if (!marks[j] || marks[j].getBoundingClientRect().top > 150) break;
-      i = j;
-    }
+  // Marks section i and keeps its link in the rail's view. Everything is read before anything is written: read after
+  // the mark moved, the boxes made the browser restyle early (the mark changes colours only, so they read the same).
+  const show = (i) => {
     if (i === now) return;
+    let to;
+    if (i >= 0) {
+      const b = rail.getBoundingClientRect();
+      const l = links[i].getBoundingClientRect();
+      if (l.top < b.top + 40 || l.bottom > b.bottom - 60) to = rail.scrollTop + l.top - b.top - b.height * 0.35;
+    }
     links[now]?.removeAttribute("aria-current");
     links[i]?.setAttribute("aria-current", "true");
     now = i;
-    if (i >= 0) keep(links[i]);
+    if (to !== undefined) rail.scrollTop = to;
   };
-  addEventListener("scroll", () => (waiting ||= requestAnimationFrame(follow)), { passive: true });
-  follow();
+  // The section being read is the last whose heading has reached 150 px from the top of the view.
+  const upto = (passed) => {
+    let i = -1;
+    for (let j = 0; j < marks.length; j++) {
+      if (!marks[j] || !passed(marks[j])) break;
+      i = j;
+    }
+    return i;
+  };
+  // Once as the page starts, then as headings cross that line: an observer whose root runs from far above the view
+  // down to the line sees each heading as it passes it either way, so no script reads a position while the page
+  // scrolls (read in each frame, the headings' boxes made the browser restyle the page early).
+  show(upto((h) => h.getBoundingClientRect().top <= 150));
+  const above = new Set();
+  let crossing;
+  const watch = () => {
+    crossing?.disconnect();
+    above.clear();
+    crossing = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          if (e.isIntersecting) above.add(e.target);
+          else above.delete(e.target);
+        }
+        show(upto((h) => above.has(h)));
+      },
+      { rootMargin: `1000000px 0px ${150 - innerHeight}px 0px` },
+    );
+    for (const h of marks) if (h) crossing.observe(h);
+  };
+  watch();
+  addEventListener("resize", watch);
 }
 
 // Phones: the manual's contents in a sheet above the dock, opened at the section being read.

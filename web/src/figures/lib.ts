@@ -70,7 +70,7 @@ export function visible(el: Element, on: (shown: boolean) => void) {
 
 /**
  * Whether an element is within a screen of the view. `wait(go)` runs `go` once it is again: as the observer
- * sees it near, or in the scroll event of a jump straight to it, which comes before that frame is drawn.
+ * sees it near, or in the first frame of a jump straight to it, before that frame is drawn.
  * Figures use it to stop drawing far from the view and catch up before they can be seen.
  */
 export function nearby(el: Element) {
@@ -79,16 +79,24 @@ export function nearby(el: Element) {
   let from = 0;
   let to = 0;
   let waiting: (() => void) | null = null;
+  let frame = 0;
   const arrive = () => {
     near = true;
-    removeEventListener("scroll", look);
+    removeEventListener("scroll", scrolled);
+    cancelAnimationFrame(frame);
+    frame = 0;
     const go = waiting;
     waiting = null;
     go?.();
   };
   const look = () => {
+    frame = 0;
     if (scrollY > from && scrollY < to) arrive();
   };
+  // The position is read in an animation frame callback, after the figures have drawn that frame, not in the scroll
+  // event: read there, it made the browser restyle (and often lay out) the page before the frame's animations had
+  // moved, and then a second time for them. Either way `go` runs before the frame is drawn.
+  const scrolled = () => (frame ||= requestAnimationFrame(look));
   new IntersectionObserver(
     ([e]) => {
       if (e!.isIntersecting) return arrive();
@@ -105,7 +113,7 @@ export function nearby(el: Element) {
     },
     wait(go: () => void) {
       waiting = go;
-      addEventListener("scroll", look, { passive: true });
+      addEventListener("scroll", scrolled, { passive: true });
     },
   };
 }

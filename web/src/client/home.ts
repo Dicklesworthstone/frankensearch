@@ -63,18 +63,11 @@ const loops = new IntersectionObserver((entries) => {
 });
 for (const el of document.querySelectorAll(".pipe-map, .live-state")) loops.observe(el);
 
-// Marks the chapter being read in the header.
+// Marks the chapter being read in the header: the one that spans a line 42% of the way down the view.
 const spies = [...document.querySelectorAll<HTMLElement>("[data-spy]")];
 const chapters = [...document.querySelectorAll<HTMLElement>("[data-chapter]")];
 let current = "";
-let queued = 0;
-const spy = () => {
-  queued = 0;
-  const line = innerHeight * 0.42;
-  const hit = chapters.find((c) => {
-    const box = c.getBoundingClientRect();
-    return box.top <= line && box.bottom > line;
-  });
+const mark = (hit: HTMLElement | undefined) => {
   const id = hit?.dataset.chapter ?? "";
   if (id === current) return;
   current = id;
@@ -83,5 +76,28 @@ const spy = () => {
     else a.removeAttribute("aria-current");
   }
 };
-addEventListener("scroll", () => (queued ||= requestAnimationFrame(spy)), { passive: true });
-spy();
+// Once as the page starts, so a page opened partway down is marked before it is first drawn.
+const line = innerHeight * 0.42;
+mark(
+  chapters.find((c) => {
+    const box = c.getBoundingClientRect();
+    return box.top <= line && box.bottom > line;
+  }),
+);
+// Then an observer whose root is that line reports each chapter as it comes to span it or stops, so no script reads
+// a position while the page scrolls (read in each frame, the chapters' boxes made the browser lay out the page early
+// whenever a figure had just changed it). Where two chapters meet on the line, the lower one is the one being read.
+// (The browser puts the line on a whole pixel, so where 42% falls between pixels the marker can change up to a
+// pixel of scrolling away from where the comparison above would change it.)
+const spanning = new Set<Element>();
+const reading = new IntersectionObserver(
+  (entries) => {
+    for (const e of entries) {
+      if (e.isIntersecting) spanning.add(e.target);
+      else spanning.delete(e.target);
+    }
+    mark(chapters.findLast((c) => spanning.has(c)));
+  },
+  { rootMargin: "-42% 0px -58% 0px" },
+);
+for (const c of chapters) reading.observe(c);
