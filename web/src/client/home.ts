@@ -8,7 +8,6 @@ const figures: Record<string, () => Promise<Module>> = {
   live: () => import("../figures/live"),
   classify: () => import("../figures/classify"),
   fuse: () => import("../figures/fuse"),
-  fallback: panels,
   windows: () => import("../figures/windows"),
   identity: panels,
   generations: () => import("../figures/steps"),

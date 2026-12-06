@@ -1,7 +1,7 @@
 import { budgets, classify as classifyQuery, FULL, NAMES } from "../figures/classify";
 import { order, readout, type Doc } from "../figures/fuse";
 import { key, row, SLOW, terms, type Recorded } from "../hits";
-import { chapterClose, chapterOpen, copy, escape, figure, icon, range, section, seg, type Chapter, type Refs } from "../parts";
+import { chapterClose, chapterOpen, escape, figure, icon, range, section, type Chapter, type Refs } from "../parts";
 import data from "../recorded/searches.json";
 import { latency } from "../facts";
 
@@ -13,7 +13,7 @@ export const passes: Chapter = {
   colour: "#c4f135",
   title: "Fast first, *better second*.",
   thesis:
-    "The first pass merges a keyword index with a small, quick embedding model. The second asks a larger model about the leaders and re-ranks them; if it is slow or broken, you keep the first.",
+    "The first pass merges a keyword index with a small, quick embedding model. A larger model then re-ranks the leaders, and the first answer is yours while the second is on its way.",
   glance: [
     ["0.40 ms", "to the first ranking, library median"],
     ["5.5 ms", "to the refined one, both phases"],
@@ -24,7 +24,6 @@ export const passes: Chapter = {
     ["classify", "Read the query"],
     ["fuse", "Merge two rankings"],
     ["refine", "Refine the leaders"],
-    ["fallback", "When a stage fails"],
   ],
 };
 
@@ -146,94 +145,13 @@ const refine = figure({
 <p class="legend"><span class="src keyword">keyword</span><span class="src meaning">meaning</span><span class="src both">both</span><span class="moved"><span class="mv up">↑2</span> promoted by refinement</span><span class="moved"><span class="mv new">new</span> added by refinement</span></p>`,
 });
 
-/* ---------- Failures ---------- */
-type Event = [t: string, phase: string, text: string, tone?: "ok" | "warn" | "bad"];
-const scenarios: [id: string, label: string, events: Event[], outcome: string][] = [
-  [
-    "normal",
-    "Everything works",
-    [
-      ["0.4 ms", "Initial", "Keyword and fast-model rankings merged with RRF.", "ok"],
-      ["5.5 ms", "Refined", "MiniLM re-scored the leaders; its score was blended with the fast one (0.7 to 0.3 on a short file) and merged again.", "ok"],
-    ],
-    "Two rankings. On all three BEIR sets the second scores higher than the first.",
-  ],
-  [
-    "slow",
-    "Quality model too slow",
-    [
-      ["0.4 ms", "Initial", "Delivered as usual.", "ok"],
-      ["500 ms", "RefinementFailed", "`error: SearchTimeout`. The default `quality_timeout_ms` is 500.", "warn"],
-    ],
-    "The caller already holds the Initial results and is told why there is no second ranking.",
-  ],
-  [
-    "missing",
-    "No quality model",
-    [
-      ["0.4 ms", "Initial", "Delivered as usual.", "ok"],
-      ["", "Skipped", "`skip_reason = \"no_quality_embedder\"`. `fsfs doctor` reports `semantic.quality_generation` as a warning.", "warn"],
-    ],
-    "Search works on the first tier until you install the model and re-index.",
-  ],
-  [
-    "fast",
-    "Fast-only by choice",
-    [
-      ["0.4 ms", "Initial", "Delivered as usual.", "ok"],
-      ["", "Skipped", "`skip_reason = \"fast_only\"`, set with `--fast-only` or `FRANKENSEARCH_FAST_ONLY=true`.", "ok"],
-    ],
-    "The lowest latency, at the quality of the first pass.",
-  ],
-  [
-    "lexical",
-    "Keyword index fails",
-    [
-      ["", "Initial", "The vector tiers answer alone; the keyword source contributes nothing.", "warn"],
-      ["", "Refined", "Refinement proceeds on the vector candidates.", "ok"],
-    ],
-    "A broken keyword index lowers ranking quality, and the search still answers.",
-  ],
-  [
-    "vectors",
-    "Fast model fails",
-    [
-      ["", "Initial", "In the library: keyword results only.", "warn"],
-      ["", "Error", "fsfs is stricter. Its hybrid modes require an admitted vector generation and the matching fast model, so it returns a typed error; keyword-only search has to be asked for.", "bad"],
-    ],
-    "No silent downgrade in the shipped CLI.",
-  ],
-];
-const fallback = figure({
-  name: "fallback",
-  todo: "Break one stage and see what the caller receives.",
-  kind: "example",
-  note: "From the README’s failure table. Times are the library’s measured medians and the default deadline.",
-  body: `${seg(
-    "panel",
-    "Scenario",
-    scenarios.map(([id, label]) => [id, label]),
-    "normal",
-  )}${scenarios
-    .map(
-      ([id, , events, outcome], i) =>
-        `<div class="events" data-panel="${id}"${i ? " hidden" : ""}><ol>${events
-          .map(
-            ([t, phase, text, tone]) =>
-              `<li class="${tone ?? ""}"><span class="t num">${t || "·"}</span><b>${escape(phase)}</b><p>${copy(text)}</p></li>`,
-          )
-          .join("")}</ol><p class="outcome">${copy(outcome)}</p></div>`,
-    )
-    .join("")}`,
-});
-
 export const renderPasses = (ref: Refs) =>
   chapterOpen(passes) +
   section({
     id: "pipeline",
     eyebrow: "The whole path",
     title: "One query, *two answers*.",
-    kicker: "Two searches run side by side and merge into a first ranking. A stronger model then re-ranks the leaders.",
+    kicker: "Two searches run side by side and merge into a first ranking, yours before the second pass starts. A stronger model then re-ranks the leaders.",
     more: ["Architecture", "Architecture Breakdown"],
     body: pipeline,
     ref,
@@ -264,20 +182,9 @@ export const renderPasses = (ref: Refs) =>
     eyebrow: "Step 3 · Refine the leaders",
     title: "A second opinion *on the top results*.",
     kicker:
-      "The quality model re-scores the leaders and its score is blended 70/30 with the fast one (less on long files). Here the first pass missed `rrf.rs`, the file that does the merging; refinement put it fourth.",
+      "The quality model re-scores the leaders and carries up to 70% of the blend. On this search it lifted `rrf.rs`, the file that does the merging, into fourth place.",
     more: ["Score blending", "2. Two-Tier Score Blending"],
     body: refine,
-    ref,
-  }) +
-  section({
-    id: "fallback",
-    eyebrow: "When a stage fails",
-    title: "The first answer *stays*.",
-    kicker:
-      "The first ranking is delivered before the expensive work starts, so a slow or missing model costs the refinement and nothing else. Every failure has a typed reason.",
-    more: ["Failure modes", "Failure Modes and Degradation Behavior"],
-    body: fallback,
-    layout: "split",
     ref,
   }) +
   chapterClose;

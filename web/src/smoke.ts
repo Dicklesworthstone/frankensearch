@@ -67,7 +67,7 @@ for (const size of sizes) {
         .slice(0, 5)
         .map((el) => `${el.tagName.toLowerCase()}.${el.className}`),
     }), size.width);
-    const dynamic = ["map", "live", "replay", "classify", "fuse", "fallback", "windows", "identity", "generations", "formats", "explain"];
+    const dynamic = ["map", "live", "replay", "classify", "fuse", "windows", "identity", "generations", "formats", "explain"];
     // The live demo: the engine starts and answers; on the desktop pass, the model loads too.
     if (path === "/") {
       const engine = await page
