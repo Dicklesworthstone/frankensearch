@@ -9,6 +9,7 @@ import { corpus } from "./corpus";
 import { docsDock, docsPage, manual, readme, ref, version } from "./docs";
 import { LIMIT, RRF_K } from "./figures/live";
 import { home, homeNav } from "./home";
+import { hashed } from "./media";
 import { fetchModel, serveModel } from "./models";
 import { stdCorpus } from "./std";
 import { origin, shell, type Shell } from "./layout";
@@ -28,6 +29,7 @@ const hash = (data: string | Uint8Array) => Bun.hash(data).toString(16).padStart
 const versions = new Map<string, string>();
 /** A static file's address, with its content hash so that a deploy never mixes two versions. */
 function asset(file: string) {
+  hashed.add(file);
   if (!versions.has(file)) versions.set(file, `${file}?v=${hash(readFileSync(join(root, "static", file)))}`);
   return versions.get(file)!;
 }
@@ -131,7 +133,9 @@ function share(card: keyof typeof CARDS): Shell["share"] {
   const file = (name: string) => {
     const path = `/media/share/${name}.jpg`;
     const disk = join(root, path);
-    return existsSync(disk) ? `${path}?v=${hash(readFileSync(disk))}` : `${path}`;
+    if (!existsSync(disk)) return path;
+    hashed.add(path);
+    return `${path}?v=${hash(readFileSync(disk))}`;
   };
   return { src: file(card), wide: file(`${card}-wide`), alt: CARDS[card] };
 }
@@ -195,6 +199,11 @@ emit(
     // One directory per pinned model revision, whose files never change.
     "/models/*",
     "  Cache-Control: public, max-age=31536000, immutable",
+    // The stylesheets, site.js and the pictures the pages link with ?v=<content hash>: a new version has a new
+    // address, so a browser need not ask again on the next visit. (Left to the host's default, must-revalidate,
+    // each stylesheet cost a round trip before a returning reader's first paint.) Files linked without a hash,
+    // such as the manual's illustration, keep the default.
+    ...[...hashed].sort().flatMap((path) => [path, "  Cache-Control: public, max-age=31536000, immutable"]),
     "",
   ].join("\n"),
 );

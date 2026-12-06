@@ -6,6 +6,31 @@
   font-weight: 100 900;
   font-display: swap;
 }
+/* Until Inter arrives, text is set in Arial scaled to take Inter's room, so the swap moves nothing: in the system
+   face, ~6% narrower, lines rewrapped when Inter came and the page shifted (0.06 on the manual over a slow
+   connection). The scales were measured over the site's own text (bold text in Arial Bold, which runs nearer Inter's
+   width); the heights are Inter's. The range is the one Inter's file covers, so a character Inter lacks still falls
+   through to the system face, as before. */
+@font-face {
+  font-family: "Inter fallback";
+  src: local("Arial"), local("ArialMT");
+  font-weight: 100 550;
+  size-adjust: 106%;
+  ascent-override: 91.39%;
+  descent-override: 22.76%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Inter fallback";
+  src: local("Arial Bold"), local("Arial-BoldMT");
+  font-weight: 551 900;
+  size-adjust: 101.5%;
+  ascent-override: 95.44%;
+  descent-override: 23.76%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
 @font-face {
   font-family: "JetBrains Mono";
   src: url("/fonts/mono-latin.woff2") format("woff2");
@@ -35,7 +60,7 @@
   --rose: #ff6b7a;
   --coral: #ff8f6b;
   --chapter: var(--lime);
-  --sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --sans: "Inter", "Inter fallback", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   /* The content measure the sister sites use (84rem): 48 px side margins on a 1440 screen. Running text keeps its
      own narrower measures (ledes and kickers at 42 to 46rem). */

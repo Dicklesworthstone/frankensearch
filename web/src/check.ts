@@ -29,6 +29,11 @@ for (const path of new Bun.Glob("**/*.html").scanSync({ cwd: out })) {
         links.add((el.getAttribute("href") ?? el.getAttribute("src"))!);
       },
     })
+    .on("[srcset]", {
+      element(el) {
+        for (const candidate of el.getAttribute("srcset")!.split(",")) links.add(candidate.trim().split(/\s+/)[0]!);
+      },
+    })
     .on("meta[property], meta[name]", {
       element(el) {
         cards.set((el.getAttribute("property") ?? el.getAttribute("name"))!, el.getAttribute("content") ?? "");
@@ -57,11 +62,20 @@ for (const path of new Bun.Glob("**/*.html").scanSync({ cwd: out })) {
   pages.set(url, { links, ids });
 }
 
+// The single files _headers tells browsers to keep for a year: each must be linked only by its hashed address.
+const kept = new Set(
+  readFileSync(join(out, "_headers"), "utf8")
+    .split(/\n(?=\S)/)
+    .filter((rule) => rule.includes("immutable"))
+    .map((rule) => rule.split("\n")[0]!)
+    .filter((path) => !path.includes("*")),
+);
 let checked = 0;
 for (const [from, { links }] of pages) {
   for (const link of links) {
     const dest = new URL(link, origin + from);
     if (dest.origin !== origin) continue;
+    assert(!kept.has(dest.pathname) || /^\?v=\w+$/.test(dest.search), `${from} links to ${link} without its hash, and browsers keep that file for a year`);
     // The canonical on 404.html names the error route, which returns this same page.
     if (from === "/404.html" && dest.pathname === "/404/") continue;
     const found = pages.get(dest.pathname);

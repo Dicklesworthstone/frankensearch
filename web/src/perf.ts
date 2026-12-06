@@ -1,7 +1,7 @@
 /**
  * Measures how smooth the built site is, so a change can be judged by numbers rather than by eye.
  *
- *   bun run build && bun src/perf.ts [runs=3] [report.json] [--trace dir] [--site dir]
+ *   bun run build && bun src/perf.ts [runs=3] [report.json] [--trace dir] [--site dir] [--net fast4g|slow4g]
  *
  * Two profiles: a desktop (1440×900) as is, and a phone (390×844, 3×) with the CPU throttled 4×.
  * Each run measures, in order:
@@ -15,8 +15,9 @@
  * interval is a frame the page could not produce on time. With --trace, the first run of each profile
  * also writes a Chrome trace of the home-page scroll for paint and raster attribution.
  */
-import { mkdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { brotliCompressSync, constants } from "node:zlib";
 import { chromium, type CDPSession, type Page } from "playwright-core";
 
 const root = resolve(import.meta.dir, "..");
@@ -33,13 +34,34 @@ const traceDir = flag("--trace");
 const only = flag("--profile");
 const quick = args.includes("--quick");
 const extraCss = flag("--css");
+// --net fast4g|slow4g throttles the network as DevTools' presets do (latency per request, shared bandwidth), and the
+// server then sends text, scripts, JSON and the engine's wasm brotli-compressed at the quality frankensearch.com's host
+// uses (sizes within 1% of production's), so the bytes on the wire are the real ones. Localhost otherwise: HTTP/1.1,
+// six connections, no server-side priorities.
+const NETS = {
+  fast4g: { latency: 60 * 2.75, downloadThroughput: (9e6 / 8) * 0.9, uploadThroughput: (1.5e6 / 8) * 0.9 },
+  slow4g: { latency: 150 * 3.75, downloadThroughput: (1.6e6 / 8) * 0.9, uploadThroughput: (750e3 / 8) * 0.9 },
+} as const;
+const net = flag("--net") as keyof typeof NETS | undefined;
+if (net && !NETS[net]) throw new Error(`--net ${net}: fast4g or slow4g`);
+const compressed = new Map<string, Uint8Array<ArrayBuffer>>();
+const brotli = (path: string) => {
+  let body = compressed.get(path);
+  if (!body) compressed.set(path, (body = new Uint8Array(brotliCompressSync(readFileSync(path), { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } }))));
+  return body;
+};
 
 const server = Bun.serve({
   port: 0,
   fetch(req) {
     let path = join(out, decodeURIComponent(new URL(req.url).pathname));
     if (statSync(path, { throwIfNoEntry: false })?.isDirectory()) path = join(path, "index.html");
-    return statSync(path, { throwIfNoEntry: false })?.isFile() ? new Response(Bun.file(path)) : new Response(Bun.file(join(out, "404.html")), { status: 404 });
+    const found = statSync(path, { throwIfNoEntry: false })?.isFile();
+    if (!found) path = join(out, "404.html");
+    const file = Bun.file(path);
+    if (net && /^(text\/|application\/(json|wasm|javascript)|image\/svg)/.test(file.type) && /\bbr\b/.test(req.headers.get("accept-encoding") ?? ""))
+      return new Response(brotli(path), { status: found ? 200 : 404, headers: { "content-type": file.type, "content-encoding": "br" } });
+    return new Response(file, { status: found ? 200 : 404 });
   },
 });
 const base = `http://localhost:${server.port}`;
@@ -144,6 +166,10 @@ async function measure(profile: (typeof PROFILES)[number], trace: boolean): Prom
   const cdp = await context.newCDPSession(page);
   await cdp.send("Performance.enable");
   if (profile.cpu > 1) await cdp.send("Emulation.setCPUThrottlingRate", { rate: profile.cpu });
+  if (net) {
+    await cdp.send("Network.enable");
+    await cdp.send("Network.emulateNetworkConditions", { offline: false, ...NETS[net] });
+  }
   const run: Run = {};
 
   // Load.
