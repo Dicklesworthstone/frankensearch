@@ -22,14 +22,18 @@ use frankensearch_index::generation_root::authority_publisher::{
     AUTHORITY_PUBLISHER_LOCK_BYTES_V1, AttemptPermitV1, ExpectedAuthorityPairV1,
 };
 use frankensearch_index::generation_root::generation_reader::{
-    OpenedGenerationSnapshotV1, SnapshotOpenOutcomeV1, SnapshotRefusalV1,
+    OpenedGenerationSnapshotV1, OpenedGenerationSourceV1, SnapshotOpenOutcomeV1, SnapshotRefusalV1,
+    SourceOpenOutcomeV1, VectorSourceOpenOutcomeV1,
 };
 use frankensearch_index::generation_root::{GenerationRootAnchorLayout, QualifiedGenerationRoot};
 use frankensearch_quill::{DEFAULT_SCHEMA, QuillConfig};
 use serde::{Deserialize, Serialize};
 
-use super::{NativeGenerationSnapshot, NativeGenerationTopology};
-use crate::{Cx, SearchError, SearchResult};
+use super::{
+    NativeGenerationSnapshot, NativeGenerationSource, NativeGenerationTopology,
+    NativeGenerationVectorSource,
+};
+use crate::{Cx, IndexableDocument, SearchError, SearchResult};
 
 /// Publication inputs saved before changing authority, never a claim of success.
 ///
@@ -450,6 +454,171 @@ impl NativeGenerationReceipt {
         self.admit_opened(cx, opened, image_budget_usize(budget)?)
     }
 
+    /// Open the exact expected current source images for an explicit recovery operation.
+    ///
+    /// The returned budget caps the subsequent engine admission. The images
+    /// still need native source admission for the caller's intended topology.
+    ///
+    /// # Errors
+    /// Refuses stale selection, mismatched root or profile, invalid source
+    /// images, exhausted budgets, and cancellation.
+    pub fn open_recovery_source_images_on_root(
+        &self,
+        cx: &Cx,
+        root: &QualifiedGenerationRoot,
+        max_image_bytes: usize,
+    ) -> SearchResult<(Arc<OpenedGenerationSourceV1>, usize)> {
+        self.validate()?;
+        checkpoint(cx)?;
+        let budget = image_budget(max_image_bytes)?.min(self.image_bytes);
+        let opened = root.open_expected_generation_source_for_recovery_with_budget(
+            self.root_id,
+            Self::PROFILE,
+            None,
+            self.authority()?,
+            self.generation,
+            budget,
+        );
+        checkpoint(cx)?;
+        let opened = match opened.map_err(root_error)? {
+            SourceOpenOutcomeV1::Opened(opened) => opened,
+            SourceOpenOutcomeV1::Refused(SnapshotRefusalV1::ExpectedCurrentChanged) => {
+                return Err(invalid(
+                    "expected-current",
+                    "the fixed authority head differs from the trusted receipt",
+                ));
+            }
+            SourceOpenOutcomeV1::Refused(reason) => {
+                return Err(invalid(
+                    "source-admission",
+                    &format!("authority repair source admission refused: {reason:?}"),
+                ));
+            }
+        };
+        if opened.root_id() != self.root_id || opened.profile() != Self::PROFILE {
+            return Err(invalid(
+                "source-profile",
+                "the repair source differs from the selected root or profile",
+            ));
+        }
+        Ok((opened, image_budget_usize(budget)?))
+    }
+
+    /// Admit the current source for export or topology-preserving source repair.
+    ///
+    /// # Errors
+    /// Propagates source admission failures and refuses mismatched topology,
+    /// live-document counts, or absent authenticated partial membership.
+    pub fn open_recovery_source_on_root(
+        &self,
+        cx: &Cx,
+        root: &QualifiedGenerationRoot,
+        max_image_bytes: usize,
+    ) -> SearchResult<NativeGenerationSource> {
+        let (opened, budget) =
+            self.open_recovery_source_images_on_root(cx, root, max_image_bytes)?;
+        let primary = self.binding()?;
+        let quality = self.quality_binding()?;
+        let source = if self.quality_documents.is_some() {
+            NativeGenerationSource::admit_partial_quality(
+                cx,
+                opened,
+                &primary,
+                quality
+                    .as_ref()
+                    .ok_or_else(|| invalid("coverage", "missing partial quality identity"))?,
+                budget,
+            )
+        } else {
+            NativeGenerationSource::admit(cx, opened, &primary, quality.as_ref(), self.tier, budget)
+        };
+        checkpoint(cx)?;
+        let source = source?;
+        if source.topology() != self.topology()
+            || source.metadata().total_documents != self.documents
+        {
+            return Err(invalid(
+                "source-topology",
+                "the repair source differs from the selected topology or document count",
+            ));
+        }
+        Ok(source)
+    }
+
+    /// Admit current recovery source and vectors without opening the ANN image.
+    ///
+    /// # Errors
+    /// Refuses invalid or stale selections, invalid source or vectors, a
+    /// mismatched topology or live-document count, budget exhaustion, and cancellation.
+    pub fn open_recovery_vectors_on_root(
+        &self,
+        cx: &Cx,
+        root: &QualifiedGenerationRoot,
+        max_image_bytes: usize,
+    ) -> SearchResult<NativeGenerationVectorSource> {
+        self.validate()?;
+        checkpoint(cx)?;
+        let budget = image_budget(max_image_bytes)?.min(self.image_bytes);
+        let opened = root.open_expected_generation_vector_source_for_recovery_with_budget(
+            self.root_id,
+            Self::PROFILE,
+            None,
+            self.authority()?,
+            self.generation,
+            budget,
+        );
+        checkpoint(cx)?;
+        let opened = match opened.map_err(root_error)? {
+            VectorSourceOpenOutcomeV1::Opened(opened) => opened,
+            VectorSourceOpenOutcomeV1::Refused(reason) => {
+                return Err(invalid(
+                    "vector-admission",
+                    &format!("authority repair vector admission refused: {reason:?}"),
+                ));
+            }
+        };
+        if opened.source().root_id() != self.root_id || opened.source().profile() != Self::PROFILE {
+            return Err(invalid(
+                "vector-profile",
+                "the retained vectors differ from the selected root or profile",
+            ));
+        }
+        let budget = image_budget_usize(budget)?;
+        let primary = self.binding()?;
+        let quality = self.quality_binding()?;
+        let source = if self.quality_documents.is_some() {
+            NativeGenerationVectorSource::admit_partial_quality(
+                cx,
+                opened,
+                &primary,
+                quality
+                    .as_ref()
+                    .ok_or_else(|| invalid("coverage", "missing partial quality identity"))?,
+                budget,
+            )
+        } else {
+            NativeGenerationVectorSource::admit(
+                cx,
+                opened,
+                &primary,
+                quality.as_ref(),
+                self.tier,
+                budget,
+            )
+        };
+        checkpoint(cx)?;
+        let source = source?;
+        if source.source().topology() != self.topology()
+            || source.source().metadata().total_documents != self.documents
+        {
+            return Err(invalid(
+                "vector-topology",
+                "the retained vectors differ from the selected topology or document count",
+            ));
+        }
+        Ok(source)
+    }
+
     /// Bind an already retained complete closure to this validated receipt.
     ///
     /// The closure must select this exact root identity and authority. Every
@@ -581,6 +750,45 @@ impl NativeGenerationReceipt {
         let snapshot = self.admit_opened(cx, opened, image_budget_usize(target_budget)?)?;
         checkpoint(cx)?;
         Ok((root, Arc::new(snapshot)))
+    }
+
+    /// Read the complete current inventory from this receipt for a model-free export.
+    ///
+    /// A current selection admits the authoritative lexical and metadata images.
+    /// Older partial generations with no declared quality membership must also
+    /// prove it from healthy retained vectors. For historical export, use
+    /// [`Self::open_read_selection`] and read source from the admitted snapshot.
+    ///
+    /// # Errors
+    /// Refuses stale or invalid selections, invalid source images, unproven
+    /// partial membership, insufficient budgets, and cancellation. No partial
+    /// inventory is returned.
+    pub fn export_current_source_documents(
+        &self,
+        cx: &Cx,
+        max_image_bytes: usize,
+        max_source_bytes: usize,
+    ) -> SearchResult<Vec<IndexableDocument>> {
+        self.validate()?;
+        checkpoint(cx)?;
+        let root = admit_root(&self.root)?;
+        match self.open_recovery_source_on_root(cx, &root, max_image_bytes) {
+            Ok(source) => source.source_documents(cx, max_source_bytes),
+            Err(SearchError::InvalidConfig {
+                ref field,
+                ref value,
+                ..
+            }) if self.quality_documents.is_some()
+                && field == "native_ann.generation.source-recovery"
+                && value == "quality-membership-required" =>
+            {
+                // Only missing legacy coverage evidence authorizes a second
+                // open. It still proves the same exact head and generation.
+                let vectors = self.open_recovery_vectors_on_root(cx, &root, max_image_bytes)?;
+                vectors.source().source_documents(cx, max_source_bytes)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 

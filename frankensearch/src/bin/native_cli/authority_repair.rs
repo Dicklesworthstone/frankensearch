@@ -7,21 +7,22 @@
 //! vector bits and Quill bytes. Either route can build independently seeded
 //! graphs; reusing the selected ANN object address is refused before publication.
 
+#[cfg(test)]
+use frankensearch::native_ann::NativeGenerationVectorSource;
 use frankensearch::native_ann::{
     NativeGenerationQualityCompletionSource, NativeGenerationSource, NativeGenerationTopology,
-    NativeGenerationVectorSource,
 };
 use frankensearch_core::generation::{GenerationComponentRole, GenerationManifest};
-use frankensearch_index::generation_root::generation_reader::{
-    OpenedGenerationSourceV1, SourceOpenOutcomeV1, VectorSourceOpenOutcomeV1,
-};
+use frankensearch_index::generation_root::generation_reader::OpenedGenerationSourceV1;
 use frankensearch_index::vector_cohort::VectorCohortCoverage;
 use sha2::{Digest as _, Sha256};
 
+#[cfg(test)]
+use super::PROFILE;
 use super::{
     Arc, BlockingPoolHandle, Cx, Embedder, EmbedderTierTag, FrozenEmbeddingIdentityBundleV1,
     FsviV2IdentityBinding, GenerationAuthorityActionV1, MAX_RECORD_BYTES, Models,
-    NativeBuildRetrieval, NativeBuiltExactGeneration, NativeIndexBuilder, Options, PROFILE,
+    NativeBuildRetrieval, NativeBuiltExactGeneration, NativeIndexBuilder, Options,
     PreparedPublication, PublicationOptions, QualifiedGenerationRoot, QueryMode, Receipt,
     ReceiptQueryMode, Result, SCHEMA, Write, WriterIdentityV1, admit_root, annotate_retrieval, bad,
     checkpoint, emit, execution_context, load_authority_models, new_generation, new_path,
@@ -228,7 +229,7 @@ where
     let (built, prepared, model_migrated) = if options.repair_vectors.reuse_vectors {
         // This branch never invokes the loader or exports the retained corpus.
         // Actual source/vector bytes, not the selected graph, authorize repair.
-        let source = open_vector_source(cx, &root, &selected, options.max_image_bytes)?;
+        let source = selected.open_recovery_vectors_on_root(cx, &root, options.max_image_bytes)?;
         source.source().authority().next_sequence()?;
         let built = source.rebuild(
             cx,
@@ -261,7 +262,11 @@ where
                 options.max_image_bytes,
             )?)
         } else {
-            SourceRepair::Preserve(open_source(cx, &root, &selected, options.max_image_bytes)?)
+            SourceRepair::Preserve(selected.open_recovery_source_on_root(
+                cx,
+                &root,
+                options.max_image_bytes,
+            )?)
         };
         let facts = source.facts(cx)?;
         facts.retained.head().authority.next_sequence()?;
@@ -378,179 +383,6 @@ where
     })
 }
 
-fn open_vector_source(
-    cx: &Cx,
-    root: &QualifiedGenerationRoot,
-    selected: &Receipt,
-    max_image_bytes: usize,
-) -> Result<NativeGenerationVectorSource> {
-    selected.validate()?;
-    checkpoint(cx)?;
-    let budget = u64::try_from(max_image_bytes)?.min(selected.image_bytes);
-    let opened = root.open_expected_generation_vector_source_for_recovery_with_budget(
-        selected.root_id,
-        PROFILE,
-        None,
-        selected.authority()?,
-        selected.generation,
-        budget,
-    );
-    checkpoint(cx)?;
-    let opened = match opened? {
-        VectorSourceOpenOutcomeV1::Opened(opened) => opened,
-        VectorSourceOpenOutcomeV1::Refused(reason) => {
-            return Err(bad(&format!(
-                "authority repair vector admission refused: {reason:?}"
-            )));
-        }
-    };
-    if opened.source().root_id() != selected.root_id || opened.source().profile() != PROFILE {
-        return Err(bad(
-            "the retained vectors differ from the selected root or profile",
-        ));
-    }
-    let primary = selected.binding()?;
-    let quality = selected.quality_binding()?;
-    let source = match selected.topology() {
-        NativeGenerationTopology::PartialQuality { .. } => {
-            NativeGenerationVectorSource::admit_partial_quality(
-                cx,
-                opened,
-                &primary,
-                quality
-                    .as_ref()
-                    .ok_or_else(|| bad("missing partial quality identity"))?,
-                usize::try_from(budget)?,
-            )
-        }
-        _ => NativeGenerationVectorSource::admit(
-            cx,
-            opened,
-            &primary,
-            quality.as_ref(),
-            selected.tier,
-            usize::try_from(budget)?,
-        ),
-    };
-    checkpoint(cx)?;
-    let source = source?;
-    if source.source().topology() != selected.topology()
-        || source.source().metadata().total_documents != selected.documents
-    {
-        return Err(bad(
-            "the retained vectors differ from the selected topology or document count",
-        ));
-    }
-    Ok(source)
-}
-
-/// Admit exactly the components that prove this receipt's selected source.
-/// Authenticated partial membership permits source rescue without vector or
-/// graph images. Older partial metadata still requires its healthy retained
-/// quality rows; no other source admission failure authorizes that fallback.
-pub(super) fn export_documents(
-    cx: &Cx,
-    root: &QualifiedGenerationRoot,
-    selected: &Receipt,
-    max_image_bytes: usize,
-    max_source_bytes: usize,
-) -> Result<Vec<frankensearch::IndexableDocument>> {
-    match open_source(cx, root, selected, max_image_bytes) {
-        Ok(source) => Ok(source.source_documents(cx, max_source_bytes)?),
-        Err(error)
-            if selected.quality_documents.is_some()
-                && matches!(
-                    error.downcast_ref::<frankensearch::SearchError>(),
-                    Some(frankensearch::SearchError::InvalidConfig { field, value, .. })
-                        if field == "native_ann.generation.source-recovery"
-                            && value == "quality-membership-required"
-                ) =>
-        {
-            // A missing historical declaration does not establish coverage.
-            // Reopen only the same expected authority and independently prove
-            // its subset from healthy vectors; never follow a newer selection.
-            let vectors = open_vector_source(cx, root, selected, max_image_bytes)?;
-            Ok(vectors.source().source_documents(cx, max_source_bytes)?)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn open_source_capability(
-    cx: &Cx,
-    root: &QualifiedGenerationRoot,
-    selected: &Receipt,
-    max_image_bytes: usize,
-) -> Result<(Arc<OpenedGenerationSourceV1>, usize)> {
-    selected.validate()?;
-    checkpoint(cx)?;
-    let budget = u64::try_from(max_image_bytes)?.min(selected.image_bytes);
-    let opened = root.open_expected_generation_source_for_recovery_with_budget(
-        selected.root_id,
-        PROFILE,
-        None,
-        selected.authority()?,
-        selected.generation,
-        budget,
-    );
-    checkpoint(cx)?;
-    let opened = match opened? {
-        SourceOpenOutcomeV1::Opened(opened) => opened,
-        SourceOpenOutcomeV1::Refused(reason) => {
-            return Err(bad(&format!(
-                "authority repair source admission refused: {reason:?}"
-            )));
-        }
-    };
-    if opened.root_id() != selected.root_id || opened.profile() != PROFILE {
-        return Err(bad(
-            "the repair source differs from the selected root or profile",
-        ));
-    }
-    Ok((opened, usize::try_from(budget)?))
-}
-
-fn open_source(
-    cx: &Cx,
-    root: &QualifiedGenerationRoot,
-    selected: &Receipt,
-    max_image_bytes: usize,
-) -> Result<NativeGenerationSource> {
-    let (opened, budget) = open_source_capability(cx, root, selected, max_image_bytes)?;
-    let primary = selected.binding()?;
-    let quality = selected.quality_binding()?;
-    let source = if selected.quality_documents.is_some() {
-        NativeGenerationSource::admit_partial_quality(
-            cx,
-            opened,
-            &primary,
-            quality
-                .as_ref()
-                .ok_or_else(|| bad("missing partial quality identity"))?,
-            budget,
-        )
-    } else {
-        NativeGenerationSource::admit(
-            cx,
-            opened,
-            &primary,
-            quality.as_ref(),
-            selected.tier,
-            budget,
-        )
-    };
-    checkpoint(cx)?;
-    let source = source?;
-    if source.topology() != selected.topology()
-        || source.metadata().total_documents != selected.documents
-    {
-        return Err(bad(
-            "the repair source differs from the selected topology or document count",
-        ));
-    }
-    Ok(source)
-}
-
 fn open_quality_completion_source(
     cx: &Cx,
     root: &QualifiedGenerationRoot,
@@ -562,7 +394,8 @@ fn open_quality_completion_source(
             "quality-completing repair requires a partial-quality selection",
         ));
     }
-    let (opened, budget) = open_source_capability(cx, root, selected, max_image_bytes)?;
+    let (opened, budget) =
+        selected.open_recovery_source_images_on_root(cx, root, max_image_bytes)?;
     let quality = selected
         .quality_binding()?
         .ok_or_else(|| bad("partial-quality repair requires its independent quality identity"))?;

@@ -357,6 +357,7 @@ fn authority_diagnostics_refuse_invalid_inputs_corruption_and_cancellation_witho
         assert_eq!(file_bytes(&fixture.root_path), before);
 
         let snapshot = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+        let expected_documents = snapshot.source_documents(&cx, IMAGE_BUDGET).unwrap();
         let vector_receipt = snapshot
             .retained_snapshot()
             .manifest()
@@ -390,6 +391,49 @@ fn authority_diagnostics_refuse_invalid_inputs_corruption_and_cancellation_witho
             corrupt,
             "diagnostics cannot repair or publish"
         );
+
+        let export = diagnostic_runtime(&fixture, CliCommand::Export);
+        export
+            .run_authority_export_with_writer(&cx, &mut output)
+            .await
+            .unwrap();
+        let exported: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            serde_json::json!(exported),
+            serde_json::json!(expected_documents)
+        );
+        assert_eq!(file_bytes(&fixture.root_path), corrupt);
+
+        let lexical_receipt = snapshot
+            .retained_snapshot()
+            .manifest()
+            .components()
+            .iter()
+            .find(|(role, _)| *role == GenerationComponentRole::Lexical)
+            .unwrap()
+            .1;
+        let lexical_path = fixture.root_path.join(component_object_name_v1(
+            GenerationComponentRole::Lexical,
+            lexical_receipt.sha256,
+        ));
+        let mut damaged = fs::read(&lexical_path).unwrap();
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::set_permissions(&lexical_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&lexical_path, damaged).unwrap();
+        fs::set_permissions(&lexical_path, fs::Permissions::from_mode(0o400)).unwrap();
+        let unreadable_source = file_bytes(&fixture.root_path);
+        output.clear();
+        assert!(
+            export
+                .run_authority_export_with_writer(&cx, &mut output)
+                .await
+                .is_err()
+        );
+        assert!(output.is_empty());
+        assert_eq!(file_bytes(&fixture.root_path), unreadable_source);
         assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
     });
 }

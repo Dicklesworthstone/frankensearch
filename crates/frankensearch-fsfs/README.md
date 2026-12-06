@@ -243,9 +243,13 @@ Export writes raw JSONL to stdout and diagnostics to stderr. The default
 16 MiB budget covers retained source and encoded output. The limit can be
 raised to 64 MiB, the retained input limit for replacement. To export a
 historical selection, give its receipt to `--authority-receipt` and add
-`--authority-current-receipt HEAD` to prove its ancestry. Export loads no
-models. Make a copy at `/data/inventory.jsonl`, remove the rows you want to
-prune, and review the copy before submitting it.
+`--authority-current-receipt HEAD` to prove its ancestry. Historical export
+requires both complete snapshots. Current export can recover authenticated
+source from valid lexical and metadata images after vector or ANN damage.
+Older partial-quality selections without an authenticated membership declaration
+also need healthy retained vectors. Export loads no models. Make a copy at
+`/data/inventory.jsonl`, remove the rows you want to prune, and review the copy
+before submitting it.
 
 ```bash
 fsfs append-batch --authority-replace-source --file /data/inventory.jsonl \

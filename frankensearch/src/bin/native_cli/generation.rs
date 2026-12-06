@@ -2312,11 +2312,8 @@ fn export(cx: &Cx, options: &Options, output: &mut impl Write) -> Result<()> {
         )?;
         snapshot.source_documents(cx, options.max_source_bytes)?
     } else {
-        let root = admit_root(&receipt.root)?;
-        repair::export_documents(
+        receipt.export_current_source_documents(
             cx,
-            &root,
-            &receipt,
             options.max_image_bytes,
             options.max_source_bytes,
         )?

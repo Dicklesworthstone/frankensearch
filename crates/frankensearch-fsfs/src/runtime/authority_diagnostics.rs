@@ -313,9 +313,17 @@ impl FsfsRuntime {
                     "source exceeds the inventory document limit",
                 ));
             }
-            let (_root, snapshot) =
-                receipt.open_read_selection(&context, current.as_deref(), max_image_bytes)?;
-            let documents = snapshot.source_documents(&context, max_source_bytes)?;
+            let documents = if current.is_some() {
+                let (_root, snapshot) =
+                    receipt.open_read_selection(&context, current.as_deref(), max_image_bytes)?;
+                snapshot.source_documents(&context, max_source_bytes)?
+            } else {
+                receipt.export_current_source_documents(
+                    &context,
+                    max_image_bytes,
+                    max_source_bytes,
+                )?
+            };
             encode_native_inventory(&context, &documents, max_source_bytes)
         };
         let inventory = if cx.blocking_pool_handle().is_some() {
