@@ -37,24 +37,22 @@ async function mount(el: HTMLElement) {
 // until the page moves. The first scroll or resize puts them back from its event, which the browser fires before it
 // works out that frame's intersections, so each is still reported in the frame it would have been. (They go back at
 // the end of their observer's list, where they were: only the last of its targets, in page order, are taken out.)
-// A gate watching the nearest of them puts them back too if the page above them grows instead.
+// If the page above them shrinks instead, a gate watching the nearest of them puts them back half a screen early.
 const parked: [IntersectionObserver, Element][] = [];
 let settled = false;
+let gate: IntersectionObserver | undefined;
 // When the page last scrolled or resized before anything was parked. (A phone gets a resize as the page opens.)
 let moved = -1;
 const unpark = () => {
   settled = true;
   removeEventListener("scroll", onMove);
   removeEventListener("resize", onMove);
-  gate.disconnect();
+  gate?.disconnect();
   for (const [io, el] of parked.splice(0)) io.observe(el);
 };
 const onMove = (e: Event) => (parked.length ? unpark() : (moved = e.timeStamp));
 addEventListener("scroll", onMove, { passive: true });
 addEventListener("resize", onMove);
-const gate = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && unpark(), {
-  rootMargin: `0px 0px ${Math.round(innerHeight / 2) + 900}px 0px`,
-});
 /**
  * Called with an observer's first report, which holds every target it was given (`held`), in page order. Nothing is
  * parked if the page has moved since the report was worked out: its places would be out of date.
@@ -70,6 +68,10 @@ function park(io: IntersectionObserver, entries: IntersectionObserverEntry[], he
     io.unobserve(e.target);
     parked.push([io, e.target]);
   }
+  // Its margin reaches half a screen past the farthest the observers look; the targets start a screen past it.
+  gate ??= new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && unpark(), {
+    rootMargin: `0px 0px ${Math.round(innerHeight / 2) + 900}px 0px`,
+  });
   gate.observe(rest.reduce((a, b) => (b.boundingClientRect.top < a.boundingClientRect.top ? b : a)).target);
 }
 // Once both observers have reported, with nothing parked there is nothing left to listen for.
