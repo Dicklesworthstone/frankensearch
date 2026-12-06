@@ -10,7 +10,7 @@
 //! complete native source inventories refuse duplicate IDs.
 //! These are payload/work limits, not a process-wide RSS cap.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read};
 
 use asupersync::Cx;
@@ -36,6 +36,8 @@ const INPUT_LIMITS: InputLimits = InputLimits {
     retained_bytes: 64 * 1024 * 1024,
     documents: 100_000,
 };
+pub(in crate::runtime) const NATIVE_INVENTORY_MAX_BYTES: usize = INPUT_LIMITS.retained_bytes;
+pub(in crate::runtime) const NATIVE_INVENTORY_MAX_DOCUMENTS: u64 = INPUT_LIMITS.documents as u64;
 
 #[derive(Clone, Copy)]
 struct InputLimits {
@@ -62,6 +64,69 @@ fn limit_error(location: impl Into<String>, name: &str, limit: usize) -> SearchE
         location,
         format!("append input exceeds the {name} limit ({limit}); the batch was not applied"),
     )
+}
+
+fn valid_document_id(id: &str) -> bool {
+    !id.trim().is_empty() && !id.contains('\0') && id.len() <= usize::from(u16::MAX)
+}
+
+pub(in crate::runtime) fn inventory_export_error(reason: &str) -> SearchError {
+    SearchError::InvalidConfig {
+        field: "fsfs.authority.export".to_owned(),
+        value: "source".to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+/// Preflight every record against the replacement input limits before making
+/// any JSONL available to the caller. Count escaping and line terminators in
+/// the output budget and reserve the complete, validated stream only once.
+pub(in crate::runtime) fn encode_native_inventory(
+    cx: &Cx,
+    documents: &[IndexableDocument],
+    max_bytes: usize,
+) -> SearchResult<Vec<u8>> {
+    if documents.len() > INPUT_LIMITS.documents {
+        return Err(inventory_export_error(
+            "source exceeds the inventory document limit",
+        ));
+    }
+    let limit = max_bytes.min(NATIVE_INVENTORY_MAX_BYTES);
+    let mut ids = BTreeSet::new();
+    let mut total = 0_usize;
+    for document in documents {
+        retained_search_checkpoint(cx)?;
+        if !valid_document_id(&document.id) || !ids.insert(document.id.as_str()) {
+            return Err(inventory_export_error(
+                "inventory document IDs must be valid and unique",
+            ));
+        }
+        let mut size = EncodedSize {
+            bytes: 0,
+            limit: INPUT_LIMITS.record_bytes,
+        };
+        serde_json::to_writer(&mut size, document)
+            .map_err(|_| inventory_export_error("source exceeds the encoded record byte limit"))?;
+        total = total
+            .checked_add(size.bytes + 1)
+            .filter(|&bytes| bytes <= limit)
+            .ok_or_else(|| inventory_export_error("source exceeds the encoded inventory byte limit"))?;
+    }
+
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(total)
+        .map_err(|_| inventory_export_error("could not reserve the validated inventory output"))?;
+    for document in documents {
+        retained_search_checkpoint(cx)?;
+        serde_json::to_writer(&mut output, document).map_err(|error| SearchError::SubsystemError {
+            subsystem: "fsfs.authority.export.encode",
+            source: Box::new(error),
+        })?;
+        output.push(b'\n');
+    }
+    retained_search_checkpoint(cx)?;
+    Ok(output)
 }
 
 /// Read explicit bodies without interpreting IDs as source paths. Both file
@@ -478,7 +543,7 @@ impl AppendInput {
             (document.id, AppendRecord::Text(document.text))
         };
         retained_search_checkpoint(cx)?;
-        if id.trim().is_empty() || id.contains('\0') || id.len() > usize::from(u16::MAX) {
+        if !valid_document_id(&id) {
             return Err(input_error(
                 location(),
                 "document IDs must be nonblank, contain no reserved NUL byte, and fit the vector record's 65535-byte limit",

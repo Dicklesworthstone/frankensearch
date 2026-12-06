@@ -403,11 +403,14 @@ impl Fixture {
     }
 
     async fn with_documents(cx: &Cx, topology: Topology, source: Vec<IndexableDocument>) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let base = std::env::var_os("FRANKENSEARCH_TEST_TMPDIR")
             .or_else(|| std::env::var_os("HOME"))
             .expect("a qualified test directory or HOME is required");
         let parent = tempfile::Builder::new()
             .prefix("frankensearch-fsfs-authority-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(base)
             .unwrap();
         let root_path = parent.path().join("root");

@@ -149,6 +149,8 @@ pub enum CliCommand {
     AppendBatch,
     /// Soft-delete documents with tombstone markers.
     Delete,
+    /// Export the complete source selected by a native authority receipt.
+    Export,
     /// Merge WAL into main FSVI file.
     Compact,
     /// Start daemon that polls WAL and hot-reloads index.
@@ -178,6 +180,7 @@ impl CliCommand {
         "version",
         "append-batch",
         "delete",
+        "export",
         "compact",
         "daemon",
     ];
@@ -349,8 +352,10 @@ impl CliInput {
     }
 
     pub(crate) fn authority_selection_requested(&self) -> bool {
-        matches!(self.command, CliCommand::Recover | CliCommand::Rollback)
-            || self.authority_receipt.is_some()
+        matches!(
+            self.command,
+            CliCommand::Recover | CliCommand::Rollback | CliCommand::Export
+        ) || self.authority_receipt.is_some()
             || self.authority_current_receipt.is_some()
             || self.authority_target_receipt.is_some()
             || self.authority_mode.is_some()
@@ -393,10 +398,20 @@ impl CliInput {
                 | CliCommand::AppendBatch
                 | CliCommand::Recover
                 | CliCommand::Rollback
+                | CliCommand::Export
         ) {
             Some(
-                "--authority-receipt supports search, status, doctor, append-batch, delete, recover and rollback; explain, indexing, watch, serve and daemon commands are not supported",
+                "--authority-receipt supports search, status, doctor, append-batch, delete, export, recover and rollback; explain, indexing, watch, serve and daemon commands are not supported",
             )
+        } else if self.command == CliCommand::Export && search_options_requested {
+            Some(
+                "authority export writes the complete inventory; query, ranking, filtering and streaming options are not applicable",
+            )
+        } else if self.command == CliCommand::Export
+            && self.format_explicit
+            && self.format != OutputFormat::Jsonl
+        {
+            Some("authority export writes JSONL; use --format jsonl or omit --format")
         } else if self.command != CliCommand::AppendBatch && self.authority_replace_source {
             Some("--authority-replace-source requires authority append-batch")
         } else if self.command != CliCommand::Rollback && rollback_options_requested {
@@ -1356,16 +1371,18 @@ where
             | "--authority-output-receipt"
             | "--authority-work-dir" => {
                 let value = expect_value(&tokens, idx, flag)?;
-                if (matches!(
+                let strict_path_value = matches!(
                     command,
-                    CliCommand::Recover | CliCommand::Rollback | CliCommand::AppendBatch
-                ) || matches!(flag, "--authority-output-receipt" | "--authority-work-dir"))
+                    CliCommand::Recover
+                        | CliCommand::Rollback
+                        | CliCommand::AppendBatch
+                        | CliCommand::Export
+                );
+                if (strict_path_value
+                    || matches!(flag, "--authority-output-receipt" | "--authority-work-dir"))
                     && (value.is_empty()
                         || is_known_cli_flag(value)
-                        || (matches!(
-                            command,
-                            CliCommand::Recover | CliCommand::Rollback | CliCommand::AppendBatch
-                        ) && value.starts_with("--authority-")))
+                        || (strict_path_value && value.starts_with("--authority-")))
                 {
                     return Err(SearchError::InvalidConfig {
                         field: "cli.authority_receipt".into(),
@@ -1727,6 +1744,7 @@ fn parse_command(token: &str) -> SearchResult<CliCommand> {
         "version" | "ver" => Ok(CliCommand::Version),
         "append-batch" | "append" | "ab" => Ok(CliCommand::AppendBatch),
         "delete" | "del" => Ok(CliCommand::Delete),
+        "export" => Ok(CliCommand::Export),
         "compact" => Ok(CliCommand::Compact),
         "daemon" => Ok(CliCommand::Daemon),
         _ => Err(SearchError::InvalidConfig {
@@ -2586,6 +2604,42 @@ mod tests {
             "--authority-work-dir=append-work",
             "--authority-source-high=9",
         ]
+    }
+
+    #[test]
+    fn authority_export_requires_one_receipt_and_a_complete_jsonl_output() {
+        let export = parse_cli_args([
+            "export",
+            "--authority-receipt",
+            "previous.json",
+            "--authority-current-receipt",
+            "current.json",
+            "--format",
+            "jsonl",
+        ])
+        .unwrap();
+        assert_eq!(export.command, CliCommand::Export);
+        assert_eq!(
+            export.authority_receipt,
+            Some(PathBuf::from("previous.json"))
+        );
+        assert_eq!(
+            export.authority_current_receipt,
+            Some(PathBuf::from("current.json"))
+        );
+        assert!(parse_cli_args(["export"]).is_err());
+        for extra in [
+            ["--format", "json"],
+            ["--filter", "lang:rust"],
+            ["--authority-receipt", "duplicate.json"],
+            ["--authority-output-receipt", "unrelated.json"],
+        ] {
+            let args = ["export", "--authority-receipt", "current.json"];
+            assert!(
+                parse_cli_args(args.into_iter().chain(extra)).is_err(),
+                "{extra:?}"
+            );
+        }
     }
 
     #[test]

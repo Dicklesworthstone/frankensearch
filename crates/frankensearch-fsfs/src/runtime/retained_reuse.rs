@@ -44,7 +44,9 @@ use crate::generation_store::{
 #[path = "retained_reuse/append_input.rs"]
 mod append_input;
 pub(super) use append_input::{
-    AppendDocument, read_append_documents, read_native_append_documents,
+    AppendDocument, NATIVE_INVENTORY_MAX_BYTES, NATIVE_INVENTORY_MAX_DOCUMENTS,
+    encode_native_inventory, inventory_export_error, read_append_documents,
+    read_native_append_documents,
 };
 #[path = "retained_reuse/configuration.rs"]
 mod configuration;

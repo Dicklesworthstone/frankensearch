@@ -1325,6 +1325,89 @@ fn authority_field_edits_preserve_deferred_quality_for_sparse_and_complete_input
 }
 
 #[test]
+fn authority_export_round_trips_source_and_refuses_before_writing_partial_jsonl() {
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Full).await;
+        let mut export = fixture.runtime(None, "unused", 10);
+        export.cli_input = CliInput {
+            command: CliCommand::Export,
+            authority_receipt: Some(fixture.receipt_path.clone()),
+            format: OutputFormat::Jsonl,
+            ..CliInput::default()
+        };
+        let mut initial = Vec::new();
+        export
+            .run_authority_export_with_writer(&cx, &mut initial)
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&initial)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(initial.last(), Some(&b'\n'));
+
+        export.cli_input.authority_max_source_bytes = Some(initial.len() - 1);
+        let mut output = Vec::new();
+        let error = export
+            .run_authority_export_with_writer(&cx, &mut output)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("encoded inventory byte limit"));
+        assert!(output.is_empty());
+        export.cli_input.authority_max_source_bytes = Some(initial.len());
+
+        let retained = rows
+            .iter()
+            .find(|row| row["id"] == "quality-leader")
+            .unwrap();
+        let mut edited = retained.clone();
+        edited["title"] = serde_json::json!("Reviewed export title");
+        edited["metadata"] = serde_json::json!({"source": "reviewed export"});
+        let input = fixture.parent.path().join("export-edited.jsonl");
+        write_rows(&input, std::slice::from_ref(&edited));
+        let mut append = append_runtime(&fixture, "export-successor", &input);
+        append.cli_input.authority_replace_source = true;
+        let (result, loads) = run_append(&cx, &append, &fixture, &mut output).await;
+        result.unwrap();
+        assert!(loads.is_empty());
+        assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
+
+        output.clear();
+        assert!(
+            export
+                .run_authority_export_with_writer(&cx, &mut output)
+                .await
+                .is_err()
+        );
+        assert!(output.is_empty());
+        export.cli_input.authority_current_receipt =
+            append.cli_input.authority_output_receipt.clone();
+        export
+            .run_authority_export_with_writer(&cx, &mut output)
+            .await
+            .unwrap();
+        let history: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(history, rows);
+
+        output.clear();
+        export.cli_input.authority_receipt = export.cli_input.authority_current_receipt.take();
+        export
+            .run_authority_export_with_writer(&cx, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output).unwrap(),
+            edited
+        );
+        assert_no_legacy_files(&fixture);
+    });
+}
+
+#[test]
 fn authority_source_replacement_empty_inventory_clears_without_models_then_can_repopulate() {
     run_test_with_cx(|cx| async move {
         for topology in [
