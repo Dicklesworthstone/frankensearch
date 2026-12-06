@@ -15,6 +15,7 @@ import { join, resolve } from "node:path";
 import { chromium, type Page } from "playwright-core";
 import { manual, version } from "./docs";
 import { latency } from "./facts";
+import { WIDE_CENTRE } from "./figures/map";
 import { escape, mark } from "./layout";
 import map from "./recorded/map.json";
 import searches from "./recorded/searches.json";
@@ -112,20 +113,21 @@ interface BoardRow {
   ranks: [number | null, number | null, number | null];
 }
 // Card art: the first recorded search, refined. Its labels keep their ranks and drop the file names: the card's words
-// are the board's. The map sits in a box right of the card's middle, with a transparent page behind it so the card
-// sets the light. The box is under 1000 px wide, so the map centres itself in it as on a phone, and it ends inside the
-// card, so a label near the edge turns to the left of its file instead of running off the card. Its top and bottom
-// run past the card, and its left edge fades out under the veil (`.art` below).
-const ART = { x: 840, width: 700, bleed: 40 };
+// are the board's. The map is drawn as the wide hero draws it, in a 1000×700 box placed so that its centre lands at
+// (x, y × the card's height), with a transparent page behind it so the card sets the light. The box's left edge fades
+// out under the veil (`.art` below).
+const ART = { x: 840, y: 0.48, width: 1000, height: 700 };
 let board: { rows: BoardRow[] } | null = null;
 for (const h of [630, 600]) {
+  const left = ART.x - WIDE_CENTRE.x * ART.width;
+  const top = Math.round(ART.y * h - WIDE_CENTRE.y * ART.height);
   const page = await photograph(
     1200,
     h,
     2,
     "0:refined",
     `.hero{min-height:${h}px!important;height:${h}px}html,body,.hero{background:transparent!important}
-.scene{inset:${-ART.bleed}px auto auto ${ART.x - ART.width / 2}px!important;width:${ART.width}px!important;height:${h + 2 * ART.bleed}px!important}
+.scene{inset:${top}px auto auto ${left}px!important;width:${ART.width}px!important;height:${ART.height}px!important}
 .tag{gap:6px;padding:4px 9px 4px 4px;font-size:14px}.tag b{min-width:26px;height:26px;font-size:14px}.tag span,.tag em{display:none}`,
   );
   await page.screenshot({ path: join(art, `map-${h}.png`), type: "png", omitBackground: true });

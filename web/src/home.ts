@@ -48,7 +48,7 @@ const t = tally(first);
 const hero = () => `
 <section class="hero" aria-labelledby="hero-title" data-fig="map" data-phase="refined">
 <div class="scene">${poster()}<canvas aria-hidden="true"></canvas><div class="labels" aria-hidden="true"></div><div class="tip" hidden></div></div>
-<div class="wrap hero-copy"><p class="pill"><span class="joint on" aria-hidden="true"></span>Hybrid search for Rust<i></i>fsfs ${version}</p>
+<div class="wrap hero-copy"><p class="pill"><span class="joint on" aria-hidden="true"></span>Hybrid search for Rust<i></i><span class="pill-v">fsfs ${version}</span></p>
 <h1 class="d1" id="hero-title">${title("Find it without knowing *what it’s called*.")}</h1>
 <p class="lede">frankensearch ranks files by their words and their meaning, on your own machine. It answers twice: a first ranking right away, then a better one from a stronger model milliseconds later.</p>
 <div class="cta"><a class="btn go" href="#live">Try it in your browser${icon("down")}</a><a class="btn" href="#start">${icon("terminal")}Install fsfs</a></div>

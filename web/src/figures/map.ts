@@ -34,6 +34,9 @@ const pairs = Int32Array.from(edges.flat());
 /** How far the eye is from the map's centre on a wide screen, in map units. Near enough that the near side of the map
  * comes forward and the far side falls back: a dot at the front is drawn about 2.6 times the size of one at the back. */
 const EYE = 2.6;
+/** Where the map's centre sits on a wide screen, as a fraction of the hero's width and height. The poster's crop
+ * (object-position in home.css) and the share cards' art (stills.ts) put it in the same place. */
+export const WIDE_CENTRE = { x: 0.62, y: 0.43 };
 /** The neighbour lines' colour, and its quieter form while a search is lit. */
 const EDGE = "rgba(196, 241, 53, 0.13)";
 const EDGE_SEARCHING = "rgba(196, 241, 53, 0.09)";
@@ -142,11 +145,12 @@ export default function mount(root: HTMLElement) {
     const wide = width >= 1000;
     // Wide: the centre sits right of middle, where the poster's crop puts it (object-position in home.css), and the
     // map spans most of the hero's height, passing behind the copy's edge and the console.
-    const cx = wide ? width * 0.62 : width * 0.5;
-    const cy = wide ? height * 0.43 : height * 0.5;
-    // A phone keeps its map's depth and nearly its old size (0.4): the faster a label's file crosses the screen, the
-    // more often the label moves to a new whole pixel, and on a phone each move rebuilds the page's layers.
-    const radius = wide ? Math.min(width * 0.36, height * 0.5) : Math.min(width, height) * 0.44;
+    const cx = wide ? width * WIDE_CENTRE.x : width * 0.5;
+    const cy = wide ? height * WIDE_CENTRE.y : height * 0.5;
+    // A phone keeps its map's size and depth: the faster a label's file crosses the screen, the more often the label
+    // moves to a new whole pixel, and on a phone each move costs a style recalc and rebuilds the page's layers (a
+    // map 10% larger moved its labels 25% more often).
+    const radius = wide ? Math.min(width * 0.36, height * 0.5) : Math.min(width, height) * 0.4;
     const eye = wide ? EYE : 3.4;
     zoom = wide ? clamp((radius / 360) ** 0.8, 1, 1.45) : 1.05;
     const [sy, cyw, sp, cp] = [Math.sin(yaw), Math.cos(yaw), Math.sin(pitch), Math.cos(pitch)];
