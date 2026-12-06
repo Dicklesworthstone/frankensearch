@@ -8,7 +8,7 @@ import { budgets, classify, type QueryClass } from "./figures/classify";
 import { rrf } from "./figures/fuse";
 import { tally } from "./figures/map";
 import map from "./recorded/map.json";
-import { EXAMPLE, QUALITY_CHARS, QUALITY_WEIGHT, covered, plan } from "./figures/windows";
+import { EXAMPLE, QUALITY_CHARS, QUALITY_WEIGHT, covered, plan, readings, wholeUpTo } from "./figures/windows";
 import { key, type Recorded } from "./hits";
 import explain from "./recorded/explain.json";
 import data from "./recorded/searches.json";
@@ -45,6 +45,25 @@ describe("fast windows", () => {
     const weight = f(f(QUALITY_CHARS / covered(windows)) * f(QUALITY_WEIGHT));
     const quality = explain.ranking.components.find((c) => c.source === "semantic_quality")!;
     expect(weight).toBe(quality.weight);
+  });
+
+  test("every cap embeds a file end to end up to its stated length, and no longer file", () => {
+    const whole = (chars: number, cap: number) => covered(plan(chars, cap)) === chars;
+    for (let cap = 1; cap <= 128; cap++) {
+      const most = wholeUpTo(cap);
+      for (let chars = 1; chars <= most; chars += 97) expect(whole(chars, cap)).toBe(true);
+      expect(whole(most, cap)).toBe(true);
+      for (let chars = most + 1; chars <= most + 12_000; chars += 13) expect(whole(chars, cap)).toBe(false);
+    }
+    expect(wholeUpTo(128)).toBe(230_800);
+  });
+
+  test("the 230 KB preset fills all 128 windows and embeds every character", () => {
+    const r = readings(230_000, 128);
+    expect(r.windows.length).toBe(128);
+    expect(r.cover).toBe("100%");
+    expect(r.size).toBe("2,000");
+    expect(readings(1_800, 128).size).toBe("1,800");
   });
 
   test("a long file is capped, keeping the first and last windows", () => {
@@ -102,7 +121,7 @@ describe("the meaning map", () => {
 });
 
 describe("statements in the copy", () => {
-  test("refinement puts rrf.rs fourth after the first pass missed it", () => {
+  test("refinement lifts rrf.rs, absent from the first ranking, into fourth place", () => {
     const q = queries.find((q) => q.label === "Merging two rankings")!;
     const isRrf = (h: { path: string }) => h.path.endsWith("/rrf.rs");
     expect(q.initial.some(isRrf)).toBe(false);

@@ -1,12 +1,13 @@
 /**
- * fsfs's fast-window plan (`plan_for_chars` in runtime/semantic_windows.rs) and the quality
- * weight it implies (`quality_weight_share`), drawn over a bar that stands for the file.
+ * fsfs's fast-window plan (`plan_for_chars` in runtime/semantic_windows.rs), drawn over a bar
+ * that stands for the file.
  */
 import { $, $$, fmt, segment, slider } from "./lib";
 
 export const WINDOW = 2000;
 export const OVERLAP = 200;
 const STRIDE = WINDOW - OVERLAP;
+/** The quality model's input and full blend weight. The tests use them to check the plan against fsfs's recorded weight. */
 export const QUALITY_CHARS = 2000;
 export const QUALITY_WEIGHT = 0.7;
 /** crates/frankensearch-core/src/traits.rs as fsfs indexed it for the recorded explanation. */
@@ -36,7 +37,11 @@ export function covered(windows: Range[]) {
   }
   return total;
 }
-export const share = (cover: number) => (cover > QUALITY_CHARS ? QUALITY_CHARS / cover : 1);
+/**
+ * The longest file a cap embeds end to end. The first `cap - 1` windows sit at their natural places and the last is
+ * pinned to the file's end, so it can start up to one overlap past the natural place after them.
+ */
+export const wholeUpTo = (cap: number) => (cap <= 1 ? WINDOW : (cap - 1) * STRIDE + WINDOW + OVERLAP);
 
 /** The file-length slider is logarithmic: 0..100 maps to 500..2,000,000 characters. */
 export const LENGTH = { min: 500, max: 2_000_000 };
@@ -48,7 +53,6 @@ export function readings(chars: number, cap: number) {
   const windows = plan(chars, cap);
   const cover = covered(windows);
   const gap = chars - cover;
-  const weight = QUALITY_WEIGHT * share(cover);
   // Rounded down, so a file with a gap never reads as 100%.
   const percent = cover === chars ? "100" : fmt(Math.floor((cover / chars) * 1000) / 10, 1);
   return {
@@ -56,20 +60,18 @@ export function readings(chars: number, cap: number) {
     gap,
     count: fmt(windows.length),
     cover: `${percent}%`,
-    missing: gap ? `${fmt(gap)} chars` : "0",
-    weight: weight.toFixed(weight < 0.01 ? 4 : 3),
-    said: `${fmt(windows.length)} windows cover ${percent}% of ${fmt(chars)} characters. Quality weight ${weight.toFixed(3)}.`,
+    // A file shorter than one window is one window of its own length.
+    size: fmt(Math.max(...windows.map((w) => w.end - w.start))),
+    whole: fmt(wholeUpTo(cap)),
+    said: `${fmt(windows.length)} windows cover ${percent}% of ${fmt(chars)} characters. At this cap, files up to ${fmt(wholeUpTo(cap))} characters are embedded end to end.`,
   };
 }
 /** Where a window sits on the bar. Past a few hundred, windows blur together; the bar still shows where they fall. */
 export const laneStyle = (w: Range, chars: number) =>
   `left:${(w.start / chars) * 100}%;width:max(2px, ${((w.end - w.start) / chars) * 100}%)`;
-/** The width of the quality model's prefix on the bar. */
-export const prefixStyle = (chars: number) => `width:max(3px, ${(Math.min(QUALITY_CHARS, chars) / chars) * 100}%)`;
 
 export default function mount(root: HTMLElement) {
   const lanes = $("[data-lanes]", root);
-  const prefix = $("[data-prefix]", root);
   const end = $("[data-end]", root);
   const said = $("[data-said]", root);
   const reads = Object.fromEntries($$("[data-read]", root).map((r) => [r.dataset.read!, $("b", r)]));
@@ -88,12 +90,10 @@ export default function mount(root: HTMLElement) {
       }),
     );
     lanes.classList.toggle("gappy", r.gap > 0);
-    prefix.setAttribute("style", prefixStyle(chars));
     reads.count!.textContent = r.count;
     reads.cover!.textContent = r.cover;
-    reads.gap!.textContent = r.missing;
-    reads.weight!.textContent = r.weight;
-    root.dataset.gap = r.gap > 0 ? "yes" : "no";
+    reads.size!.textContent = r.size;
+    reads.whole!.textContent = r.whole;
     clearTimeout(timer);
     timer = window.setTimeout(() => (said.textContent = r.said), 400);
   };

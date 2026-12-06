@@ -1631,16 +1631,27 @@ ol.hits {
   list-style: none;
   min-height: 440px;
 }
-.lcol li a {
+/* A row: a link to the item, a button that opens a hybrid result's breakdown, or (your own files) plain. */
+.lhit {
   display: grid;
   grid-template-columns: 20px minmax(0, 1fr);
   gap: 8px;
+  width: 100%;
   padding: 9px 10px;
+  border: 0;
   border-radius: 11px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   transition: background 0.15s;
 }
-.lcol li a:hover,
-.lcol li.lit a {
+button.lhit {
+  cursor: pointer;
+}
+:is(a, button).lhit:hover,
+.lcol li.lit .lhit,
+.lhit[aria-expanded="true"] {
   background: color-mix(in srgb, var(--c) 9%, transparent);
 }
 .lcol .rk {
@@ -1787,6 +1798,486 @@ ol.hits {
 .live-sum b {
   color: var(--lime);
 }
+/* Which collection the demo searches: frankensearch's source, the Rust standard library, your own files. */
+.live-coll {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0 0 14px;
+}
+.live-coll button {
+  display: grid;
+  justify-items: start;
+  align-content: center;
+  gap: 3px;
+  min-width: 0;
+  min-height: 58px;
+  padding: 9px 15px;
+  border-radius: 14px;
+  background: #070a06;
+  text-align: left;
+}
+.live-coll b {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--soft);
+}
+.live-coll small {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--dim);
+}
+.live-coll .sm {
+  display: none;
+}
+.live-coll button[aria-pressed="true"] {
+  color: var(--text);
+  background: color-mix(in srgb, var(--lime) 8%, #070a06);
+  border-color: color-mix(in srgb, var(--lime) 55%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lime) 8%, transparent);
+}
+.live-coll button[aria-pressed="true"] b {
+  color: #fff;
+}
+.live-coll button[aria-pressed="true"] small {
+  color: var(--lime);
+}
+/* Your own files: what was read, and the buttons to read others. */
+.files-ctl button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.files-ctl svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.files-sum {
+  align-self: center;
+  margin-left: 6px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--mute);
+}
+.drop {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  padding: clamp(20px, 3vw, 36px);
+  border-radius: 16px;
+  border: 1.5px dashed color-mix(in srgb, var(--lime) 38%, transparent);
+  background:
+    radial-gradient(42rem 22rem at 50% 0%, rgba(196, 241, 53, 0.07), transparent 70%),
+    #070a06;
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s;
+}
+.drop[hidden] {
+  display: none;
+}
+.live.dragging .drop {
+  border-color: var(--lime);
+  box-shadow: inset 0 0 0 4px color-mix(in srgb, var(--lime) 10%, transparent);
+}
+.drop-in {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  max-width: 36rem;
+  text-align: center;
+}
+.drop-icon {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--lime) 11%, transparent);
+  color: var(--lime);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--lime) 30%, transparent),
+    0 0 34px -8px color-mix(in srgb, var(--lime) 60%, transparent);
+}
+.drop-icon svg {
+  width: 24px;
+  height: 24px;
+}
+.drop p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--soft);
+  text-wrap: pretty;
+}
+.drop .gate-t {
+  font-size: 20px;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  color: #fff;
+}
+.drop-go {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+/* Pasting replaces the invitation with the box. */
+.drop-in:has(> .paste:not([hidden])) > :is(.drop-icon, p:not(.drop-msg), .drop-go) {
+  display: none;
+}
+.paste {
+  display: grid;
+  gap: 10px;
+  width: min(36rem, 100%);
+}
+.paste[hidden] {
+  display: none;
+}
+.paste textarea {
+  width: 100%;
+  min-height: 150px;
+  resize: vertical;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line-2);
+  background: #050705;
+  color: var(--text);
+  font: 13.5px/1.55 var(--mono);
+}
+.paste textarea:focus {
+  outline: none;
+  border-color: var(--lime);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--lime) 12%, transparent);
+}
+.drop .drop-msg {
+  font-size: 13px;
+  color: var(--coral);
+}
+.drop-msg:empty {
+  display: none;
+}
+/* A hybrid result opens to show how it scored: BM25 by word, the meaning similarity, and the fusion sum. */
+.why-hint {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--dim);
+  transition: color 0.15s;
+}
+.why-hint::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+  transition: transform 0.2s var(--ease);
+}
+button.lhit:hover .why-hint,
+button.lhit[aria-expanded="true"] .why-hint {
+  color: var(--lime);
+}
+button.lhit[aria-expanded="true"] .why-hint::after {
+  transform: translateY(1px) rotate(-135deg);
+}
+.lwhy {
+  padding: 2px 8px 12px 38px;
+}
+.lwhy[hidden] {
+  display: none;
+}
+.lwhy-grid {
+  display: grid;
+  gap: 8px;
+}
+.lwhy .why-col {
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: #050705;
+}
+.lwhy .why-col h4 {
+  margin-bottom: 9px;
+  font-size: 12.5px;
+}
+.lwhy .terms li {
+  grid-template-columns: minmax(0, 96px) minmax(0, 1fr) 40px 66px;
+}
+.lwhy .terms .w {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lwhy .why-note {
+  margin-top: 8px;
+  font-size: 12px;
+}
+/* Cosine similarity, on a bar from 0 to 1. */
+.sim.bar {
+  position: relative;
+  display: block;
+  height: 8px;
+  border-radius: 3px;
+  background: rgba(214, 255, 190, 0.05);
+}
+.sim.bar i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--w);
+  border-radius: 3px;
+  background: var(--mn);
+}
+/* The fused score as a share of the most it can be (first in both lists). */
+.rrf {
+  display: flex;
+  height: 8px;
+  margin: 0 0 10px;
+  border-radius: 3px;
+  background: rgba(214, 255, 190, 0.05);
+  overflow: hidden;
+}
+.rrf i {
+  width: var(--w);
+  height: 100%;
+}
+.rrf .ckw {
+  background: var(--kw);
+}
+.rrf .cmn {
+  background: var(--mn);
+}
+.lwhy .tiers {
+  gap: 6px;
+}
+.lwhy .tiers > div {
+  padding-bottom: 6px;
+}
+.lwhy .tiers dt {
+  font-size: 12.5px;
+}
+.lwhy .tiers dt small {
+  font-size: 11px;
+  color: var(--dim);
+}
+.lwhy .tiers dd b {
+  font-size: 13px;
+}
+.lwhy-src {
+  margin-top: 10px;
+}
+/* The examples board: where each search put the right answer, for twelve questions. */
+.boardfig {
+  margin-top: clamp(20px, 2.4vw, 28px);
+}
+.board-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin: 0 0 16px;
+  font-size: 12.5px;
+  color: var(--mute);
+}
+.board-key span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.board-key i {
+  width: 18px;
+  height: 14px;
+  border-radius: 5px;
+  border: 1.5px solid transparent;
+}
+.board-key .ckw {
+  background: color-mix(in srgb, var(--kw) 20%, transparent);
+  border-color: color-mix(in srgb, var(--kw) 45%, transparent);
+}
+.board-key .cmn {
+  background: color-mix(in srgb, var(--mn) 20%, transparent);
+  border-color: color-mix(in srgb, var(--mn) 45%, transparent);
+}
+.board-key .chy {
+  background: var(--lime);
+}
+.board-key .cmiss {
+  border: 1.5px dashed var(--line-3);
+}
+.board-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+.btable {
+  width: 100%;
+  /* The rank columns keep their width at any screen; the question column takes the rest. */
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #070a06;
+}
+.btable caption {
+  padding: 0 2px 10px;
+  text-align: left;
+}
+.btable caption b {
+  display: block;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: #fff;
+}
+.btable caption small {
+  display: block;
+  margin-top: 2px;
+  font-size: 13px;
+  color: var(--mute);
+}
+.btable :is(th, td) {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+.btable tbody tr:last-child > * {
+  border-bottom: 0;
+}
+.btable thead th {
+  padding-block: 10px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-align: center;
+  color: var(--dim);
+}
+.btable thead th:first-child {
+  text-align: left;
+}
+.btable thead th span {
+  letter-spacing: 0;
+  text-transform: none;
+}
+.btable thead .ckw {
+  color: var(--kw);
+}
+.btable thead .cmn {
+  color: var(--mn);
+}
+.btable thead .chy {
+  color: var(--lime);
+}
+.btable tbody th {
+  text-align: left;
+  font-weight: 500;
+}
+.bq {
+  display: block;
+  font-size: 14px;
+  line-height: 1.35;
+  color: var(--text);
+}
+.btable .ba {
+  display: block;
+  margin-top: 2px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+.btable thead th:not(:first-child) {
+  width: 84px;
+}
+.btable tbody :is(th, td) {
+  height: 58px;
+}
+.btable td {
+  text-align: center;
+}
+.btable td.chy {
+  background: color-mix(in srgb, var(--lime) 4%, transparent);
+}
+.rank {
+  display: inline-grid;
+  place-items: center;
+  min-width: 32px;
+  height: 27px;
+  padding: 0 7px;
+  border-radius: 8px;
+  border: 1.5px solid transparent;
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 650;
+  vertical-align: middle;
+}
+.btable .ckw .rank {
+  color: var(--kw);
+  background: color-mix(in srgb, var(--kw) 9%, transparent);
+}
+.btable .cmn .rank {
+  color: var(--mn);
+  background: color-mix(in srgb, var(--mn) 9%, transparent);
+}
+.btable .ckw .rank.podium {
+  background: color-mix(in srgb, var(--kw) 18%, transparent);
+  border-color: color-mix(in srgb, var(--kw) 45%, transparent);
+}
+.btable .cmn .rank.podium {
+  background: color-mix(in srgb, var(--mn) 18%, transparent);
+  border-color: color-mix(in srgb, var(--mn) 45%, transparent);
+}
+.btable .chy .rank {
+  color: var(--lime);
+  background: color-mix(in srgb, var(--lime) 12%, transparent);
+}
+.btable .chy .rank.podium {
+  color: var(--lime-ink);
+  background: var(--lime);
+  box-shadow: 0 0 18px -5px rgba(196, 241, 53, 0.7);
+}
+.btable .rank.miss {
+  background: none;
+  border: 1.5px dashed var(--line-3);
+  box-shadow: none;
+}
+.board-state {
+  margin: 16px 0 0;
+  font-size: 13px;
+  color: var(--mute);
+}
+.board.live .board-state .now,
+.board-state .ghost {
+  color: var(--soft);
+}
+.board.live .board-state .now::before,
+.board-state .ghost::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 9px;
+  border-radius: 50%;
+  vertical-align: 1px;
+  background: var(--lime);
+  box-shadow: 0 0 10px var(--lime);
+}
 /* Until the engine has drawn its first answer, the page holds the same answer, drawn at build time and
    unseen, and the engine's report laid out unseen under "Starting the engine": the demo already has the
    size it will have, so nothing below it moves when the engine starts. Without scripts they stay out. */
@@ -1843,6 +2334,91 @@ html:not(.js) .live[data-pending] .lcol .lt {
   }
   .qclass {
     display: none;
+  }
+  /* Your own files: the invitation takes the place of the columns until something is read. */
+  .live-cols:has(> .drop:not([hidden])) > :is(.lcol, .gate),
+  .live:has(.drop:not([hidden])) .live-tabs {
+    display: none;
+  }
+  .lwhy {
+    padding-left: 8px;
+  }
+}
+@media (max-width: 960px) {
+  .board-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 600px) {
+  .live-coll {
+    gap: 6px;
+  }
+  .live-coll button {
+    min-height: 52px;
+    padding: 7px 10px;
+    border-radius: 12px;
+  }
+  .live-coll b {
+    font-size: 13px;
+  }
+  .live-coll small {
+    font-size: 10.5px;
+  }
+  .live-coll .lg {
+    display: none;
+  }
+  .live-coll .sm {
+    display: inline;
+  }
+  /* The examples scroll sideways in one row instead of stacking down the screen. */
+  .live-chips:not(.files-ctl) {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    margin-inline: calc(-1 * var(--inset));
+    padding-inline: var(--inset);
+    scroll-padding-inline: var(--inset);
+    scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(90deg, transparent, #000 var(--inset), #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(90deg, transparent, #000 var(--inset), #000 calc(100% - 28px), transparent);
+  }
+  .live-chips:not(.files-ctl)::-webkit-scrollbar {
+    display: none;
+  }
+  .live-chips button {
+    flex: none;
+  }
+  .lwhy .terms li {
+    grid-template-columns: minmax(0, 80px) minmax(0, 1fr) 38px 60px;
+  }
+  .drop .gate-t {
+    font-size: 18px;
+  }
+  .drop-go .btn {
+    flex: 1 1 auto;
+  }
+  .btable :is(th, td) {
+    padding: 8px 7px;
+  }
+  .btable tbody th {
+    padding-left: 11px;
+  }
+  .btable thead th {
+    font-size: 9.5px;
+    letter-spacing: 0.03em;
+  }
+  .btable thead th:first-child span {
+    display: none;
+  }
+  .btable thead th:not(:first-child) {
+    width: 60px;
+  }
+  .bq {
+    font-size: 13.5px;
+  }
+  .rank {
+    min-width: 30px;
+    height: 26px;
+    font-size: 12.5px;
   }
 }
 
@@ -2332,87 +2908,6 @@ html:not(.js) .live[data-pending] .lcol .lt {
   }
 }
 
-/* ---------- Failure scenarios ---------- */
-.events ol {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  position: relative;
-}
-.events ol::before {
-  content: "";
-  position: absolute;
-  left: 63px;
-  top: 10px;
-  bottom: 10px;
-  width: 1px;
-  background: var(--line-2);
-}
-.events li {
-  position: relative;
-  display: grid;
-  grid-template-columns: 52px minmax(0, 1fr);
-  column-gap: 24px;
-  padding: 10px 0;
-}
-.events li::before {
-  content: "";
-  position: absolute;
-  left: 58px;
-  top: 16px;
-  width: 11px;
-  height: 11px;
-  border-radius: 50%;
-  background: var(--ink-1);
-  border: 2px solid var(--mute);
-}
-.events li.ok::before {
-  border-color: var(--lime);
-  background: var(--lime);
-}
-.events li.warn::before {
-  border-color: var(--kw);
-}
-.events li.bad::before {
-  border-color: var(--rose);
-  background: var(--rose);
-}
-.events .t {
-  grid-row: span 2;
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--mute);
-  text-align: right;
-  padding-top: 2px;
-}
-.events b {
-  font-family: var(--mono);
-  font-size: 13.5px;
-  font-weight: 600;
-}
-.events li.ok b {
-  color: var(--lime);
-}
-.events li.warn b {
-  color: var(--kw);
-}
-.events li.bad b {
-  color: var(--rose);
-}
-.events p {
-  margin: 4px 0 0;
-  font-size: 14.5px;
-  color: var(--soft);
-}
-.outcome {
-  margin: 14px 0 0;
-  padding: 12px 14px;
-  border-radius: 12px;
-  background: rgba(214, 255, 190, 0.04);
-  font-size: 14.5px;
-  color: var(--text);
-}
-
 /* ---------- Window planner ---------- */
 .planner-controls {
   display: grid;
@@ -2460,30 +2955,14 @@ html:not(.js) .live[data-pending] .lcol .lt {
   top: 23px;
   background: color-mix(in srgb, var(--mn) 45%, transparent);
 }
-.prefix {
-  position: relative;
-  height: 8px;
-  margin-top: 8px;
-  border-radius: 3px;
-  background: var(--violet);
-}
-.prefix span {
-  position: absolute;
-  left: 0;
-  top: 12px;
-  font-size: 12px;
-  color: var(--violet);
-  white-space: nowrap;
-}
 .reads {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
-  margin-top: 34px;
+  margin-top: 18px;
 }
-.planner[data-gap="yes"] [data-read="gap"] b,
-.fig[data-gap="yes"] [data-read="gap"] b {
-  color: var(--rose);
+.reads .read {
+  align-content: start;
 }
 @media (max-width: 760px) {
   .planner-controls {

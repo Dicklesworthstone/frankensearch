@@ -6,9 +6,9 @@ export const trust: Chapter = {
   label: "Index integrity",
   short: "Integrity",
   colour: "#b49cff",
-  title: "It refuses *to guess*.",
+  title: "Right model, *whole index*.",
   thesis:
-    "Vectors from two models look alike and mean nothing together; a half-written index looks fine until a search reads the missing half. frankensearch refuses the first and never shows you the second.",
+    "Every search uses the exact model that built its index and reads a complete index. A new build goes live in one step, once every part of it is sealed.",
   glance: [
     ["8+", "identity fields checked, from tokenizer to pooling"],
     ["0", "half-built indexes a search can open"],
@@ -109,7 +109,7 @@ const steps: Step[] = [
   {
     title: "You edit a file",
     cmd: "fsfs watch ~/notes",
-    text: "The watcher builds g2 beside g1, sharing the keyword segments that didn’t change. Readers can’t select an unsealed generation, so no one sees half of it.",
+    text: "The watcher builds g2 beside g1, sharing the keyword segments that didn’t change. Searches only select sealed generations, so every reader sees a whole index.",
     gens: [
       { id: "g1", state: "sealed", current: true, reader: "search A" },
       { id: "g2", state: "building" },
@@ -125,7 +125,7 @@ const steps: Step[] = [
   },
   {
     title: "A build crashes",
-    text: "The machine loses power while g3 is being written. g3 was never sealed, so it was never selectable: searches carry on with g2.",
+    text: "The machine loses power while g3 is being written. Searches carry on with g2, untouched, because g3 was never sealed.",
     gens: [
       { id: "g1", state: "sealed", prev: true },
       { id: "g2", state: "sealed", current: true },
@@ -134,7 +134,7 @@ const steps: Step[] = [
   },
   {
     title: "Old generations go",
-    text: "The next publication keeps the current generation and its predecessor, the rollback target for `fsfs search --previous`. It removes older ones and abandoned builds, but never a generation that a live reader in any process still holds.",
+    text: "Each publication keeps the current generation and the one before it, for `fsfs search --previous`. Older ones and abandoned builds go once no reader in any process holds them.",
     gens: [
       { id: "g2", state: "sealed", prev: true },
       { id: "g4", state: "sealed", current: true },
@@ -143,7 +143,7 @@ const steps: Step[] = [
   {
     title: "Bytes go bad on disk",
     cmd: "fsfs doctor",
-    text: "Both vector files carry RaptorQ repair sidecars (`index.fsvi.fec`, `quality.fsvi.fec`). `fsfs doctor` checks them and reports the damage.",
+    text: "Both vector files carry RaptorQ repair sidecars (`index.fsvi.fec`, `quality.fsvi.fec`). `fsfs doctor` checks them and finds what needs repair.",
     gens: [
       { id: "g2", state: "sealed", prev: true },
       { id: "g4", state: "sealed", current: true, hurt: true },
@@ -152,7 +152,7 @@ const steps: Step[] = [
   {
     title: "Repaired",
     cmd: "fsfs compact",
-    text: "`fsfs compact` restores the drifted vectors from the sidecar before it merges. Keyword segments carry no sidecar because they rebuild from your files in seconds: a segment that fails its check on open is quarantined and its documents are indexed again.",
+    text: "`fsfs compact` restores the damaged vectors from the sidecar before it merges. Keyword segments rebuild from your files in seconds: one that fails its check on open is set aside and its documents indexed again.",
     gens: [
       { id: "g4", state: "sealed", prev: true },
       { id: "g5", state: "repaired", current: true },
@@ -187,9 +187,9 @@ export const renderTrust = (ref: Refs) =>
   section({
     id: "identity",
     eyebrow: "Model identity",
-    title: "The exact model, *or no search*.",
+    title: "One model, *one vector space*.",
     kicker:
-      "Each vector file records the full identity of the model that wrote it. A query is compared with the index only when every field matches: same-size vectors from other weights look valid and rank nonsense.",
+      "Each vector file records the full identity of the model that wrote it, and a query must match every field. Query and index always share one vector space.",
     more: ["Model choices in the manual", "Opt-in smaller fast models"],
     body: identity,
     ref,
@@ -197,9 +197,9 @@ export const renderTrust = (ref: Refs) =>
   section({
     id: "generations",
     eyebrow: "Complete generations",
-    title: "A whole index, *or the last one*.",
+    title: "Every search reads *a whole index*.",
     kicker:
-      "Keyword segments, both vector tiers and the catalog are sealed as one bundle, and a pointer switches to it only when it is complete. A crash mid-build leaves the previous bundle in service.",
+      "Keyword segments, both vector tiers and the catalog are sealed as one bundle. A pointer switches to it in one step, and the previous bundle answers until then.",
     more: ["Complete generations", "Complete generations (the default for new indexes)"],
     body: generations,
     ref,

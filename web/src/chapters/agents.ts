@@ -1,3 +1,4 @@
+import { EXAMPLE, plan } from "../figures/windows";
 import { repo } from "../layout";
 import { chapterClose, chapterOpen, escape, figure, section, seg, type Chapter, type Refs } from "../parts";
 import explain from "../recorded/explain.json";
@@ -11,7 +12,7 @@ export const agents: Chapter = {
   colour: "#ffb347",
   title: "Output an agent *can act on*.",
   thesis:
-    "Coding agents call `fsfs` like any other command and get stable field names, a stream that delivers the first ranking before the second exists, and the arithmetic behind any result.",
+    "Coding agents call `fsfs` like any other command. They get stable field names, the first ranking as soon as it exists, and the arithmetic behind every result.",
   glance: [
     ["6", "output shapes, from a terminal table to compact TOON"],
     [`${Math.round((formats.ten.compact / formats.ten.json) * 100)}%`, "the size of full JSON that `--compact` sends, at ten hits"],
@@ -71,7 +72,7 @@ const picture = `<div class="why"><p class="why-doc"><span class="micro">Result 
       `<li><span class="w">${escape(t.term)}</span><span class="bar"><i style="--w:${(t.score / top) * 100}%"></i></span><b class="num">${t.score.toFixed(2)}</b><small class="num">${n(t.doc_freq)} files</small></li>`,
   )
   .join("")}</ul><p class="why-note">Rare words count most: “${escape(rare.term)}” appears in ${n(rare.doc_freq)} files, “${escape(common.term)}” in ${n(common.doc_freq)}.</p></section>
-<section class="why-col mn"><h4>Meaning</h4><dl class="tiers"><div><dt>Fast model</dt><dd><b class="num">${fast.normalized_score!.toFixed(3)}</b><small>weight ${fast.weight.toFixed(3)}</small></dd></div><div><dt>Quality model</dt><dd><b class="num">${quality.normalized_score!.toFixed(3)}</b><small>weight ${quality.weight.toFixed(3)}</small></dd></div><div class="sum"><dt>Blend</dt><dd><b class="num">${r.fusion.semantic_score.toFixed(3)}</b></dd></div></dl><p class="why-note">The quality weight is ${quality.weight.toFixed(3)} instead of 0.7: the quality model gets one 2,000-character prefix, about ${Math.round((quality.weight / 0.7) * 100)}% of the text the fast windows cover in this long file.</p></section>
+<section class="why-col mn"><h4>Meaning</h4><dl class="tiers"><div><dt>Fast model</dt><dd><b class="num">${fast.normalized_score!.toFixed(3)}</b><small>weight ${fast.weight.toFixed(3)}</small></dd></div><div><dt>Quality model</dt><dd><b class="num">${quality.normalized_score!.toFixed(3)}</b><small>weight ${quality.weight.toFixed(3)}</small></dd></div><div class="sum"><dt>Blend</dt><dd><b class="num">${r.fusion.semantic_score.toFixed(3)}</b></dd></div></dl><p class="why-note">The fast model compared the query with all ${plan(EXAMPLE, 128).length} windows of this file and kept the best match.</p></section>
 <section class="why-col fuse"><h4>Merge · RRF, K = ${k}</h4><dl class="tiers"><div><dt>Keyword rank ${r.fusion.lexical_rank + 1}</dt><dd><b class="num">${r.fusion.rrf.lexical.toFixed(6)}</b><small>1 / (${k} + ${r.fusion.lexical_rank + 1})</small></dd></div><div><dt>Meaning rank ${r.fusion.semantic_rank + 1}</dt><dd><b class="num">${r.fusion.rrf.vector.toFixed(6)}</b><small>1 / (${k} + ${r.fusion.semantic_rank + 1})</small></dd></div><div class="sum"><dt>Score</dt><dd><b class="num">${r.fusion.fused_score.toFixed(6)}</b></dd></div></dl><p class="why-note">Found by both searches, so it outranks files that one search placed first.</p></section></div></div>`;
 const explainFig = figure({
   name: "explain",
@@ -120,7 +121,7 @@ export const renderAgents = (ref: Refs) =>
     eyebrow: "Output formats",
     title: "One answer, *six shapes*.",
     kicker:
-      "`--format` picks table, JSON, JSONL, TOON or CSV; `--stream` sends each phase as it lands; `--compact` keeps only id, path, score, rank, snippet and line. Full payloads carry a version, `v`.",
+      "`--format` picks table, JSON, JSONL, TOON or CSV. `--stream` sends each phase as it lands, and `--compact` keeps six fields per hit.",
     more: ["Which format to use", "Which output format should agents use?"],
     body: formatFig,
     ref,
@@ -138,7 +139,7 @@ export const renderAgents = (ref: Refs) =>
   section({
     id: "errors",
     eyebrow: "Errors",
-    title: "Failures that say *what to do next*.",
+    title: "Errors that *name the fix*.",
     kicker: `Errors come in the same envelope as results, so an agent can branch on the code and run the suggested next command. See the [Claude Code tutorial](${repo}/blob/main/docs/tutorials/searching-from-claude-code.md).`,
     body: errorFig,
     layout: "split",

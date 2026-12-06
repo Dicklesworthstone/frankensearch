@@ -1,47 +1,108 @@
 /// <reference lib="webworker" />
 /**
  * The live demo's worker: frankensearch's own engine (web/wasm, compiled to wasm32-wasip1) behind a
- * message channel, so indexing and model loading never block the page.
+ * message channel, so indexing, reading files and loading the model never block the page.
+ *
+ * The engine keeps each collection apart (frankensearch's source, the Rust standard library, the reader's
+ * own files), so switching between them costs nothing once each is indexed. The reader's files are read
+ * here, from the File objects the page hands over: nothing leaves the browser.
  *
  * The engine sees a WASI filesystem with one directory, /model, kept in memory. The model's files are
  * fetched, joined from their parts and placed there; the engine then admits them exactly as a native
  * build would (pinned SHA-256, golden-vector certificate) before it embeds anything.
  */
 import { ConsoleStdout, Directory, File, OpenFile, PreopenDirectory, WASI } from "@bjorn3/browser_wasi_shim";
-import { caller, index, search, type Call, type Exports, type Item } from "./bridge";
+import type { Item as SourceItem } from "../corpus";
+import type { StdItem } from "../std";
+import { caller, embed, explain, index, ranks, search, type Call, type Exports } from "./bridge";
+import { asText, fromFile, fromSource, fromStd, FILES, type CollectionId, type Doc } from "./collections";
 
-export type { Item };
+export type ModelFile = { name: string; size: number; parts: string[] };
+/** A file picked, dropped or pasted on the page, with its path inside a picked folder. */
+export type Picked = { path: string; file: Blob };
 export type Request =
-  | { op: "boot"; wasm: string; corpus: string }
-  | { op: "model"; files: { name: string; size: number; parts: string[] }[] }
-  | { op: "search"; q: string; limit: number; k: number }
-  | { op: "explain"; q: string; id: string };
+  | { op: "boot"; wasm: string }
+  | { op: "load"; collection: "source" | "std"; url: string }
+  | { op: "files"; files: Picked[] }
+  | { op: "model"; files: ModelFile[] }
+  | { op: "search"; collection: CollectionId; q: string; limit: number; k: number }
+  | { op: "explain"; collection: CollectionId; q: string; id: string }
+  | { op: "ranks"; collection: CollectionId; rows: { q: string; target: string }[]; limit: number; k: number };
+
+/** What indexing a collection reports; `embedMs` once the model has embedded it. */
+export type Loaded = { docs: number; fetchMs: number; indexMs: number; embedMs: number | null };
+/** What reading the reader's files reports. */
+export type Read = Loaded & { files: number; chars: number; skipped: { binary: number; large: number; over: number } };
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const model = new Directory(new Map());
-let items: Item[] = [];
+const docs: Partial<Record<CollectionId, Doc[]>> = {};
+let modelLoaded = false;
 /** One engine call: text in, JSON out (see bridge.ts). */
 let call: Call;
 
-async function boot(wasm: string, corpus: string) {
+async function boot(wasm: string) {
   const started = performance.now();
   const stdio = [new OpenFile(new File([])), ConsoleStdout.lineBuffered((l) => console.log(l)), ConsoleStdout.lineBuffered((l) => console.warn(l))];
   // The shim logs every file lookup unless told otherwise.
   const wasi = new WASI([], [], [...stdio, new PreopenDirectory("/model", model.contents)], { debug: false });
-  const [module, list] = await Promise.all([
-    WebAssembly.compileStreaming(fetch(wasm)),
-    fetch(corpus).then((r) => r.json() as Promise<Item[]>),
-  ]);
-  const instance = await WebAssembly.instantiate(module, { wasi_snapshot_preview1: wasi.wasiImport });
+  const instance = await WebAssembly.instantiate(await WebAssembly.compileStreaming(fetch(wasm)), { wasi_snapshot_preview1: wasi.wasiImport });
   wasi.initialize(instance as unknown as { exports: { memory: WebAssembly.Memory; _initialize?: () => unknown } });
   call = caller(instance.exports as Exports);
-  items = list;
-  const loaded = performance.now() - started;
-  const indexed = index(call, items);
-  return { items: items.length, loadMs: loaded, indexMs: indexed.ms };
+  return { loadMs: performance.now() - started };
 }
 
-async function loadModel(files: { name: string; size: number; parts: string[] }[], progress: (loaded: number, total: number) => void) {
+/** Indexes a collection, and embeds it at once if the model is already loaded. */
+function put(collection: CollectionId, list: Doc[], fetchMs: number): Loaded {
+  docs[collection] = list;
+  const indexed = index(call, collection, list);
+  const embedded = modelLoaded ? embed(call, collection) : null;
+  return { docs: list.length, fetchMs, indexMs: indexed.ms, embedMs: embedded?.ms ?? null };
+}
+
+async function load(collection: "source" | "std", url: string) {
+  const started = performance.now();
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  const raw = await res.json();
+  const list = collection === "source" ? (raw as SourceItem[]).map(fromSource) : (raw as StdItem[]).map(fromStd);
+  return put(collection, list, performance.now() - started);
+}
+
+/** Reads the reader's text files, cuts them into windows and indexes them as the "files" collection. */
+async function readFiles(files: Picked[]): Promise<Read> {
+  const started = performance.now();
+  const skipped = { binary: 0, large: 0, over: 0 };
+  const list: Doc[] = [];
+  let total = 0;
+  let read = 0;
+  let chars = 0;
+  for (const { path, file } of files) {
+    if (file.size > FILES.maxFileBytes) {
+      skipped.large++;
+      continue;
+    }
+    if (read >= FILES.maxFiles || total + file.size > FILES.maxTotalBytes) {
+      skipped.over++;
+      continue;
+    }
+    const text = file.size ? asText(new Uint8Array(await file.arrayBuffer())) : "";
+    if (text === null) {
+      skipped.binary++;
+      continue;
+    }
+    if (!text.trim()) continue;
+    total += file.size;
+    read++;
+    chars += text.length;
+    list.push(...fromFile(path, text));
+  }
+  // Nothing readable: the files already indexed, if any, stay.
+  if (!list.length) return { docs: 0, fetchMs: performance.now() - started, indexMs: 0, embedMs: null, files: 0, chars: 0, skipped };
+  return { ...put("files", list, performance.now() - started), files: read, chars, skipped };
+}
+
+async function loadModel(files: ModelFile[], progress: (loaded: number, total: number) => void) {
   const total = files.reduce((n, f) => n + f.size, 0);
   let loaded = 0;
   const started = performance.now();
@@ -64,19 +125,31 @@ async function loadModel(files: { name: string; size: number; parts: string[] }[
     model.contents.set(file.name, new File(bytes, { readonly: true }));
   }
   const fetchMs = performance.now() - started;
-  const admitted = call("fs_load_model", "/model");
-  const embedded = call("fs_embed_all");
-  return { ...admitted, fetchMs, embedMs: embedded.ms, docs: embedded.docs };
+  const admitted = call("fs_load_model", "/model") as { id: string; dimension: number; ms: number };
+  modelLoaded = true;
+  // Every collection indexed so far is embedded now; any indexed later embeds itself (put).
+  const embedded: Partial<Record<CollectionId, { docs: number; ms: number }>> = {};
+  for (const c of Object.keys(docs) as CollectionId[]) embedded[c] = embed(call, c);
+  return { ...admitted, fetchMs, embedded };
 }
 
+const listOf = (collection: CollectionId) => {
+  const list = docs[collection];
+  if (!list) throw new Error(`nothing is indexed in ${collection}`);
+  return list;
+};
+
 scope.addEventListener("message", async (event: MessageEvent<{ id: number; request: Request }>) => {
-  const { id, request } = event.data;
+  const { id, request: r } = event.data;
   try {
     let result: unknown;
-    if (request.op === "boot") result = await boot(request.wasm, request.corpus);
-    else if (request.op === "model") result = await loadModel(request.files, (loaded, total) => scope.postMessage({ id, progress: { loaded, total } }));
-    else if (request.op === "search") result = search(call, items, request.q, request.limit, request.k);
-    else result = call("fs_explain", JSON.stringify({ q: request.q, id: request.id }));
+    if (r.op === "boot") result = await boot(r.wasm);
+    else if (r.op === "load") result = await load(r.collection, r.url);
+    else if (r.op === "files") result = await readFiles(r.files);
+    else if (r.op === "model") result = await loadModel(r.files, (loaded, total) => scope.postMessage({ id, progress: { loaded, total } }));
+    else if (r.op === "search") result = search(call, r.collection, listOf(r.collection), r.q, r.limit, r.k);
+    else if (r.op === "explain") result = explain(call, r.collection, r.q, r.id);
+    else result = ranks(call, r.collection, listOf(r.collection), r.rows, r.limit, r.k);
     scope.postMessage({ id, ok: true, result });
   } catch (error) {
     scope.postMessage({ id, ok: false, error: error instanceof Error ? error.message : String(error) });

@@ -1,13 +1,16 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { ConsoleStdout, File, OpenFile, PreopenDirectory, WASI } from "@bjorn3/browser_wasi_shim";
-import { EXAMPLES, type Live } from "./chapters/live";
-import { caller, index, search, type Exports } from "./client/bridge";
+import type { Live } from "./chapters/live";
+import { caller, embed, index, ranks, search, type Exports } from "./client/bridge";
+import { fromSource, fromStd } from "./client/collections";
+import { BOARD, boardRows, EXAMPLES } from "./client/examples";
 import { corpus } from "./corpus";
 import { docsDock, docsPage, manual, readme, ref, version } from "./docs";
 import { LIMIT, RRF_K } from "./figures/live";
 import { home, homeNav } from "./home";
-import { serveModel } from "./models";
+import { fetchModel, serveModel } from "./models";
+import { stdCorpus } from "./std";
 import { origin, shell, type Shell } from "./layout";
 import { icon, title } from "./parts";
 
@@ -66,21 +69,45 @@ const items = corpus();
 const corpusJson = JSON.stringify(items);
 const corpusPath = `/assets/corpus-${hash(corpusJson)}.json`;
 emit(corpusPath, corpusJson);
+// The Rust standard library, fetched only when a reader opens it (or the examples board runs).
+const stdItems = stdCorpus();
+const stdJson = JSON.stringify(stdItems);
+const stdPath = `/assets/std-${hash(stdJson)}.json`;
+emit(stdPath, stdJson);
 const served = await serveModel(emit);
 /**
- * The demo's first question, asked now of the same engine.wasm, corpus and WASI shim the page uses. The page
- * draws this answer unseen, so the demo already has its final size while the engine starts in the browser;
- * the engine then draws the same answer over it (see figures/live.ts).
+ * Asked now of the same engine.wasm, collections, model and WASI shim the page uses:
+ * - the demo's first question, before any model is loaded, as the page first answers it. The page draws this
+ *   answer unseen, so the demo already has its final size while the engine starts in the browser; the engine
+ *   then draws the same answer over it (see figures/live.ts);
+ * - the examples board, with the model loaded, which the page shows until the reader's own engine has run it.
  */
-function firstAnswer(wasm: BufferSource) {
-  const wasi = new WASI([], [], [new OpenFile(new File([])), ConsoleStdout.lineBuffered(() => {}), ConsoleStdout.lineBuffered(() => {}), new PreopenDirectory("/model", new Map())], { debug: false });
+async function askAhead(wasm: BufferSource) {
+  const files = new Map();
+  const wasi = new WASI([], [], [new OpenFile(new File([])), ConsoleStdout.lineBuffered(() => {}), ConsoleStdout.lineBuffered(() => {}), new PreopenDirectory("/model", files)], { debug: false });
   const instance = new WebAssembly.Instance(new WebAssembly.Module(wasm), { wasi_snapshot_preview1: wasi.wasiImport });
   wasi.initialize(instance as never);
   const call = caller(instance.exports as Exports);
-  index(call, items);
-  return search(call, items, EXAMPLES[0]!, LIMIT, RRF_K);
+  const source = items.map(fromSource);
+  index(call, "source", source);
+  const first = search(call, "source", source, EXAMPLES.source[0]!.q, LIMIT, RRF_K);
+  for (const { file, bytes } of (await fetchModel()).files) files.set(file.name, new File(bytes, { readonly: true }));
+  call("fs_load_model", "/model");
+  const std = stdItems.map(fromStd);
+  index(call, "std", std);
+  embed(call, "std");
+  const board = ranks(call, "std", std, boardRows(), BOARD.limit, RRF_K).ranks;
+  // The board's headings say what each group shows; a change to the engine or the docs must not quietly break that.
+  boardRows().forEach((row, i) => {
+    const got = board[i]!;
+    const words = BOARD.groups[0]!.rows.includes(row);
+    const weak = (r: number | null) => r === null || r > 3;
+    if (got.hybrid === null || got.hybrid > 3 || !weak(words ? got.keyword : got.meaning))
+      throw new Error(`The examples board no longer holds for "${row.q}": ${JSON.stringify(got)}`);
+  });
+  return { first, board };
 }
-const first = firstAnswer(engineBytes);
+const ahead = await askAhead(engineBytes);
 const liveAssets: Live = {
   worker,
   wasm,
@@ -88,8 +115,10 @@ const liveAssets: Live = {
   corpus: corpusPath,
   items: items.length,
   crates: new Set(items.map((i) => i.crate)).size,
+  std: { url: stdPath, items: stdItems.length },
   model: { id: served.id, bytes: served.bytes, files: served.files },
-  first,
+  first: ahead.first,
+  board: ahead.board,
 };
 
 /* ---------- Pages ---------- */

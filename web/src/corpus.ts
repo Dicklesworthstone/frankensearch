@@ -34,6 +34,22 @@ const plain = (s: string) =>
     .replace(/\s+/g, " ")
     .trim();
 
+/** How many square brackets a line leaves open, not counting those inside string literals. */
+const depth = (line: string) => {
+  let n = 0;
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quoted) {
+      if (c === "\\") i++;
+      else if (c === '"') quoted = false;
+    } else if (c === '"') quoted = true;
+    else if (c === "[") n++;
+    else if (c === "]") n--;
+  }
+  return n;
+};
+
 export function corpus(): Item[] {
   const items: Item[] = [];
   for (const crate of CRATES) {
@@ -43,12 +59,16 @@ export function corpus(): Item[] {
       const lines = readFileSync(join(dir, file), "utf8").split("\n");
       let doc: string[] = [];
       let inTests = false;
+      /** Brackets still open in an attribute that spans lines, such as `#[instrument(\n  skip(a),\n)]`. */
+      let open = 0;
       lines.forEach((raw, i) => {
         const line = raw.trim();
         if (line.startsWith("#[cfg(test)]")) inTests = true;
         if (inTests) return;
+        if (open > 0) return void (open += depth(line));
         if (line.startsWith("///")) return void doc.push(line.slice(3).trim());
-        if (line.startsWith("#[") || line === "") return;
+        if (line.startsWith("#[")) return void (open = depth(line));
+        if (line === "") return;
         const m = line.match(ITEM);
         const text = plain(doc.join(" "));
         if (m && text.length >= MIN_DOC) {

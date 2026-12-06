@@ -14,7 +14,7 @@ export const start: Chapter = {
     "Install fsfs, fetch the two models, index a folder, search it. Or add the crate and build the same engine into your own program.",
   glance: [
     ["5", "commands from install to a first search"],
-    ["2", "platforms with full archives: Linux x86-64, Apple Silicon"],
+    ["1", "command installs it on Linux or macOS"],
     [String(users.length), "public tools already built on it"],
   ],
   sections: [
@@ -38,8 +38,8 @@ const steps: [label: string, cmd: string, note: string][] = [
 const platforms = figure({
   name: "platforms",
   todo: "Check your platform.",
-  note: "Full archives include both search models’ loaders; lite archives search by keyword only and are installed only when asked for with `--lite`. Elsewhere, `install.sh --native` builds from source with a Rust nightly toolchain.",
-  body: `<table class="plat"><thead><tr><th scope="col">Platform</th><th scope="col">fsfs ${version} archive</th></tr></thead><tbody><tr><th scope="row">Linux x86-64 (glibc 2.39+, Ubuntu 24.04 and later)</th><td class="yes">Full</td></tr><tr><th scope="row">macOS, Apple Silicon</th><td class="yes">Full</td></tr><tr><th scope="row">Linux x86-64 or ARM64 (musl)</th><td>Lite</td></tr><tr><th scope="row">macOS, Intel</th><td>Lite, or build with <code>--native</code></td></tr></tbody></table>`,
+  note: "Full archives carry the loaders for both search models. `install.sh --native` builds both tiers from source with a Rust nightly toolchain.",
+  body: `<table class="plat"><thead><tr><th scope="col">Platform</th><th scope="col">How fsfs ${version} installs</th></tr></thead><tbody><tr><th scope="row">Linux x86-64 (glibc 2.39+, Ubuntu 24.04 and later)</th><td class="yes">Full archive</td></tr><tr><th scope="row">macOS, Apple Silicon</th><td class="yes">Full archive</td></tr><tr><th scope="row">macOS on Intel, and older Linux</th><td class="yes">Built from source with <code>--native</code></td></tr></tbody></table>`,
 });
 
 const features: [flag: string, what: string][] = [
@@ -69,9 +69,9 @@ let (results, metrics) = searcher.search_collect(&cx, "ownership rules", 10).awa
 const library = `<div class="lib"><div class="feat"><p class="micro">Feature flags</p>${command("cargo add frankensearch --features hybrid")}<dl>${features
   .map(([f, what]) => `<div><dt><code>${f}</code></dt><dd>${escape(what)}</dd></div>`)
   .join("")}</dl><p class="aside">${copy(
-  "The default feature set is `hash` only: no downloads, for tests. The workspace builds with Rust nightly, edition 2024.",
+  "Each feature set adds to the one above it. The workspace builds with Rust nightly, edition 2024.",
 )}</p></div><div class="code-card"><p class="micro">Index and search</p><div class="code" data-lang="rust"><pre tabindex="0"><code>${escape(example)}</code></pre><button type="button" class="copy" hidden>Copy</button></div><p class="aside">${copy(
-  "Abridged from the README. An integration test runs the same path with the real models. `cx` is the asupersync capability context your program passes in.",
+  "Abridged from the README; an integration test runs this path with the real models. `cx` is the asupersync capability context your program passes in.",
 )}</p></div></div>`;
 
 export const renderStart = (ref: Refs) =>
