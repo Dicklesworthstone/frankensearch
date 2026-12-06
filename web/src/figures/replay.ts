@@ -4,7 +4,7 @@
  */
 import { key, row, SLOW, terms, type Recorded } from "../hits";
 import data from "../recorded/searches.json";
-import { $, $$, calm, fmt, nearby, segment, visible } from "./lib";
+import { $, $$, calm, fmt, nearby, segment, setText, visible } from "./lib";
 
 const queries = data.queries as Recorded[];
 
@@ -99,7 +99,7 @@ export default function mount(root: HTMLElement) {
         if (!range.near) return range.wait(() => frame(performance.now(), true));
         const ms = quick ? end : Math.min(end, (now - start) / SLOW);
         fill.style.transform = `scaleX(${ms / end})`;
-        clock.textContent = `${fmt(Math.min(ms, q.ms.refined), 1)} ms`;
+        setText(clock, `${fmt(Math.min(ms, q.ms.refined), 1)} ms`);
         if (stage === 0 && ms >= q.ms.initial) {
           stage = 1;
           root.dataset.phase = "initial";

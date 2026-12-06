@@ -31,6 +31,56 @@ async function mount(el: HTMLElement) {
   }
 }
 
+// While the page stays where it opened (the reader at the top, watching the hero), the figures and entrances far below
+// the view are taken out of the two observers below that wait for them. An observer works out every target it holds in
+// every frame in which anything on the page changes, and the hero map changes every frame; these can't come near
+// until the page moves. The first scroll or resize puts them back from its event, which the browser fires before it
+// works out that frame's intersections, so each is still reported in the frame it would have been. (They go back at
+// the end of their observer's list, where they were: only the last of its targets, in page order, are taken out.)
+// A gate watching the nearest of them puts them back too if the page above them grows instead.
+const parked: [IntersectionObserver, Element][] = [];
+let settled = false;
+// When the page last scrolled or resized before anything was parked. (A phone gets a resize as the page opens.)
+let moved = -1;
+const unpark = () => {
+  settled = true;
+  removeEventListener("scroll", onMove);
+  removeEventListener("resize", onMove);
+  gate.disconnect();
+  for (const [io, el] of parked.splice(0)) io.observe(el);
+};
+const onMove = (e: Event) => (parked.length ? unpark() : (moved = e.timeStamp));
+addEventListener("scroll", onMove, { passive: true });
+addEventListener("resize", onMove);
+const gate = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && unpark(), {
+  rootMargin: `0px 0px ${Math.round(innerHeight / 2) + 900}px 0px`,
+});
+/**
+ * Called with an observer's first report, which holds every target it was given (`held`), in page order. Nothing is
+ * parked if the page has moved since the report was worked out: its places would be out of date.
+ */
+function park(io: IntersectionObserver, entries: IntersectionObserverEntry[], held: number) {
+  if (settled || entries.length !== held || moved >= entries[0]!.time) return;
+  // More than a screen beyond the farthest an observer here looks (900 px below the view).
+  const far = innerHeight * 2 + 900;
+  const from = entries.findIndex((e) => e.boundingClientRect.top > far);
+  const rest = from < 0 ? [] : entries.slice(from);
+  if (!rest.length || rest.some((e) => e.isIntersecting || e.boundingClientRect.top <= far)) return;
+  for (const e of rest) {
+    io.unobserve(e.target);
+    parked.push([io, e.target]);
+  }
+  gate.observe(rest.reduce((a, b) => (b.boundingClientRect.top < a.boundingClientRect.top ? b : a)).target);
+}
+// Once both observers have reported, with nothing parked there is nothing left to listen for.
+let reports = 2;
+const reported = (io: IntersectionObserver, entries: IntersectionObserverEntry[], held: number) => {
+  park(io, entries, held);
+  if (--reports === 0 && !parked.length) unpark();
+};
+
+const figs = document.querySelectorAll<HTMLElement>("[data-fig]");
+let nearFirst = true;
 const near = new IntersectionObserver(
   (entries) => {
     for (const e of entries) {
@@ -38,11 +88,15 @@ const near = new IntersectionObserver(
       near.unobserve(e.target);
       void mount(e.target as HTMLElement);
     }
+    if (nearFirst) reported(near, entries, figs.length);
+    nearFirst = false;
   },
   { rootMargin: "900px 0px" },
 );
-for (const el of document.querySelectorAll<HTMLElement>("[data-fig]")) near.observe(el);
+for (const el of figs) near.observe(el);
 
+const entering = document.querySelectorAll(".reveal, .fig");
+let shownFirst = true;
 const shown = new IntersectionObserver(
   (entries) => {
     for (const e of entries) {
@@ -50,10 +104,12 @@ const shown = new IntersectionObserver(
       shown.unobserve(e.target);
       e.target.classList.add("seen");
     }
+    if (shownFirst) reported(shown, entries, entering.length);
+    shownFirst = false;
   },
   { rootMargin: "0px 0px -6% 0px", threshold: 0.02 },
 );
-for (const el of document.querySelectorAll(".reveal, .fig")) shown.observe(el);
+for (const el of entering) shown.observe(el);
 
 // Endless animations hold still while out of view (data-away, see home.css) and go on from there when they
 // come back. Off screen, the browser would still restyle and lay out the pipeline's pulses every frame, and

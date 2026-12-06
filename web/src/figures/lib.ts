@@ -6,8 +6,25 @@ export const $$ = <T extends Element = HTMLElement>(sel: string, root: ParentNod
 ];
 export const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 export const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
-export const fmt = (v: number, digits = 0) =>
-  v.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+// One formatter per number of digits, made once: toLocaleString with options builds a new one on every call, and
+// a replay's clock formats a number in every frame. The text is the same (toLocaleString is defined as this).
+const formats = new Map<number, Intl.NumberFormat>();
+export const fmt = (v: number, digits = 0) => {
+  let f = formats.get(digits);
+  if (!f) formats.set(digits, (f = new Intl.NumberFormat("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })));
+  return f.format(v);
+};
+
+/**
+ * Sets the text of an element that holds one text node by rewriting that node, as a replay's clock does in every
+ * frame. textContent would put a new node in its place, and the browser would build the text's box again and
+ * restyle it before laying it out. The text on screen is the same either way.
+ */
+export function setText(el: Element, text: string) {
+  const node = el.firstChild;
+  if (!text || !node || node !== el.lastChild || node.nodeType !== Node.TEXT_NODE) el.textContent = text;
+  else if ((node as Text).data !== text) (node as Text).data = text;
+}
 
 /** Calls `on` with the pressed value whenever a segmented control changes. */
 export function segment(root: HTMLElement, name: string, on: (value: string) => void) {

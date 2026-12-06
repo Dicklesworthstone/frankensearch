@@ -6,7 +6,7 @@
 import { key, SLOW, source, type Hit, type Recorded, type Source } from "../hits";
 import map from "../recorded/map.json";
 import searches from "../recorded/searches.json";
-import { $, $$, calm, clamp, fmt, nearby, segment, visible } from "./lib";
+import { $, $$, calm, clamp, fmt, nearby, segment, setText, visible } from "./lib";
 
 const queries = searches.queries as Recorded[];
 /** How long a finished search stays up before the next one plays, when nobody has picked one. */
@@ -19,6 +19,18 @@ const index = new Map(map.files.map((f, i) => [f, i]));
 /** Crate colours: quiet, so the three search colours stand out against them. */
 const GROUP = ["#8fb8a4", "#9aa7d6", "#c7b28a", "#86b7c9", "#b59ad0", "#a9c38a", "#d39aa6", "#8fc4b2", "#c9a2c8", "#b8bf86", "#9dbad9", "#d2b48c", "#a4c3a0", "#c79a86", "#a0a8b8", "#e4e8de"];
 const SOURCE: Record<Source, string> = { keyword: "#ffb347", meaning: "#5ad7e6", both: "#c4f135" };
+const TAU = Math.PI * 2;
+// What each frame reads per file and never changes, worked out once: its place in the map, its dot's radius before
+// perspective, and its crate's colour. Also the neighbour pairs, flat. (The numbers are the ones the drawing used
+// to work out in every frame, so it draws the same.)
+const xyz = new Float64Array(points.length * 3);
+const dot = new Float64Array(points.length);
+const tint = points.map(([x, y, z, group, windows], i) => {
+  xyz.set([x, y, z], i * 3);
+  dot[i] = 1.3 + Math.sqrt(windows) * 0.38;
+  return GROUP[group % GROUP.length]!;
+});
+const pairs = Int32Array.from(edges.flat());
 export const short = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 export const crate = (i: number) => map.groups[points[i]![3]]!.name;
 
@@ -99,7 +111,9 @@ export default function mount(root: HTMLElement) {
     const radius = wide ? Math.min(width * 0.27, height * 0.4) : Math.min(width, height) * 0.4;
     const [sy, cyw, sp, cp] = [Math.sin(yaw), Math.cos(yaw), Math.sin(pitch), Math.cos(pitch)];
     for (let i = 0; i < points.length; i++) {
-      const [x, y, z] = points[i]!;
+      const x = xyz[i * 3]!;
+      const y = xyz[i * 3 + 1]!;
+      const z = xyz[i * 3 + 2]!;
       const x1 = x * cyw + z * sy;
       const z1 = -x * sy + z * cyw;
       const y1 = y * cp - z1 * sp;
@@ -110,7 +124,15 @@ export default function mount(root: HTMLElement) {
       projected[i * 4 + 2] = z2;
       projected[i * 4 + 3] = s;
     }
-    order.sort((a, b) => projected[a * 4 + 2]! - projected[b * 4 + 2]!);
+    // Back to front. From one frame to the next only a few files change places, so an insertion sort over last
+    // frame's order does little work. Like the built-in sort it is stable, so it gives the same order.
+    for (let i = 1; i < order.length; i++) {
+      const f = order[i]!;
+      const depth = projected[f * 4 + 2]!;
+      let j = i - 1;
+      for (; j >= 0 && projected[order[j]! * 4 + 2]! > depth; j--) order[j + 1] = order[j]!;
+      order[j + 1] = f;
+    }
   }
 
   // A soft round light per colour, drawn once and stamped.
@@ -132,51 +154,81 @@ export default function mount(root: HTMLElement) {
     return c;
   };
 
+  // What the last drawing was drawn from. A frame that would draw the same picture again (the map held still by the
+  // pause button, by reduced motion or by ?still, its rings settled) leaves the canvas as it is.
+  const drawn = { yaw: NaN, pitch: NaN, width: 0, height: 0, ratio: 0, shown, searching: false, fade: NaN };
+  const same = (now: number) =>
+    yaw === drawn.yaw &&
+    pitch === drawn.pitch &&
+    width === drawn.width &&
+    height === drawn.height &&
+    ratio === drawn.ratio &&
+    shown === drawn.shown &&
+    (phase !== "idle") === drawn.searching &&
+    clamp((now - since) / 500, 0, 1) === drawn.fade;
+  // A canvas whose GPU context was lost comes back blank: the next frame draws it again.
+  canvas.addEventListener("contextrestored", () => (drawn.yaw = NaN));
+
   function draw(now = performance.now()) {
     project();
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
     ctx.clearRect(0, 0, width, height);
     const searching = phase !== "idle";
     const fade = clamp((now - since) / 500, 0, 1);
+    drawn.yaw = yaw;
+    drawn.pitch = pitch;
+    drawn.width = width;
+    drawn.height = height;
+    drawn.ratio = ratio;
+    drawn.shown = shown;
+    drawn.searching = searching;
+    drawn.fade = fade;
 
     // Each file's two nearest neighbours in the original 256 dimensions.
     ctx.lineWidth = 0.8;
     ctx.strokeStyle = `rgba(196, 241, 53, ${searching ? 0.09 : 0.13})`;
     ctx.beginPath();
-    for (const [a, b] of edges) {
+    for (let e = 0; e < pairs.length; e += 2) {
+      const a = pairs[e]!;
+      const b = pairs[e + 1]!;
       ctx.moveTo(projected[a * 4]!, projected[a * 4 + 1]!);
       ctx.lineTo(projected[b * 4]!, projected[b * 4 + 1]!);
     }
     ctx.stroke();
 
+    // The colour last set: neighbours in depth are often of one crate, and setting the same colour again still costs a
+    // call into the canvas.
+    let fill = "";
     for (const i of order) {
-      const [px, py, depth, s] = [projected[i * 4]!, projected[i * 4 + 1]!, projected[i * 4 + 2]!, projected[i * 4 + 3]!];
+      const px = projected[i * 4]!;
+      const py = projected[i * 4 + 1]!;
+      const s = projected[i * 4 + 3]!;
       const hit = shown.get(i);
-      const near = clamp((depth + 1.1) / 2.2, 0, 1);
-      const r = (1.3 + Math.sqrt(points[i]![4]) * 0.38) * s;
+      const r = dot[i]! * s;
       if (hit) {
         const colour = SOURCE[hit.src];
         const size = (26 + (8 - Math.min(hit.rank, 8)) * 3) * s * (0.6 + 0.4 * fade);
         ctx.globalAlpha = 0.85;
         ctx.drawImage(glow(colour), px - size / 2, py - size / 2, size, size);
         ctx.globalAlpha = 1;
-        ctx.fillStyle = "#f4f8f0";
+        ctx.fillStyle = fill = "#f4f8f0";
         ctx.beginPath();
-        ctx.arc(px, py, r + 1.6, 0, Math.PI * 2);
+        ctx.arc(px, py, r + 1.6, 0, TAU);
         ctx.fill();
         // A ring that settles as the phase lands.
         ctx.strokeStyle = colour;
         ctx.lineWidth = 1.4;
         ctx.globalAlpha = 1 - fade * 0.55;
         ctx.beginPath();
-        ctx.arc(px, py, r + 5 + (1 - fade) * 16, 0, Math.PI * 2);
+        ctx.arc(px, py, r + 5 + (1 - fade) * 16, 0, TAU);
         ctx.stroke();
         ctx.globalAlpha = 1;
       } else {
+        const near = clamp((projected[i * 4 + 2]! + 1.1) / 2.2, 0, 1);
         ctx.globalAlpha = (0.38 + near * 0.6) * (searching ? 0.72 : 1);
-        ctx.fillStyle = GROUP[points[i]![3] % GROUP.length]!;
+        if (tint[i] !== fill) ctx.fillStyle = fill = tint[i]!;
         ctx.beginPath();
-        ctx.arc(px, py, r, 0, Math.PI * 2);
+        ctx.arc(px, py, r, 0, TAU);
         ctx.fill();
       }
     }
@@ -190,7 +242,8 @@ export default function mount(root: HTMLElement) {
   // browser has laid the new labels out anyway: a ResizeObserver reports them after the frame's layout and before
   // it is painted, and they are placed then, in the frame they appear in. (Read straight after the labels were
   // added, the sizes made the browser lay out the page early, in the middle of the replay's frame.)
-  let tags: { el: HTMLElement; i: number; w: number; h: number }[] = [];
+  /** Each label, its file, its size, and the whole-pixel place it was last given. */
+  let tags: { el: HTMLElement; i: number; w: number; h: number; x: number; y: number }[] = [];
   let sized = false;
   const measure = new ResizeObserver(() => {
     measure.disconnect();
@@ -211,7 +264,7 @@ export default function mount(root: HTMLElement) {
       return el;
     });
     labels.replaceChildren(...els);
-    tags = els.map((el, n) => ({ el, i: top[n]![0], w: 0, h: 0 }));
+    tags = els.map((el, n) => ({ el, i: top[n]![0], w: 0, h: 0, x: NaN, y: NaN }));
     measure.disconnect();
     sized = !els.length;
     for (const el of els) measure.observe(el);
@@ -219,7 +272,8 @@ export default function mount(root: HTMLElement) {
   function place() {
     if (!sized) return;
     const boxes: [number, number, number, number][] = [];
-    for (const { el, i, w, h } of tags) {
+    for (const tag of tags) {
+      const { el, i, w, h } = tag;
       let x = projected[i * 4]! + 14;
       let y = projected[i * 4 + 1]! - h / 2;
       if (x + w > width - 8) x = projected[i * 4]! - 14 - w;
@@ -228,7 +282,12 @@ export default function mount(root: HTMLElement) {
       for (let n = 0; n < 8 && boxes.some(([bx, by, bw, bh]) => x < bx + bw && bx < x + w && y < by + bh + 4 && by < y + h + 4); n++)
         y += (n % 2 ? -1 : 1) * (n + 1) * (h + 4);
       boxes.push([x, y, w, h]);
-      el.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+      // A label sits on whole pixels, so in most frames it hasn't moved: then nothing is written (a write would
+      // still be parsed, though the browser would see the same value and do nothing more).
+      const [rx, ry] = [Math.round(x), Math.round(y)];
+      if (rx === tag.x && ry === tag.y) continue;
+      [tag.x, tag.y] = [rx, ry];
+      el.style.transform = `translate(${rx}px, ${ry}px)`;
     }
   }
 
@@ -289,7 +348,7 @@ export default function mount(root: HTMLElement) {
         const ms = quick ? end : Math.min(end, (now - start) / SLOW);
         const late = (at: number) => (caught ? Math.max(0, now - start - (quick ? 0 : at * SLOW)) : 0);
         fill.style.transform = `scaleX(${ms / end})`;
-        clock.textContent = `${fmt(Math.min(ms, q.ms.refined), 1)} ms`;
+        setText(clock, `${fmt(Math.min(ms, q.ms.refined), 1)} ms`);
         if (stage === 0 && ms >= q.ms.initial) {
           stage = 1;
           show("initial", q, late(q.ms.initial));
@@ -415,7 +474,7 @@ export default function mount(root: HTMLElement) {
     if (!looping) return;
     yaw += spin * Math.min(0.05, (now - last) / 1000);
     last = now;
-    draw(now);
+    if (!same(now)) draw(now);
     requestAnimationFrame(loop);
   };
   const start = () => {
