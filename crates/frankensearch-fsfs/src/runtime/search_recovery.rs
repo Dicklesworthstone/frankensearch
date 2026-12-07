@@ -874,6 +874,66 @@ mod tests {
     }
 
     #[test]
+    fn model_cache_distinguishes_direct_variants_with_identical_filenames() {
+        use sha2::Digest as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut first = acquisition_manifest();
+        let mut tokenizer = first.files[0].clone();
+        tokenizer.name = "tokenizer.json".to_owned();
+        first.download_size_bytes += tokenizer.size;
+        first.files.push(tokenizer);
+        let mut second = first.clone();
+        second.id = "other-potion-variant".to_owned();
+        let other_bytes = b"replaced model fixture";
+        assert_eq!(other_bytes.len(), b"verified model fixture".len());
+        second.files[0].sha256 =
+            crate::runtime::sha256_digest_hex(sha2::Sha256::digest(other_bytes));
+        let select = |wanted: &ModelManifest| {
+            FsfsRuntime::resolve_registered_model_cache_path(wanted, root, || {
+                [first.clone(), second.clone()]
+            })
+            .unwrap()
+        };
+        for file in &first.files {
+            fs::write(root.join(&file.name), b"verified model fixture").unwrap();
+        }
+        let other_install = root.join(&second.id);
+        assert_eq!(select(&first), root);
+        assert_eq!(select(&second), other_install);
+        assert_eq!(
+            FsfsRuntime::inspect_manifest_installation(&second, &select(&second)),
+            (false, None, None)
+        );
+        assert!(!other_install.exists());
+        assert!(!root.join(".verified").exists());
+
+        // Without a verified owner, same-size damage stays visible at the
+        // actual direct installation for both contenders.
+        fs::write(root.join("model.bin"), b"damaged! model fixture").unwrap();
+        for manifest in [&first, &second] {
+            let selected = select(manifest);
+            assert_eq!(selected, root);
+            assert_eq!(
+                FsfsRuntime::inspect_manifest_installation(manifest, &selected).1,
+                Some(false)
+            );
+        }
+        // A normal named install never needs ownership checks of other models.
+        fs::create_dir(&other_install).unwrap();
+        fs::write(other_install.join("model.bin"), other_bytes).unwrap();
+        fs::write(other_install.join("tokenizer.json"), b"verified model fixture").unwrap();
+        let named = FsfsRuntime::resolve_registered_model_cache_path(
+            &second,
+            root,
+            || -> Vec<ModelManifest> { panic!("named cache must not scan the catalog") },
+        )
+        .unwrap();
+        assert_eq!(named, other_install);
+    }
+
+    #[test]
     fn search_recovery_reuses_verified_versions_and_hub_snapshots_before_acquisition() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();

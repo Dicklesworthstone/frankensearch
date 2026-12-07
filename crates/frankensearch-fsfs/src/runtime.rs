@@ -22460,33 +22460,48 @@ impl FsfsRuntime {
         manifest: &ModelManifest,
         model_root: &Path,
     ) -> SearchResult<PathBuf> {
+        Self::resolve_registered_model_cache_path(manifest, model_root, || {
+            ModelManifest::builtin_catalog()
+                .models
+                .into_iter()
+                .chain(ModelManifest::opt_in_catalog().models)
+        })
+    }
+
+    fn resolve_registered_model_cache_path<I: IntoIterator<Item = ModelManifest>>(
+        manifest: &ModelManifest,
+        model_root: &Path,
+        catalog: impl FnOnce() -> I,
+    ) -> SearchResult<PathBuf> {
         let install_name = Self::manifest_install_dir_name(manifest);
         let canonical_path = model_root.join(&install_name);
-        let candidates = frankensearch_embed::model_registry::model_installation_candidates(
+        let complete: Vec<_> = frankensearch_embed::model_registry::model_installation_candidates(
             model_root,
             &install_name,
             &manifest.repo,
-        );
-        let mut complete = candidates.iter().filter(|dir| {
+        )
+        .into_iter()
+        .filter(|dir| {
             manifest
                 .files
                 .iter()
                 .all(|file| dir.join(&file.name).is_file())
-        });
-        if let Some(first) = complete.next() {
-            // Each caller verifies the returned directory. Only hash here if a
-            // competing installation could rescue a stale preferred copy.
-            let mut others = complete.peekable();
-            if others.peek().is_none() {
+        })
+        .collect();
+        if let Some((first, others)) = complete.split_first() {
+            if !others.is_empty()
+                && let Some(verified) = complete
+                    .iter()
+                .find(|dir| verify_dir_cached(manifest, dir).is_ok())
+            {
+                return Ok(verified.clone());
+            }
+            // A named installation belongs to the requested producer even
+            // when corrupt. Only a direct directory can be ambiguous.
+            if first != model_root {
                 return Ok(first.clone());
             }
-            let preferred = std::iter::once(first)
-                .chain(others)
-                .find(|dir| verify_dir_cached(manifest, dir).is_ok())
-                .unwrap_or(first);
-            return Ok(preferred.clone());
-        }
-        if complete_cli::complete_entry_exists(&canonical_path)? {
+        } else if complete_cli::complete_entry_exists(&canonical_path)? {
             return Ok(canonical_path);
         }
         if model_root.file_name() == Some(install_name.as_ref()) {
@@ -22501,24 +22516,25 @@ impl FsfsRuntime {
         if direct_files.is_empty() {
             return Ok(canonical_path);
         }
-        // A direct Potion install shares tokenizer.json with MiniLM. Only
-        // treat quality as absent if a verified fast bundle accounts for
-        // every apparent quality artifact. A partial quality install with
-        // even one independent file must still reach its own verifier.
-        if manifest.tier == Some(ManifestModelTier::Quality)
-            && ModelManifest::builtin_catalog()
-                .models
-                .into_iter()
-                .chain(ModelManifest::opt_in_catalog().models)
-                .filter(|model| model.tier == Some(ManifestModelTier::Fast))
-                .any(|fast| {
-                    direct_files
-                        .iter()
-                        .all(|name| fast.files.iter().any(|file| file.name == *name))
-                        && verify_dir_cached(&fast, model_root).is_ok()
+        // Direct Potion variants share all filenames. Probe other manifests
+        // only when they account for every observed artifact, differ from the
+        // requested bytes, and their complete file sizes fit this directory.
+        let owned_elsewhere = catalog().into_iter().any(|owner| {
+            owner.id != manifest.id
+                && direct_files.iter().all(|name| owner.files.iter().any(|file| file.name == *name))
+                && !manifest.files.iter().all(|wanted| {
+                    owner.files.iter().any(|file| {
+                        file.name == wanted.name && file.size == wanted.size && file.sha256 == wanted.sha256
+                    })
                 })
-        {
-            return Ok(canonical_path);
+                && owner.files.iter().all(|file| {
+                    fs::symlink_metadata(model_root.join(&file.name))
+                        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == file.size)
+                })
+                && verify_dir_cached(&owner, model_root).is_ok()
+        });
+        if owned_elsewhere {
+            return Ok(complete.into_iter().find(|dir| dir != model_root).unwrap_or(canonical_path));
         }
         Ok(model_root.to_path_buf())
     }
