@@ -491,6 +491,79 @@ fn run_with_virtual_time<F: std::future::Future<Output = ()>>(
 }
 
 #[test]
+fn default_authority_complement_uses_only_the_retained_lexical_inventory() {
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Full).await;
+        let receipt = fixture.receipt_path.to_str().unwrap();
+        let no_embeddings = |_| -> std::future::Ready<SearchResult<Arc<dyn Embedder>>> {
+            panic!("an exclusion-only default search must not load an embedder");
+        };
+        for stream in [false, true] {
+            let mut args = vec![
+                "search",
+                "-garden",
+                "--authority-receipt",
+                receipt,
+                "--rerank",
+            ];
+            if stream {
+                args.extend(["--stream", "--format", "jsonl"]);
+            } else {
+                args.extend(["--format", "json"]);
+            }
+            let mut runtime = fixture.runtime(None, "-garden", 4);
+            runtime.cli_input = crate::parse_cli_args(args).unwrap();
+            runtime.config.search.fast_only = true;
+            runtime.config.indexing.fast_model = "unavailable".to_owned();
+            runtime.config.indexing.quality_model = "unavailable".to_owned();
+            let mut output = Vec::new();
+            runtime
+                .run_authority_search_with_writer_and_loader(&cx, &mut output, no_embeddings)
+                .await
+                .unwrap();
+            let (page, results) = if stream {
+                let frames = authority_frames(&output);
+                assert_eq!(frames.len(), 6);
+                assert_eq!(frames[1]["payload"]["stage"], "retrieve.lexical");
+                assert_eq!(frames[5]["payload"]["status"], "completed");
+                (
+                    frames[1]["native_authority"].clone(),
+                    frames[2..5]
+                        .iter()
+                        .map(|frame| frame["payload"]["item"].clone())
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                let page = payload(&output);
+                let results = page["results"].as_array().unwrap().clone();
+                (page, results)
+            };
+            assert_eq!(page["mode"], "lexical");
+            assert_eq!(page["topology"], "full_progressive");
+            assert_eq!(page["phase"], "initial");
+            assert_eq!(page["rerank_requested"], true);
+            assert_eq!(page["rerank_applied"], false);
+            let mut ids: Vec<_> = results
+                .iter()
+                .map(|hit| {
+                    assert!(hit["fast_score"].is_null() && hit["quality_score"].is_null());
+                    hit["doc_id"].as_str().unwrap()
+                })
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["fast-leader", "ordinary", "quality-leader"]);
+
+            // Explicit full still needs quality-capable policy.
+            runtime.cli_input.authority_mode = Some("full".to_owned());
+            let error = runtime
+                .run_authority_search_with_writer_and_loader(&cx, &mut Vec::new(), no_embeddings)
+                .await;
+            assert!(error.is_err());
+        }
+    });
+}
+
+#[test]
 fn authority_search_lexical_reads_retained_source_without_loading_models() {
     run_test_with_cx(|cx| async move {
         let fixture = Fixture::new(&cx, Topology::Full).await;

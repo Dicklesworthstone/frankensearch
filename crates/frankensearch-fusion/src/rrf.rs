@@ -580,27 +580,26 @@ fn rrf_fuse_with_graph_for_vector_lane(
 fn pool_min_max(scores: impl Iterator<Item = f32>) -> (f32, f32) {
     let mut min = f32::INFINITY;
     let mut max = f32::NEG_INFINITY;
-    for s in scores {
-        if s < min {
-            min = s;
-        }
-        if s > max {
-            max = s;
-        }
+    for score in scores.filter(|score| score.is_finite()) {
+        min = min.min(score);
+        max = max.max(score);
     }
     (min, max)
 }
 
-/// Min-max normalize `score` into `[0, 1]` over its tier pool. A degenerate pool
-/// (`max == min`, or empty) maps every score to `0.0` (no divide-by-zero, no
-/// spurious ranking signal from a flat tier).
+/// Normalize against the finite scores in this tier. Missing, non-finite and
+/// flat-pool scores contribute zero. Keep the usual f32 rounding for ordinary
+/// pools and widen the subtraction only when finite endpoints overflow.
 #[inline]
 fn minmax_norm(score: f32, min: f32, max: f32) -> f64 {
+    if !score.is_finite() || min >= max {
+        return 0.0;
+    }
     let range = max - min;
-    if range > 0.0 {
+    if range.is_finite() {
         f64::from((score - min) / range)
     } else {
-        0.0
+        f64::from(crate::normalize::normalize_wide_range(score, min, max))
     }
 }
 
@@ -1821,6 +1820,46 @@ mod tests {
         // Only semantic differentiates: a=1.0, b=0.0.
         assert_eq!(fused_ids(&out), vec!["a", "b"]);
         assert!((out[0].rrf_score - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pool_minmax_keeps_finite_winners_across_extreme_and_invalid_scores() {
+        let lexical = [
+            lexical_hit("high", f32::MAX),
+            lexical_hit("middle", 0.0),
+            lexical_hit("low", f32::MIN),
+            lexical_hit("invalid", f32::NAN),
+        ];
+        let semantic = [
+            semantic_hit("invalid", f32::INFINITY),
+            semantic_hit("middle", 0.75),
+            semantic_hit("low", 0.5),
+            semantic_hit("high", f32::NEG_INFINITY),
+        ];
+        let config = RrfConfig::default();
+        let reference = pool_minmax_fuse(&lexical, &semantic, 4, 0, &config);
+        let merged = pool_minmax_fuse_merge(&lexical, &semantic, 4, 0, &config);
+        for hits in [&reference, &merged] {
+            assert_eq!(&fused_ids(hits)[..2], ["middle", "high"]);
+            assert_eq!(
+                hits.iter().map(|hit| hit.rrf_score).collect::<Vec<_>>(),
+                [1.5, 1.0, 0.0, 0.0]
+            );
+        }
+
+        let strategy = FusionStrategy::PoolMinMax;
+        let page = fuse_by_strategy(strategy, &lexical, &semantic, &[], 0.0, 1, 1, &config);
+        assert_eq!(fused_ids(&page), ["high"]);
+        let evidence = FusionExplanation::new(strategy, &lexical, &semantic, &[], 0.0, &config);
+        for (hit, score) in merged.iter().zip([1.5, 1.0, 0.0, 0.0]) {
+            let explained = evidence.for_hit(hit, score, "fixture", false);
+            let contribution: f64 = explained
+                .components
+                .iter()
+                .map(|component| component.normalized_score * component.weight)
+                .sum();
+            assert_eq!(contribution.to_bits(), hit.rrf_score.to_bits());
+        }
     }
 
     #[test]

@@ -26587,7 +26587,11 @@ impl FsfsRuntime {
             let backend = QuillLexicalBackend::new(index);
             let mut pipeline = LexicalPipeline::new(backend);
             let stats = pipeline.apply_incremental(mutations)?;
-            let flush_result = pipeline.backend_mut().flush(cx).await;
+            let flush_result = if reclaim_unpublished {
+                pipeline.backend_mut().flush_unpublished(cx).await
+            } else {
+                pipeline.backend_mut().flush(cx).await
+            };
             for witness in pipeline.backend_mut().take_scaleout_witnesses() {
                 debug!(
                     run_seq = witness.run_seq,
@@ -26610,10 +26614,8 @@ impl FsfsRuntime {
             flush_result?;
             stats
         };
-        // `flush` only hands the documents to Quill's accumulator; readers see
-        // them once `finish_bulk_load` seals the segment and publishes the
-        // next MANIFEST (watch mode commits on its own cadence; a one-shot
-        // command has no later chance).
+        // Seal any staged rows or mixed visible mutations and finish the bulk
+        // session before the candidate can be selected by an outside reader.
         let published_generation = index
             .finish_bulk_load(cx)
             .await?

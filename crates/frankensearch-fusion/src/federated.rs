@@ -40,7 +40,8 @@ pub enum FederatedFusion {
     /// `weight / (k + rank + 1)`.
     Rrf { k: f64 },
 
-    /// Weighted sum of normalized per-index scores.
+    /// Weighted sum of normalized per-index scores. With `None`, finite raw
+    /// scores retain their sign, including negative cosine similarities.
     WeightedScore {
         /// Normalization applied independently per index before weighted sum.
         normalization: NormalizationMethod,
@@ -48,7 +49,8 @@ pub enum FederatedFusion {
 
     /// `CombMNZ`: weighted normalized sum multiplied by appearance count.
     ///
-    /// `comb_mnz = weighted_sum * count(indices_containing_doc)`.
+    /// `comb_mnz = weighted_sum * count(indices_containing_doc)`. With `None`,
+    /// only finite raw scores contribute to the sum and appearance count.
     CombMnz {
         /// Normalization applied independently per index before weighted sum.
         normalization: NormalizationMethod,
@@ -1056,7 +1058,12 @@ fn fuse_weighted(
         let raw_scores: Vec<f32> = shard.hits.iter().map(|hit| hit.score).collect();
         let normalized = normalize_scores_with_method(&raw_scores, normalization);
         for (rank, (hit, normalized_score)) in shard.hits.iter().zip(normalized).enumerate() {
-            let contribution = weight * normalized_score.max(0.0);
+            // Min-max and z-score already produce nonnegative values.
+            // Raw cosine scores can be negative and must reduce the sum.
+            if !normalized_score.is_finite() {
+                continue;
+            }
+            let contribution = weight * normalized_score;
             accumulate_doc(
                 &mut docs,
                 hit,
@@ -2170,6 +2177,50 @@ mod tests {
     }
 
     #[test]
+    fn raw_federation_respects_opposing_shard_scores_at_the_cutoff() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let (_a_dir, a) =
+                build_searcher(&[("shared", &[1.0, 0.0]), ("orthogonal", &[0.0, 1.0])]);
+            let (_b_dir, b) = build_searcher(&[("shared", &[-1.0, 0.0])]);
+            for (method, shared_score) in [
+                (
+                    FederatedFusion::WeightedScore {
+                        normalization: NormalizationMethod::None,
+                    },
+                    -1.0,
+                ),
+                (
+                    FederatedFusion::CombMnz {
+                        normalization: NormalizationMethod::None,
+                    },
+                    -2.0,
+                ),
+            ] {
+                let federated = FederatedSearcher::new()
+                    .with_config(FederatedConfig {
+                        fusion_method: method,
+                        min_indices: 2,
+                        ..FederatedConfig::default()
+                    })
+                    .add_index("a", Arc::clone(&a), 1.0)
+                    .add_index("b", Arc::clone(&b), 2.0);
+                let response = federated.search(&cx, "query", 2, |_| None).await.unwrap();
+                assert!(response.coverage.is_complete());
+                assert_eq!(response.hits.len(), 2);
+                assert_eq!(response.hits[0].result.doc_id, "orthogonal");
+                let shared = &response.hits[1];
+                assert_eq!(shared.result.doc_id, "shared");
+                assert_eq!(shared.result.score.to_bits(), f32::to_bits(shared_score));
+                assert_eq!(shared.source_index, "a");
+                assert_eq!(shared.appeared_in, ["a", "b"]);
+
+                let top = federated.search(&cx, "query", 1, |_| None).await.unwrap();
+                assert_eq!(top.hits[0].result.doc_id, "orthogonal");
+            }
+        });
+    }
+
+    #[test]
     fn comb_mnz_boosts_multi_index_documents() {
         asupersync::test_utils::run_test_with_cx(|cx| async move {
             // The low-relevance decoys point away from the query direction but
@@ -2938,6 +2989,21 @@ mod tests {
         };
         let ordinary = shards(1.0);
         let extreme = shards(f32::MAX);
+        for apply_comb_mnz in [false, true] {
+            let raw = super::fuse_weighted(&ordinary, NormalizationMethod::None, apply_comb_mnz);
+            assert!(raw.iter().all(|hit| hit.result.doc_id != "invalid"));
+
+            let mut mixed = shards(1.0);
+            mixed[1].hits.last_mut().unwrap().score = -0.25;
+            let raw = super::fuse_weighted(&mixed, NormalizationMethod::None, apply_comb_mnz);
+            let hit = raw
+                .iter()
+                .find(|hit| hit.result.doc_id == "invalid")
+                .unwrap();
+            assert_eq!(hit.appeared_in, ["beta"]);
+            assert_eq!(hit.source_index, "beta");
+            assert_eq!(hit.result.score.to_bits(), (-0.125_f32).to_bits());
+        }
         for normalization in [NormalizationMethod::MinMax, NormalizationMethod::ZScore] {
             for apply_comb_mnz in [false, true] {
                 // Positive rescaling of each shard cannot change normalized

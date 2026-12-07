@@ -277,11 +277,13 @@ pub fn is_model_installed(model_versioned_dir: &Path, required_files: &[&str]) -
     if all_present_in(model_versioned_dir) {
         return true;
     }
-    let version_fallbacks = ["v1", "v2"];
-    version_fallbacks
-        .iter()
-        .map(|version| model_versioned_dir.join(version))
+    versioned_install_dirs(model_versioned_dir)
+        .into_iter()
         .any(|candidate| candidate.is_dir() && all_present_in(&candidate))
+}
+
+pub(crate) fn versioned_install_dirs(base: &Path) -> [PathBuf; 2] {
+    [base.join("v1"), base.join("v2")]
 }
 
 // ─── Environment Abstraction (for testing) ─────────────────────────────────

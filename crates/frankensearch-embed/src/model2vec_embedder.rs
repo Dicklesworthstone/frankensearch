@@ -35,7 +35,7 @@ use crate::model_manifest::{
     MODEL2VEC_OUTPUT_NORMALIZATION_V1, MODEL2VEC_POOLING_V1, MODEL2VEC_PREPROCESSING_V1,
     MODEL2VEC_PREPROCESSING_V2, MODEL2VEC_SEQUENCE_POLICY_V1,
 };
-use crate::model_registry::{ensure_model_storage_layout, model_directory_variants};
+use crate::model_registry::embedder_candidate_directories;
 use frankensearch_core::error::{SearchError, SearchResult};
 use frankensearch_core::generation::EmbeddingIdentityBundleV1;
 #[cfg(test)]
@@ -1220,48 +1220,14 @@ pub fn find_model_dir(model_name: &str) -> Option<PathBuf> {
 /// Search for a `Model2Vec` model directory with a specific `HuggingFace` ID.
 #[must_use]
 pub fn find_model_dir_with_hf_id(model_name: &str, hf_id: &str) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-
-    // 1. Explicit env var override
-    if let Ok(dir) = std::env::var("FRANKENSEARCH_MODEL_DIR") {
-        let base = PathBuf::from(dir);
-        for variant in model_directory_variants(model_name) {
-            candidates.push(base.join(variant));
-        }
-        candidates.push(base);
-    }
-
-    // 2-3. Standard frankensearch model layout (created on first access)
-    let model_root = ensure_model_storage_layout();
-    for variant in model_directory_variants(model_name) {
-        candidates.push(model_root.join(variant));
-    }
-
-    // 4. HuggingFace cache
-    if let Some(cache_dir) = frankensearch_core::platform_dirs::cache_dir() {
-        let hf_dir = cache_dir
-            .join("huggingface/hub")
-            .join(format!("models--{}", hf_id.replace('/', "--")));
-        if let Ok(snapshots) = std::fs::read_dir(hf_dir.join("snapshots")) {
-            for entry in snapshots.flatten() {
-                candidates.push(entry.path());
-            }
-        }
-    }
-
-    // Check each candidate for required files
-    for candidate in &candidates {
-        if has_required_files(candidate) {
-            return Some(candidate.clone());
-        }
-    }
-
-    None
+    embedder_candidate_directories(None, model_name, hf_id)
+        .into_iter()
+        .find(|dir| has_required_files(dir))
 }
 
 /// Check if a directory contains all required `Model2Vec` files.
 fn has_required_files(dir: &Path) -> bool {
-    REQUIRED_FILES.iter().all(|f| dir.join(f).exists())
+    REQUIRED_FILES.iter().all(|f| dir.join(f).is_file())
 }
 
 #[cfg(test)]

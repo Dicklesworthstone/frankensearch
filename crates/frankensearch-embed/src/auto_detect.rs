@@ -1,7 +1,5 @@
 //! Semantic embedder auto-detection and explicit control stack assembly.
 
-#[cfg(any(feature = "model2vec", feature = "fastembed"))]
-use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 #[cfg(all(
     feature = "download",
@@ -59,7 +57,6 @@ use crate::fastembed_embedder::DEFAULT_DIMENSION as MINILM_DIMENSION;
 #[cfg(feature = "fastembed")]
 use crate::fastembed_embedder::{
     DEFAULT_HF_ID as MINILM_HF_ID, DEFAULT_MODEL_NAME as MINILM_MODEL_NAME, FastEmbedEmbedder,
-    find_model_dir_with_hf_id as find_fastembed_model_dir,
 };
 #[cfg(all(
     feature = "download",
@@ -88,9 +85,9 @@ use crate::model_manifest::{
 ))]
 use crate::model_registry::ensure_model_storage_layout_checked;
 #[cfg(feature = "model2vec")]
-use crate::model2vec_embedder::{
-    Model2VecEmbedder, RegisteredModel2Vec, find_model_dir_with_hf_id as find_model2vec_model_dir,
-};
+use crate::model2vec_embedder::{Model2VecEmbedder, RegisteredModel2Vec};
+#[cfg(any(feature = "model2vec", feature = "fastembed"))]
+use crate::model_registry::embedder_candidate_directories;
 
 #[cfg(feature = "model2vec")]
 const POTION_MODEL_NAME: &str = "potion-multilingual-128M";
@@ -2024,14 +2021,7 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(feature = "model2vec")]
 fn fast_model_candidate_directories(model_root: Option<&Path>) -> Vec<PathBuf> {
-    // When an explicit model_root is provided, skip system-wide discovery
-    // to ensure test isolation and deterministic behavior.
-    let discovered = if model_root.is_some() {
-        None
-    } else {
-        find_model2vec_model_dir(POTION_MODEL_NAME, POTION_HF_ID)
-    };
-    candidate_directories(model_root, POTION_MODEL_NAME, discovered.as_deref())
+    embedder_candidate_directories(model_root, POTION_MODEL_NAME, POTION_HF_ID)
 }
 
 #[cfg(feature = "model2vec")]
@@ -2108,14 +2098,7 @@ fn detect_fast_embedder(_model_root: Option<&Path>) -> Option<Arc<dyn Embedder>>
 #[cfg(feature = "fastembed")]
 fn detect_quality_embedder(model_root: Option<&Path>) -> Option<Arc<dyn Embedder>> {
     let manifest = ModelManifest::minilm_v2();
-    // When an explicit model_root is provided, skip system-wide discovery
-    // to ensure test isolation and deterministic behavior.
-    let discovered = if model_root.is_some() {
-        None
-    } else {
-        find_fastembed_model_dir(MINILM_MODEL_NAME, MINILM_HF_ID)
-    };
-    let candidates = candidate_directories(model_root, MINILM_MODEL_NAME, discovered.as_deref());
+    let candidates = embedder_candidate_directories(model_root, MINILM_MODEL_NAME, MINILM_HF_ID);
     let checked_candidates = candidates.len();
 
     for candidate in candidates {
@@ -2193,7 +2176,7 @@ fn missing_fast_semantic_error(model_root: Option<&Path>, offline: bool) -> Sear
     #[cfg(feature = "model2vec")]
     if let Some(root) = model_root {
         reason.push_str("Searched directories:\n");
-        for path in candidate_directories(Some(root), POTION_MODEL_NAME, None) {
+        for path in fast_model_candidate_directories(Some(root)) {
             let _ = writeln!(reason, "  - {}", path.display());
         }
     }
@@ -2472,28 +2455,6 @@ fn missing_manifest_files<'a>(manifest: &'a ModelManifest, model_dir: &Path) -> 
         .iter()
         .filter(|file| !model_dir.join(&file.name).is_file())
         .map(|file| file.name.as_str())
-        .collect()
-}
-
-#[cfg(any(feature = "model2vec", feature = "fastembed"))]
-fn candidate_directories(
-    model_root: Option<&Path>,
-    model_name: &str,
-    discovered: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(root) = model_root {
-        paths.push(root.join(model_name));
-        paths.push(root.to_path_buf());
-    }
-    if let Some(path) = discovered {
-        paths.push(path.to_path_buf());
-    }
-
-    let mut seen = BTreeSet::new();
-    paths
-        .into_iter()
-        .filter(|path| seen.insert(path.clone()))
         .collect()
 }
 
@@ -2885,6 +2846,65 @@ mod tests {
             Err(SearchError::EmbedderUnavailable { model, .. }) if model == "semantic"
         ));
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(feature = "model2vec")]
+    #[test]
+    fn explicit_root_lists_all_its_hub_revisions_after_local_installs() {
+        let temp = tempfile::tempdir().unwrap();
+        let snapshots = temp.path().join(
+            "huggingface/hub/models--minishlab--potion-multilingual-128M/snapshots",
+        );
+        let earlier = snapshots.join("aaa");
+        let later = snapshots.join("zzz");
+        std::fs::create_dir_all(&later).unwrap();
+        std::fs::create_dir_all(&earlier).unwrap();
+        assert_eq!(
+            fast_model_candidate_directories(Some(temp.path())),
+            [
+                temp.path().join(POTION_MODEL_NAME),
+                temp.path().to_owned(),
+                earlier,
+                later,
+            ]
+        );
+    }
+
+    #[cfg(feature = "bundled-default-models")]
+    #[test]
+    fn verified_versioned_install_survives_a_corrupt_flat_candidate() {
+        let temp = tempfile::tempdir().unwrap();
+        let provisioned = temp.path().join("provisioned");
+        crate::bundled_default_models::ensure_default_semantic_models(Some(&provisioned)).unwrap();
+
+        let root = temp.path().join("models");
+        let fast_dir = root.join(POTION_MODEL_NAME);
+        let quality_dir = root.join(MINILM_MODEL_NAME);
+        fs::create_dir_all(&fast_dir).unwrap();
+        fs::create_dir_all(&quality_dir).unwrap();
+        fs::rename(provisioned.join(POTION_MODEL_NAME), fast_dir.join("v1")).unwrap();
+        fs::rename(provisioned.join(MINILM_MODEL_NAME), quality_dir.join("v2")).unwrap();
+
+        // Matching filenames in the higher-priority install are insufficient.
+        fs::write(fast_dir.join("tokenizer.json"), b"broken").unwrap();
+        fs::write(fast_dir.join("model.safetensors"), b"broken").unwrap();
+        let options = DetectOptions {
+            offline: Some(true),
+        };
+        let (path, identity, _) =
+            EmbedderStack::verify_fast_semantic_identity_with_options(Some(&root), &options)
+                .unwrap();
+        assert_eq!(path, fast_dir.join("v1"));
+        let stack =
+            EmbedderStack::auto_detect_fast_semantic_with_options(Some(&root), &options).unwrap();
+        assert_eq!(stack.fast().identity().unwrap(), &identity);
+        assert_eq!(fs::read(fast_dir.join("tokenizer.json")).unwrap(), b"broken");
+
+        let quality = ModelManifest::minilm_v2();
+        let selected = embedder_candidate_directories(Some(&root), MINILM_MODEL_NAME, MINILM_HF_ID)
+            .into_iter()
+            .find(|dir| quality.verify_dir(dir).is_ok());
+        assert_eq!(selected, Some(quality_dir.join("v2")));
     }
 
     #[cfg(feature = "model2vec")]

@@ -2639,7 +2639,14 @@ fn cass_normalize_phrase_terms(raw: &str) -> SearchResult<(CassIndexedFragments,
             ));
         }
     }
-    if cass_needs_indexed_fragments(raw) || parts.iter().any(|part| cass_has_mixed_ascii_cjk(part))
+    // The index keeps a hyphen only inside a word. Quoted command flags
+    // and repeated hyphens must use the same token positions as the document.
+    if cass_needs_indexed_fragments(raw)
+        || parts.iter().any(|part| cass_has_mixed_ascii_cjk(part))
+        || (raw.is_ascii()
+            && parts
+                .iter()
+                .any(|part| part.starts_with('-') || part.ends_with('-') || part.contains("--")))
     {
         return Ok((cass_analyzed_fragments(&parts.join(" "))?, true));
     }
@@ -4646,6 +4653,49 @@ mod cass_query_tests {
                     .map(|(msg_idx, score)| (*msg_idx, score.to_bits()))
                     .collect::<Vec<_>>(),
                 "{grouped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_command_flags_match_indexed_positions() {
+        let directory = tempfile::tempdir().expect("command index directory");
+        let mut index =
+            CassTantivyIndex::open_or_create_with_writer_parallelism(directory.path(), 1)
+                .expect("create command index");
+        let rows = [
+            ("", "cargo --locked"),
+            ("", "cargo build --locked"),
+            ("", "locked cargo"),
+            ("cargo", "locked"),
+            ("", "cargo --lockedfile"),
+            ("", "cargo --no-default-features"),
+            ("", "cargo no default features"),
+        ];
+        let documents = (0..)
+            .zip(rows)
+            .map(|(id, (title, body))| cass_prefix_fixture_document(id, title, body))
+            .collect::<Vec<_>>();
+        index
+            .add_cass_documents(&documents)
+            .expect("index commands");
+        index.commit().expect("commit commands");
+        let reader = index.reader().expect("command reader");
+        reader.reload().expect("reload command reader");
+        let searcher = reader.searcher();
+        let fields = index.fields();
+        for (raw, expected) in [
+            (r#""cargo --locked""#, vec![0]),
+            (r#""cargo--locked""#, vec![0]),
+            (r#""--locked""#, vec![0, 1, 2, 3]),
+            (r#""cargo --no-default-features""#, vec![5]),
+            (r#"cargo NOT "cargo --locked""#, vec![1, 2, 3, 4, 5, 6]),
+            (r#"cargo OR "--""#, vec![]),
+        ] {
+            assert_eq!(
+                cass_result_ids(&searcher, &fields, raw, &CassQueryFilters::default()),
+                expected,
+                "{raw:?}"
             );
         }
     }

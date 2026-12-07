@@ -13,7 +13,9 @@ use asupersync::Cx;
 use compact_str::CompactString;
 use frankensearch_core::parsed_query::normalize_query_negations;
 use frankensearch_core::{IndexableDocument, LexicalWrite, SearchError, SearchResult};
-use frankensearch_quill::{DEFAULT_SCHEMA, QuillIndex, indexable_document_content_hash};
+use frankensearch_quill::{
+    DEFAULT_SCHEMA, QuillIndex, QuillMutation, indexable_document_content_hash,
+};
 pub use frankensearch_quill::{
     ParallelIngestTerminal, QuillObservedUpsert, QuillScaleoutRoute, QuillScaleoutWitness,
 };
@@ -466,6 +468,34 @@ pub enum LexicalAction {
     },
 }
 
+/// Materialized document bodies must outlive Quill's borrowed mutation batch.
+enum PreparedQuillMutation<'a> {
+    Upsert(IndexableDocument),
+    Delete(&'a str),
+}
+
+impl LexicalAction {
+    fn prepare_quill(&self) -> Option<PreparedQuillMutation<'_>> {
+        match self {
+            Self::Upsert {
+                doc_id,
+                title,
+                metadata,
+                chunks,
+                ..
+            } => {
+                let content = chunks_into_index_content(chunks.clone());
+                let mut document = IndexableDocument::new(doc_id.clone(), content);
+                document.title.clone_from(title);
+                document.metadata.clone_from(metadata);
+                Some(PreparedQuillMutation::Upsert(document))
+            }
+            Self::Delete { doc_id, .. } => Some(PreparedQuillMutation::Delete(doc_id)),
+            Self::Skip { .. } => None,
+        }
+    }
+}
+
 /// Index backend contract used by `LexicalPipeline`.
 pub trait LexicalIndexBackend {
     /// Apply a planned lexical action.
@@ -633,6 +663,42 @@ impl<'a> QuillLexicalBackend<'a> {
         self.flush_inner(cx, true).await
     }
 
+    /// Admit a mixed batch in an unpublished generation in one Quill
+    /// transaction. The candidate owner finishes the bulk load before sealing
+    /// its bundle. Admission and sealing failures leave the bundle unpublished.
+    /// Homogeneous batches use the ordinary bulk writer and delete paths.
+    pub(crate) async fn flush_unpublished(&mut self, cx: &Cx) -> SearchResult<()> {
+        lexical_flush_checkpoint(cx)?;
+        let has_upsert = self
+            .pending
+            .iter()
+            .any(|action| matches!(action, LexicalAction::Upsert { .. }));
+        let has_delete = self
+            .pending
+            .iter()
+            .any(|action| matches!(action, LexicalAction::Delete { .. }));
+        if !has_upsert || !has_delete {
+            return self.flush(cx).await;
+        }
+        let mut prepared = Vec::new();
+        for action in &self.pending {
+            lexical_flush_checkpoint(cx)?;
+            if let Some(mutation) = action.prepare_quill() {
+                prepared.push(mutation);
+            }
+        }
+        let operations = prepared
+            .iter()
+            .map(|mutation| match mutation {
+                PreparedQuillMutation::Upsert(document) => QuillMutation::Upsert(document),
+                PreparedQuillMutation::Delete(id) => QuillMutation::Delete(id),
+            })
+            .collect::<Vec<_>>();
+        self.index.apply_mutations_visible(cx, &operations).await?;
+        self.pending.clear();
+        Ok(())
+    }
+
     async fn flush_inner(&mut self, cx: &Cx, resumable: bool) -> SearchResult<QuillResumeStats> {
         lexical_flush_checkpoint(cx)?;
         let mut progress = FlushProgress::new(&mut self.pending);
@@ -647,18 +713,8 @@ impl<'a> QuillLexicalBackend<'a> {
             cursor += 1;
             // Keep the original action until its write is acknowledged. In
             // particular, dropping this future at an await must not lose work.
-            match &progress.actions()[offset] {
-                LexicalAction::Upsert {
-                    doc_id,
-                    title,
-                    metadata,
-                    chunks,
-                    ..
-                } => {
-                    let content = chunks_into_index_content(chunks.clone());
-                    let mut document = IndexableDocument::new(doc_id.clone(), content);
-                    document.title.clone_from(title);
-                    document.metadata.clone_from(metadata);
+            match progress.actions()[offset].prepare_quill() {
+                Some(PreparedQuillMutation::Upsert(document)) => {
                     if resumable {
                         let candidate_hash = indexable_document_content_hash(&document)?;
                         // A published witness cannot describe a preceding
@@ -682,7 +738,7 @@ impl<'a> QuillLexicalBackend<'a> {
                     }
                     documents.push(document);
                 }
-                LexicalAction::Delete { .. } => {
+                Some(PreparedQuillMutation::Delete(_)) => {
                     if !documents.is_empty() {
                         let observed = self.index.upsert_documents_observed(cx, &documents).await;
                         record_observed_upsert(&mut self.scaleout_witnesses, observed)?;
@@ -711,7 +767,7 @@ impl<'a> QuillLexicalBackend<'a> {
                     }
                     progress.acknowledge_through(cursor);
                 }
-                LexicalAction::Skip { .. } => {}
+                None => {}
             }
         }
         if !documents.is_empty() {
@@ -1403,6 +1459,139 @@ mod tests {
             let hits = reopened.search_doc_ids(&cx, "common", 10).unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].document_id, "keep");
+        });
+    }
+
+    #[test]
+    fn mixed_candidate_keeps_its_durable_predecessor_until_sealed() {
+        run_test_with_cx(|cx| async move {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("lexical");
+            let config = QuillConfig {
+                bulk_load_mode: true,
+                deterministic_ingest: true,
+                max_ingest_shards: 1,
+                delta_budget_bytes: usize::MAX,
+                max_visibility_lag_ms: u64::MAX,
+                ..QuillConfig::default()
+            };
+            let index = QuillIndex::create(&cx, &path, config.clone())
+                .await
+                .unwrap();
+            let class = IngestionClass::LexicalOnly;
+            let mut pipeline = LexicalPipeline::new(QuillLexicalBackend::new(&index));
+            let initial = ["old", "rewrite"]
+                .map(|id| LexicalMutation::upsert(id, 1, class, "predecessor", "initial"));
+            pipeline.apply_initial(&initial).unwrap();
+            pipeline.backend_mut().flush(&cx).await.unwrap();
+            index.commit(&cx).await.unwrap();
+            let before = index.segment_stats().unwrap().published_generation;
+            let changes = [
+                LexicalMutation::upsert("new", 2, class, "successor", "new"),
+                LexicalMutation::delete("old", 2, class, "removed"),
+                LexicalMutation::upsert("rewrite", 2, class, "discarded", "changed"),
+                LexicalMutation::delete("rewrite", 3, class, "removed"),
+                LexicalMutation::upsert("rewrite", 4, class, "successor", "recreated"),
+            ];
+            pipeline.apply_incremental(&changes).unwrap();
+            pipeline.backend_mut().flush_unpublished(&cx).await.unwrap();
+            assert_eq!(pipeline.backend().pending_len(), 0);
+            assert_eq!(index.search_doc_ids(&cx, "successor", 10).unwrap().len(), 2);
+            assert!(
+                index
+                    .search_doc_ids(&cx, "discarded", 10)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                index
+                    .search_doc_ids(&cx, "predecessor", 10)
+                    .unwrap()
+                    .is_empty()
+            );
+
+            let durable = frankensearch_quill::QuillSearchIndex::open(&cx, &path, config.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                durable.segment_stats().unwrap().published_generation,
+                before
+            );
+            assert_eq!(
+                durable.search_doc_ids(&cx, "predecessor", 10).unwrap().len(),
+                2
+            );
+            assert!(
+                durable
+                    .search_doc_ids(&cx, "successor", 10)
+                    .unwrap()
+                    .is_empty()
+            );
+            index.finish_bulk_load(&cx).await.unwrap();
+            drop(pipeline);
+            drop(index);
+            let reopened = frankensearch_quill::QuillSearchIndex::open(&cx, &path, config)
+                .await
+                .unwrap();
+            assert!(
+                reopened
+                    .search_doc_ids(&cx, "predecessor", 10)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                reopened
+                    .search_doc_ids(&cx, "discarded", 10)
+                    .unwrap()
+                    .is_empty()
+            );
+            let hits = reopened.search_doc_ids(&cx, "successor", 10).unwrap();
+            let mut ids = hits
+                .iter()
+                .map(|hit| hit.document_id.as_str())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            assert_eq!(ids, ["new", "rewrite"]);
+        });
+    }
+
+    #[test]
+    fn rejected_mixed_candidate_leaves_earlier_deletions_pending() {
+        run_test_with_cx(|cx| async move {
+            let index = QuillIndex::in_memory(QuillConfig::default()).unwrap();
+            let class = IngestionClass::LexicalOnly;
+            let mut pipeline = LexicalPipeline::new(QuillLexicalBackend::new(&index));
+            let original = LexicalMutation::upsert("old", 1, class, "original", "initial");
+            pipeline.apply_initial(&[original]).unwrap();
+            pipeline.backend_mut().flush(&cx).await.unwrap();
+            index.commit(&cx).await.unwrap();
+            let before = index.segment_stats().unwrap().published_generation;
+            let deletion = LexicalMutation::delete("old", 2, class, "removed");
+            pipeline.apply_incremental(&[deletion]).unwrap();
+            pipeline
+                .backend_mut()
+                .apply(LexicalAction::Upsert {
+                    doc_id: String::new(),
+                    revision: 2,
+                    title: None,
+                    metadata: std::collections::HashMap::new(),
+                    chunks: LexicalChunkPolicy::default().chunk_text("invalid"),
+                })
+                .unwrap();
+            let error = pipeline
+                .backend_mut()
+                .flush_unpublished(&cx)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("document id must be nonempty"),
+                "{error}"
+            );
+            assert_eq!(pipeline.backend().pending_len(), 2);
+            assert_eq!(index.segment_stats().unwrap().published_generation, before);
+            let hits = index.search_doc_ids(&cx, "original", 10).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].document_id, "old");
         });
     }
 

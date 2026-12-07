@@ -85,9 +85,20 @@
 //! });
 //! ```
 //!
-//! Keyword-only services can call `open_lexical(&cx, "./my_index").await?`
-//! to obtain the persisted lexical reader and its backend without opening the
-//! vector tier or loading a model. Enable `quill` or `lexical-tantivy`.
+//! For a keyword-only service, enable `quill` and build directly from source
+//! documents. This works without model files and creates only the lexical index.
+//!
+//! ```rust,ignore
+//! let receipt = IndexBuilder::new("./keywords")
+//!     .add_document("guide", "Recovering the write-ahead log")
+//!     .build_lexical(&cx)
+//!     .await?;
+//! let (reader, _) = open_lexical(&cx, "./keywords").await?;
+//! let hits = reader.search(&cx, "recovering", 10).await?;
+//! ```
+//!
+//! An explicitly selected Tantivy writer supports the same workflow with
+//! `lexical-tantivy` and `with_tantivy_lexical()`.
 //!
 //! # Architecture
 //!

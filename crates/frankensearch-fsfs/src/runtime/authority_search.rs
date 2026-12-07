@@ -234,7 +234,7 @@ impl FsfsRuntime {
             .unwrap_or(self.config.search.explain)
     }
 
-    fn validate_authority_policy(&self, mode: AuthorityMode) -> SearchResult<()> {
+    fn validate_authority_policy(&self, mode: AuthorityMode, rerank: bool) -> SearchResult<()> {
         if self
             .cli_input
             .overrides
@@ -247,7 +247,6 @@ impl FsfsRuntime {
                 "native receipt search does not support fsfs ranking priors or shadow observations",
             ));
         }
-        let rerank = self.authority_rerank_requested();
         if self
             .cli_input
             .overrides
@@ -312,10 +311,7 @@ impl FsfsRuntime {
         limit: usize,
         available: usize,
     ) -> Option<AuthorityRerank> {
-        if !self.authority_rerank_requested()
-            || limit == 0
-            || Self::is_lexical_complement_query(query)
-        {
+        if limit == 0 {
             return None;
         }
         let mut runtime = self.clone();
@@ -543,8 +539,18 @@ impl FsfsRuntime {
         }
         let filter = SearchFilterExpr::parse(self.cli_input.filter.as_deref().unwrap_or_default())?;
         let receipt = NativeGenerationReceipt::read(path)?;
-        let mode = AuthorityMode::select(&receipt, self.cli_input.authority_mode.as_deref())?;
-        self.validate_authority_policy(mode)?;
+        // A complement only needs the retained lexical inventory. Preserve
+        // explicit tier selection and its producer/coverage admission contract.
+        let complement = Self::is_lexical_complement_query(&query);
+        let requested = self
+            .cli_input
+            .authority_mode
+            .as_deref()
+            .or(complement.then_some("lexical"));
+        let mode = AuthorityMode::select(&receipt, requested)?;
+        let rerank_requested = self.authority_rerank_requested();
+        let rerank_eligible = rerank_requested && !complement;
+        self.validate_authority_policy(mode, rerank_eligible)?;
         let explain = self.authority_explain_requested();
         let max_image_bytes = self
             .cli_input
@@ -593,8 +599,11 @@ impl FsfsRuntime {
         } else {
             requested.min(available)
         };
-        let rerank_requested = self.authority_rerank_requested();
-        let rerank = self.plan_authority_rerank(&query, limit, available);
+        let rerank = if rerank_eligible {
+            self.plan_authority_rerank(&query, limit, available)
+        } else {
+            None
+        };
         let fast = if mode.needs_fast() {
             Some(
                 with_cancellation(cx, "fsfs.authority.fast_model", async {
