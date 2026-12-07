@@ -455,6 +455,88 @@ impl IndexBuilder {
         self
     }
 
+    /// Build or replace a keyword-only corpus under `data_dir/lexical`.
+    ///
+    /// This path never resolves an embedder or writes vectors. Quill is the
+    /// default when enabled. To build with the Tantivy comparator, enable
+    /// `lexical-tantivy` and select `with_tantivy_lexical()`. Reopen the
+    /// published corpus with [`open_lexical`].
+    ///
+    /// A rebuild replaces the complete corpus, including removal of omitted
+    /// IDs. Use [`Self::build`] to replace the arms of an existing hybrid
+    /// index together. On first build, inspect [`LexicalArmReceipt::errors`]
+    /// for individual documents the selected backend rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for empty input, existing vector tiers, an unselected
+    /// or incompatible backend, invalid replacement IDs, writer conflicts,
+    /// publication failure, or cancellation.
+    #[cfg(any(feature = "quill", feature = "lexical-tantivy"))]
+    pub async fn build_lexical(mut self, cx: &Cx) -> SearchResult<LexicalArmReceipt> {
+        let receipt = self
+            .publish_lexical_corpus(cx)
+            .await
+            .inspect_err(|error| export_error(self.config.metrics_exporter.as_ref(), error))?;
+        if let Some(callback) = self.on_progress.as_mut() {
+            callback(IndexProgress {
+                completed: receipt.attempted,
+                total: receipt.attempted,
+                phase: "lexical",
+            });
+        }
+        if let Some(exporter) = self.config.metrics_exporter.as_ref() {
+            export_index_updated(
+                Some(exporter),
+                receipt.indexed,
+                dir_size_bytes(&receipt.path),
+                receipt.indexed,
+            );
+        }
+        Ok(receipt)
+    }
+
+    #[cfg(any(feature = "quill", feature = "lexical-tantivy"))]
+    async fn publish_lexical_corpus(&mut self, cx: &Cx) -> SearchResult<LexicalArmReceipt> {
+        build_checkpoint(cx, "lexical index build")?;
+        if self.documents.is_empty() {
+            return Err(SearchError::InvalidConfig {
+                field: "documents".to_owned(),
+                value: "0".to_owned(),
+                reason: "at least one document is required".to_owned(),
+            });
+        }
+        let backend = self
+            .lexical_backend
+            .ok_or_else(|| SearchError::InvalidConfig {
+                field: "lexical_backend".to_owned(),
+                value: "none".to_owned(),
+                reason: "select a lexical writer for this build".to_owned(),
+            })?;
+        let path = self.data_dir.join("lexical");
+        require_lexical_only_root(&self.data_dir)?;
+        has_lexical_directory(&path)?;
+        let documents = self.documents.as_slice();
+        match backend {
+            #[cfg(feature = "quill")]
+            IndexLexicalBackend::Quill => {
+                let writer = Box::pin(prepare_quill_lexical_index(cx, &path, true, documents))
+                    .await?
+                    .expect("create_if_empty admits a Quill writer");
+                // A hybrid builder may have finished between inspection and
+                // writer admission. Recheck while holding its lexical lock.
+                require_lexical_only_root(&self.data_dir)?;
+                Box::pin(build_lexical_index(cx, &path, documents, writer)).await
+            }
+            #[cfg(feature = "lexical-tantivy")]
+            IndexLexicalBackend::Tantivy => {
+                let writer = prepare_tantivy_lexical_index(&path, documents)?;
+                require_lexical_only_root(&self.data_dir)?;
+                Box::pin(build_tantivy_lexical_index(cx, &path, documents, writer)).await
+            }
+        }
+    }
+
     /// Build the supplied corpus, embedding documents and writing FSVI files.
     ///
     /// Rebuilding an existing index replaces its corpus: supplied IDs are
@@ -899,15 +981,7 @@ impl IndexBuilder {
             && tantivy_lexical.is_none()
         {
             let lexical_path = self.data_dir.join("lexical");
-            let prepared = prepare_existing_tantivy_lexical_index(&lexical_path, lexical_docs)
-                .and_then(|existing| match existing {
-                    Some(index) => Ok(index),
-                    None => {
-                        let index = TantivyIndex::create(&lexical_path)?;
-                        validate_tantivy_adapter_schema(&index, &lexical_path)?;
-                        PreparedLexicalIndex::new(index, Vec::new(), lexical_docs)
-                    }
-                });
+            let prepared = prepare_tantivy_lexical_index(&lexical_path, lexical_docs);
             match prepared {
                 Ok(index) => Some(index),
                 Err(error) => {
@@ -1808,6 +1882,29 @@ fn is_plain_lexical_directory(metadata: &std::fs::Metadata) -> bool {
     true
 }
 
+#[cfg(any(feature = "quill", feature = "lexical-tantivy"))]
+fn require_lexical_only_root(dir: &Path) -> SearchResult<()> {
+    for name in [
+        VECTOR_INDEX_FAST_FILENAME,
+        VECTOR_INDEX_FALLBACK_FILENAME,
+        VECTOR_INDEX_QUALITY_FILENAME,
+    ] {
+        let path = dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                return Err(SearchError::InvalidConfig {
+                    field: "data_dir".to_owned(),
+                    value: path.display().to_string(),
+                    reason: "existing vector tier requires a full index rebuild".to_owned(),
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 fn has_lexical_directory(dir: &Path) -> SearchResult<bool> {
     // Inspect without following the final component. A dangling link or a
     // non-directory obstruction is distinct from a genuinely absent arm.
@@ -2337,6 +2434,19 @@ fn inspect_direct_tantivy_directory(data_dir: &Path) -> SearchResult<bool> {
         nonempty = true;
     }
     Ok(nonempty)
+}
+
+#[cfg(feature = "lexical-tantivy")]
+fn prepare_tantivy_lexical_index(
+    data_dir: &Path,
+    documents: &[IndexableDocument],
+) -> SearchResult<PreparedLexicalIndex<TantivyIndex>> {
+    if let Some(index) = prepare_existing_tantivy_lexical_index(data_dir, documents)? {
+        return Ok(index);
+    }
+    let index = TantivyIndex::create(data_dir)?;
+    validate_tantivy_adapter_schema(&index, data_dir)?;
+    PreparedLexicalIndex::new(index, Vec::new(), documents)
 }
 
 #[cfg(feature = "lexical-tantivy")]
@@ -7137,6 +7247,86 @@ mod tests {
             let lexical = parts.lexical.expect("lexical arm must be attached");
             let hits = lexical.search(&cx, "Alpha", 5).await.unwrap();
             assert!(!hits.is_empty(), "trait-object search must answer");
+        });
+    }
+
+    #[cfg(any(feature = "quill", feature = "lexical-tantivy"))]
+    #[test]
+    fn lexical_only_builder_creates_and_replaces_a_searchable_corpus() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            for backend in [
+                #[cfg(feature = "quill")]
+                LexicalReaderBackend::Quill,
+                #[cfg(feature = "lexical-tantivy")]
+                LexicalReaderBackend::TantivyOracle,
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().join("keyword-only");
+                let builder = || {
+                    let builder = IndexBuilder::new(&root);
+                    #[cfg(feature = "lexical-tantivy")]
+                    if backend == LexicalReaderBackend::TantivyOracle {
+                        return builder.with_tantivy_lexical();
+                    }
+                    builder
+                };
+                assert!(builder().build_lexical(&cx).await.is_err());
+                assert!(!root.exists());
+                let first = builder()
+                    .add_document("keep", "old sentinel")
+                    .add_document("omit", "obsolete sentinel")
+                    .add_document("keep", "duplicate sentinel")
+                    .build_lexical(&cx)
+                    .await
+                    .unwrap();
+                assert!(first.published);
+                assert_eq!((first.attempted, first.indexed, first.errors.len()), (3, 2, 1));
+                let (reader, selected) = crate::open_lexical(&cx, &root).await.unwrap();
+                assert_eq!(selected, backend);
+                assert_eq!(reader.search(&cx, "sentinel", 10).await.unwrap().len(), 2);
+                assert!(reader.search(&cx, "duplicate", 10).await.unwrap().is_empty());
+                drop(reader);
+                let replacement = builder()
+                    .add_document("keep", "replacement body")
+                    .add_document("new", "newcomer body")
+                    .build_lexical(&cx)
+                    .await
+                    .unwrap();
+                assert!(replacement.published && replacement.errors.is_empty());
+                assert_eq!(replacement.indexed, 2);
+                for filename in [
+                    VECTOR_INDEX_FAST_FILENAME,
+                    VECTOR_INDEX_FALLBACK_FILENAME,
+                    VECTOR_INDEX_QUALITY_FILENAME,
+                ] {
+                    assert!(!root.join(filename).exists());
+                }
+                let (reader, _) = crate::open_lexical(&cx, &root).await.unwrap();
+                assert!(reader.search(&cx, "sentinel", 10).await.unwrap().is_empty());
+                assert_eq!(reader.search(&cx, "replacement", 1).await.unwrap()[0].doc_id, "keep");
+                assert_eq!(reader.search(&cx, "newcomer", 1).await.unwrap()[0].doc_id, "new");
+
+                // Each of the three vector layouts makes this a hybrid root.
+                // Refusal leaves the searchable corpus and the vector untouched.
+                for filename in [
+                    VECTOR_INDEX_FAST_FILENAME,
+                    VECTOR_INDEX_FALLBACK_FILENAME,
+                    VECTOR_INDEX_QUALITY_FILENAME,
+                ] {
+                    let vector = root.join(filename);
+                    std::fs::write(&vector, b"existing tier").unwrap();
+                    let rejected = builder()
+                        .add_document("different", "unexpected")
+                        .build_lexical(&cx)
+                        .await;
+                    assert!(matches!(rejected, Err(SearchError::InvalidConfig { .. })));
+                    assert_eq!(std::fs::read(&vector).unwrap(), b"existing tier");
+                    std::fs::remove_file(vector).unwrap();
+                }
+                let (reopened, _) = crate::open_lexical(&cx, &root).await.unwrap();
+                assert_eq!(reopened.doc_count().unwrap(), 2);
+                assert!(reopened.search(&cx, "unexpected", 1).await.unwrap().is_empty());
+            }
         });
     }
 
