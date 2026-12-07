@@ -177,15 +177,28 @@ fn authority_quality_completion_preserves_source_fast_vectors_and_retained_reade
                     next.recovery_attempt().unwrap().expected,
                     retained.retained_snapshot().authority_pair()
                 );
-                let hits = reopened
-                    .search_quality_text(&cx, fixture.quality.as_ref(), "garden", 4)
-                    .await
-                    .unwrap();
-                assert!(
-                    hits.iter()
-                        .any(|hit| hit.doc_id == "ordinary" && hit.score > 0.9),
-                    "a previously uncovered document must now have its real quality score"
-                );
+                // These fixture queries produce orthogonal quality vectors.
+                // The raw quality score measures the vector match before rank fusion.
+                let topology_name = fixture.receipt.topology_name();
+                for (query, ordinary, leader) in
+                    [("garden", 1.0_f32, 0.0_f32), ("semantic-query", 0.0, 1.0)]
+                {
+                    let hits = reopened
+                        .search_quality_text(&cx, fixture.quality.as_ref(), query, 4)
+                        .await
+                        .unwrap();
+                    for (id, expected) in [("ordinary", ordinary), ("quality-leader", leader)] {
+                        let hit = hits.iter().find(|hit| hit.doc_id == id).unwrap_or_else(|| {
+                            panic!("{topology_name} graph={graph} query={query}: missing {id}")
+                        });
+                        assert_eq!(
+                            hit.quality_score.map(f32::to_bits),
+                            Some(expected.to_bits()),
+                            "{topology_name} graph={graph} query={query}: wrong score for {id}"
+                        );
+                        assert!(hit.fast_score.is_none());
+                    }
+                }
                 assert_eq!(
                     retained
                         .search_lexical_text(&cx, "guidance", 4)
