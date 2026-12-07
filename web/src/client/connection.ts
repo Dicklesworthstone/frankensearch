@@ -37,9 +37,20 @@ export type ModelEvent =
 let settings: Config | undefined;
 export const config = (): Config => (settings ??= JSON.parse(document.getElementById("engine-config")!.textContent!) as Config);
 
-/** A message channel to the worker, one promise per request. */
-function connect(url: string): Ask {
-  const worker = new Worker(url, { type: "module" });
+/**
+ * A message channel to the worker, one promise per request. The worker's address carries, in its fragment (which is not
+ * fetched, so the script is the same file, cached the same way), the engine to start and the collection the page will
+ * ask for first: the worker starts on both as soon as its script has run, before the page's first message reaches it
+ * (see engine.ts).
+ */
+function connect(url: string, first?: "source" | "std"): Ask {
+  const c = config();
+  const hint = new URLSearchParams({ wasm: c.wasm });
+  if (first) {
+    hint.set("first", first);
+    hint.set("url", first === "source" ? c.corpus : c.std);
+  }
+  const worker = new Worker(`${url}#${hint}`, { type: "module" });
   let next = 0;
   const waiting = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; progress?: Progress }>();
   worker.addEventListener("message", (e: MessageEvent) => {
@@ -77,10 +88,14 @@ export const started = () => booting !== undefined;
 /** Why the engine did not start, once its start has failed. */
 let failure: Error | undefined;
 
-/** Starts the worker and the engine in it, once: every later call returns the first one's promise. */
-export function start() {
+/**
+ * Starts the worker and the engine in it, once: every later call returns the first one's promise. A caller that asks
+ * for a collection as soon as the engine is up names it (`first`): the worker fetches it while the engine compiles and
+ * indexes it as the engine comes up, and collection() then gets that load.
+ */
+export function start(first?: "source" | "std") {
   return (booting ??= (async () => {
-    const ask = (channel = connect(config().worker));
+    const ask = (channel = connect(config().worker, first));
     try {
       const r = await ask<{ loadMs: number }>({ op: "boot", wasm: config().wasm });
       booted(ask);

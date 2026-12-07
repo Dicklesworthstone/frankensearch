@@ -2492,6 +2492,10 @@ button.lhit[aria-expanded="true"] .why-hint::after {
   grid-area: 1 / 1;
   align-self: center;
 }
+/* The live demo's summary keeps to the top of its slot, where its first line always is. */
+.js .live-sum .reserve > * {
+  align-self: start;
+}
 html:not(.js) .live[data-pending] :is(.lcol li, .live-sum > *),
 html:not(.js) .reserve > .ghost {
   display: none;

@@ -2,7 +2,7 @@ import type { FusedRank, Identity, Precision, Ranks, Reply } from "../client/bri
 import { COLLECTIONS, FILES } from "../client/collections";
 import { BOARD, EXAMPLES, OWN_SET } from "../client/examples";
 import type { Config } from "../client/connection";
-import { boardBody, COLL, list, running, summary, took, type Column } from "../figures/live";
+import { boardBody, COLL, list, running, summaryLine, took, type Column } from "../figures/live";
 import { chapterClose, chapterOpen, escape, figure, icon, type Chapter, type Refs } from "../parts";
 
 /** What the build hands the live demo: where the engine, the collections and the model are served. */
@@ -81,7 +81,7 @@ ${chips("source", true)}${chips("std", false)}${pickers}
 <div class="live-cols" data-show="fused">${col("lexical", "Keyword", "Quill BM25")}${col("semantic", "Meaning", "potion-base-8M")}${col("fused", "Hybrid", "reciprocal rank fusion")}
 <div class="gate" data-gate><p class="gate-t">Add meaning</p><p>Load the ${escape(l.model.id)} model (${mb} MB, once) to search by what things do, then watch hybrid search find what keywords miss.</p><button type="button" class="btn go" data-load>${icon("down")}Load the model · ${mb} MB</button><span class="bar" aria-hidden="true"><i data-progress></i></span></div>
 ${dropzone}</div>
-<p class="live-sum" data-sum><span>${summary(first, false)}</span></p>
+<p class="live-sum" data-sum>${summaryLine(first, false)}</p>
 <noscript><p class="note">This demo runs frankensearch in your browser and needs JavaScript.</p></noscript></div>`,
   });
 

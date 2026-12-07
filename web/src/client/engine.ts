@@ -74,13 +74,15 @@ function put(collection: CollectionId, list: Doc[], fetchMs: number): Loaded {
   return { docs: list.length, fetchMs, indexMs: indexed.ms, embedMs: embedded?.ms ?? null };
 }
 
-async function load(collection: "source" | "std", url: string) {
+/** `early`: started before the page asked (see below); it lets the engine's own reply go out before indexing holds the worker. */
+async function load(collection: "source" | "std", url: string, early = false) {
   const started = performance.now();
   const res = await fetch(url);
   if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
   const raw = await res.json();
   const list = collection === "source" ? (raw as SourceItem[]).map(fromSource) : (raw as StdItem[]).map(fromStd);
   await booted();
+  if (early) await new Promise((resolve) => setTimeout(resolve));
   return put(collection, list, performance.now() - started);
 }
 
@@ -155,6 +157,39 @@ async function loadModel(files: ModelFile[], progress: (loaded: number, total: n
   return { ...admitted, fetchMs, embedded };
 }
 
+/*
+ * The page names the engine, and the collection it will ask for first, in this worker's own address (its fragment, which
+ * is not fetched; see connection.ts), so that both start as soon as this script has run. The page posts its first
+ * request as it creates the worker, but the browser holds a message to a worker until the page's own thread has heard
+ * that the worker's script has run, and on a busy phone that came tens of milliseconds later. The requests, when they
+ * arrive, wait for the work already under way: what they get is what they would have started themselves.
+ */
+const early = new Map<string, Promise<Loaded>>();
+const loadKey = (collection: string, url: string) => `${collection} ${url}`;
+{
+  const hint = new URLSearchParams(location.hash.slice(1));
+  const wasm = hint.get("wasm");
+  if (wasm) {
+    booting = boot(wasm);
+    // Its failure is reported to the request that asks for it.
+    booting.catch(() => {});
+    const first = hint.get("first");
+    const url = hint.get("url");
+    if ((first === "source" || first === "std") && url) {
+      const loaded = load(first, url, true);
+      loaded.catch(() => {});
+      early.set(loadKey(first, url), loaded);
+    }
+  }
+}
+/** A collection's load: the one already under way for it, once, or a new one (a failed load can be asked again). */
+function loadOnce(collection: "source" | "std", url: string) {
+  const key = loadKey(collection, url);
+  const started = early.get(key);
+  early.delete(key);
+  return started ?? load(collection, url);
+}
+
 const listOf = (collection: CollectionId) => {
   const list = docs[collection];
   if (!list) throw new Error(`nothing is indexed in ${collection}`);
@@ -165,8 +200,8 @@ scope.addEventListener("message", async (event: MessageEvent<{ id: number; reque
   const { id, request: r } = event.data;
   try {
     let result: unknown;
-    if (r.op === "boot") result = await (booting = boot(r.wasm));
-    else if (r.op === "load") result = await load(r.collection, r.url);
+    if (r.op === "boot") result = await (booting ??= boot(r.wasm));
+    else if (r.op === "load") result = await loadOnce(r.collection, r.url);
     else if (r.op === "files") result = await readFiles(r.files);
     else if (r.op === "model") result = await loadModel(r.files, (loaded, total) => scope.postMessage({ id, progress: { loaded, total } }));
     else if (r.op === "search") result = search(call, r.collection, listOf(r.collection), r.q, r.limit, r.k);

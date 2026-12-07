@@ -95,6 +95,15 @@ export function summary(r: Reply, meaning: boolean) {
       : `Keyword and meaning agree on this one. The whole search took <b>${time(total)}</b> in your browser. Open any hybrid result to see its score taken apart.`
     : `Keyword search took <b>${time(r.ms.lexical)}</b> over ${plural(r.lexicalTotal, "candidate")}. Load the meaning model to search by intent.`;
 }
+/** A time at least as wide as any under 100 ms that time() writes ("4" is Inter's widest digit). */
+const WIDEST = { lexical: 44.4, embed: 0, vector: 0, fuse: 0 };
+/**
+ * The line under the columns, in a slot as tall as the same line with the widest time (the .reserve pattern, see
+ * home.css). The time differs from run to run and from one keystroke to the next, and on a phone a narrower one let the
+ * line wrap one line shorter, moving everything below the demo.
+ */
+export const summaryLine = (r: Reply, meaning: boolean) =>
+  `<span class="reserve"><span>${summary(r, meaning)}</span><span class="ghost" aria-hidden="true">${summary({ ...r, ms: WIDEST }, meaning)}</span></span>`;
 /** The engine's report once it has started, for frankensearch's source. */
 export const running = (items: number, indexMs: number) => `Engine running: ${fmt(items)} items indexed by Quill in ${fmt(indexMs)} ms`;
 
@@ -254,7 +263,7 @@ export default function mount(root: HTMLElement) {
       $(`[data-col="${key}"]`, box).innerHTML = list(r, key, meaning);
       $(`[data-t="${key}"]`, box).textContent = times[key];
     }
-    sum.innerHTML = summary(r, meaning);
+    sum.innerHTML = summaryLine(r, meaning);
     // The build's unseen answer is replaced: show the columns.
     delete box.dataset.pending;
     box.classList.add("settled");
@@ -281,6 +290,8 @@ export default function mount(root: HTMLElement) {
     } catch {
       return;
     }
+    // Typed on while the collection was being indexed: only the latest question is asked.
+    if (mine !== asked || c !== collection) return;
     let r: Reply;
     try {
       r = await ask<Reply>({ op: "search", collection: c, q, limit: LIMIT, k: RRF_K });
@@ -291,11 +302,11 @@ export default function mount(root: HTMLElement) {
     }
     if (mine === asked && c === collection) draw(r);
   }
-  let timer = 0;
+  // Every keystroke asks at once. The engine answers in a millisecond or two, one question at a time, and an answer to
+  // anything but the latest question is not drawn, so a pause after each keystroke only made every answer wait for it.
   input.addEventListener("input", () => {
     typed[collection] = input.value;
-    clearTimeout(timer);
-    timer = window.setTimeout(run, 40);
+    void run();
   });
   for (const group of $$("[data-examples]", box))
     group.addEventListener("click", (e) => {
@@ -499,7 +510,8 @@ export default function mount(root: HTMLElement) {
 
   void (async () => {
     try {
-      await start();
+      // The demo opens on frankensearch's source, which it asks for as soon as the engine is up.
+      await start("source");
     } catch (error) {
       // Every collection says so, whichever the reader turns to, and there is nothing to load the model into.
       for (const c of COLLECTIONS) status[c].engine = [`The engine did not start: ${(error as Error).message}`, "bad"];

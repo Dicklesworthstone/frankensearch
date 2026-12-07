@@ -102,11 +102,8 @@ export default function mount(root: HTMLElement) {
       if (mine === asked) state.textContent = STATE.failed(error as Error);
     }
   };
-  let timer = 0;
-  input.addEventListener("input", () => {
-    clearTimeout(timer);
-    timer = window.setTimeout(run, 40);
-  });
+  // Every keystroke asks at once: an answer to anything but the latest question is not drawn.
+  input.addEventListener("input", () => void run());
   $("[data-examples]", root).addEventListener("click", (e) => {
     const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-q]");
     if (!b) return;

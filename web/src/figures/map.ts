@@ -554,7 +554,7 @@ export default function mount(root: HTMLElement) {
     }));
   /** Starts the engine (once for the page) and indexes the source (once); `up` from then on. */
   const engineUp = async (c: Engine) => {
-    await c.start();
+    await c.start("source");
     await c.collection("source");
     if (!up) {
       up = true;
@@ -568,7 +568,6 @@ export default function mount(root: HTMLElement) {
   let loading: { loaded: number; total: number } | null = null;
   let modelTrouble = "";
   let asked = 0;
-  let typing = 0;
   let telling = 0;
   const wasmMB = root.dataset.wasm ?? "";
   const MB = (bytes: number) => fmt(bytes / 1e6);
@@ -595,7 +594,6 @@ export default function mount(root: HTMLElement) {
     mode = "replay";
     delete root.dataset.mode;
     asked++;
-    clearTimeout(typing);
     clearTimeout(telling);
     ask.value = "";
     answer = null;
@@ -750,10 +748,11 @@ export default function mount(root: HTMLElement) {
     if (mode === "live" && !ask.value.trim()) back();
     release();
   });
+  // Every keystroke asks at once: the engine answers in a millisecond or two, and an answer to anything but the latest
+  // question is not drawn (search), so a pause after each keystroke only made every answer wait for it.
   ask.addEventListener("input", () => {
     if (mode !== "live") enter();
-    clearTimeout(typing);
-    typing = window.setTimeout(() => void search(), 40);
+    void search();
   });
   ask.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && mode === "live") {
@@ -761,7 +760,6 @@ export default function mount(root: HTMLElement) {
       e.preventDefault();
       back();
     } else if (e.key === "Enter") {
-      clearTimeout(typing);
       if (mode === "live") void search();
       // On a touch screen the keyboard goes, so the map and the console can be seen.
       if (matchMedia("(pointer: coarse)").matches) ask.blur();
