@@ -2789,6 +2789,8 @@ mod tests {
             &["--include-metadata", "--include-metadata"],
             &["--format=csv"],
             &["--filter=path:src"],
+            &["--no-fast-only"],
+            &["--complete-quality"],
             &["--authority-output-receipt=unrelated.json"],
         ] {
             assert!(
