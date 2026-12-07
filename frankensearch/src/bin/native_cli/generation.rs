@@ -129,7 +129,7 @@ const HELP: &str = "Fixed AUTHORITY search (explicit fast, quality, full, or par
       [--model-dir DIR] [--quality-backend BACKEND]\n\
       [--quality-model-dir DIR] [--batch-size N] [--max-source-bytes N]\n\
       [--max-image-bytes N]\n\n\
-  authority-search --receipt JSON --query TEXT [--limit N] [--lexical-only]\n\
+  authority-search --receipt JSON --query TEXT [--limit N] [--lexical-only | --source-only]\n\
       [--current-receipt CURRENT_JSON]\n\
       [--model-dir DIR] [--quality-backend BACKEND] [--quality-model-dir DIR]\n\
       [--mode fast|quality|full|partial|lexical] [--stream] [--filter JSON] [--timeout-ms N]\n\
@@ -411,6 +411,9 @@ Source fetch and granted activation remain available. The complete authority\n\
 still must pass component admission. Results report mode/retrieval\n\
 lexical and raw BM25 scores. Warm requests may choose mode=lexical; a lexical\n\
 session refuses fast/quality/full. There is no automatic fallback after a model error.\n\
+For a current receipt, authority-search --source-only authenticates the retained\n\
+Quill source and runs BM25 even when a vector or ANN image is unavailable.\n\
+It supports the same filters and reports semantic_components_verified=false.\n\
 With --allow-updates, an explicit update request can publish and serve a successor\n\
 from the retained generation: op=update, expected_authority, work_dir, new_receipt,\n\
 source_low, source_high, and exactly one of changes (upsert/delete objects) or\n\
@@ -545,6 +548,7 @@ struct Options {
     max_bytes: usize,
     include_metadata: bool,
     lexical_only: bool,
+    source_only: bool,
     filter: Option<Filter>,
     limit: usize,
     batch_size: usize,
@@ -634,6 +638,7 @@ impl Options {
             max_bytes: 8 * 1024,
             include_metadata: false,
             lexical_only: false,
+            source_only: false,
             filter: None,
             limit: 10,
             batch_size: 64,
@@ -737,6 +742,10 @@ impl Options {
                 "--allow-updates" if command == Command::Serve => options.allow_updates = true,
                 "--allow-model-activation" if command == Command::Serve => {
                     options.allow_model_activation = true;
+                }
+                "--source-only" if command == Command::Search => {
+                    options.source_only = true;
+                    options.lexical_only = true;
                 }
                 "--lexical-only" if matches!(command, Command::Search | Command::Serve) => {
                     options.lexical_only = true;
@@ -976,6 +985,9 @@ impl Options {
             return Err(bad(
                 "--current-receipt selects a read-only predecessor and excludes activation and update grants",
             ));
+        }
+        if options.source_only && options.current_receipt.is_some() {
+            return Err(bad("--source-only requires a current receipt"));
         }
         if options.lexical_only && options.mode.is_some_and(|mode| mode != QueryMode::Lexical) {
             return Err(bad("--lexical-only conflicts with a semantic --mode"));
@@ -3514,6 +3526,9 @@ where
         mode,
         QueryMode::Quality | QueryMode::Full | QueryMode::Partial
     ))?;
+    if options.source_only {
+        return search_current_keywords(cx, options, &receipt, query, output).await;
+    }
     let (_, snapshot) = open_read_selection(
         cx,
         &receipt,
@@ -3692,6 +3707,51 @@ fn fetch(cx: &Cx, options: &Options, output: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+async fn search_current_keywords(
+    cx: &Cx,
+    options: &Options,
+    receipt: &Receipt,
+    text: &str,
+    output: &mut impl Write,
+) -> Result<()> {
+    let reader = receipt.open_current_keywords(cx, options.max_image_bytes)?;
+    let policy = query_controls::load_policy(cx, options)?;
+    let deadline = policy.start(cx, None)?;
+    let (hits, eligible) = query::within(cx, deadline.as_ref(), async {
+        if let Some(filter) = &options.filter {
+            filter.validate()?;
+            let (hits, count) = reader
+                .search_filtered(
+                    cx,
+                    text,
+                    options.limit,
+                    filter.ids(),
+                    filter.id_prefix(),
+                    options.max_source_bytes,
+                    |document| filter.matches(document),
+                )
+                .await?;
+            Ok((hits, Some(count)))
+        } else {
+            Ok((reader.search(cx, text, options.limit).await?, None))
+        }
+    })
+    .await?;
+    checkpoint(cx)?;
+    let mut response = serde_json::json!({
+        "schema": SCHEMA, "ok": true, "event": "results",
+        "tier": "lexical", "mode": "lexical", "phase": "lexical", "retrieval": "lexical",
+        "topology": receipt.topology_name(), "generation": receipt.generation,
+        "authority": reader.authority().canonical_bytes().as_slice(),
+        "profile": receipt.profile, "results": hits,
+        "semantic_components_verified": false, "semantic_used": false,
+        "source_admission": "authenticated_source_only",
+    });
+    annotate_scope(&mut response, eligible);
+    query_controls::annotate(&policy, QueryMode::Lexical, &mut response);
+    emit(output, &response)
+}
+
 fn prepare_scope(
     cx: &Cx,
     snapshot: &Arc<NativeGenerationSnapshot>,
@@ -3841,7 +3901,7 @@ where
 
 fn annotate_execution(response: &mut serde_json::Value, mode: QueryMode) {
     response["mode"] = serde_json::json!(mode.as_str());
-    // Every authority reader still admits its complete component closure.
+    // This response is emitted by a fully admitted authority reader.
     // Query execution is separate from whether its stored bytes were verified.
     response["semantic_components_verified"] = serde_json::json!(true);
     if response["event"] == "results" && mode == QueryMode::Lexical {

@@ -4351,6 +4351,143 @@ mod warm_authority {
     }
 
     #[test]
+    fn current_source_keyword_search_survives_derived_image_loss() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            for (label, ann) in [
+                ("current-keywords-exact", false),
+                ("current-keywords-ann", true),
+            ] {
+                let parent = private_parent(label);
+                let provider = provider();
+                let selected = publish_source_fixture(
+                    &cx,
+                    &parent,
+                    &provider,
+                    EmbedderTierTag::Fast,
+                    ann,
+                    vec![
+                        IndexableDocument::new("excluded", "retry ".repeat(4096)),
+                        IndexableDocument::new("notes/1", "retry network requests")
+                            .with_title("Recovery guide")
+                            .with_metadata("tenant", "blue"),
+                        IndexableDocument::new("notes/2", "other").with_metadata("tenant", "red"),
+                    ],
+                )
+                .await;
+                let path = parent.join("source.json");
+                let base = [
+                    "authority-search",
+                    "--receipt",
+                    path.to_str().unwrap(),
+                    "--query",
+                    "retry",
+                ];
+                let parse_with = |extra: &[&str]| {
+                    let args: Vec<_> = base.iter().chain(extra).copied().collect();
+                    parse(&args)
+                };
+                assert!(
+                    parse_with(&["--source-only", "--current-receipt", "current.json"]).is_err()
+                );
+                assert!(parse_with(&["--source-only", "--mode", "fast"]).is_err());
+                assert!(parse_with(&["--source-only", "--model-dir", "model"]).is_err());
+
+                let strict = parse_with(&["--lexical-only"]).unwrap().unwrap();
+                let mut options = parse_with(&["--source-only"]).unwrap().unwrap();
+                let no_model =
+                    |_| -> Result<Arc<dyn Embedder>> { panic!("keyword search loaded a model") };
+                let mut output = Vec::new();
+                search_with_loader(&cx, &strict, &mut output, no_model)
+                    .await
+                    .unwrap();
+                let healthy = frames(&output).remove(0);
+                let snapshot = selected.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+                let role = if ann {
+                    GenerationComponentRole::Ann
+                } else {
+                    GenerationComponentRole::Vector
+                };
+                fs::rename(
+                    component_path(&selected.root, &snapshot, role),
+                    parent.join("lost-derived"),
+                )
+                .unwrap();
+                output.clear();
+                assert!(
+                    search_with_loader(&cx, &strict, &mut output, no_model)
+                        .await
+                        .is_err()
+                );
+                assert!(output.is_empty());
+                search_with_loader(&cx, &options, &mut output, no_model)
+                    .await
+                    .unwrap();
+                let recovered = frames(&output).remove(0);
+                assert_eq!(recovered["results"], healthy["results"]);
+                assert_eq!(recovered["authority"], healthy["authority"]);
+                assert_eq!(recovered["retrieval"], "lexical");
+                assert_eq!(recovered["source_admission"], "authenticated_source_only");
+                assert_eq!(recovered["semantic_components_verified"], false);
+                assert_eq!(recovered["semantic_used"], false);
+                assert!(recovered.get("retrieval_by_tier").is_none());
+
+                for selector in [
+                    r#"{"ids":["notes/1","absent"],"metadata":{"tenant":"blue"}}"#,
+                    r#"{"id_prefix":"notes/","metadata":{"tenant":"blue"}}"#,
+                ] {
+                    options.filter = Some(Filter::parse(selector).unwrap());
+                    options.max_source_bytes = 200;
+                    options.limit = 1;
+                    output.clear();
+                    search_with_loader(&cx, &options, &mut output, no_model)
+                        .await
+                        .unwrap();
+                    let scoped = frames(&output).remove(0);
+                    assert_eq!(scoped["scope"]["eligible_documents"], 1);
+                    assert_eq!(scoped["results"][0]["doc_id"], "notes/1");
+                    assert_eq!(scoped["results"][0]["metadata"]["tenant"], "blue");
+                }
+                options.max_source_bytes = 1;
+                output.clear();
+                assert!(
+                    search_with_loader(&cx, &options, &mut output, no_model)
+                        .await
+                        .is_err()
+                );
+                assert!(output.is_empty());
+                options.filter = None;
+                options.max_image_bytes = 1;
+                assert!(
+                    search_with_loader(&cx, &options, &mut output, no_model)
+                        .await
+                        .is_err()
+                );
+                assert!(output.is_empty());
+                options.max_image_bytes = DEFAULT_IMAGE_BYTES;
+                cx.set_cancel_requested(true);
+                assert!(
+                    search_with_loader(&cx, &options, &mut output, no_model)
+                        .await
+                        .is_err()
+                );
+                cx.set_cancel_requested(false);
+                assert!(output.is_empty());
+                fs::rename(
+                    component_path(&selected.root, &snapshot, GenerationComponentRole::Lexical),
+                    parent.join("lost-source"),
+                )
+                .unwrap();
+                assert!(
+                    search_with_loader(&cx, &options, &mut output, no_model)
+                        .await
+                        .is_err()
+                );
+                assert!(output.is_empty());
+            }
+        });
+    }
+
+    #[test]
     fn lexical_authority_sessions_retain_scope_and_activate_without_semantic_privileges() {
         asupersync::test_utils::run_test_with_cx(|cx| async move {
             let parent = private_parent("lexical-activation");

@@ -1805,6 +1805,16 @@ scores are absent. Metadata hydration uses the same retained lexical snapshot.
 Fixed and request filters apply before the result cutoff and use the existing
 source budgets. An empty scope stays empty without loading a model.
 
+For a current receipt with a missing or damaged vector or ANN image, use
+`authority-search --source-only`. It authenticates the selected head, model
+identities, metadata, checkpoint and complete Quill document set before running
+BM25. Filters apply before the top-k cutoff. Exact ID and ID-prefix filters
+charge only their selected documents against `--max-source-bytes`. The response
+reports `source_admission: "authenticated_source_only"` and
+`semantic_components_verified: false`. Legacy partial-quality receipts that
+lack a stored membership declaration still require readable vector membership.
+A stale receipt or damaged source fails the query.
+
 Authority servers with loaded models also accept an explicit lexical query:
 
 ```jsonl
