@@ -174,6 +174,7 @@ fn explicit_keyword_policy_rejects_semantic_options_instead_of_ignoring_them() {
             "--index-dir",
             "d",
             "--lexical-only",
+            "--exact",
         ],
         vec![
             "search",
@@ -196,6 +197,131 @@ fn explicit_keyword_policy_rejects_semantic_options_instead_of_ignoring_them() {
     .unwrap();
     assert!(!semantic.lexical_only);
     assert!(options(Path::new("missing"), &[]).lexical_only);
+}
+
+#[test]
+fn keyword_index_search_serve_and_source_recovery_use_the_receipt_without_models() {
+    run_test_with_cx(|cx| async move {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("index");
+        let receipt = root.path().join("selection.json");
+        let input = root.path().join("input.jsonl");
+        let first = IndexableDocument::new("a", "garden");
+        let mut last = IndexableDocument::new("z", "common word café");
+        last.title = Some("Original title".to_owned());
+        last.metadata.insert("language".to_owned(), "fr".to_owned());
+        let mut jsonl = serde_json::to_vec(&last).unwrap();
+        jsonl.push(b'\n');
+        jsonl.extend(serde_json::to_vec(&first).unwrap());
+        jsonl.push(b'\n');
+        fs::write(&input, jsonl).unwrap();
+
+        let command = |args: &[&str]| {
+            Options::parse(args.iter().map(|arg| (*arg).to_owned()))
+                .unwrap()
+                .unwrap()
+        };
+        let receipt_name = receipt.to_str().unwrap();
+        let mut output = Vec::new();
+        let index = command(&[
+            "index",
+            "--lexical-only",
+            "--index-dir",
+            directory.to_str().unwrap(),
+            "--receipt",
+            receipt_name,
+            "--input",
+            input.to_str().unwrap(),
+        ]);
+        Box::pin(crate::execute(&cx, index, &mut output, None))
+            .await
+            .unwrap();
+        let selection = Selection::read(&receipt).unwrap();
+        assert_eq!(selection.schema, crate::KEYWORD_SELECTION_SCHEMA);
+        assert_eq!(selection.documents, 2);
+        let generation = serde_json::to_value(selection.generation).unwrap();
+        let indexed = frames(&output);
+        assert_eq!(indexed[0]["event"], "indexed");
+        assert_eq!(indexed[0]["selection"]["generation"], generation);
+        fs::remove_file(&input).unwrap();
+
+        output.clear();
+        Box::pin(crate::execute(&cx, options(&receipt, &[]), &mut output, None))
+            .await
+            .unwrap();
+        let search = frames(&output);
+        let hits = search[0]["results"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["doc_id"], "z");
+        assert_eq!(search[0]["generation"], generation);
+        output.clear();
+        let mut requests = keyword_input(&[serde_json::json!({"id": "request", "query": "common"})]);
+        serve_with_io(&cx, &server_options(&receipt), &mut requests, &mut output)
+            .await
+            .unwrap();
+        let session = frames(&output);
+        assert_eq!(session[0]["event"], "ready");
+        assert_eq!(
+            results(&session[2]["results"]),
+            results(&search[0]["results"])
+        );
+        assert_eq!(session[2]["generation"], generation);
+        assert_eq!(session[3]["status"], "complete");
+
+        fs::rename(directory.join("lexical"), root.path().join("lost-lexical")).unwrap();
+        output.clear();
+        assert!(
+            Box::pin(crate::execute(&cx, options(&receipt, &[]), &mut output, None))
+                .await
+                .is_err()
+        );
+        assert!(output.is_empty());
+        let fetch = || {
+            command(&[
+                "fetch",
+                "--receipt",
+                receipt_name,
+                "--doc-id",
+                "z",
+                "--include-metadata",
+            ])
+        };
+        let export = || command(&["export", "--receipt", receipt_name]);
+        Box::pin(crate::execute(&cx, fetch(), &mut output, None))
+            .await
+            .unwrap();
+        let fetched = frames(&output);
+        assert_eq!(fetched[0]["generation"], generation);
+        let found = &fetched[0]["documents"][0];
+        assert_eq!(found["status"], "found");
+        assert_eq!(found["content"], last.content.as_str());
+        assert_eq!(found["title"], "Original title");
+        assert_eq!(found["metadata"]["language"], "fr");
+        output.clear();
+        Box::pin(crate::execute(&cx, export(), &mut output, None))
+            .await
+            .unwrap();
+        let recovered = crate::read_documents(&mut std::io::Cursor::new(&output)).unwrap();
+        assert_eq!(
+            serde_json::to_value(recovered).unwrap(),
+            serde_json::to_value([first, last]).unwrap()
+        );
+
+        let source = directory.join("native.source.jsonl");
+        let mut bytes = fs::read(&source).unwrap();
+        let at = bytes.windows(6).position(|window| window == b"common").unwrap();
+        bytes[at] = b's';
+        fs::write(&source, bytes).unwrap();
+        for request in [fetch(), export()] {
+            output.clear();
+            assert!(
+                Box::pin(crate::execute(&cx, request, &mut output, None))
+                    .await
+                    .is_err()
+            );
+            assert!(output.is_empty(), "corruption cannot deliver a source prefix");
+        }
+    });
 }
 
 #[test]

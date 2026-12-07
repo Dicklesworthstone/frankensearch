@@ -492,7 +492,10 @@ where
         (sharded::SELECTION_SCHEMA, None) => {
             return Err(bad("a sharded rebuild requires an explicit --shard-size"));
         }
-        (SELECTION_SCHEMA, None) => {}
+        (super::KEYWORD_SELECTION_SCHEMA, Some(size)) => {
+            sharded::validate_size(size, previous.documents)?;
+        }
+        (SELECTION_SCHEMA | super::KEYWORD_SELECTION_SCHEMA, None) => {}
         (SELECTION_SCHEMA, Some(_)) => {
             return Err(bad("shard size cannot change an ordinary rebuild's layout"));
         }
@@ -579,6 +582,9 @@ pub fn selected_source(cx: &Cx, selection: &Selection) -> Result<Vec<IndexableDo
         sha256: selection.snapshot.sha256,
     };
     let (generation, documents) = match selection.schema.as_str() {
+        super::KEYWORD_SELECTION_SCHEMA => frankensearch::native_ann::builder::keyword::recover_selected_source(
+            cx, &selection.directory, &expected, limits.vectors,
+        )?,
         SELECTION_SCHEMA => NativeBuiltHybridIndex::recover_selected_source(
             cx,
             &selection.directory,

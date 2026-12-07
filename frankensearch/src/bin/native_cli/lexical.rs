@@ -21,6 +21,40 @@ use super::{
     sharded, validate_query,
 };
 
+fn limits() -> NativeHybridReopenLimits {
+    let mut limits = NativeHybridReopenLimits::default();
+    limits.vectors.max_documents = MAX_DOCUMENTS;
+    limits.vectors.max_source_bytes = MAX_INPUT_BYTES as u64;
+    limits.vectors.max_document_bytes = MAX_RECORD_BYTES as u64;
+    limits
+}
+
+pub(super) async fn build(
+    cx: &Cx,
+    directory: &std::path::Path,
+    generation: ArtifactGenerationIdentityV1,
+    documents: Vec<IndexableDocument>,
+) -> Result<Selection> {
+    let count = documents.len();
+    let snapshot = frankensearch::native_ann::builder::keyword::build(
+        cx, directory, generation, documents, limits(),
+    )
+    .await?;
+    checkpoint(cx)?;
+    Ok(Selection {
+        schema: super::KEYWORD_SELECTION_SCHEMA.to_owned(),
+        directory: directory.to_owned(),
+        generation,
+        snapshot: super::SnapshotReceipt {
+            byte_len: snapshot.byte_len,
+            sha256: snapshot.sha256,
+        },
+        documents: count,
+        fast_producer: String::new(),
+        quality_producer: None,
+    })
+}
+
 struct Opened {
     generation: ArtifactGenerationIdentityV1,
     reader: QuillSearchIndex,
@@ -44,11 +78,15 @@ impl Opened {
             sha256: selection.snapshot.sha256,
         };
         let (generation, reader, documents, layout) = match selection.schema.as_str() {
+            super::KEYWORD_SELECTION_SCHEMA => {
+                let (generation, reader, documents) = frankensearch::native_ann::builder::keyword::open_selected(
+                    cx, &selection.directory, &expected, limits(),
+                )
+                .await?;
+                (generation, reader, documents, "keyword")
+            }
             SELECTION_SCHEMA => {
-                let mut limits = NativeHybridReopenLimits::default();
-                limits.vectors.max_documents = MAX_DOCUMENTS;
-                limits.vectors.max_source_bytes = MAX_INPUT_BYTES as u64;
-                limits.vectors.max_document_bytes = MAX_RECORD_BYTES as u64;
+                let limits = limits();
                 let (generation, reader, documents) =
                     NativeBuiltHybridIndex::open_selected_lexical(
                         cx,

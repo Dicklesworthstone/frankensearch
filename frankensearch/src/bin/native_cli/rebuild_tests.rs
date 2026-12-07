@@ -313,6 +313,94 @@ fn rebuild_recovers_missing_search_artifacts_and_reembeds_with_new_producers() {
 }
 
 #[test]
+fn keyword_sources_promote_to_single_and_sharded_semantic_selections_after_lexical_loss() {
+    run_test_with_cx(|cx| async move {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("keyword");
+        let generation = ArtifactGenerationIdentityV1::new(40, [53; 16]).unwrap();
+        let previous = crate::lexical::build(&cx, &directory, generation, source())
+            .await
+            .unwrap();
+        assert_eq!(previous.schema, crate::KEYWORD_SELECTION_SCHEMA);
+        let previous_path = root.path().join("old.json");
+        save_selection(&previous, &previous_path).unwrap();
+        let receipt_before = fs::read(&previous_path).unwrap();
+        fs::rename(directory.join("lexical"), root.path().join("lost-lexical")).unwrap();
+        let before = image(&directory);
+        let mut originals = source();
+        originals.sort_by(|left, right| left.id.cmp(&right.id));
+        let expected = serde_json::to_value(originals).unwrap();
+
+        for (name, size, schema) in [
+            ("single", None, crate::SELECTION_SCHEMA),
+            ("partitioned", Some(1), sharded::SELECTION_SCHEMA),
+        ] {
+            let fast = Provider::new("promoted-fast");
+            let quality = Provider::new("promoted-quality");
+            let models = Models {
+                fast: fast.clone(),
+                quality: Some(quality.clone()),
+            };
+            let mut options = options(root.path(), name);
+            options.shard_size = size;
+            options.exact = true;
+            let mut output = Vec::new();
+            Box::pin(rebuild_with_loader(&cx, &options, &mut output, |_, require_quality| {
+                assert!(require_quality);
+                Ok(models.clone())
+            }))
+            .await
+            .unwrap();
+            let rebuilt = Selection::read(options.new_receipt.as_ref().unwrap()).unwrap();
+            assert_eq!(rebuilt.schema, schema);
+            assert_eq!(rebuilt.generation.sequence, generation.sequence + 1);
+            assert_ne!(rebuilt.generation.nonce, generation.nonce);
+            assert_eq!(rebuilt.fast_producer, fast.identity.fingerprint());
+            assert_eq!(
+                rebuilt.quality_producer,
+                Some(quality.identity.fingerprint())
+            );
+            let event: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(event["event"], "rebuilt");
+            assert_eq!(event["vectors_reused"], false);
+            assert_eq!(
+                event["predecessor"],
+                serde_json::to_value(generation).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(selected_source(&cx, &rebuilt).unwrap()).unwrap(),
+                expected
+            );
+            let reopened = Box::pin(sharded::Opened::open(&cx, &rebuilt, models))
+                .await
+                .unwrap();
+            assert_eq!(fast.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(quality.calls.load(Ordering::SeqCst), 2);
+            let results = Box::pin(crate::query::buffered(
+                reopened.borrow(),
+                &cx,
+                "retry",
+                crate::Mode::Full,
+                2,
+                [None, None],
+                &crate::query::Policy::default(),
+            ))
+            .await
+            .unwrap();
+            assert!(
+                results["results"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|hit| hit["doc_id"] == "retry.rs")
+            );
+        }
+        assert_eq!(image(&directory), before);
+        assert_eq!(fs::read(previous_path).unwrap(), receipt_before);
+    });
+}
+
+#[test]
 fn corrupt_sources_and_receipt_drift_refuse_before_loading_any_model() {
     run_test_with_cx(|cx| async move {
         let root = tempfile::tempdir().unwrap();

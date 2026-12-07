@@ -69,6 +69,7 @@ mod query_tuning_tests;
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const SCHEMA: &str = "frankensearch.native.cli.v1";
+const KEYWORD_SELECTION_SCHEMA: &str = "frankensearch.native.keyword-selection.v1";
 const SELECTION_SCHEMA: &str = "frankensearch.native.selection.v1";
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INPUT_BYTES: usize = 256 * 1024 * 1024;
@@ -83,6 +84,7 @@ const HELP: &str = "frankensearch-native: native HNSW + FSVI v2 + Quill\n\n\
          fixed AUTHORITY generations, retained source, repair and warm stdio serving\n\
          (use authority-index --help for the complete command contract)\n\n\
   index  --index-dir NEW_DIR --receipt NEW_JSON [--input JSONL]\n\
+         [--lexical-only | semantic options below]\n\
          [--model-dir DIR] [--fast-only] [--exact] [--batch-size N] [--shard-size N]\n\
   fetch  --receipt JSON --doc-id ID [--doc-id ID ...] [--offset-bytes N] [--max-bytes N]\n\
          [--include-metadata] [--filter JSON] (up to 32 documents, no model required)\n\
@@ -129,7 +131,9 @@ With update --replace-source, supply index documents with unique IDs. Omitted\n\
 IDs are removed from the successor; an empty inventory selects zero documents.\n\
 Omit --input to read stdin. Content is passed to the models without hidden\n\
 canonicalization; prepare/chunk documents explicitly. IDs must be unique.\n\
-Models are local-only; no downloads or hash fallback. Both tiers are required\n\
+Index --lexical-only builds a keyword corpus without models. Search or serve it\n\
+  with --lexical-only, or rebuild it with models for semantic retrieval.\n\
+Semantic models are local-only. Both tiers are required for semantic builds\n\
 unless index/rebuild --fast-only is explicit. Native HNSW is used unless --exact.\n\
 Index creates a new directory and a new trusted selection receipt. Keep that\n\
 receipt outside the immutable index; search never discovers or repairs one.\n\
@@ -298,7 +302,7 @@ impl Options {
                     options.exact = true;
                 }
                 "--stream" if command == Command::Search => options.stream = true,
-                "--lexical-only" if matches!(command, Command::Search | Command::Serve) => {
+                "--lexical-only" if matches!(command, Command::Index | Command::Search | Command::Serve) => {
                     options.lexical_only = true;
                 }
                 "--allow-activation" if command == Command::Serve => {
@@ -407,6 +411,10 @@ impl Options {
         }
         if options.lexical_only
             && [
+                "--fast-only",
+                "--exact",
+                "--batch-size",
+                "--shard-size",
                 "--model-dir",
                 "--quality-backend",
                 "--quality-model-dir",
@@ -423,7 +431,7 @@ impl Options {
             .any(|flag| seen.contains(*flag))
         {
             return Err(bad(
-                "--lexical-only cannot be combined with model options, --mode, reranking, or write controls",
+                "--lexical-only cannot be combined with vector, model, reranking, or serving write options",
             ));
         }
         options.quality.validate_usage(!options.fast_only)?;
@@ -581,6 +589,7 @@ struct Selection {
     generation: ArtifactGenerationIdentityV1,
     snapshot: SnapshotReceipt,
     documents: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     fast_producer: String,
     quality_producer: Option<String>,
 }
@@ -604,8 +613,10 @@ impl Selection {
         })?;
         if !matches!(
             selection.schema.as_str(),
-            SELECTION_SCHEMA | sharded::SELECTION_SCHEMA
-        ) || !selection.directory.is_absolute()
+            SELECTION_SCHEMA | sharded::SELECTION_SCHEMA | KEYWORD_SELECTION_SCHEMA
+        ) || (selection.schema == KEYWORD_SELECTION_SCHEMA) != selection.fast_producer.is_empty()
+            || (selection.schema == KEYWORD_SELECTION_SCHEMA && selection.quality_producer.is_some())
+            || !selection.directory.is_absolute()
             || selection.documents > MAX_DOCUMENTS
         {
             return Err(bad(
@@ -679,6 +690,7 @@ fn new_path(path: &Path) -> Result<PathBuf> {
             "native.snapshot.json",
             "native.sharded.json",
             "native.sharded-hybrid.json",
+            "native.keyword.json",
             "FSFS-BUNDLE.json",
             "AUTHORITY",
         ] {
@@ -921,19 +933,23 @@ async fn execute(
             if let Some(size) = options.shard_size {
                 sharded::validate_size(size, documents.len())?;
             }
-            let models = models::load(
-                cx,
-                options.models.as_deref(),
-                !options.fast_only,
-                &options.quality,
-                pool,
-            )?;
-            let selection = if let Some(size) = options.shard_size {
-                sharded::build(cx, &options, &directory, documents, models, size)
-                    .await?
-                    .1
+            let selection = if options.lexical_only {
+                lexical::build(cx, &directory, new_generation(1)?, documents).await?
             } else {
-                build(cx, &options, &directory, documents, models).await?.1
+                let models = models::load(
+                    cx,
+                    options.models.as_deref(),
+                    !options.fast_only,
+                    &options.quality,
+                    pool,
+                )?;
+                if let Some(size) = options.shard_size {
+                    sharded::build(cx, &options, &directory, documents, models, size)
+                        .await?
+                        .1
+                } else {
+                    build(cx, &options, &directory, documents, models).await?.1
+                }
             };
             save_selection(&selection, &receipt)?;
             emit(
@@ -948,12 +964,15 @@ async fn execute(
             // Ordinary requests retain startup models. Only the separate
             // startup migration grant permits explicitly selected replacements;
             // both old and new native models use this caller-owned pool.
+            let selection = Selection::read(&options.receipt)?;
+            if selection.schema == KEYWORD_SELECTION_SCHEMA {
+                return Err(bad("use --lexical-only to search this keyword index, or rebuild it with embedding models"));
+            }
             let rerank = options
                 .reranker_dir
                 .as_deref()
                 .map(|path| query::Rerank::load(cx, path, options.rerank_window, pool.clone()))
                 .transpose()?;
-            let selection = Selection::read(&options.receipt)?;
             let models = models::load(
                 cx,
                 options.models.as_deref(),
