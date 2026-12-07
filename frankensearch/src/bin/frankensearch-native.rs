@@ -88,8 +88,8 @@ const HELP: &str = "frankensearch-native: native HNSW + FSVI v2 + Quill\n\n\
          [--model-dir DIR] [--fast-only] [--exact] [--batch-size N] [--shard-size N]\n\
   fetch  --receipt JSON --doc-id ID [--doc-id ID ...] [--offset-bytes N] [--max-bytes N]\n\
          [--include-metadata] [--filter JSON] (up to 32 documents, no model required)\n\
-  export --receipt JSON\n\
-         Write the complete selected source as index JSONL without models.\n\
+  export --receipt JSON [--after-id ID] [--limit N]\n\
+         Write original documents as index JSONL in ID order. Resume after the last emitted ID.\n\
   search --receipt JSON --query TEXT [--model-dir DIR]\n\
          [--mode full|fast|quality] [--limit N] [--stream] [--filter JSON]\n\
          [--timeout-ms N] [--reranker-dir DIR] [--rerank-window N]\n\
@@ -183,6 +183,7 @@ impl Mode {
 struct Options {
     command: Command,
     fetch_windows: Vec<serve::source::DocumentRequest>,
+    after_id: Option<String>,
     receipt: PathBuf,
     new_receipt: Option<PathBuf>,
     directory: Option<PathBuf>,
@@ -237,6 +238,7 @@ impl Options {
         let mut options = Self {
             command,
             fetch_windows: Vec::new(),
+            after_id: None,
             receipt: PathBuf::new(),
             new_receipt: None,
             directory: None,
@@ -246,7 +248,11 @@ impl Options {
             quality: models::QualityOptions::default(),
             query: None,
             mode: Mode::Full,
-            limit: 10,
+            limit: if command == Command::Export {
+                MAX_DOCUMENTS
+            } else {
+                10
+            },
             batch_size: 16,
             shard_size: None,
             fast_only: false,
@@ -275,10 +281,27 @@ impl Options {
             if !seen.insert(flag.clone()) && !(command == Command::Fetch && flag == "--doc-id") {
                 return Err(bad("an option may only be supplied once"));
             }
-            if command == Command::Export && flag != "--receipt" {
-                return Err(bad("export accepts only --receipt"));
+            if command == Command::Export
+                && !matches!(flag.as_str(), "--receipt" | "--after-id" | "--limit")
+            {
+                return Err(bad("export accepts --receipt, --after-id, and --limit"));
             }
             match flag.as_str() {
+                "--limit" if command == Command::Export => {
+                    options.limit = positive(&value(&mut args)?, MAX_DOCUMENTS)?;
+                }
+                "--after-id" if command == Command::Export => {
+                    let id = args
+                        .next()
+                        .ok_or_else(|| bad("--after-id requires a document ID"))?;
+                    if id.trim().is_empty() || id.contains('\0') || id.len() > usize::from(u16::MAX)
+                    {
+                        return Err(bad(
+                            "export cursor must be a nonblank, NUL-free ID of at most 65535 bytes",
+                        ));
+                    }
+                    options.after_id = Some(id);
+                }
                 "--doc-id" if command == Command::Fetch => {
                     if fetch_ids.len() == serve::source::MAX_DOCUMENTS {
                         return Err(bad("fetch accepts at most 32 document IDs"));
@@ -907,7 +930,8 @@ async fn execute(
         Command::Fetch => serve::source::fetch_selected(cx, &options, output),
         Command::Export => {
             let selection = Selection::read(&options.receipt)?;
-            let documents = update::selected_source(cx, &selection)?;
+            let source = update::source_selection(cx, &selection)?;
+            let documents = source.read_page(cx, options.after_id.as_deref(), options.limit)?;
             generation::write_export(cx, &documents, MAX_INPUT_BYTES, output)
         }
         Command::Search if options.lexical_only => lexical::execute(cx, &options, output).await,

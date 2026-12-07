@@ -131,6 +131,18 @@ fn parser_requires_explicit_destinations_and_rejects_inapplicable_options() {
         vec!["export"],
         vec!["export", "--receipt", "r", "--model-dir", "models"],
         vec!["export", "--receipt", "r", "--query", "needle"],
+        vec!["export", "--receipt", "r", "--limit", "0"],
+        vec!["export", "--receipt", "r", "--limit", "100001"],
+        vec!["export", "--receipt", "r", "--after-id", " "],
+        vec![
+            "search",
+            "--receipt",
+            "r",
+            "--query",
+            "x",
+            "--after-id",
+            "cursor",
+        ],
         vec!["export", "--receipt", "r", "--input", "replacement.jsonl"],
         vec!["export", "--receipt", "r", "--shard-size", "1"],
     ] {
@@ -270,6 +282,19 @@ fn receipt_export_round_trips_original_documents_and_rejects_incomplete_sources(
             original[0].content.push_str("\n東京 \"quoted\"");
             let build_options = options(&["index", "--index-dir", "unused", "--receipt", "unused"]);
             let export_options = || options(&["export", "--receipt", receipt.to_str().unwrap()]);
+            let page_options = |after: Option<&str>| {
+                let mut args = vec![
+                    "export",
+                    "--receipt",
+                    receipt.to_str().unwrap(),
+                    "--limit",
+                    "1",
+                ];
+                if let Some(cursor) = after {
+                    args.extend(["--after-id", cursor]);
+                }
+                options(&args)
+            };
             let fetch_options = || {
                 options(&[
                     "fetch", "--receipt", receipt.to_str().unwrap(), "--doc-id", "retry.rs",
@@ -312,6 +337,28 @@ fn receipt_export_round_trips_original_documents_and_rejects_incomplete_sources(
                 serde_json::to_value(original).unwrap()
             );
 
+            for (after, expected) in [
+                (None, Some("garden.md")),
+                (Some("--a"), Some("garden.md")),
+                (Some("garden.md"), Some("retry.rs")),
+                (Some("missing"), Some("retry.rs")),
+                (Some("retry.rs"), None),
+            ] {
+                output.clear();
+                execute(&cx, page_options(after), &mut output, None)
+                    .await
+                    .unwrap();
+                let row =
+                    expected.map(|_| serde_json::from_slice::<serde_json::Value>(&output).unwrap());
+                assert_eq!(
+                    row.as_ref().map(|doc| doc["id"].as_str().unwrap()),
+                    expected
+                );
+                if expected.is_none() {
+                    assert!(output.is_empty());
+                }
+            }
+
             output.clear();
             execute(&cx, fetch_options(), &mut output, None).await.unwrap();
             let frame: serde_json::Value = serde_json::from_slice(&output).unwrap();
@@ -340,7 +387,16 @@ fn receipt_export_round_trips_original_documents_and_rejects_incomplete_sources(
                     .await
                     .is_err()
             );
-            assert!(execute(&cx, fetch_options(), &mut output, None).await.is_err());
+            assert!(
+                execute(&cx, page_options(None), &mut output, None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                execute(&cx, fetch_options(), &mut output, None)
+                    .await
+                    .is_err()
+            );
             assert!(output.is_empty());
         }
     });
