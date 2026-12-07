@@ -509,6 +509,52 @@ fn authority_diagnostics_refuse_invalid_inputs_corruption_and_cancellation_witho
         );
         assert_eq!(file_bytes(&fixture.root_path), corrupt);
 
+        let expected = expected_documents
+            .iter()
+            .find(|document| document.id == "quality-leader")
+            .unwrap();
+        let mut fetch = diagnostic_runtime(&fixture, CliCommand::Fetch);
+        fetch.cli_input.authority_fetch =
+            Some(NativeSourceWindow::new(expected.id.clone(), 0, 4, true).unwrap());
+        fetch.cli_input.authority_max_source_bytes = Some(
+            expected.id.len()
+                + expected.content.len()
+                + expected.title.as_deref().unwrap_or_default().len()
+                + serde_json::to_vec(&expected.metadata).unwrap().len(),
+        );
+        output.clear();
+        fetch
+            .run_authority_fetch_with_writer(&cx, &mut output)
+            .await
+            .unwrap();
+        let data = payload(&output);
+        assert_eq!(data["document"]["doc_id"], expected.id);
+        let end = usize::try_from(data["document"]["end_offset_bytes"].as_u64().unwrap()).unwrap();
+        assert_eq!(data["document"]["content"], &expected.content[..end]);
+        assert_eq!(
+            data["document"]["metadata"],
+            serde_json::json!(expected.metadata)
+        );
+        assert_eq!(file_bytes(&fixture.root_path), corrupt);
+
+        output.clear();
+        let mut bounded = fetch.clone();
+        bounded.cli_input.authority_max_image_bytes = Some(1);
+        assert!(
+            bounded
+                .run_authority_fetch_with_writer(&cx, &mut output)
+                .await
+                .is_err()
+        );
+        assert!(output.is_empty());
+        cx.set_cancel_requested(true);
+        let cancelled = fetch
+            .run_authority_fetch_with_writer(&cx, &mut output)
+            .await;
+        cx.set_cancel_requested(false);
+        assert!(matches!(cancelled, Err(SearchError::Cancelled { .. })));
+        assert!(output.is_empty());
+
         let lexical_receipt = snapshot
             .retained_snapshot()
             .manifest()
@@ -531,6 +577,13 @@ fn authority_diagnostics_refuse_invalid_inputs_corruption_and_cancellation_witho
         assert!(
             export
                 .run_authority_export_with_writer(&cx, &mut output)
+                .await
+                .is_err()
+        );
+        assert!(output.is_empty());
+        assert!(
+            fetch
+                .run_authority_fetch_with_writer(&cx, &mut output)
                 .await
                 .is_err()
         );

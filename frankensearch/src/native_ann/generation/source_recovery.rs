@@ -519,6 +519,44 @@ impl NativeGenerationSource {
     ) -> SearchResult<Vec<IndexableDocument>> {
         self.components.source_documents(cx, max_source_bytes)
     }
+
+    /// Recover one exact live ID from the authenticated lexical source.
+    ///
+    /// Only the selected document's stored fields count against the source
+    /// budget. The complete source image and live document set were admitted
+    /// before this lookup, independently of the derived vector and ANN images.
+    ///
+    /// # Errors
+    /// Refuses cancellation, invalid stored fields, and insufficient budget.
+    pub fn source_document(
+        &self,
+        cx: &Cx,
+        id: &str,
+        mut max_source_bytes: usize,
+    ) -> SearchResult<Option<IndexableDocument>> {
+        checkpoint(cx, "native_ann.generation.recovery_source")?;
+        let snapshot = self
+            .components
+            .lexical
+            .snapshot()
+            .map_err(|_| refused("source-recovery", "lexical-snapshot-failed"))?;
+        let resolved = snapshot
+            .resolve_document_id(id)
+            .map_err(|_| refused("source-recovery", "invalid-lexical-identity"))?;
+        let document = resolved
+            .map(|resolved| {
+                self.components.read_source_document(
+                    cx,
+                    resolved.global_docid,
+                    id,
+                    SourceComponents::source_fields()?,
+                    &mut max_source_bytes,
+                )
+            })
+            .transpose()?;
+        checkpoint(cx, "native_ann.generation.recovery_source_complete")?;
+        Ok(document)
+    }
 }
 
 impl NativeGenerationQualityCompletionSource {
@@ -875,18 +913,7 @@ impl SourceComponents {
         if snapshot.doc_count() != self.metadata.total_documents || count > max_source_bytes {
             return Err(refused("source-recovery", "stored-payload-limit"));
         }
-        let mut fields = [0; 4];
-        for (field, name) in fields
-            .iter_mut()
-            .zip(["id", "content", "title", "metadata_json"])
-        {
-            *field = DEFAULT_SCHEMA
-                .fields
-                .iter()
-                .find(|field| field.name == name && field.stored)
-                .ok_or_else(|| refused("source-recovery", "unsupported-schema"))?
-                .id;
-        }
+        let fields = Self::source_fields()?;
         let mut documents = Vec::new();
         documents
             .try_reserve_exact(count)
@@ -901,48 +928,13 @@ impl SourceComponents {
                 let Some(id) = segment.materialize_document_id(global_id) else {
                     continue;
                 };
-                let mut values: [Vec<u8>; 4] = std::array::from_fn(|_| Vec::new());
-                for (value, field) in values.iter_mut().zip(fields) {
-                    checkpoint(cx, "native_ann.generation.recovery_source_field")?;
-                    let bytes = self
-                        .lexical
-                        .stored_field_value_bounded(field, global_id, remaining)
-                        .map_err(|error| match error {
-                            QuillIndexError::StoredFieldBudgetExceeded { .. } => {
-                                refused("source-recovery", "stored-payload-limit")
-                            }
-                            _ => refused("source-recovery", "invalid-stored-field"),
-                        })?
-                        .ok_or_else(|| refused("source-recovery", "missing-stored-field"))?;
-                    remaining = remaining
-                        .checked_sub(bytes.len())
-                        .ok_or_else(|| refused("source-recovery", "stored-payload-limit"))?;
-                    *value = bytes;
-                }
-                let [stored_id, content, title, metadata_json] = values;
-                let stored_id = String::from_utf8(stored_id)
-                    .map_err(|_| refused("source-recovery", "invalid-stored-utf8"))?;
-                if stored_id != id.as_str() {
-                    return Err(refused("source-recovery", "stored-id-mismatch"));
-                }
-                let content = String::from_utf8(content)
-                    .map_err(|_| refused("source-recovery", "invalid-stored-utf8"))?;
-                let title = String::from_utf8(title)
-                    .map_err(|_| refused("source-recovery", "invalid-stored-utf8"))?;
-                let metadata: BTreeMap<String, String> = serde_json::from_slice(&metadata_json)
-                    .map_err(|_| refused("source-recovery", "invalid-source-metadata"))?;
-                if serde_json::to_vec(&metadata)
-                    .map_err(|_| refused("source-recovery", "invalid-source-metadata"))?
-                    != metadata_json
-                {
-                    return Err(refused("source-recovery", "noncanonical-source-metadata"));
-                }
-                documents.push(IndexableDocument {
-                    id: stored_id,
-                    content,
-                    title: (!title.is_empty()).then_some(title),
-                    metadata: metadata.into_iter().collect(),
-                });
+                documents.push(self.read_source_document(
+                    cx,
+                    global_id,
+                    &id,
+                    fields,
+                    &mut remaining,
+                )?);
             }
         }
         checkpoint(cx, "native_ann.generation.recovery_source_complete")?;
@@ -950,6 +942,74 @@ impl SourceComponents {
             return Err(refused("source-recovery", "live-count-mismatch"));
         }
         Ok(documents)
+    }
+
+    fn source_fields() -> SearchResult<[u16; 4]> {
+        let mut fields = [0; 4];
+        for (field, name) in fields
+            .iter_mut()
+            .zip(["id", "content", "title", "metadata_json"])
+        {
+            *field = DEFAULT_SCHEMA
+                .fields
+                .iter()
+                .find(|field| field.name == name && field.stored)
+                .ok_or_else(|| refused("source-recovery", "unsupported-schema"))?
+                .id;
+        }
+        Ok(fields)
+    }
+
+    fn read_source_document(
+        &self,
+        cx: &Cx,
+        global_id: u32,
+        id: &str,
+        fields: [u16; 4],
+        remaining: &mut usize,
+    ) -> SearchResult<IndexableDocument> {
+        let mut values: [Vec<u8>; 4] = std::array::from_fn(|_| Vec::new());
+        for (value, field) in values.iter_mut().zip(fields) {
+            checkpoint(cx, "native_ann.generation.recovery_source_field")?;
+            let bytes = self
+                .lexical
+                .stored_field_value_bounded(field, global_id, *remaining)
+                .map_err(|error| match error {
+                    QuillIndexError::StoredFieldBudgetExceeded { .. } => {
+                        refused("source-recovery", "stored-payload-limit")
+                    }
+                    _ => refused("source-recovery", "invalid-stored-field"),
+                })?
+                .ok_or_else(|| refused("source-recovery", "missing-stored-field"))?;
+            *remaining = remaining
+                .checked_sub(bytes.len())
+                .ok_or_else(|| refused("source-recovery", "stored-payload-limit"))?;
+            *value = bytes;
+        }
+        let [stored_id, content, title, metadata_json] = values;
+        let stored_id = String::from_utf8(stored_id)
+            .map_err(|_| refused("source-recovery", "invalid-stored-utf8"))?;
+        if stored_id != id {
+            return Err(refused("source-recovery", "stored-id-mismatch"));
+        }
+        let content = String::from_utf8(content)
+            .map_err(|_| refused("source-recovery", "invalid-stored-utf8"))?;
+        let title = String::from_utf8(title)
+            .map_err(|_| refused("source-recovery", "invalid-stored-utf8"))?;
+        let metadata: BTreeMap<String, String> = serde_json::from_slice(&metadata_json)
+            .map_err(|_| refused("source-recovery", "invalid-source-metadata"))?;
+        if serde_json::to_vec(&metadata)
+            .map_err(|_| refused("source-recovery", "invalid-source-metadata"))?
+            != metadata_json
+        {
+            return Err(refused("source-recovery", "noncanonical-source-metadata"));
+        }
+        Ok(IndexableDocument {
+            id: stored_id,
+            content,
+            title: (!title.is_empty()).then_some(title),
+            metadata: metadata.into_iter().collect(),
+        })
     }
 }
 

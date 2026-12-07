@@ -916,7 +916,7 @@ impl FsfsRuntime {
         })
     }
 
-    fn validate_first_migration_discovery(
+    async fn validate_first_migration_discovery(
         &self,
         cx: &Cx,
         root: &Path,
@@ -931,7 +931,7 @@ impl FsfsRuntime {
         let source = IndexSourceRoot::open(target_root)?;
         let mut control = IndexRunControl::new(&self.config)?;
         control.checkpoint(cx, "index.discovery", true)?;
-        self.discover_index_candidates(cx, &mut control, target_root, root, source_policy, on_candidate)?;
+        Box::pin(self.discover_index_candidates(cx, &mut control, target_root, root, source_policy, on_candidate)).await?;
         source.check()?;
         Ok(())
     }
@@ -1051,11 +1051,11 @@ impl FsfsRuntime {
                         && (producers.probes_deferred
                             || !complete_cli::complete_entry_exists(&root.join("generations"))?)
                     {
-                        self.validate_first_migration_discovery(cx, root, &target_root, source_policy, |candidate| {
+                        Box::pin(self.validate_first_migration_discovery(cx, root, &target_root, source_policy, |candidate| {
                             if producers.probes_deferred {
                                 candidates.push(candidate);
                             }
-                        })?;
+                        })).await?;
                     }
                     Box::pin(self.complete_legacy_probe_admission(
                         cx, root, &candidates, source_policy, predecessor.is_some(), &mut producers,

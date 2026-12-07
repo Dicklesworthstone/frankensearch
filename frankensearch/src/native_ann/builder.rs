@@ -54,6 +54,9 @@ pub use update::{NativeIndexQualityCompletion, NativeIndexUpdate};
 use update::{ReuseRole, ReuseSource};
 
 #[cfg(feature = "quill")]
+pub mod keyword;
+
+#[cfg(feature = "quill")]
 mod hybrid;
 #[cfg(feature = "quill")]
 pub use hybrid::{NativeBuiltHybridIndex, NativeHybridReopenLimits};

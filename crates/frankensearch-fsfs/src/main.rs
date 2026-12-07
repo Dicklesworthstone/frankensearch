@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use asupersync::Cx;
 use asupersync::runtime::RuntimeBuilder;
 use frankensearch_core::{SearchError, SearchResult};
+use frankensearch_fsfs::adapters::cli::requested_fetch_format;
 use frankensearch_fsfs::degradation_advisor::SearchRecoveryContext;
 use frankensearch_fsfs::runtime::SearchBlockingPool;
 use frankensearch_fsfs::{
@@ -91,14 +92,12 @@ impl ProcessErrorContext {
         }
 
         let command = fallback_command_name(args);
-        let format = requested_output_format(args).unwrap_or_else(|| {
-            let default = if command == "fetch" {
-                OutputFormat::Json
-            } else {
-                OutputFormat::Table
-            };
-            resolve_output_format(default, false, stdout_is_tty)
-        });
+        let format = if command == "fetch" {
+            requested_fetch_format(args).unwrap_or(OutputFormat::Json)
+        } else {
+            requested_output_format(args)
+                .unwrap_or_else(|| resolve_output_format(OutputFormat::Table, false, stdout_is_tty))
+        };
         Self {
             command,
             query: String::new(),
@@ -1471,6 +1470,24 @@ mod tests {
         assert!(context.search_recovery.is_none());
         assert!(context.query.is_empty());
         assert!(!context.stream);
+    }
+
+    #[test]
+    fn malformed_fetch_error_preserves_inline_format_and_ignores_literal_id() {
+        let base = ["fetch", "--authority-receipt=current.json", "--max-bytes=3"];
+        for (options, format) in [
+            (
+                vec!["--doc-id", "keep", "--format=jsonl"],
+                OutputFormat::Jsonl,
+            ),
+            (vec!["--doc-id", "--format=jsonl"], OutputFormat::Json),
+            (vec!["--doc-id=--format=jsonl"], OutputFormat::Json),
+        ] {
+            let args: Vec<_> = base.into_iter().chain(options).map(str::to_owned).collect();
+            let context = ProcessErrorContext::from_args(&args, false);
+            assert_eq!(context.command, "fetch");
+            assert_eq!(context.format, format);
+        }
     }
 
     #[test]

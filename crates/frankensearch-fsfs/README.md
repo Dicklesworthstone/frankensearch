@@ -185,6 +185,9 @@ opt-in. An absent or deleted document returns `status: "unavailable"` with its
 requested ID. Output defaults to JSON and also supports `--format jsonl`.
 
 Fetch reads only the requested document's stored fields and loads no models.
+Current fetch admits authenticated lexical source and metadata even when derived
+vector or ANN images are missing. Older partial receipts without declared
+quality membership still require healthy retained vectors to establish it.
 The full document must fit `--authority-max-source-bytes` even when the requested
 window is smaller. The complete encoded reply is capped at 1 MiB. Use the same
 explicit current receipt as above to anchor a historical fetch.

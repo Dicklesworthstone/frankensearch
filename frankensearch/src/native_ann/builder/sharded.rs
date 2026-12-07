@@ -512,18 +512,20 @@ fn partition_name(ordinal: usize) -> String {
     format!("shard-{ordinal:06}")
 }
 
-fn new_root(path: &Path) -> SearchResult<PathBuf> {
+pub(super) fn new_root(path: &Path) -> SearchResult<PathBuf> {
     let parent = path
         .parent()
         .ok_or_else(|| rejected("directory", "missing root parent"))?;
     let name = path
         .file_name()
         .ok_or_else(|| rejected("directory", "missing root name"))?;
-    let parent = fs::canonicalize(parent)?;
+    let parent = fs::canonicalize(if parent.as_os_str().is_empty() { Path::new(".") } else { parent })?;
     for ancestor in parent.ancestors() {
         for marker in [
             SNAPSHOT_FILE,
             "native.sharded-hybrid.json",
+            "native.keyword.json",
+            "AUTHORITY",
             "native.snapshot.json",
             "native.hybrid.json",
             "FSFS-BUNDLE.json",

@@ -592,6 +592,7 @@ pub(super) fn new_destination(path: &Path) -> SearchResult<PathBuf> {
             "native.snapshot.json",
             "native.sharded.json",
             "native.sharded-hybrid.json",
+            "native.keyword.json",
         ] {
             match fs::symlink_metadata(ancestor.join(marker)) {
                 Ok(_) => {

@@ -1974,8 +1974,9 @@ fn is_help_flag(token: &str) -> bool {
 /// Split `--flag=value` into `--flag value` for known long flags: the GNU
 /// form scripts and agents write, which was rejected as an unknown flag. The
 /// token after a bare `--` stays literal, so a search query may still be the
-/// text --limit=5.
+/// text --limit=5. Fetch option values are literal tokens as well.
 fn split_long_flag_values(tokens: Vec<String>) -> Vec<String> {
+    let fetch = tokens.first().is_some_and(|token| token == "fetch");
     let mut split = Vec::with_capacity(tokens.len());
     let mut literal_next = false;
     for token in tokens {
@@ -1983,7 +1984,7 @@ fn split_long_flag_values(tokens: Vec<String>) -> Vec<String> {
             split.push(token);
             continue;
         }
-        if token == "--" {
+        if token == "--" || (fetch && fetch_option_takes_value(&token)) {
             literal_next = true;
         } else if let Some((flag, value)) = token.split_once('=')
             && flag.starts_with("--")
@@ -2005,6 +2006,46 @@ fn split_long_flag_values(tokens: Vec<String>) -> Vec<String> {
         split.push(token);
     }
     split
+}
+
+fn fetch_option_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--doc-id"
+            | "--offset-bytes"
+            | "--max-bytes"
+            | "--format"
+            | "-f"
+            | "--profile"
+            | "--theme"
+            | "--config"
+            | "--authority-receipt"
+            | "--authority-current-receipt"
+            | "--authority-max-image-bytes"
+            | "--authority-max-source-bytes"
+    )
+}
+
+/// Recover a supported fetch output format when the rest of the CLI is invalid.
+/// Option values, including exact document IDs, cannot set the output format.
+#[must_use]
+pub fn requested_fetch_format(args: &[String]) -> Option<OutputFormat> {
+    let tokens = split_long_flag_values(args.to_vec());
+    let mut flags = tokens.iter().skip(1);
+    let mut format = None;
+    while let Some(flag) = flags.next() {
+        if flag == "--" {
+            break;
+        }
+        if fetch_option_takes_value(flag)
+            && let Some(value) = flags.next()
+            && matches!(flag.as_str(), "--format" | "-f")
+            && let Ok(parsed @ (OutputFormat::Json | OutputFormat::Jsonl)) = value.parse()
+        {
+            format = Some(parsed);
+        }
+    }
+    format
 }
 
 fn is_known_cli_flag(token: &str) -> bool {
@@ -2780,6 +2821,16 @@ mod tests {
             NativeSourceWindow::new("./nested/id".to_owned(), 4, 8, true).unwrap()
         );
         assert_eq!(parse_cli_args(base).unwrap().format, OutputFormat::Json);
+        for id_args in [
+            vec!["--doc-id", "--format=jsonl"],
+            vec!["--doc-id=--format=jsonl"],
+            vec!["--config", "--doc-id", "--doc-id", "--format=jsonl"],
+        ] {
+            let args = ["fetch", "--authority-receipt=current.json"].into_iter();
+            let input = parse_cli_args(args.chain(id_args)).unwrap();
+            assert_eq!(input.authority_fetch.unwrap().doc_id(), "--format=jsonl");
+            assert_eq!(input.format, OutputFormat::Json);
+        }
         for extra in [
             ["--offset-bytes=-1"].as_slice(),
             &["--max-bytes=3"],

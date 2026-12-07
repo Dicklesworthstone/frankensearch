@@ -4030,6 +4030,47 @@ mod warm_authority {
                     "a small output window still requires the complete selected stored payload"
                 );
                 assert!(output.is_empty());
+
+                // A derived image is dispensable for a current source read, but
+                // the complete selected payload and the authentic source are not.
+                let snapshot = selected.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
+                let lost = if ann {
+                    GenerationComponentRole::Ann
+                } else {
+                    GenerationComponentRole::Vector
+                };
+                fs::rename(
+                    component_path(&selected.root, &snapshot, lost),
+                    parent.join("lost-derived"),
+                )
+                .unwrap();
+                assert!(selected.open(&cx, DEFAULT_IMAGE_BYTES).is_err());
+                assert!(fetch(&cx, &options, &mut output).is_err());
+                assert!(output.is_empty());
+                options.max_source_bytes = source_bytes;
+                fetch(&cx, &options, &mut output).unwrap();
+                let recovered = &frames(&output)[0];
+                assert_eq!(recovered["source_admission"], "authenticated_source_only");
+                assert_eq!(
+                    recovered["authority"],
+                    serde_json::json!(selected.authority)
+                );
+                assert_eq!(recovered["documents"][0]["content"], "retr");
+                assert!(recovered.get("retrieval").is_none());
+                options.doc_id = Some("absent".to_owned());
+                options.max_source_bytes = 0;
+                output.clear();
+                fetch(&cx, &options, &mut output).unwrap();
+                assert_eq!(frames(&output)[0]["documents"][0]["status"], "unavailable");
+
+                fs::rename(
+                    component_path(&selected.root, &snapshot, GenerationComponentRole::Lexical),
+                    parent.join("lost-source"),
+                )
+                .unwrap();
+                output.clear();
+                assert!(fetch(&cx, &options, &mut output).is_err());
+                assert!(output.is_empty());
                 assert_eq!(provider.calls.load(Ordering::Relaxed), before);
                 assert_eq!(
                     fs::read(selected.root.join("AUTHORITY")).unwrap(),

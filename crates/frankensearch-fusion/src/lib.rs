@@ -113,7 +113,7 @@ pub use rrf::{
     pool_minmax_fuse, pool_minmax_fuse_merge, rrf_fuse, rrf_fuse_for_vector_lane,
     rrf_fuse_with_graph,
 };
-pub use searcher::TwoTierSearcher;
+pub use searcher::{SearchExecutionMode, TwoTierSearcher};
 pub use smooth::{SmoothConfig, neighbor_smooth, neighbor_smooth_ranked};
 #[cfg(feature = "quill")]
 pub use sync_searcher::QuillSyncLexicalSearch;

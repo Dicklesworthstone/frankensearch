@@ -3037,6 +3037,9 @@ const LEXICAL_CANONICALIZER: DefaultCanonicalizer = DefaultCanonicalizer {
     code_tail_lines: 0,
 };
 
+/// Maximum number of walker entries processed in one executor turn.
+const INDEX_DISCOVERY_YIELD_INTERVAL: usize = 128;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IndexDiscoveryStats {
     discovered_files: usize,
@@ -3072,15 +3075,23 @@ impl IndexRunControl {
     /// call already running still finishes synchronously before this boundary.
     async fn admit_work(&mut self, cx: &Cx, phase: &'static str) -> SearchResult<()> {
         self.checkpoint(cx, phase, true)?;
-        while self.pressure.paused() {
+        self.wait_for_pressure(cx, phase).await
+    }
+
+    /// Poll cancellation on each admission. Both host samplers keep their
+    /// configured interval, even when discovery admits individual entries.
+    async fn wait_for_pressure(&mut self, cx: &Cx, phase: &'static str) -> SearchResult<()> {
+        loop {
             self.checkpoint(cx, phase, false)?;
+            if !self.pressure.paused() {
+                return Ok(());
+            }
             asupersync::time::sleep(
                 cx.now(),
                 self.sample_interval.min(Duration::from_millis(100)),
             )
             .await;
         }
-        self.checkpoint(cx, phase, false)
     }
 
     fn checkpoint(&mut self, cx: &Cx, phase: &'static str, force: bool) -> SearchResult<()> {
@@ -22730,14 +22741,15 @@ impl FsfsRuntime {
 
         let mut candidates = Vec::new();
         let discovery_start = Instant::now();
-        let stats = self.discover_index_candidates(
+        let stats = Box::pin(self.discover_index_candidates(
             cx,
             &mut control,
             &target_root,
             &index_root,
             source_policy,
             |candidate| candidates.push(candidate),
-        )?;
+        ))
+        .await?;
         source_root.check()?;
         let discovery_elapsed_ms = discovery_start.elapsed().as_millis();
         info!(
@@ -28690,7 +28702,7 @@ impl FsfsRuntime {
         Ok(())
     }
 
-    fn discover_index_candidates(
+    async fn discover_index_candidates(
         &self,
         cx: &Cx,
         control: &mut IndexRunControl,
@@ -28717,7 +28729,8 @@ impl FsfsRuntime {
         let mount_overrides = self.config.discovery.mount_override_map();
         let mount_table = MountTable::new(read_system_mounts(), &mount_overrides);
 
-        let walker = index_discovery_walker_with_alias(
+        control.wait_for_pressure(cx, "index.discovery").await?;
+        let mut walker = index_discovery_walker_with_alias(
             target_root,
             &self.config.discovery,
             Some(
@@ -28735,8 +28748,18 @@ impl FsfsRuntime {
         #[cfg(unix)]
         let walk_started = SystemTime::now();
 
-        for entry in walker {
-            control.checkpoint(cx, "index.discovery", false)?;
+        let mut entries_since_yield = 0;
+        loop {
+            if entries_since_yield == INDEX_DISCOVERY_YIELD_INTERVAL {
+                asupersync::runtime::yield_now().await;
+                entries_since_yield = 0;
+            }
+            // Advancing the walker can open the next directory and read its
+            // ignore files. Check before issuing that work, even for entries
+            // which subsequently turn out to be directories or skipped files.
+            control.wait_for_pressure(cx, "index.discovery").await?;
+            let Some(entry) = walker.next() else { break };
+            entries_since_yield += 1;
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(IndexDiscoveryError::Policy(error)) => return Err(error),
@@ -42411,7 +42434,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn discovered_source_candidate(
+    async fn discovered_source_candidate(
+        cx: &Cx,
         root: &Path,
         key: &str,
         follow_symlinks: bool,
@@ -42423,13 +42447,14 @@ mod tests {
         let mut candidates = Vec::new();
         runtime
             .discover_index_candidates(
-                &Cx::for_testing(),
+                cx,
                 &mut control,
                 root,
                 &root.join(".frankensearch"),
                 super::IndexSourcePolicy::RequireReadable,
                 |candidate| candidates.push(candidate),
             )
+            .await
             .unwrap();
         candidates
             .into_iter()
@@ -42445,7 +42470,7 @@ mod tests {
                 let temp = tempfile::tempdir().unwrap();
                 let path = temp.path().join("source.md");
                 fs::write(&path, b"original payload\n").unwrap();
-                let candidate = discovered_source_candidate(temp.path(), "source.md", false);
+                let candidate = discovered_source_candidate(&cx, temp.path(), "source.md", false).await;
                 assert!(!candidate.follow_symlinks);
                 assert_eq!(
                     candidate.observed_stamp,
@@ -42492,7 +42517,7 @@ mod tests {
                         if source.is::<super::IndexSourceChanged>()));
 
                 if !symlink_replacement {
-                    let fresh = discovered_source_candidate(temp.path(), "source.md", false);
+                    let fresh = discovered_source_candidate(&cx, temp.path(), "source.md", false).await;
                     let prepared = super::prepare_index_source(&cx, &fresh).unwrap();
                     assert_eq!(
                         prepared.content_hash_hex,
@@ -42507,38 +42532,39 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn source_preparation_honors_explicit_symlink_following_and_metadata_only_admission() {
-        let temp = tempfile::tempdir().unwrap();
-        let target = temp.path().join("target.md");
-        fs::write(&target, b"original payload\n").unwrap();
-        std::os::unix::fs::symlink(&target, temp.path().join("source.md")).unwrap();
-        let candidate = discovered_source_candidate(temp.path(), "source.md", true);
-        assert!(candidate.follow_symlinks);
-        let cx = Cx::for_testing();
-        let prepared = super::prepare_index_source(&cx, &candidate).unwrap();
-        assert_eq!(
-            prepared.content_hash_hex,
-            super::content_sha256_hex(b"original payload\n")
-        );
-        let metadata_only = super::IndexCandidate {
-            ingestion_class: IngestionClass::MetadataOnly,
-            // No source body is admitted or allocated for path-only rows.
-            byte_len: 0,
-            ..candidate.clone()
-        };
-        let prepared = super::prepare_index_source(&cx, &metadata_only).unwrap();
-        assert!(prepared.content_hash_hex.is_empty());
-        assert_eq!(
-            prepared.text.unwrap(),
-            ("source.md".to_owned(), String::new())
-        );
+        run_test_with_cx(|cx| async move {
+            let temp = tempfile::tempdir().unwrap();
+            let target = temp.path().join("target.md");
+            fs::write(&target, b"original payload\n").unwrap();
+            std::os::unix::fs::symlink(&target, temp.path().join("source.md")).unwrap();
+            let candidate = discovered_source_candidate(&cx, temp.path(), "source.md", true).await;
+            assert!(candidate.follow_symlinks);
+            let prepared = super::prepare_index_source(&cx, &candidate).unwrap();
+            assert_eq!(
+                prepared.content_hash_hex,
+                super::content_sha256_hex(b"original payload\n")
+            );
+            let metadata_only = super::IndexCandidate {
+                ingestion_class: IngestionClass::MetadataOnly,
+                // No source body is admitted or allocated for path-only rows.
+                byte_len: 0,
+                ..candidate.clone()
+            };
+            let prepared = super::prepare_index_source(&cx, &metadata_only).unwrap();
+            assert!(prepared.content_hash_hex.is_empty());
+            assert_eq!(
+                prepared.text.unwrap(),
+                ("source.md".to_owned(), String::new())
+            );
 
-        fs::rename(&target, temp.path().join("saved.md")).unwrap();
-        fs::write(&target, b"switched payload\n").unwrap();
-        for candidate in [&candidate, &metadata_only] {
-            assert!(matches!(super::prepare_index_source(&cx, candidate),
-                Err(SearchError::SubsystemError { source, .. })
-                    if source.is::<super::IndexSourceChanged>()));
-        }
+            fs::rename(&target, temp.path().join("saved.md")).unwrap();
+            fs::write(&target, b"switched payload\n").unwrap();
+            for candidate in [&candidate, &metadata_only] {
+                assert!(matches!(super::prepare_index_source(&cx, candidate),
+                    Err(SearchError::SubsystemError { source, .. })
+                        if source.is::<super::IndexSourceChanged>()));
+            }
+        });
     }
 
     #[cfg(unix)]
@@ -42574,49 +42600,51 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn source_preparation_refuses_fifo_substitution_without_waiting_for_a_writer() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("source.md");
-        fs::write(&path, b"original payload\n").unwrap();
-        let candidate = discovered_source_candidate(temp.path(), "source.md", false);
-        fs::rename(&path, temp.path().join("saved.md")).unwrap();
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &path,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        )
-        .unwrap();
-        let admitted_len = candidate.byte_len;
-        let (sent, received) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            sent.send(super::prepare_index_source(&Cx::for_testing(), &candidate))
-                .unwrap();
-        });
-        let (result, needed_rescue) = match received.recv_timeout(Duration::from_secs(2)) {
-            Ok(result) => (result, false),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                // Keep a regressed blocking open finite: Linux RDWR opens a
-                // FIFO immediately, and one extra byte drains its bounded read.
-                let mut writer = fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&path)
+        run_test_with_cx(|cx| async move {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("source.md");
+            fs::write(&path, b"original payload\n").unwrap();
+            let candidate = discovered_source_candidate(&cx, temp.path(), "source.md", false).await;
+            fs::rename(&path, temp.path().join("saved.md")).unwrap();
+            rustix::fs::mkfifoat(
+                rustix::fs::CWD,
+                &path,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            )
+            .unwrap();
+            let admitted_len = candidate.byte_len;
+            let (sent, received) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                sent.send(super::prepare_index_source(&Cx::for_testing(), &candidate))
                     .unwrap();
-                std::io::Write::write_all(
-                    &mut writer,
-                    &vec![b'x'; usize::try_from(admitted_len + 1).unwrap()],
-                )
-                .unwrap();
-                let result = received.recv_timeout(Duration::from_secs(5)).unwrap();
-                drop(writer);
-                (result, true)
-            }
-            Err(error) => panic!("source worker disconnected: {error}"),
-        };
-        worker.join().unwrap();
-        assert!(!needed_rescue, "source admission waited for a FIFO writer");
-        assert!(matches!(result,
-            Err(SearchError::SubsystemError { source, .. })
-                if source.is::<super::IndexSourceChanged>()));
+            });
+            let (result, needed_rescue) = match received.recv_timeout(Duration::from_secs(2)) {
+                Ok(result) => (result, false),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // Keep a regressed blocking open finite: Linux RDWR opens a
+                    // FIFO immediately, and one extra byte drains its bounded read.
+                    let mut writer = fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&path)
+                        .unwrap();
+                    std::io::Write::write_all(
+                        &mut writer,
+                        &vec![b'x'; usize::try_from(admitted_len + 1).unwrap()],
+                    )
+                    .unwrap();
+                    let result = received.recv_timeout(Duration::from_secs(5)).unwrap();
+                    drop(writer);
+                    (result, true)
+                }
+                Err(error) => panic!("source worker disconnected: {error}"),
+            };
+            worker.join().unwrap();
+            assert!(!needed_rescue, "source admission waited for a FIFO writer");
+            assert!(matches!(result,
+                Err(SearchError::SubsystemError { source, .. })
+                    if source.is::<super::IndexSourceChanged>()));
+        });
     }
 
     #[test]
@@ -56816,6 +56844,66 @@ mod tests {
                 control.pressure.paused(),
                 "cancellation cannot clear pressure"
             );
+        });
+    }
+
+    #[test]
+    fn index_discovery_pauses_before_walking_and_yields_during_a_healthy_scan() {
+        use std::future::{Future, poll_fn};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Poll;
+
+        use crate::pressure_sensing::PressureSample;
+
+        run_test_with_cx(|cx| async move {
+            let temp = tempfile::tempdir().unwrap();
+            let index = temp.path().join(".frankensearch");
+            for i in 0..2 * super::INDEX_DISCOVERY_YIELD_INTERVAL {
+                fs::write(temp.path().join(format!("source-{i}.md")), "body").unwrap();
+            }
+            let mut config = FsfsConfig::default();
+            config.pressure.ewma_alpha_per_mille = 1_000;
+            config.pressure.anti_flap_readings = 1;
+            config.pressure.sample_interval_ms = 60_000;
+            let runtime = FsfsRuntime::new(config);
+            for paused in [true, false] {
+                let mut control = super::IndexRunControl::new(&runtime.config).unwrap();
+                control.pressure.observe(
+                    &PressureSample {
+                        cpu_pct: if paused { 100.0 } else { 0.0 },
+                        rss_bytes: 0,
+                        io_read_bytes: 0,
+                        io_write_bytes: 0,
+                        io_counters_available: true,
+                        load_avg_1m: Some(0.0),
+                    },
+                    Instant::now(),
+                );
+                let seen = AtomicUsize::new(0);
+                let mut scan = Box::pin(runtime.discover_index_candidates(
+                    &cx,
+                    &mut control,
+                    temp.path(),
+                    &index,
+                    super::IndexSourcePolicy::RequireReadable,
+                    |_| { seen.fetch_add(1, Ordering::Relaxed); },
+                ));
+                poll_fn(|task| {
+                    assert!(scan.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                }).await;
+                let admitted = seen.load(Ordering::Relaxed);
+                if paused {
+                    assert_eq!(admitted, 0, "the walk waits before reading source entries");
+                } else {
+                    assert!((1..=super::INDEX_DISCOVERY_YIELD_INTERVAL).contains(&admitted));
+                }
+                cx.set_cancel_requested(true);
+                let result = scan.await;
+                cx.set_cancel_requested(false);
+                assert!(matches!(result, Err(SearchError::Cancelled { .. })));
+                assert_eq!(seen.load(Ordering::Relaxed), admitted);
+            }
         });
     }
 

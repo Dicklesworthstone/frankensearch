@@ -89,11 +89,15 @@ struct NormalizedExclusions {
     phrases: Vec<String>,
 }
 
-/// Which semantic lane the caller explicitly requested. Both modes share
-/// query parsing, phase publication, cancellation and final ranking.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SearchExecutionMode {
+/// Select the semantic tiers for a single request on a shared searcher.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SearchExecutionMode {
+    /// Retrieve initial fast candidates and refine when the configured quality policy permits.
+    #[default]
     Progressive,
+    /// Retrieve fast candidates without admitting the quality producer or running refinement.
+    FastOnly,
+    /// Retrieve directly from the quality tier, including documents absent from the fast tier.
     QualityOnly,
 }
 
@@ -1254,7 +1258,7 @@ impl TwoTierSearcher {
     pub fn validate_semantic_producers(&self, cx: &Cx) -> SearchResult<()> {
         cancellation_checkpoint(cx, "semantic searcher admission")?;
         self.config.validate()?;
-        let (_, identities) = self.admit_semantic_query(cx)?;
+        let (_, identities) = self.admit_semantic_query(cx, SearchExecutionMode::Progressive)?;
         if identities.fast_kind.hash_control
             || (identities.fast_kind.producer_kind.is_none() && !self.fast_embedder.is_semantic())
         {
@@ -1316,6 +1320,7 @@ impl TwoTierSearcher {
     fn admit_semantic_query(
         &self,
         cx: &Cx,
+        mode: SearchExecutionMode,
     ) -> SearchResult<(SemanticAdmission, QueryEmbeddingIdentities)> {
         let fast = capture_query_identity(cx, self.fast_embedder.as_ref(), "fast")?;
         let fast_binding = self.index.fast_admitted_binding();
@@ -1362,7 +1367,8 @@ impl TwoTierSearcher {
             (hash_control, hash_scores)
         };
         cancellation_checkpoint(cx, "fast_kind_admission")?;
-        let quality_enabled = self.should_run_quality(hash_control);
+        let quality_enabled =
+            mode == SearchExecutionMode::Progressive && self.should_run_quality(hash_control);
         let quality_embedder = self.quality_embedder.as_deref().filter(|_| quality_enabled);
         let quality = quality_embedder
             .map(|embedder| capture_query_identity(cx, embedder, "quality"))
@@ -1612,10 +1618,10 @@ impl TwoTierSearcher {
             cx,
             query,
             k,
-            text_fn,
-            on_phase,
             SearchExecutionMode::Progressive,
             None,
+            text_fn,
+            on_phase,
         )
         .await
     }
@@ -1669,10 +1675,10 @@ impl TwoTierSearcher {
             cx,
             query,
             k,
-            text_fn,
-            on_phase,
             SearchExecutionMode::Progressive,
             filter,
+            text_fn,
+            on_phase,
         )
         .await
     }
@@ -1717,10 +1723,10 @@ impl TwoTierSearcher {
             cx,
             query,
             k,
-            text_fn,
-            on_phase,
             SearchExecutionMode::QualityOnly,
             None,
+            text_fn,
+            on_phase,
         )
         .await
     }
@@ -1746,24 +1752,33 @@ impl TwoTierSearcher {
             cx,
             query,
             k,
-            text_fn,
-            on_phase,
             SearchExecutionMode::QualityOnly,
             filter,
+            text_fn,
+            on_phase,
         )
         .await
     }
 
+    /// Run a request in the selected semantic tier(s) with an optional document filter.
+    /// Fast-only requests admit only the fast producer, including for empty queries
+    /// and zero limits. The chosen mode leaves this searcher's configuration intact.
+    /// Lexical retrieval, exclusions and optional final ranking apply in all modes.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the selected tier's admission and retrieval errors, filter errors,
+    /// and cancellation. See [`Self::search_with_filter`] and [`Self::search_quality_only`].
     #[allow(clippy::too_many_arguments)]
-    async fn search_with_mode(
+    pub async fn search_with_mode(
         &self,
         cx: &Cx,
         query: &str,
         k: usize,
-        text_fn: impl Fn(&str) -> Option<String> + Send + Sync,
-        on_phase: impl FnMut(SearchPhase) + Send,
         mode: SearchExecutionMode,
         filter: Option<&dyn SearchFilter>,
+        text_fn: impl Fn(&str) -> Option<String> + Send + Sync,
+        on_phase: impl FnMut(SearchPhase) + Send,
     ) -> SearchResult<TwoTierMetrics> {
         let mut request_filter = RequestFilter::new(filter);
         // Prove the composed retrieval future's Send bound inside the library,
@@ -1823,10 +1838,10 @@ impl TwoTierSearcher {
                 None
             };
 
-        // Empty progressive requests keep the same producer admission as real
+        // Empty fast and progressive requests keep the same producer admission as real
         // retrieval without canonicalization or inference.
-        if mode == SearchExecutionMode::Progressive && (k == 0 || query.is_empty()) {
-            let admission = self.admit_semantic_query(cx);
+        if mode != SearchExecutionMode::QualityOnly && (k == 0 || query.is_empty()) {
+            let admission = self.admit_semantic_query(cx, mode);
             cancellation_checkpoint(cx, "query_identity_admission")?;
             admission?;
         }
@@ -1860,7 +1875,7 @@ impl TwoTierSearcher {
         } else if mode == SearchExecutionMode::QualityOnly {
             quality_admission
         } else {
-            let admission = self.admit_semantic_query(cx);
+            let admission = self.admit_semantic_query(cx, mode);
             cancellation_checkpoint(cx, "query_identity_admission")?;
             Some(admission?)
         };
@@ -1901,7 +1916,7 @@ impl TwoTierSearcher {
 
         let query_class = QueryClass::classify(semantic_query);
         metrics.query_class = Some(query_class);
-        if !lexical_complement && mode == SearchExecutionMode::Progressive {
+        if !lexical_complement && mode != SearchExecutionMode::QualityOnly {
             metrics.fast_embedder_id = Some(self.fast_embedder.id().to_owned());
         } else if !lexical_complement {
             metrics.quality_embedder_id = self.quality_embedder.as_ref().map(|e| e.id().to_owned());
@@ -2203,14 +2218,15 @@ impl TwoTierSearcher {
         // phase. Retained pools distinguish that case from failed embedding or
         // a policy short circuit; a work counter cannot make that distinction.
         // An unidentified legacy tier still needs candidates to rescore.
-        let independent_quality = match admitted.as_ref().map(|(admission, _)| admission) {
-            Some(SemanticAdmission::OwnerBacked { quality }) => *quality,
-            Some(SemanticAdmission::LegacyUnidentified) => self
-                .index
-                .quality_embedder_revision()
-                .is_some_and(|revision| !revision.is_empty()),
-            None => false,
-        };
+        let independent_quality = quality_enabled
+            && match admitted.as_ref().map(|(admission, _)| admission) {
+                Some(SemanticAdmission::OwnerBacked { quality }) => *quality,
+                Some(SemanticAdmission::LegacyUnidentified) => self
+                    .index
+                    .quality_embedder_revision()
+                    .is_some_and(|revision| !revision.is_empty()),
+                None => false,
+            };
         let has_quality_work = refinement_pools.is_some()
             && (independent_quality
                 || (!initial_hits.is_empty() && metrics.phase1_vectors_searched > 0));
@@ -2542,7 +2558,7 @@ impl TwoTierSearcher {
                     }
                 },
             }
-        } else if mode == SearchExecutionMode::Progressive && metrics.skip_reason.is_none() {
+        } else if mode != SearchExecutionMode::QualityOnly && metrics.skip_reason.is_none() {
             if admitted
                 .as_ref()
                 .is_some_and(|(_, identities)| identities.fast_kind.hash_control)
@@ -2558,7 +2574,7 @@ impl TwoTierSearcher {
                 } else {
                     metrics.skip_reason = Some("vector_index_unavailable".to_owned());
                 }
-            } else if self.config.fast_only {
+            } else if mode == SearchExecutionMode::FastOnly || self.config.fast_only {
                 metrics.skip_reason = Some("fast_only".to_owned());
             } else if self.quality_embedder.is_none() {
                 metrics.skip_reason = Some("no_quality_embedder".to_owned());
@@ -2836,9 +2852,9 @@ impl TwoTierSearcher {
             cx,
             query,
             k,
-            text_fn,
             SearchExecutionMode::Progressive,
             filter,
+            text_fn,
         )
         .await
     }
@@ -2925,43 +2941,40 @@ impl TwoTierSearcher {
             cx,
             query,
             k,
-            text_fn,
             SearchExecutionMode::QualityOnly,
             filter,
+            text_fn,
         )
         .await
     }
 
+    /// Collect the last successful phase of a request in the selected semantic tier(s).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::search_with_mode`].
     #[allow(clippy::too_many_arguments)]
-    async fn search_collect_with_mode(
+    pub async fn search_collect_with_mode(
         &self,
         cx: &Cx,
         query: &str,
         k: usize,
-        text_fn: impl Fn(&str) -> Option<String> + Send + Sync,
         mode: SearchExecutionMode,
         filter: Option<&dyn SearchFilter>,
+        text_fn: impl Fn(&str) -> Option<String> + Send + Sync,
     ) -> SearchResult<(Vec<ScoredResult>, TwoTierMetrics)> {
         let mut best_results = Vec::new();
         let metrics = self
-            .search_with_mode(
-                cx,
-                query,
-                k,
-                text_fn,
-                |phase| match phase {
-                    SearchPhase::Initial { results, .. }
-                    | SearchPhase::Refined { results, .. }
-                    | SearchPhase::Reranked { results, .. } => {
-                        best_results = results;
-                    }
-                    SearchPhase::RefinementFailed { .. } => {
-                        // Keep the last successful results.
-                    }
-                },
-                mode,
-                filter,
-            )
+            .search_with_mode(cx, query, k, mode, filter, text_fn, |phase| match phase {
+                SearchPhase::Initial { results, .. }
+                | SearchPhase::Refined { results, .. }
+                | SearchPhase::Reranked { results, .. } => {
+                    best_results = results;
+                }
+                SearchPhase::RefinementFailed { .. } => {
+                    // Keep the last successful results.
+                }
+            })
             .await?;
         Ok((best_results, metrics))
     }
@@ -9326,6 +9339,51 @@ mod tests {
                         TwoTierSearcher::new(index.clone(), fast.clone(), TwoTierConfig::default())
                             .with_quality_embedder(quality.clone());
                     let mut phases = Vec::new();
+                    for (query, k) in [("", 2), ("find documents", 0)] {
+                        let (hits, _) = progressive
+                            .search_collect_with_mode(
+                                &cx,
+                                query,
+                                k,
+                                SearchExecutionMode::FastOnly,
+                                None,
+                                |_| None,
+                            )
+                            .await
+                            .expect("empty fast-only requests admit only the fast producer");
+                        assert!(hits.is_empty());
+                    }
+                    let requested = progressive
+                        .search_with_mode(
+                            &cx,
+                            "find documents related to this natural language query",
+                            2,
+                            SearchExecutionMode::FastOnly,
+                            None,
+                            |_| None,
+                            |phase| match phase {
+                                SearchPhase::Initial { results, .. } => {
+                                    assert_eq!(
+                                        results.iter().map(|hit| &hit.doc_id).collect::<Vec<_>>(),
+                                        initial.iter().map(|hit| &hit.doc_id).collect::<Vec<_>>()
+                                    );
+                                    phases.push("initial");
+                                }
+                                other => panic!("unexpected fast-only phase: {other:?}"),
+                            },
+                        )
+                        .await
+                        .expect("fast-only request on shared dual-tier searcher");
+                    assert_eq!(phases, ["initial"]);
+                    assert_eq!(requested.skip_reason.as_deref(), Some("fast_only"));
+                    assert_eq!(requested.fast_embedder_id, metrics.fast_embedder_id);
+                    assert!(requested.quality_embedder_id.is_none());
+                    assert_eq!(requested.phase2_vectors_searched, 0);
+                    assert_eq!(fast.embed_count(), 2, "{layout}/{case}");
+                    assert_eq!(quality.identity_count(), 0, "{layout}/{case}");
+                    assert_eq!(quality.embed_count(), 0, "{layout}/{case}");
+
+                    phases.clear();
                     let outcome = progressive
                         .search(
                             &cx,
@@ -9346,12 +9404,12 @@ mod tests {
                     if case == "matching" {
                         outcome.expect("matching progressive producers still refine");
                         assert_eq!(phases, ["initial", "refined"], "{layout}/{case}");
-                        assert_eq!(fast.embed_count(), 2);
+                        assert_eq!(fast.embed_count(), 3);
                         assert_eq!(quality.embed_count(), 1);
                     } else {
                         outcome.expect_err("requested quality must remain fail-closed");
                         assert!(phases.is_empty(), "{layout}/{case}");
-                        assert_eq!(fast.embed_count(), 1, "{layout}/{case}");
+                        assert_eq!(fast.embed_count(), 2, "{layout}/{case}");
                         assert_eq!(quality.embed_count(), 0, "{layout}/{case}");
                         assert_eq!(quality.bound_embeds.load(Ordering::Relaxed), 0);
                     }
@@ -14909,6 +14967,7 @@ mod tests {
                 cx.set_cancel_requested(true);
                 for mode in [
                     SearchExecutionMode::Progressive,
+                    SearchExecutionMode::FastOnly,
                     SearchExecutionMode::QualityOnly,
                 ] {
                     let error = searcher
@@ -14916,10 +14975,10 @@ mod tests {
                             &cx,
                             query,
                             k,
-                            |_| panic!("a cancelled request must not hydrate text"),
-                            |phase| panic!("a cancelled request published {phase:?}"),
                             mode,
                             None,
+                            |_| panic!("a cancelled request must not hydrate text"),
+                            |phase| panic!("a cancelled request published {phase:?}"),
                         )
                         .await
                         .expect_err("a request must preserve cancellation");
