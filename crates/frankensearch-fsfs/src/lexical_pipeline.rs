@@ -1518,7 +1518,10 @@ mod tests {
                 before
             );
             assert_eq!(
-                durable.search_doc_ids(&cx, "predecessor", 10).unwrap().len(),
+                durable
+                    .search_doc_ids(&cx, "predecessor", 10)
+                    .unwrap()
+                    .len(),
                 2
             );
             assert!(

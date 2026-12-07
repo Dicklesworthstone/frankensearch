@@ -79,6 +79,8 @@ use crate::model_manifest::VerifiedModelArtifactsV1;
 use crate::model_manifest::{
     ConsentSource, DownloadConsent, ModelLifecycle, resolve_download_consent,
 };
+#[cfg(any(feature = "model2vec", feature = "fastembed"))]
+use crate::model_registry::embedder_candidate_directories;
 #[cfg(all(
     feature = "download",
     any(feature = "model2vec", feature = "fastembed")
@@ -86,8 +88,6 @@ use crate::model_manifest::{
 use crate::model_registry::ensure_model_storage_layout_checked;
 #[cfg(feature = "model2vec")]
 use crate::model2vec_embedder::{Model2VecEmbedder, RegisteredModel2Vec};
-#[cfg(any(feature = "model2vec", feature = "fastembed"))]
-use crate::model_registry::embedder_candidate_directories;
 
 #[cfg(feature = "model2vec")]
 const POTION_MODEL_NAME: &str = "potion-multilingual-128M";
@@ -2918,9 +2918,9 @@ mod tests {
     #[test]
     fn explicit_root_lists_all_its_hub_revisions_after_local_installs() {
         let temp = tempfile::tempdir().unwrap();
-        let snapshots = temp.path().join(
-            "huggingface/hub/models--minishlab--potion-multilingual-128M/snapshots",
-        );
+        let snapshots = temp
+            .path()
+            .join("huggingface/hub/models--minishlab--potion-multilingual-128M/snapshots");
         let earlier = snapshots.join("aaa");
         let later = snapshots.join("zzz");
         std::fs::create_dir_all(&later).unwrap();
@@ -3012,11 +3012,17 @@ mod tests {
         // tokenizer and matrix independently of that test-only label.
         asupersync::test_utils::run_test_with_cx(|cx| async move {
             let vector = stack.fast().embed(&cx, "search engine").await.unwrap();
-            assert_eq!(u32::try_from(vector.len()).unwrap(), registration.dimension());
+            assert_eq!(
+                u32::try_from(vector.len()).unwrap(),
+                registration.dimension()
+            );
             assert!(vector.iter().all(|value| value.is_finite()));
             assert!(vector.iter().any(|value| *value != 0.0));
         });
-        assert_eq!(fs::read(fast_dir.join("tokenizer.json")).unwrap(), b"broken");
+        assert_eq!(
+            fs::read(fast_dir.join("tokenizer.json")).unwrap(),
+            b"broken"
+        );
 
         let quality = ModelManifest::minilm_v2();
         let selected = embedder_candidate_directories(Some(&root), MINILM_MODEL_NAME, MINILM_HF_ID)

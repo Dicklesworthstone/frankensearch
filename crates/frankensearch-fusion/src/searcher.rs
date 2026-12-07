@@ -21927,9 +21927,14 @@ mod tests {
                     .await
                     .unwrap();
                 let [
-                    SearchPhase::Initial { results: initial, .. },
-                    SearchPhase::Refined { results: refined, .. },
-                ] = phases.as_slice() else {
+                    SearchPhase::Initial {
+                        results: initial, ..
+                    },
+                    SearchPhase::Refined {
+                        results: refined, ..
+                    },
+                ] = phases.as_slice()
+                else {
                     panic!("expected both hybrid rankings: {phases:?}");
                 };
                 for page in [initial, refined] {

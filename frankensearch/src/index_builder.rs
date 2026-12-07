@@ -7389,11 +7389,20 @@ mod tests {
                     .await
                     .unwrap();
                 assert!(first.published);
-                assert_eq!((first.attempted, first.indexed, first.errors.len()), (3, 2, 1));
+                assert_eq!(
+                    (first.attempted, first.indexed, first.errors.len()),
+                    (3, 2, 1)
+                );
                 let (reader, selected) = crate::open_lexical(&cx, &root).await.unwrap();
                 assert_eq!(selected, backend);
                 assert_eq!(reader.search(&cx, "sentinel", 10).await.unwrap().len(), 2);
-                assert!(reader.search(&cx, "duplicate", 10).await.unwrap().is_empty());
+                assert!(
+                    reader
+                        .search(&cx, "duplicate", 10)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
                 drop(reader);
                 let replacement = builder()
                     .add_document("keep", "replacement body")
@@ -7413,8 +7422,14 @@ mod tests {
                 }
                 let (reader, _) = crate::open_lexical(&cx, &root).await.unwrap();
                 assert!(reader.search(&cx, "sentinel", 10).await.unwrap().is_empty());
-                assert_eq!(reader.search(&cx, "replacement", 1).await.unwrap()[0].doc_id, "keep");
-                assert_eq!(reader.search(&cx, "newcomer", 1).await.unwrap()[0].doc_id, "new");
+                assert_eq!(
+                    reader.search(&cx, "replacement", 1).await.unwrap()[0].doc_id,
+                    "keep"
+                );
+                assert_eq!(
+                    reader.search(&cx, "newcomer", 1).await.unwrap()[0].doc_id,
+                    "new"
+                );
 
                 // Each of the three vector layouts makes this a hybrid root.
                 // Refusal leaves the searchable corpus and the vector untouched.
@@ -7435,7 +7450,13 @@ mod tests {
                 }
                 let (reopened, _) = crate::open_lexical(&cx, &root).await.unwrap();
                 assert_eq!(reopened.doc_count().unwrap(), 2);
-                assert!(reopened.search(&cx, "unexpected", 1).await.unwrap().is_empty());
+                assert!(
+                    reopened
+                        .search(&cx, "unexpected", 1)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
             }
         });
     }
