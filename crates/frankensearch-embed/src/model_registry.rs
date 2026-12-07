@@ -394,18 +394,26 @@ pub(crate) fn embedder_candidate_directories(
     hf_id: &str,
 ) -> Vec<PathBuf> {
     let root = explicit_root.map_or_else(model_storage_root, Path::to_path_buf);
-    let mut paths = vec![root.join(model_name)];
-    if explicit_root.is_some() || std::env::var_os(FRANKENSEARCH_MODEL_DIR_ENV).is_some() {
-        paths.push(root.clone());
-    }
-    for variant in model_directory_variants(model_name) {
-        if variant != model_name {
-            let alias = root.join(variant);
-            if alias.is_dir() {
-                paths.push(alias);
-            }
+    let variants = model_directory_variants(model_name);
+    let mut paths = if explicit_root.is_some() {
+        let mut explicit = vec![root.join(model_name), root.clone()];
+        explicit.extend(
+            variants
+                .iter()
+                .filter(|variant| variant.as_str() != model_name)
+                .map(|variant| root.join(variant))
+                .filter(|alias| alias.is_dir()),
+        );
+        explicit
+    } else {
+        // Public backend finders have historically preferred named aliases
+        // in registry order before inspecting a direct environment root.
+        let mut system: Vec<_> = variants.iter().map(|variant| root.join(variant)).collect();
+        if std::env::var_os(FRANKENSEARCH_MODEL_DIR_ENV).is_some() {
+            system.push(root.clone());
         }
-    }
+        system
+    };
     // Preserve precedence of existing flat installs. The cache layout also
     // supports individual self-contained version directories below each base.
     let versioned: Vec<_> = paths
@@ -740,6 +748,18 @@ mod tests {
         assert!(candidates.len() >= 2);
         assert_eq!(candidates[0], temp.path().to_path_buf());
         assert_eq!(candidates[1], temp.path().join("all-MiniLM-L6-v2"));
+    }
+
+    #[cfg(any(feature = "model2vec", feature = "fastembed"))]
+    #[test]
+    fn system_model_discovery_retains_legacy_flat_alias_order() {
+        let root = model_storage_root();
+        let candidates =
+            embedder_candidate_directories(None, "potion-multilingual-128M", "minishlab/potion");
+        assert!(candidates.starts_with(&[
+            root.join("potion-base-128M"),
+            root.join("potion-multilingual-128M"),
+        ]));
     }
 
     #[test]
