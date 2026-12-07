@@ -6314,6 +6314,18 @@ impl QuillSnapshotIndex {
         Ok(self.reader.checked_published_snapshot()?.live_doc_count())
     }
 
+    /// Retain native read operations on this exact immutable image.
+    ///
+    /// A CASS consumer can select its query language with
+    /// [`QuillSearchSession::into_cass`] and resolve result ordinals without
+    /// reopening the source directory or consulting a newer generation.
+    ///
+    /// # Errors
+    /// Returns typed cancellation or publication-state admission failures.
+    pub fn native_session(&self, cx: &Cx) -> Result<QuillSearchSession, QuillIndexError> {
+        self.reader.pin_session(cx)
+    }
+
     /// Search with canonical stored metadata from this image.
     ///
     /// # Errors
@@ -12715,6 +12727,16 @@ impl QuillReader {
         self.materialize_scored_page(cx, &search, hydrate_metadata, snapshot)
     }
 
+    fn pin_session(&self, cx: &Cx) -> Result<QuillSearchSession, QuillIndexError> {
+        check_cancel(cx, "pin lexical search")?;
+        let snapshot = self.checked_published_snapshot()?;
+        check_cancel(cx, "pin lexical search")?;
+        Ok(QuillSearchSession {
+            reader: self.clone(),
+            snapshot,
+        })
+    }
+
     fn materialize_scored_page(
         &self,
         cx: &Cx,
@@ -14452,13 +14474,7 @@ impl QuillSearchIndex {
     /// # Errors
     /// Returns typed cancellation or publication-state admission failures.
     pub fn pin_search(&self, cx: &Cx) -> Result<QuillSearchSession, QuillIndexError> {
-        check_cancel(cx, "pin lexical search")?;
-        let snapshot = self.reader.checked_published_snapshot()?;
-        check_cancel(cx, "pin lexical search")?;
-        Ok(QuillSearchSession {
-            reader: self.reader.clone(),
-            snapshot,
-        })
+        self.reader.pin_session(cx)
     }
 
     /// Actual prefix hashes in this handle's snapshot, for Linux receipt regressions.
@@ -17284,16 +17300,7 @@ impl LexicalRead for QuillSnapshotIndex {
 
     fn pin_search<'a>(&'a self, cx: &'a Cx) -> SearchFuture<'a, Option<Arc<dyn LexicalRead>>> {
         Box::pin(async move {
-            check_cancel(cx, "pin lexical search").map_err(SearchError::from)?;
-            let snapshot = self
-                .reader
-                .checked_published_snapshot()
-                .map_err(SearchError::from)?;
-            check_cancel(cx, "pin lexical search").map_err(SearchError::from)?;
-            Ok(Some(Arc::new(QuillSearchSession {
-                reader: self.reader.clone(),
-                snapshot,
-            }) as Arc<dyn LexicalRead>))
+            Ok(Some(Arc::new(self.native_session(cx)?) as Arc<dyn LexicalRead>))
         })
     }
 
