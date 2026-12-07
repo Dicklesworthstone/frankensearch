@@ -321,23 +321,21 @@ if (rail) {
     now = i;
     if (to !== undefined) rail.scrollTop = to;
   };
-  // The section being read is the last whose heading has reached 150 px from the top of the view.
-  const upto = (passed) => {
-    let i = -1;
-    for (let j = 0; j < marks.length; j++) {
-      if (!marks[j] || !passed(marks[j])) break;
-      i = j;
-    }
+  // The section being read is the last whose heading has reached 150 px from the top of the view. Headings stand in
+  // page order, so it is found by walking from the section marked: a step as the page scrolls, more for a jump.
+  const read = () => {
+    let i = now;
+    while (i >= 0 && marks[i].getBoundingClientRect().top > 150) i--;
+    while (marks[i + 1] && marks[i + 1].getBoundingClientRect().top <= 150) i++;
     return i;
   };
-  const read = () => upto((h) => h.getBoundingClientRect().top <= 150);
   // Once as the page starts, then as headings cross that line: an observer whose root runs from far above the view
   // down to the line sees each heading as it passes it either way, so no script reads a position while the page
   // scrolls (read in each frame, the headings' boxes made the browser restyle the page early).
-  // It watches two headings, the marked section's and the next: headings stand in page order, so the section being
-  // read changes only as one of those two crosses the line. Watching every heading cost the browser a check of each in
-  // every frame of a scroll (on a phone, for a rail it hides). A jump can cross many at once, so at a crossing the
-  // line is read from the boxes, as at the start, and the two to watch are picked again.
+  // It watches two headings, the marked section's and the next: the section being read changes only as one of those
+  // two crosses the line. Watching every heading cost the browser a check of each in every frame of a scroll (on a
+  // phone, for a rail it hides). A jump can cross many at once, so at a crossing the line is read from the boxes and
+  // the two to watch are picked again.
   show(read());
   let crossing;
   const watched = new Set();
