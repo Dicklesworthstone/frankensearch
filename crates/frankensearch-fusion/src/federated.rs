@@ -1,4 +1,4 @@
-//! Federated search across multiple independent [`TwoTierSearcher`] instances.
+//! Federated search across independent [`TwoTierSearcher`] instances and lexical readers.
 //!
 //! A single query fans out to multiple indices, then gathered results are fused
 //! into one ranked list. Fusion accumulates contributions in index-name order,
@@ -15,7 +15,10 @@ use ahash::{AHashMap, AHashSet};
 use asupersync::Cx;
 use asupersync::time::timeout;
 use frankensearch_core::filter::SearchFilter;
-use frankensearch_core::{ScoreSource, ScoredResult, SearchError, SearchPhase, SearchResult};
+use frankensearch_core::traits::SearchFuture;
+use frankensearch_core::{
+    LexicalRead, ScoreSource, ScoredResult, SearchError, SearchPhase, SearchResult, TwoTierMetrics,
+};
 use tracing::{debug, warn};
 
 use crate::normalize::{NormalizationMethod, normalize_scores_with_method};
@@ -104,8 +107,23 @@ impl Default for FederatedConfig {
 #[derive(Debug, Clone)]
 struct FederatedIndex {
     name: String,
-    searcher: Arc<TwoTierSearcher>,
+    backend: ShardBackend,
     weight: f32,
+}
+
+#[derive(Clone)]
+enum ShardBackend {
+    TwoTier(Arc<TwoTierSearcher>),
+    Lexical(Arc<dyn LexicalRead>),
+}
+
+impl std::fmt::Debug for ShardBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TwoTier(searcher) => f.debug_tuple("TwoTier").field(searcher).finish(),
+            Self::Lexical(_) => f.write_str("Lexical"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -143,6 +161,7 @@ struct AggregateDoc {
     primary_index: String,
     primary_rank: usize,
     primary_contribution: f32,
+    all_lexical: bool,
     fused_score: f32,
     /// Interned shard ids (rank in the sorted distinct-shard-name list) this doc
     /// appeared in. Was a `BTreeSet<String>` cloning a shard-name `String` on every
@@ -298,14 +317,34 @@ impl FederatedSearcher {
     /// before starting any shard work.
     #[must_use]
     pub fn add_index(
-        mut self,
+        self,
         name: impl Into<String>,
         searcher: Arc<TwoTierSearcher>,
         weight: f32,
     ) -> Self {
+        self.register(name.into(), ShardBackend::TwoTier(searcher), weight)
+    }
+
+    /// Add a keyword index directly from its lexical reader.
+    ///
+    /// Progressive and lexical-only requests search this shard with the reader's
+    /// query language, rank its eligible matches and retain its metadata. Explicit
+    /// fast-only and quality-only requests report the shard as unavailable.
+    /// Weights, index names, deadlines and quorum follow [`Self::add_index`].
+    #[must_use]
+    pub fn add_lexical_index(
+        self,
+        name: impl Into<String>,
+        reader: Arc<dyn LexicalRead>,
+        weight: f32,
+    ) -> Self {
+        self.register(name.into(), ShardBackend::Lexical(reader), weight)
+    }
+
+    fn register(mut self, name: String, backend: ShardBackend, weight: f32) -> Self {
         self.indices.push(FederatedIndex {
-            name: name.into(),
-            searcher,
+            name,
+            backend,
             weight,
         });
         self
@@ -715,7 +754,7 @@ impl FederatedSearcher {
                 cancellation_checkpoint(cx, "federated_filter_admission")?;
                 let index_name = index.name.clone();
                 let index_weight = index.weight;
-                let searcher = Arc::clone(&index.searcher);
+                let backend = &index.backend;
                 let filter = filter_fn(index.name.as_str());
                 cancellation_checkpoint(cx, "federated_filter_admission")?;
                 if let Some(filter) = filter {
@@ -730,28 +769,53 @@ impl FederatedSearcher {
                     // be erased before deciding whether its phase is usable.
                     let mut request_filter = RequestFilter::new(filter);
                     let response = {
-                        // Bind before the shard starts: exclusion and rerank
-                        // lookups must never hydrate from another index's store.
-                        let shard_text = |doc_id: &str| text_fn(index_name.as_str(), doc_id);
-                        let on_phase = |phase| match phase {
-                            SearchPhase::Initial { results, .. }
-                            | SearchPhase::Refined { results, .. }
-                            | SearchPhase::Reranked { results, .. } => {
-                                last_results = Some(results);
+                        let future: SearchFuture<'_, TwoTierMetrics> = match backend {
+                            ShardBackend::TwoTier(searcher) => {
+                                // Bind text lookups to the local shard's store.
+                                let shard_text = |id: &str| text_fn(index_name.as_str(), id);
+                                let on_phase = |phase| match phase {
+                                    SearchPhase::Initial { results, .. }
+                                    | SearchPhase::Refined { results, .. }
+                                    | SearchPhase::Reranked { results, .. } => {
+                                        last_results = Some(results);
+                                    }
+                                    SearchPhase::RefinementFailed { error, .. } => {
+                                        refinement_error = Some(error.diagnostic_code());
+                                    }
+                                };
+                                Box::pin(searcher.search_with_filter_state(
+                                    cx,
+                                    query,
+                                    per_index_limit,
+                                    shard_text,
+                                    on_phase,
+                                    mode,
+                                    &mut request_filter,
+                                ))
                             }
-                            SearchPhase::RefinementFailed { error, .. } => {
-                                refinement_error = Some(error.diagnostic_code());
-                            }
+                            ShardBackend::Lexical(reader) => Box::pin(async {
+                                if !matches!(
+                                    mode,
+                                    SearchExecutionMode::Progressive | SearchExecutionMode::LexicalOnly
+                                ) {
+                                    return Err(SearchError::InvalidConfig {
+                                        field: "federated.shard.mode".to_owned(),
+                                        value: format!("{mode:?}"),
+                                        reason: "the requested semantic tier is unavailable on a lexical-only shard".to_owned(),
+                                    });
+                                }
+                                let mut metrics = TwoTierMetrics::default();
+                                last_results = Some(TwoTierSearcher::search_lexical_reader(
+                                    cx,
+                                    query,
+                                    per_index_limit,
+                                    reader.as_ref(),
+                                    &mut metrics,
+                                    &mut request_filter,
+                                ).await?);
+                                Ok(metrics)
+                            }),
                         };
-                        let future = Box::pin(searcher.search_with_filter_state(
-                            cx,
-                            query,
-                            per_index_limit,
-                            shard_text,
-                            on_phase,
-                            mode,
-                            &mut request_filter,
-                        ));
                         timeout(timeout_start, timeout_budget, future).await
                     };
                     // The timeout has dropped the unfinished future. A provider
@@ -1134,12 +1198,14 @@ fn accumulate_doc(
             primary_index: shard_name.to_owned(),
             primary_rank: rank,
             primary_contribution: contribution,
+            all_lexical: true,
             fused_score: 0.0,
             appeared_in: Vec::new(),
         }
     });
 
     entry.fused_score += contribution;
+    entry.all_lexical &= hit.source == ScoreSource::Lexical;
     // Push the interned id (deduped once at output). A shard contributes a given
     // doc at most once, so duplicates only arise from a shard with a repeated
     // doc_id — `into_ranked_hits` sort+dedups, matching the old `BTreeSet` semantics.
@@ -1180,7 +1246,7 @@ fn into_ranked_hits(
                 aggregate.fused_score *= appearance_count as f32;
             }
             aggregate.template.score = aggregate.fused_score;
-            if appearance_count > 1 {
+            if appearance_count > 1 && !aggregate.all_lexical {
                 aggregate.template.source = ScoreSource::Hybrid;
             }
             let appeared_in: Vec<String> = aggregate
@@ -3281,6 +3347,160 @@ mod tests {
             assert_eq!(response.hits.len(), 1);
             assert_eq!(response.coverage.queried, vec!["selected".to_owned()]);
             assert!(response.coverage.is_complete());
+        });
+    }
+
+    #[test]
+    fn standalone_keyword_shards_fuse_filtered_pinned_readers_and_enforce_semantic_modes() {
+        use crate::searcher::SearchExecutionMode;
+        use frankensearch_core::filter::{IncludeDocIdsFilter, SearchFilter};
+        use frankensearch_core::{LexicalRead, ScoredResult};
+
+        #[derive(Clone)]
+        struct Reader {
+            name: &'static str,
+            pinned: bool,
+            pin_count: Arc<AtomicU64>,
+        }
+        impl LexicalRead for Reader {
+            fn pin_search<'a>(
+                &'a self,
+                _: &'a asupersync::Cx,
+            ) -> SearchFuture<'a, Option<Arc<dyn LexicalRead>>> {
+                assert!(!self.pinned);
+                self.pin_count.fetch_add(1, Ordering::Relaxed);
+                let pinned: Arc<dyn LexicalRead> = Arc::new(Self {
+                    pinned: true,
+                    ..self.clone()
+                });
+                Box::pin(async move { Ok(Some(pinned)) })
+            }
+            fn search<'a>(
+                &'a self,
+                _: &'a asupersync::Cx,
+                query: &'a str,
+                limit: usize,
+            ) -> SearchFuture<'a, Vec<ScoredResult>> {
+                assert!(self.pinned);
+                assert_eq!(query, "documents");
+                Box::pin(async move {
+                    Ok([self.name, "shared"]
+                        .into_iter()
+                        .zip([10.0, 4.0])
+                        .take(limit)
+                        .map(|(id, score)| ScoredResult {
+                            doc_id: id.into(),
+                            score,
+                            source: ScoreSource::Lexical,
+                            index: None,
+                            lexical_score: Some(score),
+                            fast_score: None,
+                            quality_score: None,
+                            rerank_score: None,
+                            explanation: None,
+                            metadata: Some(Arc::new(serde_json::json!({ "archive": self.name }))),
+                        })
+                        .collect())
+                })
+            }
+            fn doc_count(&self) -> SearchResult<usize> {
+                Ok(2)
+            }
+        }
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let pins = Arc::new(AtomicU64::new(0));
+            let reader = |name| {
+                Arc::new(Reader {
+                    name,
+                    pinned: false,
+                    pin_count: pins.clone(),
+                })
+            };
+            let federation = FederatedSearcher::new()
+                .with_config(FederatedConfig {
+                    min_indices: 2,
+                    candidate_pool_factor: 1,
+                    ..FederatedConfig::default()
+                })
+                .add_lexical_index("old", reader("old"), 1.0)
+                .add_lexical_index("recent", reader("recent"), 2.0);
+            let filter = IncludeDocIdsFilter::new(["shared"]);
+            for mode in [
+                SearchExecutionMode::Progressive,
+                SearchExecutionMode::LexicalOnly,
+            ] {
+                let response = federation
+                    .search_with_mode(
+                        &cx,
+                        "documents",
+                        1,
+                        mode,
+                        |_| Some(&filter as &dyn SearchFilter),
+                        |_, _| panic!("unexpected text lookup"),
+                    )
+                    .await
+                    .unwrap();
+                assert!(response.coverage.is_complete());
+                assert_eq!(response.hits.len(), 1);
+                let hit = &response.hits[0];
+                assert_eq!(hit.appeared_in, ["old", "recent"]);
+                assert_eq!(hit.source_index, "recent");
+                assert_eq!(hit.result.doc_id, "shared");
+                assert_eq!(hit.result.source, ScoreSource::Lexical);
+                assert_eq!(hit.result.lexical_score, Some(4.0));
+                assert_eq!(hit.result.metadata.as_ref().unwrap()["archive"], "recent");
+            }
+            assert_eq!(pins.load(Ordering::Relaxed), 4);
+            let (_dir, semantic) = build_searcher(&[("vector", &[1.0, 0.0])]);
+            let mixed = FederatedSearcher::new()
+                .add_lexical_index("old", reader("old"), 1.0)
+                .add_index("semantic", semantic, 1.0);
+            let response = mixed
+                .search_with_mode(
+                    &cx,
+                    "documents",
+                    5,
+                    SearchExecutionMode::Progressive,
+                    |_| None,
+                    |_, _| None,
+                )
+                .await
+                .unwrap();
+            assert!(response.coverage.is_complete());
+            assert!(
+                response
+                    .hits
+                    .iter()
+                    .any(|hit| hit.result.doc_id == "vector")
+            );
+            assert!(response.hits.iter().any(|hit| hit.result.doc_id == "old"));
+            let response = mixed
+                .search_with_mode(
+                    &cx,
+                    "documents",
+                    1,
+                    SearchExecutionMode::FastOnly,
+                    |_| None,
+                    |_, _| None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.coverage.answered, ["semantic"]);
+            assert_eq!(response.coverage.failed.len(), 1);
+            assert_eq!(response.coverage.failed[0].index, "old");
+            for mode in [
+                SearchExecutionMode::FastOnly,
+                SearchExecutionMode::QualityOnly,
+            ] {
+                let err = federation
+                    .search_with_mode(&cx, "", 0, mode, |_| None, |_, _| None)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, SearchError::InvalidConfig { field, .. } if field == "federated.shard.mode")
+                );
+            }
+            assert_eq!(pins.load(Ordering::Relaxed), 5);
         });
     }
 

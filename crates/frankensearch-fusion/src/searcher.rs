@@ -1968,16 +1968,10 @@ impl TwoTierSearcher {
         let mut lexical_source = self.lexical.as_deref();
         let pinned_lexical;
         if let Some(lexical) = lexical_source
-            && (lexical_only || request_filter.is_active() || normalized_exclusions.is_some())
+            && !lexical_only
+            && (request_filter.is_active() || normalized_exclusions.is_some())
         {
-            let pin = frankensearch_core::with_cancellation(
-                cx,
-                "filter_lexical_pin",
-                lexical.pin_search(cx),
-            )
-            .await;
-            cancellation_checkpoint(cx, "filter_lexical_pin_to_search")?;
-            match pin {
+            match pin_lexical_reader(cx, lexical).await {
                 Ok(Some(reader)) => {
                     pinned_lexical = reader;
                     lexical_source = Some(pinned_lexical.as_ref());
@@ -1985,7 +1979,7 @@ impl TwoTierSearcher {
                 Ok(None) => {}
                 Err(error)
                     if request_filter.is_active()
-                        || lexical_retrieval
+                        || lexical_complement
                         || terminal_lexical_candidate_error(&error) =>
                 {
                     return Err(error);
@@ -2040,8 +2034,9 @@ impl TwoTierSearcher {
         let phase1_start = Instant::now();
         let initial = if lexical_only {
             let lexical = lexical_source.expect("lexical-only request admitted its reader");
-            self.run_lexical_only(cx, query, k, lexical, &mut metrics, request_filter)
+            Self::search_lexical_reader(cx, query, k, lexical, &mut metrics, request_filter)
                 .await
+                .map(Phase1Outcome::without_pools)
         } else if lexical_complement {
             self.run_lexical_complement(
                 cx,
@@ -3017,15 +3012,19 @@ impl TwoTierSearcher {
     }
 
     /// Execute the backend's query language without embedding, vector fusion or reranking.
-    async fn run_lexical_only(
-        &self,
+    pub(crate) async fn search_lexical_reader(
         cx: &Cx,
         query: &str,
         k: usize,
         lexical: &dyn LexicalRead,
         metrics: &mut TwoTierMetrics,
         request_filter: &mut RequestFilter<'_>,
-    ) -> SearchResult<Phase1Outcome> {
+    ) -> SearchResult<Vec<ScoredResult>> {
+        if k == 0 || query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let pin = pin_lexical_reader(cx, lexical).await?;
+        let lexical = pin.as_deref().unwrap_or(lexical);
         let started = Instant::now();
         let normalized = frankensearch_core::parsed_query::normalize_query_negations(query);
         let query = lexical.query_text(&normalized);
@@ -3044,18 +3043,17 @@ impl TwoTierSearcher {
         };
         metrics.lexical_search_ms = started.elapsed().as_secs_f64() * 1000.0;
         let (results, context) = batch.into_parts();
-        let results = self
-            .lexical_results_for_direct_return(
-                cx,
-                &results,
-                context.as_ref(),
-                metrics,
-                Some(lexical),
-                request_filter.is_active(),
-            )
-            .await?;
+        let results = Self::lexical_results_for_direct_return(
+            cx,
+            &results,
+            context.as_ref(),
+            metrics,
+            Some(lexical),
+            request_filter.is_active(),
+        )
+        .await?;
         metrics.skip_reason = Some("lexical_only".to_owned());
-        Ok(Phase1Outcome::without_pools(results))
+        Ok(results)
     }
 
     /// Browse only the lexical corpus, keeping the scoring pin through winner
@@ -3095,16 +3093,15 @@ impl TwoTierSearcher {
         .await?;
         metrics.lexical_search_ms = started.elapsed().as_secs_f64() * 1000.0;
         let (results, context) = batch.into_parts();
-        let results = self
-            .lexical_results_for_direct_return(
-                cx,
-                &results,
-                context.as_ref(),
-                metrics,
-                lexical_source,
-                request_filter.is_active(),
-            )
-            .await?;
+        let results = Self::lexical_results_for_direct_return(
+            cx,
+            &results,
+            context.as_ref(),
+            metrics,
+            lexical_source,
+            request_filter.is_active(),
+        )
+        .await?;
         metrics.skip_reason = Some("lexical_complement".to_owned());
         Ok(Phase1Outcome::without_pools(results))
     }
@@ -3521,7 +3518,7 @@ impl TwoTierSearcher {
                     metrics.lexical_search_ms = start_lex.elapsed().as_secs_f64() * 1000.0;
                     let (results, context) = batch.into_parts();
                     let results = if context.is_some() && !request_filter.is_active() {
-                        self.lexical_results_for_direct_return(
+                        Self::lexical_results_for_direct_return(
                             cx,
                             &results,
                             context.as_ref(),
@@ -3692,16 +3689,15 @@ impl TwoTierSearcher {
             && let Some(lexical) = lexical_results.as_ref()
             && fast_embed_result.is_ok()
         {
-            let lexical = self
-                .lexical_results_for_direct_return(
-                    cx,
-                    lexical,
-                    lexical_context.as_ref(),
-                    metrics,
-                    lexical_source,
-                    request_filter.is_active(),
-                )
-                .await?;
+            let lexical = Self::lexical_results_for_direct_return(
+                cx,
+                lexical,
+                lexical_context.as_ref(),
+                metrics,
+                lexical_source,
+                request_filter.is_active(),
+            )
+            .await?;
             metrics.skip_reason =
                 Some("non_semantic_fast_embedder_lexical_short_circuit".to_owned());
             metrics.semantic_candidates = 0;
@@ -3751,16 +3747,15 @@ impl TwoTierSearcher {
                         self.quality_embedder.is_some(),
                     )
                 {
-                    let lexical = self
-                        .lexical_results_for_direct_return(
-                            cx,
-                            lexical,
-                            lexical_context.as_ref(),
-                            metrics,
-                            lexical_source,
-                            request_filter.is_active(),
-                        )
-                        .await?;
+                    let lexical = Self::lexical_results_for_direct_return(
+                        cx,
+                        lexical,
+                        lexical_context.as_ref(),
+                        metrics,
+                        lexical_source,
+                        request_filter.is_active(),
+                    )
+                    .await?;
                     metrics.skip_reason = Some("lexical_short_circuit".to_owned());
                     metrics.semantic_candidates = 0;
                     metrics.phase1_vectors_searched = 0;
@@ -4145,16 +4140,15 @@ impl TwoTierSearcher {
                         error_code = embed_err.diagnostic_code(),
                         "fast embedding failed, falling back to lexical-only results"
                     );
-                    let lexical = self
-                        .lexical_results_for_direct_return(
-                            cx,
-                            lexical,
-                            lexical_context.as_ref(),
-                            metrics,
-                            lexical_source,
-                            request_filter.is_active(),
-                        )
-                        .await?;
+                    let lexical = Self::lexical_results_for_direct_return(
+                        cx,
+                        lexical,
+                        lexical_context.as_ref(),
+                        metrics,
+                        lexical_source,
+                        request_filter.is_active(),
+                    )
+                    .await?;
                     metrics.skip_reason = Some("fast_embed_failed".to_owned());
                     Ok(Phase1Outcome::without_pools(
                         lexical.into_iter().take(k).collect(),
@@ -4174,7 +4168,6 @@ impl TwoTierSearcher {
     /// possibly newer generation than the one that scored these candidates
     /// (bd-8nqz.1). The candidates arrive already negation-filtered.
     async fn lexical_results_for_direct_return(
-        &self,
         cx: &Cx,
         fusion_candidates: &[ScoredResult],
         context: Option<&LexicalHydrationContext>,
@@ -6107,6 +6100,17 @@ impl TwoTierSearcher {
             uptime_ms,
         );
     }
+}
+
+async fn pin_lexical_reader(
+    cx: &Cx,
+    lexical: &dyn LexicalRead,
+) -> SearchResult<Option<Arc<dyn LexicalRead>>> {
+    let pin =
+        frankensearch_core::with_cancellation(cx, "filter_lexical_pin", lexical.pin_search(cx))
+            .await;
+    cancellation_checkpoint(cx, "filter_lexical_pin_to_search")?;
+    pin
 }
 
 // Implement Debug manually since trait objects don't derive Debug.
