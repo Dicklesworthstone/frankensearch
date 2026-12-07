@@ -2480,7 +2480,7 @@ where
                 if !current_word.is_empty() {
                     push_token(
                         &mut tokens,
-                        CassQueryToken::Term(std::mem::take(&mut current_word)),
+                        cass_classify_query_word(std::mem::take(&mut current_word)),
                     )?;
                 }
                 let mut phrase = String::new();
@@ -2502,7 +2502,7 @@ where
                 if !current_word.is_empty() {
                     push_token(
                         &mut tokens,
-                        CassQueryToken::Term(std::mem::take(&mut current_word)),
+                        cass_classify_query_word(std::mem::take(&mut current_word)),
                     )?;
                 }
                 push_token(&mut tokens, CassQueryToken::And)?;
@@ -2512,7 +2512,7 @@ where
                 if !current_word.is_empty() {
                     push_token(
                         &mut tokens,
-                        CassQueryToken::Term(std::mem::take(&mut current_word)),
+                        cass_classify_query_word(std::mem::take(&mut current_word)),
                     )?;
                 }
                 push_token(&mut tokens, CassQueryToken::Or)?;
@@ -4573,6 +4573,18 @@ mod cass_query_tests {
             [LParen, term("foo(bar(baz))"), Or, term("baz"), RParen]
         );
 
+        // A quote delimits a word just as a space does. Inside a quote,
+        // the same spelling is literal phrase text.
+        assert_eq!(
+            cass_parse_boolean_query(r#"not"NOT" OR"OR""#),
+            [
+                Not,
+                CassQueryToken::Phrase("NOT".to_owned()),
+                Or,
+                CassQueryToken::Phrase("OR".to_owned()),
+            ]
+        );
+
         let (_directory, index) = cass_result_fixture();
         let reader = index.reader().expect("open CASS Boolean reader");
         reader.reload().expect("reload CASS Boolean reader");
@@ -4590,6 +4602,11 @@ mod cass_query_tests {
             ("active AND beta OR deprecated", vec![1, 2]),
             ("active beta OR deprecated", vec![1, 2]),
             ("active && beta || deprecated", vec![1, 2]),
+            (r#"active AND"beta active""#, vec![2]),
+            (r#"deprecated oR"beta active""#, vec![1, 2]),
+            (r#"NOT"alpha active""#, vec![1, 2, 3, 4, 5]),
+            (r#"active NOT"beta active""#, vec![0, 3]),
+            (r#""NOT alpha active""#, vec![]),
             ("(deprecated OR gamma) AND active", vec![3]),
             ("active AND (beta OR deprecated)", vec![2]),
             ("active AND (beta(active) OR deprecated)", vec![2]),
