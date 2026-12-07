@@ -870,6 +870,33 @@ impl VectorIndex {
         self.resolve_hits::<true>(heap, UncancelledScan)
     }
 
+    pub(super) fn wal_exclusion_filter<'a>(
+        &'a self,
+        filter: Option<&'a dyn SearchFilter>,
+        cancel: impl ScanCancellation,
+    ) -> SearchResult<ExcludeDocIdsFilter<'a>> {
+        // The exclusion view builds hash sets, so its input must also
+        // stop promptly when a large WAL is cancelled during preparation.
+        let mut cancelled = None;
+        let exclusions = self
+            .wal_entries
+            .iter()
+            .enumerate()
+            .map_while(|(offset, entry)| match cancel.checkpoint_at(offset) {
+                Ok(()) => Some(entry.doc_id.as_str()),
+                Err(error) => {
+                    cancelled = Some(error);
+                    None
+                }
+            });
+        let visible_main = ExcludeDocIdsFilter::new(filter, exclusions);
+        if let Some(error) = cancelled {
+            return Err(error);
+        }
+        cancel.checkpoint()?;
+        Ok(visible_main)
+    }
+
     // The input heap contains main-slab candidates only. Ordinary appends
     // tombstone superseded rows, but a durable WAL can survive a crash before
     // that tombstone reaches the main file. Dropping stale winners only in
@@ -905,25 +932,7 @@ impl VectorIndex {
             shadowed
         };
         if shadowed_winner {
-            // The exclusion view builds hash sets, so its input must also
-            // stop promptly when a large WAL is cancelled during preparation.
-            let mut cancelled = None;
-            let exclusions = self
-                .wal_entries
-                .iter()
-                .enumerate()
-                .map_while(|(offset, entry)| match cancel.checkpoint_at(offset) {
-                    Ok(()) => Some(entry.doc_id.as_str()),
-                    Err(error) => {
-                        cancelled = Some(error);
-                        None
-                    }
-                });
-            let visible_main = ExcludeDocIdsFilter::new(filter, exclusions);
-            if let Some(error) = cancelled {
-                return Err(error);
-            }
-            cancel.checkpoint()?;
+            let visible_main = self.wal_exclusion_filter(filter, cancel)?;
             // Only an actual superseded winner takes the extra scan. Normal
             // WAL appends preserve the existing selective gather and SIMD path.
             // Exact-ID candidate bounds survive exclusions: their gather still

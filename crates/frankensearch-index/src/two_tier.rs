@@ -1788,11 +1788,17 @@ impl TwoTierIndex {
         };
 
         if mrl_config.search_dims > 0 && mrl_config.search_dims < self.fast_tier().dimension() {
-            let hits = self
+            return self
                 .fast_tier()
-                .mrl_search(query_vec, k, &mrl_config, None)?;
-            cancel.checkpoint()?;
-            return Ok(hits);
+                .mrl_search_controlled(
+                    query_vec,
+                    k,
+                    &mrl_config,
+                    None,
+                    params.unwrap_or_default(),
+                    cancel,
+                )
+                .map(|(hits, _)| hits);
         }
 
         // The default legacy fast tier rescores up to three candidates per
@@ -4725,6 +4731,75 @@ mod tests {
             writer.write_record(doc_id, vector)?;
         }
         writer.finish()
+    }
+
+    #[test]
+    fn mrl_fast_search_honors_request_chunking_and_cancellation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Copy)]
+        struct ObserveScan<'a> {
+            max_offset: &'a AtomicUsize,
+            stop_at: Option<usize>,
+        }
+
+        impl ScanCancellation for ObserveScan<'_> {
+            fn checkpoint(self) -> SearchResult<()> {
+                Ok(())
+            }
+
+            fn checkpoint_at(self, offset: usize) -> SearchResult<()> {
+                self.max_offset.fetch_max(offset, Ordering::Relaxed);
+                if self.stop_at == Some(offset) {
+                    return Err(SearchError::Cancelled {
+                        phase: "mrl-test".to_owned(),
+                        reason: "cancelled inside scan".to_owned(),
+                    });
+                }
+                Ok(())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(VECTOR_INDEX_FAST_FILENAME);
+        let mut writer = VectorIndex::create(&path, "test", 2).unwrap();
+        for i in 0..32_u16 {
+            writer.write_record(&format!("row-{i}"), &[f32::from(i), 1.0]).unwrap();
+        }
+        writer.finish().unwrap();
+        let config = TwoTierConfig {
+            mrl_search_dims: 1,
+            mrl_rescore_top_k: 1,
+            ..TwoTierConfig::default()
+        };
+        let index = TwoTierIndex::open_with_paths(&TwoTierIndexPaths::new(path), config).unwrap();
+        let observed = AtomicUsize::new(0);
+        let scan = ObserveScan { max_offset: &observed, stop_at: None };
+        let params = SearchParams {
+            parallel_enabled: false,
+            parallel_threshold: 0,
+            parallel_chunk_size: 4,
+        };
+        let query = [1.0, 0.0];
+        let serial = index.search_fast_classified_controlled(&query, 1, Some(params), scan).unwrap();
+        assert_eq!(observed.swap(0, Ordering::Relaxed), 31);
+
+        let parallel = index.search_fast_classified_controlled(
+            &query, 1, Some(SearchParams { parallel_enabled: true, ..params }), scan,
+        ).unwrap();
+        assert_eq!(observed.swap(0, Ordering::Relaxed), 3);
+        assert_eq!(parallel.hits[0].doc_id, "row-31");
+        assert_eq!(parallel.hits[0].doc_id, serial.hits[0].doc_id);
+        assert_eq!(parallel.hits[0].score.to_bits(), serial.hits[0].score.to_bits());
+
+        // The full-width fallback for a zero shortlist prefix must also cancel
+        // while scanning, even though the classified output has just one hit.
+        for query in [[1.0, 0.0], [0.0, 1.0]] {
+            let result = index.search_fast_classified_controlled(
+                &query, 1, Some(params), ObserveScan { stop_at: Some(6), ..scan },
+            );
+            assert!(matches!(result, Err(SearchError::Cancelled { .. })));
+        }
     }
 
     #[cfg(feature = "ann")]
