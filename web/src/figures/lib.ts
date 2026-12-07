@@ -21,10 +21,13 @@ export const time = (ms: number) => (ms < 0.1 ? "< 0.1 ms" : ms < 1 ? `${fmt(ms,
  * Sets the text of an element that holds one text node by rewriting that node, as a replay's clock does in every
  * frame. textContent would put a new node in its place, and the browser would build the text's box again and
  * restyle it before laying it out. The text on screen is the same either way.
+ * A text that gains or loses a character does get a new node: a clock is set right-aligned, so going from "9.9 ms"
+ * to "10.0 ms" moves where its text starts, and the browser counts a node it has moved as a layout shift. A new
+ * node is new content, not a moved one. (It happens a few times a replay, not in every frame.)
  */
 export function setText(el: Element, text: string) {
   const node = el.firstChild;
-  if (!text || !node || node !== el.lastChild || node.nodeType !== Node.TEXT_NODE) el.textContent = text;
+  if (!text || !node || node !== el.lastChild || node.nodeType !== Node.TEXT_NODE || (node as Text).length !== text.length) el.textContent = text;
   else if ((node as Text).data !== text) (node as Text).data = text;
 }
 

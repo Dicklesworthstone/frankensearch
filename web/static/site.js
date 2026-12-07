@@ -31,7 +31,11 @@ function settle() {
 }
 if (tied) settle();
 else progress();
-addEventListener("scroll", tied ? settle : () => (queued ||= requestAnimationFrame(progress)), { passive: true });
+// Where the browser also says when a scroll has ended, the moment of stillness is timed from then, and no script runs
+// while the page scrolls: a listener called for every scroll event, setting a timer each time, was most of the script
+// a phone ran as the page scrolled.
+if (tied && "onscrollend" in window) addEventListener("scrollend", settle, { passive: true });
+else addEventListener("scroll", tied ? settle : () => (queued ||= requestAnimationFrame(progress)), { passive: true });
 // The header turns solid once the page is scrolled more than 24 px. A pixel placed just above that line tells, as it
 // leaves the view or comes back, so nothing reads the scroll position while the page scrolls: read in each frame,
 // it made the browser restyle and lay out the page early whenever an animation or a figure had just changed it.

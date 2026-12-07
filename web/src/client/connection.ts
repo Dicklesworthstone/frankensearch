@@ -123,10 +123,30 @@ let loading: Promise<ModelLoaded> | undefined;
 let last: ModelEvent | undefined;
 let progressed: ModelEvent | undefined;
 const listeners = new Set<(e: ModelEvent) => void>();
-const emit = (e: ModelEvent) => {
-  if (e.type === "progress") progressed = e;
-  else last = e;
+const tell = (e: ModelEvent) => {
   for (const l of listeners) l(e);
+};
+// On a fast connection the worker reports the download several times between two frames (about 480 reports for the
+// whole model), and each report rewrites three or four elements of the page that only the next frame shows. So the
+// listeners hear the latest report once, in that frame's callbacks, before it is drawn: each frame shows the same as if
+// every report had been written at once. A report still waiting when the load ends is heard first, keeping the order.
+let reporting = 0;
+const emit = (e: ModelEvent) => {
+  if (e.type === "progress") {
+    progressed = e;
+    reporting ||= requestAnimationFrame(() => {
+      reporting = 0;
+      tell(progressed!);
+    });
+    return;
+  }
+  if (reporting) {
+    cancelAnimationFrame(reporting);
+    reporting = 0;
+    if (progressed) tell(progressed);
+  }
+  last = e;
+  tell(e);
 };
 /**
  * Calls `listener` with every step of the model's load from now on, after catching it up: a load under way reports
