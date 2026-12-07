@@ -245,11 +245,28 @@ pub struct FederatedResponse {
     pub coverage: FederatedCoverage,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+enum DocumentIdScope {
+    #[default]
+    Global,
+    IndexLocal,
+}
+
+impl DocumentIdScope {
+    const fn namespace(self, shard: u32) -> Option<u32> {
+        match self {
+            Self::Global => None,
+            Self::IndexLocal => Some(shard),
+        }
+    }
+}
+
 /// Multi-index search orchestrator with scatter-gather fusion.
 #[derive(Debug, Default)]
 pub struct FederatedSearcher {
     indices: Vec<FederatedIndex>,
     config: FederatedConfig,
+    document_id_scope: DocumentIdScope,
 }
 
 impl FederatedSearcher {
@@ -257,6 +274,19 @@ impl FederatedSearcher {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Treat document IDs as local to the index in which they were stored.
+    ///
+    /// By default, matching IDs share one score across all indexes. Enable
+    /// this mode for independently numbered corpora. The pair of
+    /// [`FederatedHit::source_index`] and [`ScoredResult::doc_id`] then identifies
+    /// a hit, including when multiple hits carry the same original ID.
+    /// Use the index-aware text and filter methods to select the matching store.
+    #[must_use]
+    pub const fn with_index_local_ids(mut self) -> Self {
+        self.document_id_scope = DocumentIdScope::IndexLocal;
+        self
     }
 
     /// Override the federated config.
@@ -383,9 +413,8 @@ impl FederatedSearcher {
     /// the same document ID. The callback may borrow request-scoped stores; it
     /// need not be `'static`. It is not called for undispatched indices.
     ///
-    /// Document IDs still denote global fusion identity: equal IDs merge into
-    /// one hit. Applications with unrelated index-local IDs must namespace IDs
-    /// when indexing; selecting a text store does not change deduplication.
+    /// By default equal IDs merge into one hit. Use [`Self::with_index_local_ids`]
+    /// for corpora whose document IDs are independent.
     ///
     /// The gather waits for every dispatched shard (each bounded by
     /// `per_index_timeout_ms`) unless `wait_for_indices` requests an early
@@ -434,9 +463,9 @@ impl FederatedSearcher {
     /// both callbacks may borrow request data and need not be `'static`.
     ///
     /// `text_fn(index_name, doc_id)` has the same source binding as
-    /// [`Self::search_with_index_text`]. Equal document IDs still denote one
-    /// global fusion identity, but only shards whose filter admits the document
-    /// contribute its score or appear in [`FederatedHit::appeared_in`]. An
+    /// [`Self::search_with_index_text`]. Only shards whose filter admits the
+    /// document contribute its score or appear in [`FederatedHit::appeared_in`].
+    /// With [`Self::with_index_local_ids`], each eligible copy is a separate hit. An
     /// answered shard with no matching documents still counts toward coverage.
     /// Neither callback is called for an undispatched index or a no-op request.
     ///
@@ -636,12 +665,12 @@ impl FederatedSearcher {
         }
 
         let mut hits = match self.config.fusion_method {
-            FederatedFusion::Rrf { k } => fuse_rrf(&shard_results, k),
+            FederatedFusion::Rrf { k } => fuse_rrf(&shard_results, k, self.document_id_scope),
             FederatedFusion::WeightedScore { normalization } => {
-                fuse_weighted(&shard_results, normalization, false)
+                fuse_weighted(&shard_results, normalization, false, self.document_id_scope)
             }
             FederatedFusion::CombMnz { normalization } => {
-                fuse_weighted(&shard_results, normalization, true)
+                fuse_weighted(&shard_results, normalization, true, self.document_id_scope)
             }
         };
 
@@ -1005,15 +1034,11 @@ fn intern_shard_names(shards: &[ShardResult]) -> (Vec<&str>, AHashMap<&str, u32>
     (names, name_to_id)
 }
 
-fn fuse_rrf(shards: &[ShardResult], k: f64) -> Vec<FederatedHit> {
+fn fuse_rrf(shards: &[ShardResult], k: f64, scope: DocumentIdScope) -> Vec<FederatedHit> {
     let k = sanitize_rrf_k(k);
-    // aHash (not SipHash): the cross-shard merge keys on owned `doc_id` strings;
-    // the DoS-resistant default hasher is the bottleneck here, and the sibling
-    // single-node `rrf_fuse_with_graph` already uses `AHashMap`. Output is
-    // unchanged — `into_ranked_hits` sorts by a strict total order (the final
-    // `doc_id` tiebreak), so map drain order never reaches the result.
+    // Borrow IDs for the duration of fusion; output owns each winning payload.
     let (names, name_to_id) = intern_shard_names(shards);
-    let mut docs: AHashMap<String, AggregateDoc> = AHashMap::new();
+    let mut docs = AHashMap::new();
     for shard in ordered_shards(shards) {
         // NaN.max(0.0) propagates NaN — guard explicitly.
         if !shard.weight.is_finite() || shard.weight <= 0.0 {
@@ -1025,12 +1050,11 @@ fn fuse_rrf(shards: &[ShardResult], k: f64) -> Vec<FederatedHit> {
         for (rank, hit) in shard.hits.iter().enumerate() {
             let contribution = weight * rank_contribution(k, rank);
             accumulate_doc(
-                &mut docs,
+                docs.entry((scope.namespace(shard_id), hit.doc_id.as_str())),
                 hit,
                 &shard.name,
                 shard_id,
                 rank,
-                contribution,
                 contribution,
             );
         }
@@ -1043,9 +1067,10 @@ fn fuse_weighted(
     shards: &[ShardResult],
     normalization: NormalizationMethod,
     apply_comb_mnz: bool,
+    scope: DocumentIdScope,
 ) -> Vec<FederatedHit> {
     let (names, name_to_id) = intern_shard_names(shards);
-    let mut docs: AHashMap<String, AggregateDoc> = AHashMap::new();
+    let mut docs = AHashMap::new();
 
     for shard in ordered_shards(shards) {
         // NaN.max(0.0) propagates NaN — guard explicitly.
@@ -1065,12 +1090,11 @@ fn fuse_weighted(
             }
             let contribution = weight * normalized_score;
             accumulate_doc(
-                &mut docs,
+                docs.entry((scope.namespace(shard_id), hit.doc_id.as_str())),
                 hit,
                 &shard.name,
                 shard_id,
                 rank,
-                contribution,
                 contribution,
             );
         }
@@ -1094,24 +1118,22 @@ fn rank_contribution(k: f64, rank: usize) -> f32 {
     (1.0 / (k + f64::from(rank_u32) + 1.0)) as f32
 }
 
-#[allow(clippy::too_many_arguments)]
 fn accumulate_doc(
-    docs: &mut AHashMap<String, AggregateDoc>,
+    entry: std::collections::hash_map::Entry<'_, (Option<u32>, &str), AggregateDoc>,
     hit: &ScoredResult,
     shard_name: &str,
     shard_id: u32,
     rank: usize,
     contribution: f32,
-    primary_signal: f32,
 ) {
-    let entry = docs.entry(hit.doc_id.to_string()).or_insert_with(|| {
+    let entry = entry.or_insert_with(|| {
         let mut template = hit.clone();
         template.score = 0.0;
         AggregateDoc {
             template,
             primary_index: shard_name.to_owned(),
             primary_rank: rank,
-            primary_contribution: primary_signal,
+            primary_contribution: contribution,
             fused_score: 0.0,
             appeared_in: Vec::new(),
         }
@@ -1123,7 +1145,7 @@ fn accumulate_doc(
     // doc_id — `into_ranked_hits` sort+dedups, matching the old `BTreeSet` semantics.
     entry.appeared_in.push(shard_id);
 
-    let update_primary = match primary_signal.total_cmp(&entry.primary_contribution) {
+    let update_primary = match contribution.total_cmp(&entry.primary_contribution) {
         std::cmp::Ordering::Greater => true,
         std::cmp::Ordering::Less => false,
         std::cmp::Ordering::Equal => {
@@ -1134,20 +1156,20 @@ fn accumulate_doc(
     if update_primary {
         shard_name.clone_into(&mut entry.primary_index);
         entry.primary_rank = rank;
-        entry.primary_contribution = primary_signal;
+        entry.primary_contribution = contribution;
         entry.template = hit.clone();
     }
 }
 
 #[allow(clippy::cast_precision_loss)]
 fn into_ranked_hits(
-    mut docs: AHashMap<String, AggregateDoc>,
+    docs: AHashMap<(Option<u32>, &str), AggregateDoc>,
     names: &[&str],
     apply_comb_mnz: bool,
 ) -> Vec<FederatedHit> {
     let mut output: Vec<FederatedHit> = docs
-        .drain()
-        .map(|(_, mut aggregate)| {
+        .into_values()
+        .map(|mut aggregate| {
             // Dedup the interned ids once here (the old `BTreeSet` deduped on
             // insert). Ascending id order == lexicographic name order, so the
             // materialized `appeared_in` names are sorted, as before.
@@ -1175,11 +1197,7 @@ fn into_ranked_hits(
         })
         .collect();
 
-    // Unstable sort (no scratch alloc): the comparator is a strict total order
-    // ending in a `doc_id` tiebreak, and `doc_id` is the unique map key, so no two
-    // entries compare Equal — identical output to a stable sort. Same bit-identical
-    // sibling fix as `blend_two_tier` / `rrf_fuse` (this cross-shard path is niche,
-    // not separately benched).
+    // The originating index breaks the remaining tie for equal local IDs.
     output.sort_unstable_by(|left, right| {
         right
             .result
@@ -1188,6 +1206,7 @@ fn into_ranked_hits(
             .then(right.appeared_in.len().cmp(&left.appeared_in.len()))
             .then(left.source_rank.cmp(&right.source_rank))
             .then_with(|| left.result.doc_id.cmp(&right.result.doc_id))
+            .then_with(|| left.source_index.cmp(&right.source_index))
     });
 
     output
@@ -1208,7 +1227,7 @@ mod tests {
     use frankensearch_core::{ScoreSource, SearchError, SearchResult, TwoTierConfig};
     use frankensearch_index::TwoTierIndex;
 
-    use super::{FederatedConfig, FederatedFusion, FederatedSearcher};
+    use super::{DocumentIdScope, FederatedConfig, FederatedFusion, FederatedSearcher};
     use crate::normalize::NormalizationMethod;
     use crate::searcher::TwoTierSearcher;
 
@@ -2924,10 +2943,10 @@ mod tests {
     #[test]
     fn every_fusion_method_is_bit_identical_across_completion_orders() {
         let canonical = rounding_sensitive_shards([0, 1, 2]);
-        let expected_rrf = super::fuse_rrf(&canonical, 0.0);
+        let expected_rrf = super::fuse_rrf(&canonical, 0.0, DocumentIdScope::Global);
         assert_eq!(expected_rrf[0].result.doc_id, "competitor");
-        let expected_weighted = super::fuse_weighted(&canonical, NormalizationMethod::None, false);
-        let expected_mnz = super::fuse_weighted(&canonical, NormalizationMethod::None, true);
+        let expected_weighted = super::fuse_weighted(&canonical, NormalizationMethod::None, false, DocumentIdScope::Global);
+        let expected_mnz = super::fuse_weighted(&canonical, NormalizationMethod::None, true, DocumentIdScope::Global);
         for order in [
             [0, 1, 2],
             [0, 2, 1],
@@ -2937,13 +2956,13 @@ mod tests {
             [2, 1, 0],
         ] {
             let shards = rounding_sensitive_shards(order);
-            assert_same_federated_hits(&super::fuse_rrf(&shards, 0.0), &expected_rrf);
+            assert_same_federated_hits(&super::fuse_rrf(&shards, 0.0, DocumentIdScope::Global), &expected_rrf);
             assert_same_federated_hits(
-                &super::fuse_weighted(&shards, NormalizationMethod::None, false),
+                &super::fuse_weighted(&shards, NormalizationMethod::None, false, DocumentIdScope::Global),
                 &expected_weighted,
             );
             assert_same_federated_hits(
-                &super::fuse_weighted(&shards, NormalizationMethod::None, true),
+                &super::fuse_weighted(&shards, NormalizationMethod::None, true, DocumentIdScope::Global),
                 &expected_mnz,
             );
         }
@@ -2990,12 +3009,12 @@ mod tests {
         let ordinary = shards(1.0);
         let extreme = shards(f32::MAX);
         for apply_comb_mnz in [false, true] {
-            let raw = super::fuse_weighted(&ordinary, NormalizationMethod::None, apply_comb_mnz);
+            let raw = super::fuse_weighted(&ordinary, NormalizationMethod::None, apply_comb_mnz, DocumentIdScope::Global);
             assert!(raw.iter().all(|hit| hit.result.doc_id != "invalid"));
 
             let mut mixed = shards(1.0);
             mixed[1].hits.last_mut().unwrap().score = -0.25;
-            let raw = super::fuse_weighted(&mixed, NormalizationMethod::None, apply_comb_mnz);
+            let raw = super::fuse_weighted(&mixed, NormalizationMethod::None, apply_comb_mnz, DocumentIdScope::Global);
             let hit = raw
                 .iter()
                 .find(|hit| hit.result.doc_id == "invalid")
@@ -3008,8 +3027,8 @@ mod tests {
             for apply_comb_mnz in [false, true] {
                 // Positive rescaling of each shard cannot change normalized
                 // fusion, even when the finite raw scores span the f32 domain.
-                let expected = super::fuse_weighted(&ordinary, normalization, apply_comb_mnz);
-                let actual = super::fuse_weighted(&extreme, normalization, apply_comb_mnz);
+                let expected = super::fuse_weighted(&ordinary, normalization, apply_comb_mnz, DocumentIdScope::Global);
+                let actual = super::fuse_weighted(&extreme, normalization, apply_comb_mnz, DocumentIdScope::Global);
                 assert_eq!(
                     actual
                         .iter()
@@ -3174,6 +3193,66 @@ mod tests {
             assert_eq!(indexed.hits[0].appeared_in, vec!["a", "b"]);
             assert_eq!(indexed.hits[0].source_index, "b");
             assert!(indexed.coverage.is_complete());
+        });
+    }
+
+    #[test]
+    fn index_local_ids_preserve_independent_hits_and_deterministic_cutoffs() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let (_left, left) = build_searcher(&[("1", &[1.0, 0.0])]);
+            let (_right, right) = build_searcher(&[("1", &[1.0, 0.0])]);
+            for fusion_method in [
+                FederatedFusion::default(),
+                FederatedFusion::WeightedScore {
+                    normalization: NormalizationMethod::None,
+                },
+                FederatedFusion::CombMnz {
+                    normalization: NormalizationMethod::None,
+                },
+            ] {
+                let federated = FederatedSearcher::new()
+                    .with_index_local_ids()
+                    .with_config(FederatedConfig {
+                        fusion_method,
+                        ..FederatedConfig::default()
+                    })
+                    .add_index("z", Arc::clone(&right), 1.0)
+                    .add_index("a", Arc::clone(&left), 1.0);
+                let single = FederatedSearcher::new()
+                    .with_config(FederatedConfig {
+                        fusion_method,
+                        ..FederatedConfig::default()
+                    })
+                    .add_index("a", Arc::clone(&left), 1.0)
+                    .search(&cx, "query", 1, |_| None)
+                    .await
+                    .unwrap();
+                for limit in [1, 2] {
+                    let response = federated
+                        .search(&cx, "query", limit, |_| None)
+                        .await
+                        .unwrap();
+                    assert!(response.coverage.is_complete());
+                    assert_eq!(response.hits.len(), limit);
+                    for (hit, name) in response.hits.iter().zip(["a", "z"]) {
+                        assert_eq!(hit.result.doc_id, "1");
+                        assert_eq!(hit.source_index, name);
+                        assert_eq!(hit.appeared_in, [name]);
+                        assert_eq!(hit.source_rank, 0);
+                        assert_eq!(hit.result.source, single.hits[0].result.source);
+                        assert_eq!(hit.result.score.to_bits(), single.hits[0].result.score.to_bits());
+                    }
+                }
+                let response = federated
+                    .search_with_index_text(&cx, "query -old", 2, |name, id| {
+                        assert_eq!(id, "1");
+                        Some(if name == "a" { "old" } else { "new" }.to_owned())
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(response.hits.len(), 1);
+                assert_eq!(response.hits[0].source_index, "z");
+            }
         });
     }
 
