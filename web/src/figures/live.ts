@@ -11,7 +11,7 @@ import { COLLECTIONS, FILES, leftOut, SKIP_DIR, type CollectionId } from "../cli
 import { collection as indexed, config, loadModel, onModel, ready, start, type Ask } from "../client/connection";
 import type { Loaded, Picked, Read } from "../client/engine";
 import { BOARD, boardRows, EXAMPLES, type Row } from "../client/examples";
-import { $, $$, fmt, segment, time, visible } from "./lib";
+import { $, $$, fmt, segment, setText, time, visible } from "./lib";
 
 export type { Reply };
 export type Column = "lexical" | "semantic" | "fused";
@@ -95,7 +95,7 @@ export function summary(r: Reply, meaning: boolean) {
       : `Keyword and meaning agree on this one. The whole search took <b>${time(total)}</b> in your browser. Open any hybrid result to see its score taken apart.`
     : `Keyword search took <b>${time(r.ms.lexical)}</b> over ${plural(r.lexicalTotal, "candidate")}. Load the meaning model to search by intent.`;
 }
-/** A time at least as wide as any under 100 ms that time() writes ("4" is Inter's widest digit). */
+/** A time at least as wide as any that time() writes as under 100 ms ("4" is Inter's widest digit). */
 const WIDEST = { lexical: 44.4, embed: 0, vector: 0, fuse: 0 };
 /**
  * The line under the columns, in a slot as tall as the same line with the widest time (the .reserve pattern, see
@@ -254,16 +254,24 @@ export default function mount(root: HTMLElement) {
     ));
   }
 
+  /** What each column and the summary were last given, so that an answer like the one on show is not drawn again. */
+  let written: Partial<Record<Column | "sum", string>> = {};
   function draw(r: Reply) {
     shown = r;
-    cls.textContent = CLASS[r.class] ?? r.class;
+    setText(cls, CLASS[r.class] ?? r.class);
     cls.dataset.cls = r.class;
     const times = took(r, meaning);
+    // A keystroke often gives the same list as the one before (a word not yet finished matches nothing new). Written
+    // again, the list was built, laid out and painted again for nothing; it is left as it is, unless a breakdown is open
+    // or a row is lit, which a new drawing has always closed and cleared.
+    const again = !!cols.querySelector('li.lit, [aria-expanded="true"]');
     for (const key of ["lexical", "semantic", "fused"] as const) {
-      $(`[data-col="${key}"]`, box).innerHTML = list(r, key, meaning);
-      $(`[data-t="${key}"]`, box).textContent = times[key];
+      const html = list(r, key, meaning);
+      if (again || html !== written[key]) $(`[data-col="${key}"]`, box).innerHTML = written[key] = html;
+      setText($(`[data-t="${key}"]`, box), times[key]);
     }
-    sum.innerHTML = summaryLine(r, meaning);
+    const line = summaryLine(r, meaning);
+    if (line !== written.sum) sum.innerHTML = written.sum = line;
     // The build's unseen answer is replaced: show the columns.
     delete box.dataset.pending;
     box.classList.add("settled");
@@ -271,6 +279,7 @@ export default function mount(root: HTMLElement) {
   /** Empties the columns, the build's unseen answer included (its times stand in for the reader's). */
   function clear(note = "") {
     shown = null;
+    written = {};
     for (const ol of $$("[data-col]", box)) ol.innerHTML = "";
     for (const t of $$("[data-t]", box)) t.textContent = "";
     sum.textContent = note;

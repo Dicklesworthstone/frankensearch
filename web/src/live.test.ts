@@ -21,7 +21,8 @@ import map from "./recorded/map.json";
 import { key, type Recorded } from "./hits";
 import recorded from "./recorded/searches.json";
 import { corpus } from "./corpus";
-import { LIMIT, RRF_K } from "./figures/live";
+import { LIMIT, RRF_K, summary, summaryLine } from "./figures/live";
+import { time } from "./figures/lib";
 import { OVERLAP, plan, WINDOW } from "./figures/windows";
 import { fetchModel, manifest } from "./models";
 import { stdCorpus, stdDocs } from "./std";
@@ -433,5 +434,37 @@ describe("the precision figure", () => {
     expect(PRECISION_SET.kept.f16).toEqual({ ten: asked, first: asked });
     // The figure's tally: the same first result at all three smaller precisions, on every question.
     expect(Math.min(...Object.values(PRECISION_SET.kept).map((x) => x.first))).toBe(asked);
+  });
+});
+
+describe("the live demo's summary line", () => {
+  // Its slot is as tall as the same line with the widest time (figures/live.ts, summaryLine), so that the line's height
+  // does not follow the reader's timings. That holds while every time it can show is no wider than "44.4 ms".
+  test("writes every time it shows as under 100 ms in at most four digits and a point, so a four-character stand-in covers them", () => {
+    // From 99.95 ms, time() writes "100.0 ms".
+    expect(time(99.95)).toBe("100.0 ms");
+    for (let hundredths = 0; hundredths < 9_995; hundredths++) {
+      const t = time(hundredths / 100);
+      // "< 0.1 ms" aside, which is narrower than "44.4 ms" in the page's type (measured at 37 widths, 300-1920 px).
+      if (t === "< 0.1 ms") continue;
+      expect(t).toMatch(/^(0\.\d\d|\d\.\d|\d\d\.\d) ms$/);
+      expect(t.length - " ms".length).toBeLessThanOrEqual(4);
+    }
+    expect(time(44.4)).toBe("44.4 ms");
+  });
+
+  test("shows the engine's own line, over an unseen copy that differs only in its times", () => {
+    const meaningful = search(call, "source", source, "stop work when the caller cancels", LIMIT, RRF_K);
+    for (const [r, meaning] of [[beforeModel, false], [meaningful, true], [{ ...meaningful, fused: meaningful.fused.filter((h) => h.lexicalRank != null) }, true]] as const) {
+      const line = summaryLine(r, meaning);
+      const [open, middle, close] = ['<span class="reserve"><span>', '</span><span class="ghost" aria-hidden="true">', "</span></span>"];
+      expect(line.startsWith(open) && line.endsWith(close)).toBe(true);
+      const [shown, ghost] = line.slice(open.length, -close.length).split(middle);
+      expect(shown).toBe(summary(r, meaning));
+      expect(ghost).toBe(summary({ ...r, ms: { lexical: 44.4, embed: 0, vector: 0, fuse: 0 } }, meaning));
+      // Only the times differ.
+      const untimed = (s: string) => s.replace(/<b>(< 0\.1|[\d.,]+) ms<\/b>/g, "<b>T</b>");
+      expect(untimed(ghost!)).toBe(untimed(shown!));
+    }
   });
 });
