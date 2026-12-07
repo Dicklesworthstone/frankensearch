@@ -356,7 +356,10 @@ if (rail) {
     crossing?.disconnect();
     watched.clear();
     crossing = new IntersectionObserver(
-      () => {
+      (entries) => {
+        // A heading just watched reports where it stands: unless one is on the other side of the line than the mark
+        // says, nothing has crossed.
+        if (entries.every((e) => e.isIntersecting === marks.indexOf(e.target) <= now)) return;
         show(read());
         follow();
       },
