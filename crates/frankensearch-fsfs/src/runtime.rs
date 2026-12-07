@@ -31069,10 +31069,11 @@ Search flags: --limit/-l <n|all> --filter \"lang:rust path:src\" --fast-only --q
               Native receipt search returns the final page, or emits live phases with --stream --format jsonl|toon.
               Full and partial streams flush fast hits before loading quality. Each phase uses the same retained generation.
               Native search supports --limit all, --no-fast-only, --filter and --explain; it runs locally with the selected receipt.
-Fetch flags:  --offset-bytes N (default 0) --max-bytes N (default 8192, range 4..65536) --include-metadata --format json|jsonl
               --recover-source DIR --index-dir STORE always rebuilds locally, verifies the original query, then publishes and searches once.
               Recovery uses installed models by default. Add --acquire-models to download missing required models first; --offline still forbids acquisition.
               After provisioning, recovery captures the current selection; changes during rebuilding or preview prevent publication. It never retries automatically.
+Fetch flags:  --offset-bytes N (default 0) --max-bytes N (default 8192, range 4..65536)
+              --include-metadata --format json|jsonl
 Doctor flags: --quality-only or --fast-only checks readiness for the selected semantic tier.
 Native append: append-batch [--file INPUT] --authority-receipt CURRENT --authority-output-receipt NEW
                --authority-work-dir NEW_DIR --authority-source-high N applies JSONL upserts from a regular file or stdin.
