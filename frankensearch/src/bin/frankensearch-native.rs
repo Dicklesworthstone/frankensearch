@@ -99,7 +99,7 @@ const HELP: &str = "frankensearch-native: native HNSW + FSVI v2 + Quill\n\n\
          [--allow-model-migration (sealed model replacement or quality completion)]\n\
          [--reranker-dir DIR] [--rerank-window N]\n\
          [--query-cache-entries N (0..1024 per model, default 0)]\n\
-         [--lexical-only (fixed snapshot; no models or write controls)]\n\n\
+         [--lexical-only (model-free; --allow-activation enables receipt switching)]\n\n\
   update --receipt OLD_JSON --index-dir NEW_DIR --new-receipt NEW_JSON\n\
          [--input JSONL] [--replace-source] [--lexical-only | --model-dir DIR] [--batch-size N]\n\
          [--shard-size N (required for sharded receipts)]\n\n\
@@ -427,7 +427,6 @@ impl Options {
                 "--mode",
                 "--reranker-dir",
                 "--rerank-window",
-                "--allow-activation",
                 "--allow-updates",
                 "--allow-model-migration",
                 "--full-query",

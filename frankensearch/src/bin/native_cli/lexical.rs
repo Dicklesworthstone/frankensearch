@@ -1,9 +1,10 @@
 //! Explicit keyword-only search over authenticated native source/Quill snapshots.
-//! This module never loads a model, opens a vector, selects a new head or catches
-//! a failed semantic open as permission to downgrade the requested search mode.
+//! An opted-in controller can replace the process-local reader between requests.
+//! Every admitted reader authenticates its own source and Quill publication.
 
 use std::collections::BTreeSet;
 
+use super::serve::activation::{Request as Control, read_successor};
 use super::serve::source;
 use frankensearch::native_ann::builder::NativeHybridReopenLimits;
 use frankensearch::native_ann::builder::sharded::{
@@ -136,6 +137,28 @@ impl Opened {
             documents,
             layout,
         })
+    }
+
+    async fn apply_control(
+        &mut self,
+        cx: &Cx,
+        request: &Control,
+        activation: serve::ActivationPermission,
+    ) -> Result<()> {
+        serve::validate_id(request.id())?;
+        if let Control::Activate { receipt, expected_generation, .. } = request {
+            if activation != serve::ActivationPermission::Enabled {
+                return Err(bad("activation is disabled; start serve with --allow-activation"));
+            }
+            checkpoint(cx)?;
+            let selection = read_successor(receipt, *expected_generation, self.generation)?;
+            // The loop exclusively owns this reader between requests. Admit both
+            // search and source before swapping, with no cancellation point after it.
+            let next = Self::open(cx, &selection).await?;
+            checkpoint(cx)?;
+            *self = next;
+        }
+        Ok(())
     }
 
     fn document(&self, id: &str) -> Option<&IndexableDocument> {
@@ -442,14 +465,6 @@ enum Message {
     Control(Control),
 }
 
-// This is the existing status operation only. Unknown controls and fields
-// cannot be deserialized as a search or cause access to a supplied pathname.
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum Control {
-    Status { id: Option<String> },
-}
-
 pub async fn serve_with_io<R: BufRead, W: Write>(
     cx: &Cx,
     options: &Options,
@@ -457,20 +472,19 @@ pub async fn serve_with_io<R: BufRead, W: Write>(
     output: &mut W,
 ) -> Result<()> {
     checkpoint(cx)?;
-    if options.activation != serve::ActivationPermission::Disabled || options.allow_updates {
+    if options.allow_updates || options.allow_model_migration {
         return Err(bad(
-            "keyword-only serving retains a fixed snapshot and does not accept write controls",
+            "keyword-only serving does not accept index writes or model migrations",
         ));
     }
     let selection = Selection::read(&options.receipt)?;
-    // This is the ONLY open in the session. Nothing after ready re-resolves a
-    // receipt, descriptor, source file or model. The mapped Quill files must
-    // remain immutable for this reader's lifetime, as for one-shot queries.
-    let index = Opened::open(cx, &selection).await?;
+    // Requests retain this exact reader until a granted activation fully admits a successor.
+    let mut index = Opened::open(cx, &selection).await?;
     let policy = query::Policy::new(cx, options.timeout_ms)?;
     run_opened(
         cx,
-        &index,
+        &mut index,
+        options.activation,
         input,
         output,
         options.limit,
@@ -482,14 +496,17 @@ pub async fn serve_with_io<R: BufRead, W: Write>(
 
 fn describe(
     index: &Opened,
+    activation: serve::ActivationPermission,
     base_filter: Option<&filter::Filter>,
     policy: &query::Policy,
 ) -> serde_json::Value {
+    let enabled = activation == serve::ActivationPermission::Enabled;
     serde_json::json!({
         "schema": SCHEMA, "ok": true, "generation": index.generation,
         "documents": index.documents.len(), "source_layout": index.layout,
         "retrieval": "lexical", "semantic_components_verified": false,
-        "selection_policy": "fixed_snapshot", "activation_enabled": false,
+        "selection_policy": if enabled { "explicit_activation" } else { "fixed_snapshot" },
+        "activation_enabled": enabled, "activation_scope": "process_local",
         "updates_enabled": false, "default_filter_applied": base_filter.is_some(),
         "maximum_timeout_ms": policy.maximum_ms(),
         "source_fetch_supported": true,
@@ -502,7 +519,8 @@ fn describe(
 #[allow(clippy::too_many_arguments)]
 async fn run_opened<R: BufRead, W: Write>(
     cx: &Cx,
-    index: &Opened,
+    index: &mut Opened,
+    activation: serve::ActivationPermission,
     input: &mut R,
     output: &mut W,
     default_limit: usize,
@@ -516,7 +534,7 @@ async fn run_opened<R: BufRead, W: Write>(
     if let Some(filter) = base_filter {
         filter.validate()?;
     }
-    let mut ready = describe(index, base_filter, policy);
+    let mut ready = describe(index, activation, base_filter, policy);
     ready["event"] = serde_json::json!("ready");
     emit(output, &ready)?;
     let mut record = Vec::new();
@@ -533,7 +551,7 @@ async fn run_opened<R: BufRead, W: Write>(
                     "event": "terminal", "ok": false, "status": "failed",
                     "partial_results": false, "retrieval": "lexical",
                     "semantic_components_verified": false,
-                    "error": format!("invalid keyword request ({:?} at column {}); only search, fetch and status are supported", error.classify(), error.column()),
+                    "error": format!("invalid keyword request ({:?} at column {}); expected a keyword search, fetch, status or activate operation", error.classify(), error.column()),
                 }))?;
                 continue;
             }
@@ -571,13 +589,11 @@ async fn run_opened<R: BufRead, W: Write>(
                     Err(serve::Failure::Delivery(error)) => return Err(error),
                 }
             }
-            Message::Control(Control::Status { id }) => {
-                let valid_id = id
-                    .as_deref()
-                    .filter(|id| serve::validate_id(Some(id)).is_ok());
-                let mut payload = match serve::validate_id(id.as_deref()) {
+            Message::Control(control) => {
+                let previous = index.generation;
+                let mut payload = match index.apply_control(cx, &control, activation).await {
                     Ok(()) => {
-                        let mut status = describe(index, base_filter, policy);
+                        let mut status = describe(index, activation, base_filter, policy);
                         status["status"] = serde_json::json!("complete");
                         status
                     }
@@ -588,12 +604,14 @@ async fn run_opened<R: BufRead, W: Write>(
                     }
                 };
                 payload["event"] = serde_json::json!("terminal");
-                payload["operation"] = serde_json::json!("status");
+                payload["operation"] = serde_json::json!(control.operation());
                 payload["retrieval"] = serde_json::json!("lexical");
                 payload["semantic_components_verified"] = serde_json::json!(false);
                 payload["partial_results"] = serde_json::json!(false);
-                payload["selection_changed"] = serde_json::json!(false);
-                serve::Frames::new(output, ordinal, valid_id, index.generation).send(payload)?;
+                payload["previous_generation"] = serde_json::json!(previous);
+                payload["selection_changed"] = serde_json::json!(previous != index.generation);
+                let id = control.id().filter(|id| serve::validate_id(Some(id)).is_ok());
+                serve::Frames::new(output, ordinal, id, index.generation).send(payload)?;
             }
         }
     }

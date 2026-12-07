@@ -15,7 +15,7 @@ use super::{
 };
 
 #[path = "activation.rs"]
-mod activation;
+pub(super) mod activation;
 
 #[path = "warm_update.rs"]
 mod warm_update;

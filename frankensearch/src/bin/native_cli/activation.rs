@@ -12,7 +12,7 @@ use crate::{
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Request {
+pub(crate) enum Request {
     Activate {
         id: Option<String>,
         receipt: PathBuf,
@@ -24,13 +24,13 @@ pub(super) enum Request {
 }
 
 impl Request {
-    fn id(&self) -> Option<&str> {
+    pub(crate) fn id(&self) -> Option<&str> {
         match self {
             Self::Activate { id, .. } | Self::Status { id } => id.as_deref(),
         }
     }
 
-    fn operation(&self) -> &'static str {
+    pub(crate) fn operation(&self) -> &'static str {
         match self {
             Self::Activate { .. } => "activate",
             Self::Status { .. } => "status",
@@ -38,17 +38,14 @@ impl Request {
     }
 }
 
-async fn install(
-    live: live::Live<'_>,
-    base: &live::Snapshot,
-    cx: &Cx,
+/// Fence the exact predecessor before reading a controller-supplied receipt.
+pub(crate) fn read_successor(
     receipt: &Path,
     expected: ArtifactGenerationIdentityV1,
-) -> Result<live::Snapshot> {
-    cx.checkpoint()
-        .map_err(|_| bad("native activation cancelled"))?;
+    current: ArtifactGenerationIdentityV1,
+) -> Result<Selection> {
     expected.validate()?;
-    if expected != base.generation() {
+    if expected != current {
         return Err(bad(
             "expected_generation does not match the serving snapshot; no activation performed",
         ));
@@ -64,11 +61,24 @@ async fn install(
     // Read exactly the controller's receipt. Never search for the highest
     // sequence, recalculate a missing digest or reinterpret a rejected cohort.
     let selection = Selection::read(receipt)?;
-    if selection.generation.sequence <= base.generation().sequence {
+    if selection.generation.sequence <= current.sequence {
         return Err(bad(
             "activation requires a strictly newer generation; rollback and same-generation replay are refused",
         ));
     }
+    Ok(selection)
+}
+
+async fn install(
+    live: live::Live<'_>,
+    base: &live::Snapshot,
+    cx: &Cx,
+    receipt: &Path,
+    expected: ArtifactGenerationIdentityV1,
+) -> Result<live::Snapshot> {
+    cx.checkpoint()
+        .map_err(|_| bad("native activation cancelled"))?;
+    let selection = read_successor(receipt, expected, base.generation())?;
     let (fast_producer, quality_producer) = base.index().producers()?;
     if fast_producer != selection.fast_producer || quality_producer != selection.quality_producer {
         return Err(bad(

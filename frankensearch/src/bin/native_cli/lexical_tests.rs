@@ -843,7 +843,6 @@ fn keyword_server_policy_is_explicit_read_only_and_model_free() {
         vec!["--reranker-dir", "missing"],
         vec!["--rerank-window", "10"],
         vec!["--allow-updates"],
-        vec!["--allow-activation"],
         vec!["--stream"],
         vec!["--lexical-only"],
     ] {
@@ -1083,7 +1082,7 @@ fn keyword_server_deadlines_cannot_be_widened_and_expired_queries_do_not_poison_
     }
     run_test_with_cx(|cx| async move {
         let f = fixture(&cx, true, false).await;
-        let index = Opened::open(&cx, &f.selection).await.unwrap();
+        let mut index = Opened::open(&cx, &f.selection).await.unwrap();
         let clock = Arc::new(VirtualClock::new());
         let policy = query::Policy {
             maximum_ms: Some(10),
@@ -1097,7 +1096,8 @@ fn keyword_server_deadlines_cannot_be_widened_and_expired_queries_do_not_poison_
         };
         run_opened(
             &cx,
-            &index,
+            &mut index,
+            serve::ActivationPermission::Disabled,
             &mut keyword_input(&[
                 serde_json::json!({"query":"common", "id":"wide", "timeout_ms":100}),
                 serde_json::json!({"query":"common", "id":"short", "timeout_ms":1}),
@@ -1150,7 +1150,7 @@ fn keyword_server_broken_delivery_stops_before_reading_another_request() {
     }
     run_test_with_cx(|cx| async move {
         let f = fixture(&cx, false, false).await;
-        let index = Opened::open(&cx, &f.selection).await.unwrap();
+        let mut index = Opened::open(&cx, &f.selection).await.unwrap();
         let first = serde_json::json!({"query":"common", "id":"first"});
         let first_len = crate::encode(&first, serve::MAX_REQUEST_BYTES)
             .unwrap()
@@ -1161,7 +1161,8 @@ fn keyword_server_broken_delivery_stops_before_reading_another_request() {
             assert!(
                 run_opened(
                     &cx,
-                    &index,
+                    &mut index,
+                    serve::ActivationPermission::Disabled,
                     &mut input,
                     &mut output,
                     100,
@@ -1250,3 +1251,6 @@ fn shared_request_reader_bounds_allocation_and_leaves_oversized_or_post_quit_inp
     assert!(refused.is_err());
     assert_eq!(input.position(), 0);
 }
+
+#[path = "lexical_activation_tests.rs"]
+mod activation_tests;
