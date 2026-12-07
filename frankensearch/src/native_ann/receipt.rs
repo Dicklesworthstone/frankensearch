@@ -912,6 +912,7 @@ pub(super) fn new_receipt_path(path: &Path) -> SearchResult<PathBuf> {
             "native.snapshot.json",
             "native.sharded.json",
             "native.sharded-hybrid.json",
+            "native.keyword.json",
             "FSFS-BUNDLE.json",
             "AUTHORITY",
         ] {

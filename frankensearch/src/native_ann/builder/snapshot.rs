@@ -32,7 +32,7 @@ use super::{
 use crate::{Cx, Embedder, IndexableDocument, SearchError, SearchResult};
 
 const SNAPSHOT_FILE: &str = "native.snapshot.json";
-const SOURCE_FILE: &str = "native.source.jsonl";
+pub(super) const SOURCE_FILE: &str = "native.source.jsonl";
 const SOURCE_HEADER: &[u8] = b"{\"schema\":\"frankensearch.native-source.v1\"}\n";
 const SNAPSHOT_SCHEMA: &str = "frankensearch.native-vector-source-snapshot.v1";
 const SNAPSHOT_MAX_BYTES: u64 = 256 * 1024;
@@ -237,7 +237,7 @@ impl NativeBuiltIndex {
         if let (Some(tier), Some(saved)) = (&self.quality, &quality) {
             verify_built_tier(cx, tier, saved)?;
         }
-        let source = write_sources(cx, &directory.join(SOURCE_FILE), &self.documents)?;
+        let source = write_sources(cx, &directory.join(SOURCE_FILE), &self.documents, None)?;
         let snapshot = Snapshot {
             schema: SNAPSHOT_SCHEMA.to_owned(),
             generation: self.fast.index.owner_witness().generation,
@@ -516,23 +516,66 @@ fn graph_receipt_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn write_sources(cx: &Cx, path: &Path, documents: &[IndexableDocument]) -> SearchResult<Artifact> {
+// Limit encoded input while serializing. Escaping and metadata can make a
+// JSON line substantially larger than the original content string.
+struct SourceLine {
+    bytes: Vec<u8>,
+    max_bytes: u64,
+}
+
+impl Write for SourceLine {
+    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+        if input.len() as u64 > self.max_bytes.saturating_sub(self.bytes.len() as u64) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "encoded source exceeds its byte limit",
+            ));
+        }
+        self.bytes.extend_from_slice(input);
+        Ok(input.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn write_sources(
+    cx: &Cx,
+    path: &Path,
+    documents: &[IndexableDocument],
+    limits: Option<NativeReopenLimits>,
+) -> SearchResult<Artifact> {
     let mut output = BufWriter::new(create_private_new(path)?);
     let mut hash = Sha256::new();
     hash.update(SOURCE_HEADER);
     output.write_all(SOURCE_HEADER)?;
     let mut byte_len = SOURCE_HEADER.len() as u64;
+    let mut line = SourceLine {
+        bytes: Vec::new(),
+        max_bytes: u64::MAX,
+    };
     for document in documents {
         checkpoint(cx, "native_ann.snapshot.write_source")?;
-        let encoded = serde_json::to_vec(document)
-            .map_err(|_| rejected("source", "source document serialization failed"))?;
+        line.bytes.clear();
+        if let Some(limits) = limits {
+            line.max_bytes = limits.max_source_bytes
+                .saturating_sub(byte_len)
+                .min(limits.max_document_bytes)
+                .checked_sub(1)
+                .ok_or_else(|| rejected("source_size", "encoded source exceeds its byte limit"))?;
+        }
+        serde_json::to_writer(&mut line, document).map_err(|_| {
+            rejected("source", "source serialization failed or exceeded its byte limit")
+        })?;
+        let encoded = &line.bytes;
         byte_len = byte_len
             .checked_add(encoded.len() as u64)
             .and_then(|n| n.checked_add(1))
             .ok_or_else(|| rejected("source_size", "source byte count overflowed"))?;
-        output.write_all(&encoded)?;
+        output.write_all(encoded)?;
         output.write_all(b"\n")?;
-        hash.update(&encoded);
+        hash.update(encoded);
         hash.update(b"\n");
     }
     output.flush()?;
@@ -618,7 +661,7 @@ pub(super) fn select_source(
     })
 }
 
-fn read_sources(
+pub(super) fn read_sources(
     cx: &Cx,
     path: &Path,
     expected: Artifact,
