@@ -135,7 +135,13 @@ pub fn fetch_selected(cx: &Cx, options: &crate::Options, output: &mut impl Write
     checkpoint(cx)?;
     DocumentRequest::validate_many(&options.fetch_windows)?;
     let selection = crate::Selection::read(&options.receipt)?;
-    let documents = crate::update::selected_source(cx, &selection)?;
+    let selected = crate::update::source_selection(cx, &selection)?;
+    let ids = options
+        .fetch_windows
+        .iter()
+        .map(DocumentRequest::doc_id)
+        .collect();
+    let documents = selected.read_ids(cx, &ids)?;
     let envelope = Response {
         schema: SCHEMA,
         event: "terminal",

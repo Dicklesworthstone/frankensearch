@@ -159,7 +159,8 @@ impl NativeBuiltShardedHybridIndex {
     )> {
         checkpoint(cx, "native_ann.sharded_hybrid.lexical_only")?;
         let directory = checked_directory(directory.as_ref())?;
-        let (saved, documents) = Self::recover_source_selection(cx, &directory, expected, limits)?;
+        let (saved, selected) = Self::recover_source_selection(cx, &directory, expected, limits)?;
+        let documents = selected.read(cx)?;
         let lexical = saved
             .lexical
             .open_source_verified(cx, &directory.join("lexical"), &documents, limits.lexical())
@@ -190,8 +191,19 @@ impl NativeBuiltShardedHybridIndex {
         expected: &GenerationComponentReceiptV1,
         limits: NativeShardedHybridReopenLimits,
     ) -> SearchResult<(ArtifactGenerationIdentityV1, Vec<IndexableDocument>)> {
-        let (saved, documents) = Self::recover_source_selection(cx, directory, expected, limits)?;
-        Ok((saved.generation, documents))
+        let selection = Self::select_source(cx, directory, expected, limits)?;
+        Ok((selection.generation(), selection.read(cx)?))
+    }
+
+    /// Select every original partition and enforce the global input budget before reading rows.
+    pub fn select_source(
+        cx: &Cx,
+        directory: impl AsRef<Path>,
+        expected: &GenerationComponentReceiptV1,
+        limits: NativeShardedHybridReopenLimits,
+    ) -> SearchResult<super::super::NativeSourceSelection> {
+        let (_, selected) = Self::recover_source_selection(cx, directory, expected, limits)?;
+        Ok(selected)
     }
 
     fn recover_source_selection(
@@ -199,7 +211,7 @@ impl NativeBuiltShardedHybridIndex {
         directory: impl AsRef<Path>,
         expected: &GenerationComponentReceiptV1,
         limits: NativeShardedHybridReopenLimits,
-    ) -> SearchResult<(Manifest, Vec<IndexableDocument>)> {
+    ) -> SearchResult<(Manifest, super::super::NativeSourceSelection)> {
         checkpoint(cx, "native_ann.sharded_hybrid.recover_source")?;
         limits.validate()?;
         let directory = checked_directory(directory.as_ref())?;
@@ -239,9 +251,7 @@ impl NativeBuiltShardedHybridIndex {
                 "recovered cohort differs from hybrid selection",
             ));
         }
-        let documents = selected.read(cx)?;
-        checkpoint(cx, "native_ann.sharded_hybrid.source_recovered")?;
-        Ok((saved, documents))
+        Ok((saved, selected))
     }
 
     fn from_readers(

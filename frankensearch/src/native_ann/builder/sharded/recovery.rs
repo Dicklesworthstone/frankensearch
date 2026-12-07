@@ -9,9 +9,9 @@ use super::{
     MAX_DESCRIPTOR_BYTES, Manifest, NativeBuiltShardedIndex, NativeShardedReopenLimits,
     SNAPSHOT_FILE, SNAPSHOT_SCHEMA, partition_name, rejected,
 };
-use crate::native_ann::builder::NativeReopenLimits;
+use crate::native_ann::builder::NativeSourceSelection;
 use crate::native_ann::builder::snapshot::{
-    Artifact, SelectedSource, checked_directory, read_selected, select_source,
+    Artifact, checked_directory, read_selected, select_source,
 };
 use crate::native_ann::checkpoint;
 use crate::{Cx, IndexableDocument, SearchResult};
@@ -53,48 +53,12 @@ impl NativeBuiltShardedIndex {
     }
 }
 
-// Private source authority lets the hybrid wrapper join its own generation and
-// count BEFORE decoding the first source, without reparsing an inner descriptor.
-pub(super) struct SelectedSources {
-    pub(super) generation: ArtifactGenerationIdentityV1,
-    pub(super) documents: usize,
-    partitions: Vec<SelectedSource>,
-    limits: NativeReopenLimits,
-}
-
-impl SelectedSources {
-    pub(super) fn read(self, cx: &Cx) -> SearchResult<Vec<IndexableDocument>> {
-        let mut documents: Vec<IndexableDocument> = Vec::new();
-        for source in self.partitions {
-            checkpoint(cx, "native_ann.sharded_recovery.partition")?;
-            let mut recovered = source.read(cx, self.limits)?;
-            if let (Some(previous), Some(first)) = (documents.last(), recovered.first())
-                && previous.id.as_str() >= first.id.as_str()
-            {
-                return Err(rejected(
-                    "source_order",
-                    "source partitions overlap or are reordered",
-                ));
-            }
-            documents
-                .try_reserve(recovered.len())
-                .map_err(|_| rejected("allocation", "cannot retain complete recovered source"))?;
-            documents.append(&mut recovered);
-        }
-        if documents.len() != self.documents {
-            return Err(rejected("documents", "recovered source count changed"));
-        }
-        checkpoint(cx, "native_ann.sharded_recovery.complete")?;
-        Ok(documents)
-    }
-}
-
 pub(super) fn select_sources(
     cx: &Cx,
     directory: &Path,
     expected: &GenerationComponentReceiptV1,
     limits: NativeShardedReopenLimits,
-) -> SearchResult<SelectedSources> {
+) -> SearchResult<NativeSourceSelection> {
     checkpoint(cx, "native_ann.sharded_recovery.start")?;
     limits.validate()?;
     let directory = checked_directory(directory)?;
@@ -169,7 +133,7 @@ pub(super) fn select_sources(
     }
     // The small authenticated selections retain the exact original source
     // digests. No second descriptor read can rebind a shard between passes.
-    Ok(SelectedSources {
+    Ok(NativeSourceSelection {
         generation: saved.generation,
         documents,
         partitions,

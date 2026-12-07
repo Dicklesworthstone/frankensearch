@@ -429,3 +429,46 @@ fn hybrid_recovery_authenticates_the_outer_selection_without_any_lexical_files()
             if field == "native_ann.sharded_hybrid.source"));
     });
 }
+
+#[test]
+fn selective_source_reads_validate_unrequested_rows_and_every_partition() {
+    run_test_with_cx(|cx| async move {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("index");
+        let built = builder(&path, false, documents())
+            .build_sharded(&cx, 2)
+            .await
+            .unwrap();
+        let receipt = built.seal_for_reopen(&cx).unwrap();
+        drop(built);
+        let selected =
+            select_sources(&cx, &path, &receipt, NativeShardedReopenLimits::default()).unwrap();
+        let wanted = ["a", "d", "missing"].into_iter().collect();
+        let found = selected.read_ids(&cx, &wanted).unwrap();
+        assert_eq!(
+            found.iter().map(|doc| doc.id.as_str()).collect::<Vec<_>>(),
+            ["a", "d"]
+        );
+        assert_eq!(found[0].title.as_deref(), Some("東京"));
+        let page = selected.read_page(&cx, Some("bb"), 1).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, "c");
+        assert!(selected.read_page(&cx, Some("z"), 8).unwrap().is_empty());
+
+        let last = path.join("shard-000001/native.source.jsonl");
+        let data = fs::read_to_string(&last).unwrap();
+        assert!(data.contains("last partition body"));
+        fs::write(
+            &last,
+            data.replace("last partition body", "lost partition body"),
+        )
+        .unwrap();
+        assert!(
+            selected
+                .read_ids(&cx, &["a"].into_iter().collect())
+                .is_err()
+        );
+        assert!(selected.read_page(&cx, None, 1).is_err());
+        assert!(selected.read_page(&cx, None, 0).is_err());
+    });
+}

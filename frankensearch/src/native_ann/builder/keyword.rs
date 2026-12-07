@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use super::hybrid::{cohort, create_lexical, snapshot::LexicalSeal};
 use super::snapshot::{
-    Artifact, SOURCE_FILE, checked_directory, create_private_new, read_selected, read_sources,
+    Artifact, SOURCE_FILE, SelectedSource, checked_directory, create_private_new, read_selected,
     require_seal_platform, sync_directory, write_sources,
 };
-use super::{NativeHybridReopenLimits, NativeReopenLimits};
+use super::{NativeHybridReopenLimits, NativeReopenLimits, NativeSourceSelection};
 use crate::native_ann::{checkpoint, invalid};
 use crate::{Cx, IndexableDocument, SearchResult};
 
@@ -97,7 +97,7 @@ fn selected(
     directory: &Path,
     expected: &GenerationComponentReceiptV1,
     limits: NativeReopenLimits,
-) -> SearchResult<(Snapshot, Vec<IndexableDocument>)> {
+) -> SearchResult<(Snapshot, NativeSourceSelection)> {
     limits.validate()?;
     let bytes = read_selected(
         cx,
@@ -111,10 +111,31 @@ fn selected(
         return Err(invalid("keyword.descriptor", "schema", "unsupported keyword snapshot schema"));
     }
     snapshot.generation.validate()?;
-    let count = usize::try_from(snapshot.documents).ok().filter(|count| *count <= limits.max_documents)
-        .ok_or_else(|| invalid("keyword.documents", "size", "selected document count exceeds its limit"))?;
-    let documents = read_sources(cx, &directory.join(SOURCE_FILE), snapshot.source, count, limits)?;
-    Ok((snapshot, documents))
+    let count = usize::try_from(snapshot.documents)
+        .ok()
+        .filter(|count| *count <= limits.max_documents)
+        .ok_or_else(|| {
+            invalid(
+                "keyword.documents",
+                "size",
+                "selected document count exceeds its limit",
+            )
+        })?;
+    snapshot.source.validate()?;
+    if snapshot.source.byte_len > limits.max_source_bytes {
+        return Err(invalid(
+            "keyword.source",
+            "size",
+            "source exceeds the selected limit",
+        ));
+    }
+    let source = SelectedSource::keyword(
+        directory.to_owned(),
+        snapshot.source,
+        count,
+        snapshot.generation,
+    );
+    Ok((snapshot, NativeSourceSelection::one(source, limits)))
 }
 
 /// Recover the original documents for export or a subsequent semantic build, even after loss of Quill files.
@@ -124,9 +145,20 @@ pub fn recover_selected_source(
     expected: &GenerationComponentReceiptV1,
     limits: NativeReopenLimits,
 ) -> SearchResult<(ArtifactGenerationIdentityV1, Vec<IndexableDocument>)> {
+    let selection = select_source(cx, directory, expected, limits)?;
+    Ok((selection.generation(), selection.read(cx)?))
+}
+
+/// Select retained keyword source for complete, exact-ID, or paged reads.
+pub fn select_source(
+    cx: &Cx,
+    directory: &Path,
+    expected: &GenerationComponentReceiptV1,
+    limits: NativeReopenLimits,
+) -> SearchResult<NativeSourceSelection> {
     let directory = checked_directory(directory)?;
-    let (snapshot, documents) = selected(cx, &directory, expected, limits)?;
-    Ok((snapshot.generation, documents))
+    let (_, selection) = selected(cx, &directory, expected, limits)?;
+    Ok(selection)
 }
 
 /// Open a read-only keyword index after verifying its publication and original document fields.
@@ -138,8 +170,10 @@ pub async fn open_selected(
 ) -> SearchResult<(ArtifactGenerationIdentityV1, QuillSearchIndex, Vec<IndexableDocument>)> {
     limits.validate()?;
     let directory = checked_directory(directory)?;
-    let (snapshot, documents) = selected(cx, &directory, expected, limits.vectors)?;
-    let reader = snapshot.lexical
+    let (snapshot, selection) = selected(cx, &directory, expected, limits.vectors)?;
+    let documents = selection.read(cx)?;
+    let reader = snapshot
+        .lexical
         .open_source_verified(cx, &directory.join("lexical"), &documents, limits)
         .await?;
     Ok((snapshot.generation, reader, documents))

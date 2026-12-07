@@ -332,6 +332,17 @@ impl NativeBuiltHybridIndex {
         expected: &GenerationComponentReceiptV1,
         limits: NativeHybridReopenLimits,
     ) -> SearchResult<(ArtifactGenerationIdentityV1, Vec<IndexableDocument>)> {
+        let selection = Self::select_source(cx, directory, expected, limits)?;
+        Ok((selection.generation(), selection.read(cx)?))
+    }
+
+    /// Select the original source streams without opening vectors, graphs or Quill.
+    pub fn select_source(
+        cx: &Cx,
+        directory: impl AsRef<Path>,
+        expected: &GenerationComponentReceiptV1,
+        limits: NativeHybridReopenLimits,
+    ) -> SearchResult<super::super::NativeSourceSelection> {
         checkpoint(cx, "native_ann.hybrid_snapshot.recover_source")?;
         limits.validate()?;
         let directory = checked_directory(directory.as_ref())?;
@@ -351,12 +362,7 @@ impl NativeBuiltHybridIndex {
         }
         saved.vectors.validate()?;
         saved.lexical.validate(limits)?;
-        NativeBuiltIndex::recover_selected_source(
-            cx,
-            &directory,
-            &saved.vectors.receipt(),
-            limits.vectors,
-        )
+        NativeBuiltIndex::select_source(cx, &directory, &saved.vectors.receipt(), limits.vectors)
     }
 
     /// Seal the complete source/vector/Quill cohort for selected restart.

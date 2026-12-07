@@ -190,8 +190,18 @@ impl NativeBuiltIndex {
         expected: &GenerationComponentReceiptV1,
         limits: NativeReopenLimits,
     ) -> SearchResult<(ArtifactGenerationIdentityV1, Vec<IndexableDocument>)> {
-        checkpoint(cx, "native_ann.snapshot.recover_source")?;
-        let selected = select_source(
+        let selection = Self::select_source(cx, directory, expected, limits)?;
+        Ok((selection.generation(), selection.read(cx)?))
+    }
+
+    /// Select retained source descriptors for whole-corpus, page, or exact-ID reads.
+    pub fn select_source(
+        cx: &Cx,
+        directory: impl AsRef<Path>,
+        expected: &GenerationComponentReceiptV1,
+        limits: NativeReopenLimits,
+    ) -> SearchResult<super::NativeSourceSelection> {
+        let source = select_source(
             cx,
             directory.as_ref(),
             Artifact {
@@ -200,10 +210,7 @@ impl NativeBuiltIndex {
             },
             limits,
         )?;
-        let generation = selected.generation;
-        let documents = selected.read(cx, limits)?;
-        checkpoint(cx, "native_ann.snapshot.source_recovered")?;
-        Ok((generation, documents))
+        Ok(super::NativeSourceSelection::one(source, limits))
     }
 
     /// Persist the retained source cohort and seal a small vector/source descriptor.
@@ -601,18 +608,36 @@ impl SelectedSource {
         self.source.byte_len
     }
 
-    pub(super) fn read(
-        self,
+    pub(super) fn scan(
+        &self,
         cx: &Cx,
         limits: NativeReopenLimits,
-    ) -> SearchResult<Vec<IndexableDocument>> {
-        read_sources(
+        visit: impl FnMut(IndexableDocument) -> SearchResult<()>,
+    ) -> SearchResult<Option<(String, String)>> {
+        scan_sources(
             cx,
             &self.directory.join(SOURCE_FILE),
             self.source,
             self.documents,
             limits,
+            visit,
         )
+    }
+
+    #[cfg(feature = "quill")]
+    pub(super) fn keyword(
+        directory: PathBuf,
+        source: Artifact,
+        documents: usize,
+        generation: ArtifactGenerationIdentityV1,
+    ) -> Self {
+        Self {
+            directory,
+            source,
+            documents,
+            generation,
+            quality: false,
+        }
     }
 }
 
@@ -668,6 +693,27 @@ pub(super) fn read_sources(
     count: usize,
     limits: NativeReopenLimits,
 ) -> SearchResult<Vec<IndexableDocument>> {
+    let mut documents = Vec::new();
+    scan_sources(cx, path, expected, count, limits, |document| {
+        documents
+            .try_reserve(1)
+            .map_err(|_| rejected("allocation", "cannot retain selected source documents"))?;
+        documents.push(document);
+        Ok(())
+    })?;
+    Ok(documents)
+}
+
+// Keep the visitor private. Its observations are provisional until the complete
+// stream's digest and census authenticate, even when the first row is a match.
+fn scan_sources(
+    cx: &Cx,
+    path: &Path,
+    expected: Artifact,
+    count: usize,
+    limits: NativeReopenLimits,
+    mut visit: impl FnMut(IndexableDocument) -> SearchResult<()>,
+) -> SearchResult<Option<(String, String)>> {
     expected.validate()?;
     let file = open_regular(path)?;
     if expected.byte_len > limits.max_source_bytes || file.metadata()?.len() != expected.byte_len {
@@ -685,7 +731,9 @@ pub(super) fn read_sources(
     let mut hash = Sha256::new();
     hash.update(header);
     let mut observed = header.len() as u64;
-    let mut documents: Vec<IndexableDocument> = Vec::new();
+    let mut decoded = 0;
+    let mut first = None;
+    let mut last = String::new();
     let mut encoded = Vec::new();
     loop {
         checkpoint(cx, "native_ann.snapshot.read_source")?;
@@ -702,7 +750,7 @@ pub(super) fn read_sources(
         if observed > expected.byte_len
             || encoded.len() as u64 > limits.max_document_bytes
             || encoded.last() != Some(&b'\n')
-            || documents.len() >= count
+            || decoded >= count
         {
             return Err(rejected(
                 "source_size",
@@ -712,29 +760,28 @@ pub(super) fn read_sources(
         hash.update(&encoded);
         let document: IndexableDocument = serde_json::from_slice(&encoded)
             .map_err(|_| rejected("source", "invalid encoded source document"))?;
-        if document.id.is_empty()
-            || documents
-                .last()
-                .is_some_and(|previous| previous.id.as_str() >= document.id.as_str())
-        {
+        if document.id.is_empty() || last.as_str() >= document.id.as_str() {
             return Err(rejected(
                 "source_order",
                 "source identifiers must be strictly increasing and nonempty",
             ));
         }
-        documents
-            .try_reserve(1)
-            .map_err(|_| rejected("allocation", "cannot retain selected source documents"))?;
-        documents.push(document);
+        if first.is_none() {
+            first = Some(document.id.clone());
+        }
+        last.clone_from(&document.id);
+        decoded += 1;
+        visit(document)?;
     }
     let sha256: [u8; 32] = hash.finalize().into();
-    if observed != expected.byte_len || sha256 != expected.sha256 || documents.len() != count {
+    if observed != expected.byte_len || sha256 != expected.sha256 || decoded != count {
         return Err(rejected(
             "source_receipt",
             "source bytes or membership differ from the selected snapshot",
         ));
     }
-    Ok(documents)
+    checkpoint(cx, "native_ann.snapshot.source_recovered")?;
+    Ok(first.map(|id| (id, last)))
 }
 
 pub(super) fn read_selected(

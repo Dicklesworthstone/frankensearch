@@ -605,6 +605,13 @@ where
 
 /// Authenticate the complete receipt-selected original fields without opening derived indexes.
 pub fn selected_source(cx: &Cx, selection: &Selection) -> Result<Vec<IndexableDocument>> {
+    Ok(source_selection(cx, selection)?.read(cx)?)
+}
+
+pub(super) fn source_selection(
+    cx: &Cx,
+    selection: &Selection,
+) -> Result<frankensearch::native_ann::builder::NativeSourceSelection> {
     let mut limits = NativeHybridReopenLimits::default();
     limits.vectors.max_source_bytes = MAX_INPUT_BYTES as u64;
     limits.vectors.max_document_bytes = MAX_RECORD_BYTES as u64;
@@ -613,16 +620,18 @@ pub fn selected_source(cx: &Cx, selection: &Selection) -> Result<Vec<IndexableDo
         byte_len: selection.snapshot.byte_len,
         sha256: selection.snapshot.sha256,
     };
-    let (generation, documents) = match selection.schema.as_str() {
-        super::KEYWORD_SELECTION_SCHEMA => frankensearch::native_ann::builder::keyword::recover_selected_source(
-            cx, &selection.directory, &expected, limits.vectors,
-        )?,
-        SELECTION_SCHEMA => NativeBuiltHybridIndex::recover_selected_source(
-            cx,
-            &selection.directory,
-            &expected,
-            limits,
-        )?,
+    let source = match selection.schema.as_str() {
+        super::KEYWORD_SELECTION_SCHEMA => {
+            frankensearch::native_ann::builder::keyword::select_source(
+                cx,
+                &selection.directory,
+                &expected,
+                limits.vectors,
+            )?
+        }
+        SELECTION_SCHEMA => {
+            NativeBuiltHybridIndex::select_source(cx, &selection.directory, &expected, limits)?
+        }
         sharded::SELECTION_SCHEMA => {
             let mut sharded_limits = NativeShardedHybridReopenLimits::default();
             sharded_limits.vectors.partition = limits.vectors;
@@ -630,7 +639,7 @@ pub fn selected_source(cx: &Cx, selection: &Selection) -> Result<Vec<IndexableDo
             // Charge ALL selected encoded sources and descriptors, not a new
             // 256 MiB allowance for each partition. This precedes source decoding.
             sharded_limits.vectors.max_artifact_bytes = MAX_INPUT_BYTES as u64;
-            NativeBuiltShardedHybridIndex::recover_selected_source(
+            NativeBuiltShardedHybridIndex::select_source(
                 cx,
                 &selection.directory,
                 &expected,
@@ -639,12 +648,13 @@ pub fn selected_source(cx: &Cx, selection: &Selection) -> Result<Vec<IndexableDo
         }
         _ => return Err(bad("unsupported rebuild source layout")),
     };
-    if generation != selection.generation || documents.len() != selection.documents {
+    if source.generation() != selection.generation || source.document_count() != selection.documents
+    {
         return Err(bad(
             "recovered source differs from the trusted selection's generation or count",
         ));
     }
-    Ok(documents)
+    Ok(source)
 }
 
 fn recover_documents(cx: &Cx, selection: &Selection) -> Result<Vec<IndexableDocument>> {

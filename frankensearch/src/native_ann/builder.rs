@@ -42,7 +42,9 @@ use crate::{Cx, Embedder, IndexableDocument, SearchResult, VectorHit};
 mod batch;
 mod input_budget;
 mod snapshot;
+mod source;
 pub use snapshot::NativeReopenLimits;
+pub use source::NativeSourceSelection;
 
 /// Complete document-to-shard construction and explicitly selected restart.
 pub mod sharded;
