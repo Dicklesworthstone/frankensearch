@@ -8441,6 +8441,11 @@ impl QuillWriterState {
                 cx.set_cancel_requested(true);
             }
             check_cancel(cx, "visible delete analysis")?;
+            if replacement_ids.contains(document_id) {
+                return Err(invalid_state(
+                    "visible mutation cannot both upsert and delete the same document id",
+                ));
+            }
             if !seen.insert(document_id) || current.resolve_document_id(document_id)?.is_none() {
                 continue;
             }
@@ -15698,6 +15703,37 @@ impl QuillIndex {
         mutations: &[QuillMutation<'_>],
     ) -> Result<QuillMutationOutcome, QuillIndexError> {
         self.apply_visible_mutations(cx, mutations, IngestDoc::Default, IngestBatch::Default(&[]))
+            .await
+    }
+
+    /// Publish borrowed upsert documents and disjoint deletions in one transaction.
+    ///
+    /// Use this when the caller already owns a contiguous batch with unique
+    /// upsert IDs and has determined which other IDs to remove. Quill analyzes
+    /// the input slice directly, without cloning document bodies into a second
+    /// batch. New global IDs follow input order. Duplicate or absent deletions
+    /// are idempotent. The outcome counts distinct live rows removed.
+    ///
+    /// Visibility, reader pinning, budget-triggered sealing and commit retry
+    /// follow [`Self::apply_mutations_visible`]. For operations whose ordering
+    /// decides which version of a repeated ID survives, use that method.
+    ///
+    /// # Errors
+    ///
+    /// Repeated upsert IDs or IDs present in both slices are refused before
+    /// publication. Validation or cancellation during private analysis leaves
+    /// the previous reader snapshot and document-ID frontier intact.
+    pub async fn apply_disjoint_mutations_visible(
+        &self,
+        cx: &Cx,
+        documents: &[IndexableDocument],
+        deleted_ids: &[&str],
+    ) -> Result<QuillMutationOutcome, QuillIndexError> {
+        let mut writer = self
+            .lock_writer(cx, "disjoint visible mutation writer lock")
+            .await?;
+        writer
+            .mutate_visible_batch(cx, IngestBatch::Default(documents), true, deleted_ids)
             .await
     }
 
@@ -32899,6 +32935,81 @@ mod tests {
                     .total_count,
                 Some(2)
             );
+        });
+    }
+
+    #[test]
+    fn disjoint_visible_batch_preserves_pins_and_refuses_conflicting_inputs() {
+        run_with_cx(|cx| async move {
+            let mut index = QuillIndex::in_memory(QuillConfig {
+                delta_budget_bytes: usize::MAX,
+                max_visibility_lag_ms: u64::MAX,
+                ..deterministic_config()
+            })
+            .unwrap();
+            index
+                .index_documents(
+                    &cx,
+                    &[
+                        IndexableDocument::new("keep", "original"),
+                        IndexableDocument::new("remove", "original"),
+                    ],
+                )
+                .await
+                .unwrap();
+            index.commit(&cx).await.unwrap();
+            let pinned = index.pin_search(&cx).unwrap();
+            let before = index.search_snapshot().unwrap();
+            let frontier = index.writer_mut().next_lease_base;
+            let successor = [
+                IndexableDocument::new("keep", "replacement"),
+                IndexableDocument::new("new", "replacement"),
+            ];
+            let duplicate = [
+                IndexableDocument::new("new", "first"),
+                IndexableDocument::new("new", "second"),
+            ];
+            for (docs, deletions) in [
+                (duplicate.as_slice(), &["remove"][..]),
+                (successor.as_slice(), &["remove", "keep"][..]),
+                (successor.as_slice(), &["remove", "new"][..]),
+            ] {
+                assert!(
+                    index
+                        .apply_disjoint_mutations_visible(&cx, docs, deletions)
+                        .await
+                        .is_err()
+                );
+                assert!(Arc::ptr_eq(&before, &index.search_snapshot().unwrap()));
+                assert_eq!(index.writer_mut().next_lease_base, frontier);
+            }
+
+            let outcome = index
+                .apply_disjoint_mutations_visible(&cx, &successor, &["remove", "absent", "remove"])
+                .await
+                .unwrap();
+            assert_eq!(outcome.upserted, 2);
+            assert_eq!(outcome.deleted, 1);
+            assert_eq!(
+                index.search_doc_ids(&cx, "replacement", 10).unwrap().len(),
+                2
+            );
+            assert!(
+                index
+                    .search_doc_ids(&cx, "original", 10)
+                    .unwrap()
+                    .is_empty()
+            );
+            index.commit(&cx).await.unwrap();
+            assert_eq!(
+                pinned
+                    .search_paginated(&cx, "original", 10, 0, true)
+                    .unwrap()
+                    .total_count,
+                Some(2)
+            );
+            assert!(index.document_witness("remove").unwrap().is_none());
+            assert!(index.document_witness("new").unwrap().is_some());
         });
     }
 

@@ -49,7 +49,7 @@ use frankensearch_index::{
 use frankensearch_lexical::TantivyIndex;
 #[cfg(feature = "quill")]
 use frankensearch_quill::{
-    BlueGreenEngine, LexicalLayout, QuillConfig, QuillIndex, QuillMutation, RootBoundQuillSearchIndex,
+    BlueGreenEngine, LexicalLayout, QuillConfig, QuillIndex, RootBoundQuillSearchIndex,
     inspect_lexical_layout,
 };
 
@@ -1806,15 +1806,26 @@ fn compute_size_breakdown(data_dir: &Path) -> IndexSizeBreakdown {
 
 /// Recursive byte size of a directory tree; 0 when the directory is absent.
 fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(metadata) = std::fs::symlink_metadata(dir) else {
+        return 0;
+    };
+    if !is_plain_lexical_directory(&metadata) {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
-    entries.filter_map(Result::ok).fold(0u64, |acc, entry| {
-        let path = entry.path();
-        let size = if path.is_dir() {
-            dir_size_bytes(&path)
+    entries.filter_map(Result::ok).fold(0, |acc, entry| {
+        // DirEntry::metadata does not follow a symlink to another corpus.
+        let Ok(metadata) = entry.metadata() else {
+            return acc;
+        };
+        let size = if metadata.is_file() {
+            metadata.len()
+        } else if is_plain_lexical_directory(&metadata) {
+            dir_size_bytes(&entry.path())
         } else {
-            file_size_bytes(&path)
+            0
         };
         acc.saturating_add(size)
     })
@@ -2325,12 +2336,10 @@ async fn build_lexical_index(
         } else {
             // Publish incoming rows and omitted-ID tombstones as one corpus.
             // Even a budget-triggered seal publishes the complete mutation set.
-            let changes: Vec<_> = documents
-                .iter()
-                .map(QuillMutation::Upsert)
-                .chain(stale_ids.iter().map(|id| QuillMutation::Delete(id.as_str())))
-                .collect();
-            lexical.apply_mutations_visible(cx, &changes).await?;
+            let removed: Vec<_> = stale_ids.iter().map(String::as_str).collect();
+            lexical
+                .apply_disjoint_mutations_visible(cx, documents, &removed)
+                .await?;
         }
         build_checkpoint(cx, "Quill lexical replacement publication")?;
         let snapshot = lexical.finish_bulk_load(cx).await?;
@@ -7266,6 +7275,25 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn lexical_byte_accounting_excludes_symlinked_files_and_directory_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lexical = dir.path().join("lexical");
+        std::fs::create_dir(&lexical).unwrap();
+        std::fs::write(lexical.join("segment"), b"abc").unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("foreign"), b"outside contents").unwrap();
+        symlink(&outside, lexical.join("foreign-directory")).unwrap();
+        symlink(outside.join("foreign"), lexical.join("foreign-file")).unwrap();
+        symlink(&lexical, lexical.join("cycle")).unwrap();
+
+        assert_eq!(dir_size_bytes(&lexical), 3);
+    }
+
     #[cfg(any(feature = "quill", feature = "lexical-tantivy"))]
     #[test]
     fn lexical_only_builder_creates_and_replaces_a_searchable_corpus() {
@@ -7376,7 +7404,10 @@ mod tests {
             let (previous, _) = crate::open_lexical(&cx, dir.path()).await.unwrap();
             let old = previous.search(&cx, "predecessor", 4).await.unwrap().len();
             let new = previous.search(&cx, "successor", 4).await.unwrap().len();
-            assert!(matches!((old, new), (2, 0) | (0, 2)), "recovered {old} old, {new} new");
+            assert!(
+                matches!((old, new), (2, 0) | (0, 2)),
+                "recovered {old} old, {new} new"
+            );
         });
     }
 
