@@ -6574,6 +6574,7 @@ impl QuillSnapshotIndex {
 #[derive(Clone)]
 pub struct RootBoundQuillSearchIndex {
     lexical_root: PathBuf,
+    schema: SchemaDescriptor,
     config: QuillConfig,
     state: Arc<ArcSwap<RootBoundQuillReaderState>>,
     #[cfg(test)]
@@ -16678,10 +16679,29 @@ impl RootBoundQuillSearchIndex {
         lexical_root: impl Into<PathBuf>,
         config: QuillConfig,
     ) -> Result<Self, QuillIndexError> {
+        Self::open_with_schema(cx, lexical_root, DEFAULT_SCHEMA, config).await
+    }
+
+    /// Follow a lexical root using the caller's compiled schema on every open.
+    ///
+    /// For a CASS root, pass [`crate::schema::CASS_SEMANTIC_SCHEMA`], build
+    /// queries with [`crate::CassQueryParser`], and run them through
+    /// [`Self::pin_search`]. Each replacement must match the same descriptor.
+    ///
+    /// # Errors
+    /// Returns the layout and snapshot errors of [`Self::open`] or a schema
+    /// mismatch when the selected engine was built with a different descriptor.
+    pub async fn open_with_schema(
+        cx: &Cx,
+        lexical_root: impl Into<PathBuf>,
+        schema: SchemaDescriptor,
+        config: QuillConfig,
+    ) -> Result<Self, QuillIndexError> {
         let lexical_root = lexical_root.into();
-        let state = Self::open_state(cx, &lexical_root, &config).await?;
+        let state = Self::open_state(cx, &lexical_root, schema, &config).await?;
         Ok(Self {
             lexical_root,
+            schema,
             config,
             state: Arc::new(ArcSwap::from_pointee(state)),
             #[cfg(test)]
@@ -16749,6 +16769,7 @@ impl RootBoundQuillSearchIndex {
         let replacement = Self::open_state_inner(
             cx,
             &self.lexical_root,
+            self.schema,
             &self.config,
             #[cfg(test)]
             Some(self.refresh_pause.as_ref()),
@@ -16809,11 +16830,13 @@ impl RootBoundQuillSearchIndex {
     async fn open_state(
         cx: &Cx,
         lexical_root: &Path,
+        schema: SchemaDescriptor,
         config: &QuillConfig,
     ) -> Result<RootBoundQuillReaderState, QuillIndexError> {
         Self::open_state_inner(
             cx,
             lexical_root,
+            schema,
             config,
             #[cfg(test)]
             None,
@@ -16830,6 +16853,7 @@ impl RootBoundQuillSearchIndex {
     async fn open_state_inner(
         cx: &Cx,
         lexical_root: &Path,
+        schema: SchemaDescriptor,
         config: &QuillConfig,
         #[cfg(test)] pause: Option<&RootRefreshPause>,
     ) -> Result<RootBoundQuillReaderState, QuillIndexError> {
@@ -16878,8 +16902,10 @@ impl RootBoundQuillSearchIndex {
             }
         };
 
-        let reader =
-            Arc::new(QuillSearchIndex::open(cx, active_path.clone(), config.clone()).await?);
+        let reader = Arc::new(
+            QuillSearchIndex::open_with_schema(cx, active_path.clone(), schema, config.clone())
+                .await?,
+        );
         #[cfg(test)]
         if let Some(pause) = pause {
             pause.wait_at(RootRefreshPause::STAGE_VALIDATION).await;
@@ -22767,6 +22793,81 @@ mod tests {
     }
 
     #[test]
+    fn root_bound_cass_reader_keeps_its_schema_across_child_replacement() {
+        run_with_blocking_cx(|cx| async move {
+            let root = tempfile::tempdir().unwrap();
+            let schema = crate::schema::CASS_SEMANTIC_SCHEMA;
+            for (child, id) in [("quill-v1", "before"), ("quill-v2", "after")] {
+                let index = QuillIndex::create_with_schema(
+                    &cx,
+                    root.path().join(child),
+                    schema,
+                    deterministic_config(),
+                )
+                .await
+                .unwrap();
+                let documents =
+                    [(id, "codex"), ("outside-filter", "other")].map(|(id, agent)| SchemaDocument {
+                        id: id.to_owned(),
+                        indexed: vec![(0, agent.to_owned()), (7, "needle".to_owned())],
+                        stored: vec![(3, id.as_bytes().to_vec())],
+                        ..SchemaDocument::default()
+                    });
+                index.index_schema_documents(&cx, &documents).await.unwrap();
+                index.commit(&cx).await.unwrap();
+            }
+
+            publish_current(root.path(), &root_pointer("quill-v1")).unwrap();
+            assert!(
+                RootBoundQuillSearchIndex::open(&cx, root.path(), deterministic_config())
+                    .await
+                    .is_err()
+            );
+            let reader = RootBoundQuillSearchIndex::open_with_schema(
+                &cx,
+                root.path(),
+                schema,
+                deterministic_config(),
+            )
+            .await
+            .unwrap();
+            let original = reader.pin_search(&cx).unwrap();
+            let parsed = crate::CassQueryParser::new(schema).unwrap().parse(
+                "needle",
+                &crate::query::CassQueryFilters {
+                    agents: vec!["codex".to_owned()],
+                    ..Default::default()
+                },
+            );
+            let check = |pin: &QuillSearchSession, expected: &str| {
+                let page = pin
+                    .search_preparsed_paginated(&cx, &parsed.query, 1, 0, true)
+                    .unwrap();
+                assert_eq!(page.total_count, Some(1));
+                assert_eq!(page.hits[0].document_id, expected);
+                assert_eq!(
+                    pin.stored_field_value_bounded(3, page.hits[0].global_docid, 64)
+                        .unwrap()
+                        .as_deref(),
+                    Some(expected.as_bytes())
+                );
+            };
+            check(&original, "before");
+
+            create_root_generation(&cx, root.path(), "quill-v3", "default", "needle").await;
+            publish_current(root.path(), &root_pointer("quill-v3")).unwrap();
+            assert!(reader.refresh(&cx).await.is_err());
+            assert_eq!(reader.active_path(), root.path().join("quill-v1"));
+            check(&reader.pin_search(&cx).unwrap(), "before");
+
+            publish_current(root.path(), &root_pointer("quill-v2")).unwrap();
+            assert!(reader.refresh(&cx).await.unwrap());
+            check(&reader.pin_search(&cx).unwrap(), "after");
+            check(&original, "before");
+        });
+    }
+
+    #[test]
     fn root_bound_refresh_rejects_a_conflicting_history_in_the_same_directory() {
         run_with_blocking_cx(|cx| async move {
             let root = tempfile::tempdir().expect("root-bound conflict fixture");
@@ -22999,6 +23100,7 @@ mod tests {
             let replacement = RootBoundQuillSearchIndex::open_state(
                 &setup_cx,
                 &lexical_root,
+                DEFAULT_SCHEMA,
                 &deterministic_config(),
             )
             .await
