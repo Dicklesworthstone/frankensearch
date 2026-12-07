@@ -3262,7 +3262,9 @@ impl TwoTierIndexBuilder {
     /// final two-file installation is still sequential; its shared publication
     /// nonce differs from both incumbent tiers, including a fallback fast
     /// artifact, so an interruption cannot admit stale quality vectors.
-    /// Incumbent header errors are returned before either tier is published.
+    /// Competing builders for the same directory are refused before reading
+    /// the incumbent generation. The winning builder retains its publication
+    /// guard until it has reopened the exact set of tiers it wrote.
     pub fn finish(self) -> SearchResult<TwoTierIndex> {
         let fast_dimension = self
             .fast_dimension
@@ -3303,6 +3305,12 @@ impl TwoTierIndexBuilder {
         // The incumbent fast authority may still use the fallback name.
         // Advancing only the dedicated destination would reset its nonce and
         // could admit quality vectors from the old corpus after migration.
+        // Per-file installation locks cannot protect the interval between
+        // choosing the pair's nonce and staging or installing the second tier.
+        // Two builders observing the same incumbent could otherwise stamp
+        // unrelated vectors with the same nonce. Use a separate pair guard
+        // so each install can still acquire its own per-file guard.
+        let _publication = crate::FsviPublicationGuard::acquire(&self.dir.join("vector.pair"))?;
         let incumbent_fast_nonce = match resolve_fast_path(&self.dir) {
             Ok(path) => VectorIndex::peek_publication_nonce(&path)?,
             Err(SearchError::IndexCandidatesNotFound { .. }) => 0,
@@ -3321,6 +3329,10 @@ impl TwoTierIndexBuilder {
         // must never make the still-incumbent quality tier look current.
         if incumbent_quality_nonce == Some(publication_nonce) {
             publication_nonce = crate::next_publication_nonce(publication_nonce);
+        }
+        #[cfg(test)]
+        if let Some(contender) = tests::AFTER_PAIR_NONCE.take() {
+            contender();
         }
         let staged_fast = stage_tier(
             &fast_path,
@@ -3349,11 +3361,17 @@ impl TwoTierIndexBuilder {
         // malformed quality vector cannot leave a newly installed fast tier
         // paired with the previous generation's quality file.
         staged_fast.install()?;
-        if let Some(staged_quality) = staged_quality {
+        let mut index = if let Some(staged_quality) = staged_quality {
             staged_quality.install()?;
-        }
-
-        let mut index = TwoTierIndex::open(&self.dir, self.config)?;
+            let paths = TwoTierIndexPaths::new(fast_path).with_quality_index(quality_path);
+            #[cfg(feature = "ann")]
+            let paths = paths.with_fast_ann(self.dir.join(VECTOR_ANN_FAST_FILENAME));
+            TwoTierIndex::open_with_paths(&paths, self.config)?
+        } else {
+            // Discovery still reserves a stale quality artifact for path-alias
+            // checks, while the distinct nonce excludes its vectors.
+            TwoTierIndex::open(&self.dir, self.config)?
+        };
 
         // Retain the declared producing identities on the opened index
         // (bd-9xuj T2-C2). This is retention of a validated declaration by
@@ -4682,6 +4700,11 @@ mod tests {
     use super::*;
     use crate::test_fixtures::TempFixturePath;
 
+    thread_local! {
+        pub(super) static AFTER_PAIR_NONCE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     /// A not-yet-existing index directory inside a private temporary
     /// directory that is removed when the returned guard drops.
     fn temp_index_dir(label: &str) -> TempFixturePath {
@@ -5771,6 +5794,53 @@ mod tests {
                 .quality_vector_for_doc_id("shared")
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn competing_builders_cannot_reuse_a_nonce_for_different_corpora() {
+        let dir = temp_index_dir("competing-pair-publication");
+        let paired = |path: &Path| {
+            let mut builder = TwoTierIndex::create(path, TwoTierConfig::default()).unwrap();
+            builder
+                .add_record("shared", &[0.0, 1.0], Some(&[0.0, 1.0]))
+                .unwrap();
+            builder
+        };
+        let mut fast_only = TwoTierIndex::create(&dir, TwoTierConfig::default()).unwrap();
+        fast_only.add_fast_record("shared", &[1.0, 0.0]).unwrap();
+        let contender = paired(&dir);
+        // Interleave at the actual nonce read. Without pair admission the
+        // contender installs BOTH files here, then fast_only stages a valid
+        // successor for just fast with that very same nonce.
+        AFTER_PAIR_NONCE.set(Some(Box::new(move || {
+            assert!(matches!(
+                contender.finish(),
+                Err(SearchError::InvalidConfig { field, .. }) if field == "fsvi.map_lock"
+            ));
+        })));
+        let built = fast_only.finish().unwrap();
+        assert!(AFTER_PAIR_NONCE.take().is_none());
+        assert!(!built.has_quality_index());
+        drop(built);
+        let reopened = TwoTierIndex::open(&dir, TwoTierConfig::default()).unwrap();
+        assert_eq!(
+            reopened.fast_vector_for_doc_id("shared").unwrap(),
+            Some(vec![1.0, 0.0])
+        );
+        assert!(!reopened.has_quality_index());
+        assert!(!dir.join(VECTOR_INDEX_QUALITY_FILENAME).exists());
+        drop(reopened);
+
+        drop(paired(&dir).finish().unwrap());
+        let retried = TwoTierIndex::open(&dir, TwoTierConfig::default()).unwrap();
+        assert_eq!(
+            retried.fast_vector_for_doc_id("shared").unwrap(),
+            Some(vec![0.0, 1.0])
+        );
+        assert_eq!(
+            retried.quality_vector_for_doc_id("shared").unwrap(),
+            Some(vec![0.0, 1.0])
         );
     }
 
