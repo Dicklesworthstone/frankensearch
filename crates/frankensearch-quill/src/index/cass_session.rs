@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use asupersync::Cx;
-use frankensearch_core::{LexicalRead, ScoredResult, SearchError, SearchFuture, SearchResult};
+use frankensearch_core::{
+    LexicalCandidateBatch, LexicalHydrationContext, LexicalRead, ScoredResult, SearchError,
+    SearchFuture, SearchResult,
+};
 
 use super::{
     QuillIndexError, QuillScoreExplanation, QuillSearchResult, QuillSearchSession, check_cancel,
@@ -61,7 +64,11 @@ impl CassSearchSession {
         check_cancel(cx, "CASS search")?;
         let parsed = self.parser.parse(query, filters);
         let mut page = self.session.search_preparsed_paginated(
-            cx, &parsed.query, limit, offset, exact_count,
+            cx,
+            &parsed.query,
+            limit,
+            offset,
+            exact_count,
         )?;
         page.diagnostics = parsed.diagnostics;
         Ok(page)
@@ -89,6 +96,27 @@ impl CassSearchSession {
             self.session.snapshot.as_ref(),
         )
     }
+
+    fn lexical_results(
+        &self,
+        cx: &Cx,
+        query: &str,
+        limit: usize,
+        hydrate_metadata: bool,
+    ) -> Result<Vec<ScoredResult>, QuillIndexError> {
+        check_cancel(cx, "CASS search")?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let page =
+            self.search_paginated(cx, query, &CassQueryFilters::default(), limit, 0, false)?;
+        self.session.reader.materialize_scored_page(
+            cx,
+            &page,
+            hydrate_metadata,
+            &self.session.snapshot,
+        )
+    }
 }
 
 impl LexicalRead for CassSearchSession {
@@ -106,17 +134,33 @@ impl LexicalRead for CassSearchSession {
         limit: usize,
     ) -> SearchFuture<'a, Vec<ScoredResult>> {
         Box::pin(async move {
-            check_cancel(cx, "CASS search").map_err(SearchError::from)?;
-            if limit == 0 {
-                return Ok(Vec::new());
-            }
-            let page =
-                self.search_paginated(cx, query, &CassQueryFilters::default(), limit, 0, false)?;
-            self.session
-                .reader
-                .materialize_scored_page(cx, &page, true, self.session.snapshot.as_ref())
+            self.lexical_results(cx, query, limit, true)
                 .map_err(SearchError::from)
         })
+    }
+
+    fn search_candidates<'a>(
+        &'a self,
+        cx: &'a Cx,
+        query: &'a str,
+        limit: usize,
+    ) -> SearchFuture<'a, LexicalCandidateBatch> {
+        Box::pin(async move {
+            let results = self.lexical_results(cx, query, limit, false)?;
+            Ok(self
+                .session
+                .reader
+                .deferred_batch(Arc::clone(&self.session.snapshot), results))
+        })
+    }
+
+    fn hydrate_candidates<'a>(
+        &'a self,
+        cx: &'a Cx,
+        context: Option<&'a LexicalHydrationContext>,
+        results: &'a mut [ScoredResult],
+    ) -> SearchFuture<'a, ()> {
+        LexicalRead::hydrate_candidates(&self.session, cx, context, results)
     }
 
     fn metadata_for_documents<'a>(

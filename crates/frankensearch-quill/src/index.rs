@@ -16987,6 +16987,16 @@ fn quill_search_candidates<'a>(
         let (results, snapshot) = reader
             .scored_results_pinned(cx, query, limit, false)
             .map_err(SearchError::from)?;
+        Ok(reader.deferred_batch(snapshot, results))
+    })
+}
+
+impl QuillReader {
+    fn deferred_batch(
+        &self,
+        snapshot: Arc<QuillSearchSnapshot>,
+        results: Vec<ScoredResult>,
+    ) -> LexicalCandidateBatch {
         #[cfg(not(feature = "conformance-internals"))]
         let context = LexicalHydrationContext::new(QUILL_LEXICAL_BACKEND, Box::new(snapshot));
         #[cfg(feature = "conformance-internals")]
@@ -16994,11 +17004,11 @@ fn quill_search_candidates<'a>(
             QUILL_LEXICAL_BACKEND,
             Box::new(ConformanceHydrationPin {
                 snapshot,
-                controller: Arc::clone(&reader.conformance_controller),
+                controller: Arc::clone(&self.conformance_controller),
             }),
         );
-        Ok(LexicalCandidateBatch::deferred(results, context))
-    })
+        LexicalCandidateBatch::deferred(results, context)
+    }
 }
 
 /// Shared pinned hydration for Quill readers (bd-8nqz.1): metadata is
@@ -17008,6 +17018,7 @@ fn quill_hydrate_candidates<'a>(
     cx: &'a Cx,
     context: Option<&'a LexicalHydrationContext>,
     results: &'a mut [ScoredResult],
+    expected: Option<&'a Arc<QuillSearchSnapshot>>,
 ) -> SearchFuture<'a, ()> {
     Box::pin(async move {
         check_cancel(cx, "fusion metadata hydration").map_err(SearchError::from)?;
@@ -17045,6 +17056,12 @@ fn quill_hydrate_candidates<'a>(
         };
         #[cfg(feature = "conformance-internals")]
         let snapshot = &conformance_pin.snapshot;
+        if expected.is_some_and(|pin| !Arc::ptr_eq(pin, snapshot)) {
+            return Err(SearchError::SubsystemError {
+                subsystem: "quill.hydration",
+                source: "candidate batch belongs to a different retained Quill publication".into(),
+            });
+        }
         for result in results
             .iter_mut()
             .filter(|result| result.lexical_score.is_some())
@@ -17137,17 +17154,7 @@ impl LexicalRead for QuillIndex {
                 .reader
                 .scored_results_on(cx, query, limit, false, snapshot.as_ref())
                 .map_err(SearchError::from)?;
-            #[cfg(not(feature = "conformance-internals"))]
-            let context = LexicalHydrationContext::new(QUILL_LEXICAL_BACKEND, Box::new(snapshot));
-            #[cfg(feature = "conformance-internals")]
-            let context = LexicalHydrationContext::new(
-                QUILL_LEXICAL_BACKEND,
-                Box::new(ConformanceHydrationPin {
-                    snapshot,
-                    controller: Arc::clone(&self.reader.conformance_controller),
-                }),
-            );
-            Ok(LexicalCandidateBatch::deferred(results, context))
+            Ok(self.reader.deferred_batch(snapshot, results))
         })
     }
 
@@ -17157,7 +17164,7 @@ impl LexicalRead for QuillIndex {
         context: Option<&'a LexicalHydrationContext>,
         results: &'a mut [ScoredResult],
     ) -> SearchFuture<'a, ()> {
-        quill_hydrate_candidates(cx, context, results)
+        quill_hydrate_candidates(cx, context, results, None)
     }
 
     fn doc_count(&self) -> SearchResult<usize> {
@@ -17258,7 +17265,7 @@ impl LexicalRead for QuillSearchIndex {
         context: Option<&'a LexicalHydrationContext>,
         results: &'a mut [ScoredResult],
     ) -> SearchFuture<'a, ()> {
-        quill_hydrate_candidates(cx, context, results)
+        quill_hydrate_candidates(cx, context, results, None)
     }
 
     fn doc_count(&self) -> SearchResult<usize> {
@@ -17338,7 +17345,7 @@ impl LexicalRead for QuillSnapshotIndex {
         context: Option<&'a LexicalHydrationContext>,
         results: &'a mut [ScoredResult],
     ) -> SearchFuture<'a, ()> {
-        quill_hydrate_candidates(cx, context, results)
+        quill_hydrate_candidates(cx, context, results, None)
     }
 
     fn doc_count(&self) -> SearchResult<usize> {
@@ -17415,8 +17422,8 @@ impl LexicalRead for RootBoundQuillSearchIndex {
 }
 
 /// A retained search session is also the engine-neutral read capability.
-/// Eager candidates carry metadata from this exact snapshot, so no later
-/// hydration can accidentally consult the originating reader after refresh.
+/// Candidate searches defer metadata until their winners are known and carry
+/// this exact publication into hydration, including after a reader refresh.
 impl LexicalRead for QuillSearchSession {
     fn query_text<'q>(&self, query: &'q str) -> Cow<'q, str> {
         crate::query::escape_unknown_field_colons(query, self.reader.schema)
@@ -17449,6 +17456,27 @@ impl LexicalRead for QuillSearchSession {
             self.search_results(cx, query, limit)
                 .map_err(SearchError::from)
         })
+    }
+
+    fn search_candidates<'a>(
+        &'a self,
+        cx: &'a Cx,
+        query: &'a str,
+        limit: usize,
+    ) -> SearchFuture<'a, LexicalCandidateBatch> {
+        Box::pin(async move {
+            let results = self.reader.scored_results_on(cx, query, limit, false, &self.snapshot)?;
+            Ok(self.reader.deferred_batch(Arc::clone(&self.snapshot), results))
+        })
+    }
+
+    fn hydrate_candidates<'a>(
+        &'a self,
+        cx: &'a Cx,
+        context: Option<&'a LexicalHydrationContext>,
+        results: &'a mut [ScoredResult],
+    ) -> SearchFuture<'a, ()> {
+        quill_hydrate_candidates(cx, context, results, Some(&self.snapshot))
     }
 
     fn doc_count(&self) -> SearchResult<usize> {
@@ -22917,6 +22945,13 @@ mod tests {
             let cass = original.into_cass().unwrap();
             let lexical = LexicalRead::pin_search(&cass, &cx).await.unwrap().unwrap();
             let hits = lexical.search(&cx, "needle AND NOT hidden", 10).await.unwrap();
+            let batch = lexical.search_candidates(&cx, "needle AND NOT hidden", 10).await.unwrap();
+            let (mut winners, pin) = batch.into_parts();
+            assert!(pin.is_some());
+            lexical.hydrate_candidates(&cx, pin.as_ref(), &mut winners).await.unwrap();
+            assert_eq!(winners.len(), hits.len());
+            assert_eq!(winners[0].doc_id, hits[0].doc_id);
+            assert_eq!(winners[0].score.to_bits(), hits[0].score.to_bits());
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].doc_id, "before");
             assert_eq!(lexical.doc_count().unwrap(), 2);
@@ -40570,9 +40605,14 @@ mod tests {
                 .search_candidates(&cx, "alpha", 10)
                 .await
                 .unwrap();
+            let (mut candidates, context) = async_refilled.into_parts();
+            assert!(context.is_some());
+            assert!(candidates.iter().all(|hit| hit.metadata.is_none()));
+            let successor = LexicalRead::pin_search(&reader, &cx).await.unwrap().unwrap();
+            assert!(successor.hydrate_candidates(&cx, context.as_ref(), &mut candidates).await.is_err());
+            async_session.hydrate_candidates(&cx, context.as_ref(), &mut candidates).await.unwrap();
             assert_eq!(
-                async_refilled
-                    .results()
+                candidates
                     .iter()
                     .map(|hit| (
                         hit.doc_id.as_str(),
