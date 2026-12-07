@@ -2897,7 +2897,18 @@ mod tests {
         assert_eq!(path, fast_dir.join("v1"));
         let stack =
             EmbedderStack::auto_detect_fast_semantic_with_options(Some(&root), &options).unwrap();
-        assert_eq!(stack.fast().identity().unwrap(), &identity);
+        let registration = RegisteredModel2Vec::potion_128m().unwrap();
+        assert_eq!(identity, registration.verify_identity(&path).unwrap());
+        assert!(stack.fast().is_semantic());
+        assert_eq!(stack.fast().id(), POTION_MODEL_NAME);
+        // Unit-test constructors stamp fixture identities. Exercise the loaded
+        // tokenizer and matrix independently of that test-only label.
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let vector = stack.fast().embed(&cx, "search engine").await.unwrap();
+            assert_eq!(u32::try_from(vector.len()).unwrap(), registration.dimension());
+            assert!(vector.iter().all(|value| value.is_finite()));
+            assert!(vector.iter().any(|value| *value != 0.0));
+        });
         assert_eq!(fs::read(fast_dir.join("tokenizer.json")).unwrap(), b"broken");
 
         let quality = ModelManifest::minilm_v2();
