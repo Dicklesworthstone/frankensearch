@@ -216,20 +216,24 @@ fn paths_alias(left: &Path, right: &Path) -> SearchResult<bool> {
     }
 }
 
-fn reject_final_symlink(role: &str, path: &Path) -> SearchResult<()> {
+fn artifact_present(role: &str, path: &Path) -> SearchResult<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(SearchError::InvalidConfig {
             field: "index_paths".to_owned(),
             value: format!("{role}={}", path.display()),
             reason: "configured artifact roles must not be final-component symlinks".to_owned(),
         }),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(SearchError::Io(error)),
     }
 }
 
-fn validate_index_paths(paths: &TwoTierIndexPaths) -> SearchResult<()> {
+fn reject_final_symlink(role: &str, path: &Path) -> SearchResult<()> {
+    artifact_present(role, path).map(|_| ())
+}
+
+pub(super) fn validate_index_paths(paths: &TwoTierIndexPaths) -> SearchResult<()> {
     let mut roles = vec![("fast_index", paths.fast_index())];
     if let Some(path) = paths.quality_index() {
         roles.push(("quality_index", path));
@@ -609,16 +613,9 @@ impl TwoTierIndex {
     /// `VectorIndex::open`. A discovered quality-tier file is optional: an
     /// unavailable or corrupt one degrades this constructor to fast-only.
     pub fn open(dir: &Path, config: TwoTierConfig) -> SearchResult<Self> {
-        let fast_path = resolve_fast_path(dir)?;
-        let quality_path = dir.join(VECTOR_INDEX_QUALITY_FILENAME);
-        let mut paths = TwoTierIndexPaths::new(fast_path);
-        if quality_path.exists() {
-            paths = paths.with_quality_index(quality_path);
-        }
+        let paths = discover_vector_paths(dir)?;
         #[cfg(feature = "ann")]
-        {
-            paths = paths.with_fast_ann(dir.join(VECTOR_ANN_FAST_FILENAME));
-        }
+        let paths = paths.with_fast_ann(dir.join(VECTOR_ANN_FAST_FILENAME));
         Self::open_with_paths_inner(&paths, config, true)
     }
 
@@ -3323,7 +3320,7 @@ impl TwoTierIndexBuilder {
             Err(error) => return Err(error),
         };
         let quality_path = self.dir.join(VECTOR_INDEX_QUALITY_FILENAME);
-        let incumbent_quality_nonce = if quality_path.exists() {
+        let incumbent_quality_nonce = if artifact_present("quality_index", &quality_path)? {
             Some(VectorIndex::peek_publication_nonce(&quality_path)?)
         } else {
             None
@@ -4322,14 +4319,24 @@ fn warn_if_wal_rows_replayed(tier: &str, path: &Path, index: &VectorIndex) {
     }
 }
 
+pub(super) fn discover_vector_paths(dir: &Path) -> SearchResult<TwoTierIndexPaths> {
+    let paths = TwoTierIndexPaths::new(resolve_fast_path(dir)?);
+    let quality_path = dir.join(VECTOR_INDEX_QUALITY_FILENAME);
+    if artifact_present("quality_index", &quality_path)? {
+        Ok(paths.with_quality_index(quality_path))
+    } else {
+        Ok(paths)
+    }
+}
+
 fn resolve_fast_path(dir: &Path) -> SearchResult<PathBuf> {
     let fast_path = dir.join(VECTOR_INDEX_FAST_FILENAME);
-    if fast_path.exists() {
+    if artifact_present("fast_index", &fast_path)? {
         return Ok(fast_path);
     }
 
     let fallback_path = dir.join(VECTOR_INDEX_FALLBACK_FILENAME);
-    if fallback_path.exists() {
+    if artifact_present("fast_index", &fallback_path)? {
         return Ok(fallback_path);
     }
 

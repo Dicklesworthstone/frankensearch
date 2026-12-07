@@ -3969,23 +3969,40 @@ impl InMemoryTwoTierIndex {
     /// publication with different fast/quality markers is refused before
     /// either source is materialized into the resident vector slab.
     pub fn from_dir(dir: &Path) -> SearchResult<Self> {
-        let fast_path = dir.join(crate::two_tier::VECTOR_INDEX_FAST_FILENAME);
-        let fast_path = if fast_path.exists() {
-            fast_path
-        } else {
-            let fallback = dir.join(crate::two_tier::VECTOR_INDEX_FALLBACK_FILENAME);
-            if !fallback.exists() {
-                return Err(SearchError::IndexNotFound { path: fast_path });
-            }
-            fallback
-        };
-        let fast_source = VectorIndex::open_read_only(&fast_path)?;
-        let quality_path = dir.join(crate::two_tier::VECTOR_INDEX_QUALITY_FILENAME);
-        let quality_source = if quality_path.exists() {
-            Some(VectorIndex::open_read_only(&quality_path)?)
-        } else {
-            None
-        };
+        let paths = crate::two_tier::discover_vector_paths(dir).map_err(|error| match error {
+            SearchError::IndexCandidatesNotFound { .. } => SearchError::IndexNotFound {
+                path: dir.join(crate::two_tier::VECTOR_INDEX_FAST_FILENAME),
+            },
+            other => other,
+        })?;
+        Self::from_paths(&paths)
+    }
+
+    /// Load the specified legacy FSVI tiers into memory. Only the supplied
+    /// paths are opened. A selected quality tier must be present and belong
+    /// to the same publication as the fast tier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing or invalid index files, aliased roles,
+    /// final-component symlinks, mismatched publication markers, or an ANN
+    /// sidecar, which the resident exact index cannot serve.
+    pub fn from_paths(paths: &crate::TwoTierIndexPaths) -> SearchResult<Self> {
+        let paths = paths.clone().into_absolute()?;
+        #[cfg(feature = "ann")]
+        if paths.fast_ann().is_some() {
+            return Err(SearchError::InvalidConfig {
+                field: "in_memory.fast_ann".to_owned(),
+                value: "configured".to_owned(),
+                reason: "the resident vector index cannot load an ANN sidecar".to_owned(),
+            });
+        }
+        crate::two_tier::validate_index_paths(&paths)?;
+        let fast_source = VectorIndex::open_read_only(paths.fast_index())?;
+        let quality_source = paths
+            .quality_index()
+            .map(VectorIndex::open_read_only)
+            .transpose()?;
         if let Some(quality) = &quality_source {
             validate_legacy_tier_publications(
                 Some(fast_source.publication_nonce()),
@@ -5818,6 +5835,69 @@ mod tests {
     }
 
     #[test]
+    fn resident_explicit_tiers_support_custom_paths_and_refuse_role_aliases() {
+        use crate::two_tier::{VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_QUALITY_FILENAME};
+
+        let dir = owned_temp_dir("resident-explicit-tiers");
+        let fast = dir.path().join("custom.fast");
+        let quality = dir.path().join("custom.quality");
+        let write = |path: &Path, vector: &[f32]| {
+            let mut writer = VectorIndex::create(path, "test", 2)
+                .unwrap()
+                .with_publication_nonce(17);
+            writer.write_record("document", vector).unwrap();
+            writer.finish().unwrap();
+        };
+        write(&fast, &[1.0, 0.0]);
+        let paths = crate::TwoTierIndexPaths::new(&fast).with_quality_index(&quality);
+        assert!(InMemoryTwoTierIndex::from_paths(&paths).is_err());
+        write(&quality, &[0.0, 1.0]);
+        let opened = InMemoryTwoTierIndex::from_paths(&paths).unwrap();
+        let hits = opened.search_fast(&[1.0, 0.0], 1).unwrap();
+        assert_eq!(hits[0].doc_id, "document");
+        assert_eq!(
+            opened.quality_scores_for_hits(&[0.0, 1.0], &hits).unwrap(),
+            [Some(1.0)]
+        );
+
+        let canonical_fast = dir.path().join(VECTOR_INDEX_FAST_FILENAME);
+        let canonical_quality = dir.path().join(VECTOR_INDEX_QUALITY_FILENAME);
+        std::fs::hard_link(&fast, &canonical_fast).unwrap();
+        std::fs::hard_link(&fast, &canonical_quality).unwrap();
+        for result in [
+            InMemoryTwoTierIndex::from_dir(dir.path()),
+            InMemoryTwoTierIndex::from_paths(
+                &crate::TwoTierIndexPaths::new(&fast).with_quality_index(&canonical_quality),
+            ),
+        ] {
+            assert!(matches!(result, Err(SearchError::InvalidConfig { field, .. }) if field == "index_paths"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_tier_refuses_both_openers_before_serving_a_fallback() {
+        use crate::two_tier::{
+            VECTOR_INDEX_FALLBACK_FILENAME, VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_QUALITY_FILENAME,
+        };
+
+        for broken in [VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_QUALITY_FILENAME] {
+            let dir = owned_temp_dir("dangling-tier-discovery");
+            let fallback = dir.path().join(VECTOR_INDEX_FALLBACK_FILENAME);
+            let mut writer = VectorIndex::create(&fallback, "test", 2).unwrap();
+            writer.write_record("old", &[1.0, 0.0]).unwrap();
+            writer.finish().unwrap();
+            assert!(InMemoryTwoTierIndex::from_dir(dir.path()).is_ok());
+            std::os::unix::fs::symlink("missing-target", dir.path().join(broken)).unwrap();
+            let resident = InMemoryTwoTierIndex::from_dir(dir.path()).unwrap_err();
+            let mapped = crate::TwoTierIndex::open(dir.path(), Default::default()).unwrap_err();
+            for error in [resident, mapped] {
+                assert!(matches!(error, SearchError::InvalidConfig { field, .. } if field == "index_paths"));
+            }
+        }
+    }
+
+    #[test]
     fn persisted_two_tier_publications_stay_coherent_after_reopen_and_clone() {
         for (fast_nonce, quality_nonce) in [(0, 0), (11, 11), (11, 12), (0, 11), (11, 0)] {
             let dir = owned_temp_dir("in_memory_publication_pair");
@@ -5840,6 +5920,9 @@ mod tests {
             let quality = InMemoryVectorIndex::from_fsvi(&quality_path).unwrap();
             for result in [
                 InMemoryTwoTierIndex::from_dir(dir.path()),
+                InMemoryTwoTierIndex::from_paths(
+                    &crate::TwoTierIndexPaths::new(&fast_path).with_quality_index(&quality_path),
+                ),
                 InMemoryTwoTierIndex::new(fast.clone(), Some(quality.clone())),
             ] {
                 if fast_nonce == quality_nonce {
