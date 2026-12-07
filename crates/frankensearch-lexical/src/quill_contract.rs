@@ -468,7 +468,7 @@ mod tests {
         let root: Value = serde_json::from_str(LANGUAGE_CONTRACT_FIXTURE)
             .expect("quill language contract fixture must be valid JSON");
         assert_eq!(root["schema_version"], 1);
-        assert_eq!(root["contract_version"], "1.0.4");
+        assert_eq!(root["contract_version"], "1.0.5");
         assert_eq!(root["oracle"]["engine"], "tantivy");
         let linked = serde_json::to_value(tantivy::version()).expect("linked Tantivy version");
         assert_eq!(

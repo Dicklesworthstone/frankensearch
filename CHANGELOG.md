@@ -10,6 +10,21 @@
   and metadata can change without embedding again. Partial-quality generations
   retain their surviving covered IDs and admit new IDs to the fast tier.
 
+### Changed
+
+- `frankensearch-lexical` (and with it the facade's `lexical-tantivy` /
+  `cass-compat` features) now uses Tantivy 0.27.0 instead of 0.26.2. Tantivy
+  0.27.0 depends on `lru` 0.18, so the unsound `lru` 0.16.4
+  (RUSTSEC-2026-0253) is no longer in the dependency graph. The lexical crate
+  needed no source changes. Tantivy's index format version is still 7, so
+  existing indexes open without a rebuild. Tantivy 0.27.0 sums a multi-term
+  OR query's per-term scores in clause order after one term runs out of
+  postings (0.26.x reordered them), so such scores can change by one unit in
+  the last place of the f32 and exact ties can reorder; `field:*` now parses
+  as an existence query instead of an error. The Quill gauntlet's oracle
+  dependency contract moves to v14, its QG-1 incumbent screen schema to v7,
+  and the language contract to 1.0.5; earlier records stay decode-only.
+
 ### Fixed
 
 - The legacy WAL compactor now releases publication exclusion while idle,

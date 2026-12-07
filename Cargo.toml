@@ -132,14 +132,12 @@ ft-autograd = { package = "frankentorch-autograd", version = "0.1.0" }
 ft-core = { package = "frankentorch-core", version = "0.1.0" }
 
 # Full-text search
-# Registry 0.26.1 pins lru ^0.16.3, which RUSTSEC-2026-0253 marks unsound
-# (patched only in lru >= 0.18.2, unreachable from ^0.16.3). The advisory is
-# informational: the use-after-free needs `catch_unwind` around a panicking
-# `Drop` on a cache KEY type, and tantivy's lru caches are keyed by integers
-# and other trivially-droppable types, so the pattern cannot occur in this
-# graph. A registry pin is required for crates.io publication (a git dep is
-# unpublishable); move to tantivy 0.27 when it ships with patched lru.
-tantivy = "=0.26.2"
+# Exact registry pin: frankensearch-lexical is also the Quill gauntlet's
+# conformance oracle, whose dependency contract binds this exact artifact
+# (crates/frankensearch-quill-gauntlet/oracle-version-contract.json). 0.27.0
+# depends on lru ^0.18.2, the patched line for RUSTSEC-2026-0253; 0.26.x
+# depended on lru ^0.16.3 and could not reach the fix.
+tantivy = "=0.27.0"
 
 ndarray = "0.17"
 

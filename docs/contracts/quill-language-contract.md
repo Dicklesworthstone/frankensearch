@@ -1,10 +1,10 @@
 # Quill Language and Scoring Contract
 
-**Contract version:** 1.0.4
+**Contract version:** 1.0.5
 
 **Owning bead:** `bd-quill-e0-contracts-j53p.1`
 
-**Oracle:** Tantivy 0.26.2, pinned by `Cargo.lock`
+**Oracle:** Tantivy 0.27.0 (crates.io registry), pinned by `Cargo.lock`
 **Contract fixture:** `tests/fixtures/quill_language_contract.json`
 
 **Amendment 1.0.1:** Corrects the default-parser duplicate fixture to match the pinned grammar's pre-analysis stable deduplication of exact raw siblings. Programmatically constructed scoring duplicates remain distinct in the post-parse canonicalizer.
@@ -14,6 +14,8 @@
 **Amendment 1.0.3:** Advances the current executable oracle identity to the `Cargo.lock`-pinned Tantivy 0.27.0 dependency after the complete language-contract fixture passed against that linked implementation. Source-specific 0.26.1 behavior and defect-provenance references below remain historical evidence and are not relabeled.
 
 **Amendment 1.0.4 (GOLDEN-CHANGE).** The workspace pin moved to Tantivy 0.26.2 in `5434417f`. The fixture loader now checks the linked library's version. Both CASS adapters changed mixed ASCII/CJK retrieval in `981c65fc`. For `abc搜索def`, the old tree searched only for `搜索`. The amended tree requires exact `abc`, exact `搜索`, and a final `def` prefix together in the title or together in the content. On the 20-document regression corpus, both engines returned the same seven documents for `搜索` and the same three for `abc搜索def`. The four exclusions isolate a missing ASCII term, fragments split across fields, a longer first token, and a suffix-only match.
+
+**Amendment 1.0.5.** The workspace pin moved from Tantivy 0.26.2 to the crates.io 0.27.0 release, whose `lru` dependency carries the RUSTSEC-2026-0253 fix. The oracle wrapper needed no source change. Upstream BM25 (`src/query/bm25.rs`), the fieldnorm code table and the simple, lowercase, remove-long and ASCII-folding tokenizers are byte-identical between the two releases. Scoring traversal did change: 0.27.0's buffered union drops an exhausted term with an order-preserving `retain` where 0.26.2 used `swap_remove`, so after one term of a disjunction runs out the remaining per-term scores can be summed in a different order and the f32 score can move by one unit in the last place. Block-WAND gains a single-scorer path, pure term conjunctions gain a block-max intersection path, and the query grammar changes escape handling, boost parsing and boolean-expression aggregation; `field:*` now parses as an existence query. Quill's Argus union emulation still reproduces the 0.26.2 `swap_remove` order; this amendment does not port it. No fixture record changed: only the oracle version and this contract version moved. The earlier git `0.27.0` pre-release generation named in 1.0.3 is a different artifact and remains historical.
 
 This document defines what “the same results as Tantivy” means for Quill. It is normative for the used lexical surface in `COMPREHENSIVE_PLAN_FOR_THE_QUILL_LEXICAL_ENGINE.md` §3.1, §5, and §8. Quill code does not merge past gate G0 unless its scalar reference path satisfies this contract. The lexical-crate loader currently executes schema, analyzer, helper, and BM25 operation-order goldens and structurally validates the other records; the G1/G2 differential runner is responsible for executing canonical query trees, lifecycle rows, and cross-engine result comparisons.
 

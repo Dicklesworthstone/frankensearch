@@ -3213,7 +3213,7 @@ impl Query for CassBoundedPhrasePrefixQuery {
 
 /// Keep CASS phrase scorers within the ordinary `DocSet` seek contract.
 ///
-/// Tantivy 0.26.2's `Exclude` calls `seek_danger` with increasing candidates that
+/// Tantivy's `Exclude` (0.26.2 and 0.27.0) calls `seek_danger` with increasing candidates that
 /// can precede the phrase's current document. That is valid for `seek_danger`,
 /// but `PhraseScorer` forwards them to a forward-only intersection and asserts
 /// that the candidate is at least its current document (bd-nqeb4). Use the

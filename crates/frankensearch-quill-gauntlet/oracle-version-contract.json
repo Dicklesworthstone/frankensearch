@@ -1,8 +1,8 @@
 {
-  "schema_version": 13,
-  "tantivy_version": "0.26.2",
+  "schema_version": 14,
+  "tantivy_version": "0.27.0",
   "tantivy_source": "registry+https://github.com/rust-lang/crates.io-index",
-  "tantivy_checksum_sha256": "861facfabd71044968f364837f9a083b56464ba5a59079f88706ee5c451ca069",
+  "tantivy_checksum_sha256": "ad1ebacf6bc124b741ffbfb088f9835cb55e1e2ff57e182e9219e3efa1377b97",
   "lexical_package": "frankensearch-lexical",
   "lexical_package_version": "0.5.0",
   "lexical_contract_audit_revision": "29b6abf84f9ba81837128223c901e372943c8756"

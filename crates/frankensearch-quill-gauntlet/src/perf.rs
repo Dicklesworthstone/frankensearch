@@ -369,10 +369,12 @@ pub const QG1_TANTIVY_INCUMBENT_TANTIVY_VERSION: &str =
     crate::version_contract::CURRENT_ORACLE_TANTIVY_VERSION;
 /// Wire schema for the provisional QG-1 Tantivy incumbent screen.
 ///
-/// v6 updates the registry oracle to 0.26.2. Every earlier screen is retired:
-/// a new screen must execute the pinned 0.26.2 writer.
+/// v7 updates the registry oracle to 0.27.0. Every earlier screen is retired:
+/// a new screen must execute the pinned 0.27.0 writer. The v4 screens also
+/// named 0.27.0, but a git pre-release of it; their schema string keeps them
+/// retired.
 pub const QG1_TANTIVY_INCUMBENT_SCREEN_SCHEMA_VERSION: &str =
-    "quill-qg1-tantivy-incumbent-screen-v6-tantivy-0.26.2";
+    "quill-qg1-tantivy-incumbent-screen-v7-tantivy-0.27.0";
 
 /// Tantivy writer construction admitted to the QG-1 incumbent screen.
 ///
@@ -8956,10 +8958,10 @@ mod tests {
         );
         assert_eq!(
             QG1_TANTIVY_INCUMBENT_SCREEN_SCHEMA_VERSION,
-            "quill-qg1-tantivy-incumbent-screen-v6-tantivy-0.26.2"
+            "quill-qg1-tantivy-incumbent-screen-v7-tantivy-0.27.0"
         );
 
-        for version in ["0.27.0", "0.26.1"] {
+        for version in ["0.26.2", "0.26.1"] {
             let mut retired = qg1_semantic_contract();
             retired.tantivy_version = version.to_owned();
             assert!(matches!(
@@ -8969,13 +8971,23 @@ mod tests {
         }
 
         let cell = qg1_bulk_cell(2);
-        let mut retired_plan = qg1_screen_plan(&cell, vec![1, 2]);
-        retired_plan.schema_version =
-            "quill-qg1-tantivy-incumbent-screen-v5-tantivy-0.26.1".to_owned();
-        assert!(matches!(
-            retired_plan.validate_for_cell(&cell),
-            Err(Qg1TantivyIncumbentError::InvalidScreenPlan)
-        ));
+        // v4 ran a git 0.27.0 pre-release under the same version label; the
+        // schema string, not the label, keeps those screens out.
+        for retired_schema in [
+            "quill-qg1-tantivy-incumbent-screen-v6-tantivy-0.26.2",
+            "quill-qg1-tantivy-incumbent-screen-v5-tantivy-0.26.1",
+            "quill-qg1-tantivy-incumbent-screen-v4-tantivy-0.27.0",
+        ] {
+            let mut retired_plan = qg1_screen_plan(&cell, vec![1, 2]);
+            retired_plan.schema_version = retired_schema.to_owned();
+            assert!(
+                matches!(
+                    retired_plan.validate_for_cell(&cell),
+                    Err(Qg1TantivyIncumbentError::InvalidScreenPlan)
+                ),
+                "{retired_schema} must not admit into the current screen"
+            );
+        }
     }
 
     fn qg1_screen_plan(cell: &PerfCellSpec, widths: Vec<usize>) -> Qg1TantivyIncumbentScreenPlan {

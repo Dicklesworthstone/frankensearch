@@ -42,7 +42,7 @@ const ORACLE_V4_LEXICAL_CONTRACT_AUDIT_REVISION: &str = "062a5e5b2d41653b1c8b078
 // change. The registry tantivy artifact is byte-identical to v4 (same
 // checksum). v4 joins v2/v3 as a retained decode-only line: historical
 // artifacts stay verifiable, but nothing new admits under the 0.2.2 wrapper.
-pub const CURRENT_ORACLE_TANTIVY_VERSION: &str = "0.26.2";
+pub const CURRENT_ORACLE_TANTIVY_VERSION: &str = "0.27.0";
 const ORACLE_V5_TANTIVY_VERSION: &str = "0.26.1";
 const ORACLE_V5_TANTIVY_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 const ORACLE_V5_TANTIVY_CHECKSUM_SHA256: &str =
@@ -133,6 +133,16 @@ const ORACLE_V12_LEXICAL_CONTRACT_AUDIT_REVISION: &str = ORACLE_V11_LEXICAL_CONT
 // artifact is unchanged. v12 remains archive-only.
 const ORACLE_V13_LEXICAL_PACKAGE_VERSION: &str = "0.5.0";
 const ORACLE_V13_LEXICAL_CONTRACT_AUDIT_REVISION: &str = "29b6abf84f9ba81837128223c901e372943c8756";
+// v14 moves the oracle to the registry Tantivy 0.27.0 artifact, the first
+// release whose lru dependency (^0.18.2) carries the RUSTSEC-2026-0253 fix.
+// The wrapper compiles against 0.27.0 without source changes, so the package
+// version and audit revision stay v13's; only the Tantivy artifact (version,
+// checksum and hash domain) moves. v3 carried the same `0.27.0` label from a
+// git pre-release with a different source and checksum, so the two records
+// never alias. v13 remains archive-only.
+const ORACLE_V14_TANTIVY_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+const ORACLE_V14_TANTIVY_CHECKSUM_SHA256: &str =
+    "ad1ebacf6bc124b741ffbfb088f9835cb55e1e2ff57e182e9219e3efa1377b97";
 const LOCKED_TANTIVY_VERSION: &str = env!("QUILL_ORACLE_TANTIVY_VERSION");
 const LOCKED_TANTIVY_SOURCE: &str = env!("QUILL_ORACLE_TANTIVY_SOURCE");
 const LOCKED_TANTIVY_CHECKSUM_SHA256: &str = env!("QUILL_ORACLE_TANTIVY_CHECKSUM_SHA256");
@@ -160,6 +170,8 @@ const ORACLE_V12_DEPENDENCY_CONTRACT_HASH_DOMAIN: &[u8] =
     b"frankensearch/quill/oracle-dependency-contract/v12\0";
 const ORACLE_V13_DEPENDENCY_CONTRACT_HASH_DOMAIN: &[u8] =
     b"frankensearch/quill/oracle-dependency-contract/v13\0";
+const ORACLE_V14_DEPENDENCY_CONTRACT_HASH_DOMAIN: &[u8] =
+    b"frankensearch/quill/oracle-dependency-contract/v14\0";
 /// Exact `frankensearch-lexical` crate version resolved by this build.
 pub const FRANKENSEARCH_LEXICAL_CRATE_VERSION: &str = env!("FRANKENSEARCH_LEXICAL_CRATE_VERSION");
 const QUIVER_DIFFERENTIAL_FIXTURE_ID: &str = "quiver-postings-bitpack-scalar-wide-v1";
@@ -184,7 +196,7 @@ pub struct OracleVersionContract {
 }
 
 impl OracleVersionContract {
-    /// Validate the self-contained current (v13) dependency record without
+    /// Validate the self-contained current (v14) dependency record without
     /// consulting the current checkout, executable, manifest, or lockfile.
     ///
     /// # Errors
@@ -197,7 +209,7 @@ impl OracleVersionContract {
 
     /// Validate an exact historical dependency record while inspecting a
     /// committed, decode-only witness. This admits only the frozen v2 through
-    /// v12 records in addition to the current v13 record; it never authorizes
+    /// v13 records in addition to the current v14 record; it never authorizes
     /// creation or admission under an old dependency.
     pub(crate) fn validate_retained_structure(&self) -> Result<(), GauntletError> {
         self.validate_structure(true)
@@ -265,34 +277,41 @@ impl OracleVersionContract {
             && self.lexical_package_version == ORACLE_V9_LEXICAL_PACKAGE_VERSION
             && self.lexical_contract_audit_revision == ORACLE_V9_LEXICAL_CONTRACT_AUDIT_REVISION;
         let matches_v10 = self.schema_version == 10
-            && self.tantivy_version == CURRENT_ORACLE_TANTIVY_VERSION
+            && self.tantivy_version == ORACLE_V8_TANTIVY_VERSION
             && self.tantivy_source == ORACLE_V8_TANTIVY_SOURCE
             && self.tantivy_checksum_sha256 == ORACLE_V8_TANTIVY_CHECKSUM_SHA256
             && self.lexical_package == ORACLE_V8_LEXICAL_PACKAGE
             && self.lexical_package_version == ORACLE_V10_LEXICAL_PACKAGE_VERSION
             && self.lexical_contract_audit_revision == ORACLE_V10_LEXICAL_CONTRACT_AUDIT_REVISION;
         let matches_v11 = self.schema_version == 11
-            && self.tantivy_version == CURRENT_ORACLE_TANTIVY_VERSION
+            && self.tantivy_version == ORACLE_V8_TANTIVY_VERSION
             && self.tantivy_source == ORACLE_V8_TANTIVY_SOURCE
             && self.tantivy_checksum_sha256 == ORACLE_V8_TANTIVY_CHECKSUM_SHA256
             && self.lexical_package == ORACLE_V8_LEXICAL_PACKAGE
             && self.lexical_package_version == ORACLE_V11_LEXICAL_PACKAGE_VERSION
             && self.lexical_contract_audit_revision == ORACLE_V11_LEXICAL_CONTRACT_AUDIT_REVISION;
         let matches_v12 = self.schema_version == 12
-            && self.tantivy_version == CURRENT_ORACLE_TANTIVY_VERSION
+            && self.tantivy_version == ORACLE_V8_TANTIVY_VERSION
             && self.tantivy_source == ORACLE_V8_TANTIVY_SOURCE
             && self.tantivy_checksum_sha256 == ORACLE_V8_TANTIVY_CHECKSUM_SHA256
             && self.lexical_package == ORACLE_V8_LEXICAL_PACKAGE
             && self.lexical_package_version == ORACLE_V12_LEXICAL_PACKAGE_VERSION
             && self.lexical_contract_audit_revision == ORACLE_V12_LEXICAL_CONTRACT_AUDIT_REVISION;
         let matches_v13 = self.schema_version == 13
-            && self.tantivy_version == CURRENT_ORACLE_TANTIVY_VERSION
+            && self.tantivy_version == ORACLE_V8_TANTIVY_VERSION
             && self.tantivy_source == ORACLE_V8_TANTIVY_SOURCE
             && self.tantivy_checksum_sha256 == ORACLE_V8_TANTIVY_CHECKSUM_SHA256
             && self.lexical_package == ORACLE_V8_LEXICAL_PACKAGE
             && self.lexical_package_version == ORACLE_V13_LEXICAL_PACKAGE_VERSION
             && self.lexical_contract_audit_revision == ORACLE_V13_LEXICAL_CONTRACT_AUDIT_REVISION;
-        if !(matches_v13
+        let matches_v14 = self.schema_version == 14
+            && self.tantivy_version == CURRENT_ORACLE_TANTIVY_VERSION
+            && self.tantivy_source == ORACLE_V14_TANTIVY_SOURCE
+            && self.tantivy_checksum_sha256 == ORACLE_V14_TANTIVY_CHECKSUM_SHA256
+            && self.lexical_package == ORACLE_V8_LEXICAL_PACKAGE
+            && self.lexical_package_version == ORACLE_V13_LEXICAL_PACKAGE_VERSION
+            && self.lexical_contract_audit_revision == ORACLE_V13_LEXICAL_CONTRACT_AUDIT_REVISION;
+        if !(matches_v14
             || permit_retained_historical
                 && (matches_v2
                     || matches_v3
@@ -304,7 +323,8 @@ impl OracleVersionContract {
                     || matches_v9
                     || matches_v10
                     || matches_v11
-                    || matches_v12))
+                    || matches_v12
+                    || matches_v13))
             || !is_lower_hex(&self.tantivy_checksum_sha256, 64)
             || !is_lower_hex(&self.lexical_contract_audit_revision, 40)
         {
@@ -316,7 +336,7 @@ impl OracleVersionContract {
         Ok(())
     }
 
-    /// Validate that this v13 record describes the exact dependency resolved by
+    /// Validate that this v14 record describes the exact dependency resolved by
     /// the current producer build.
     pub(crate) fn validate_current_dependency(&self) -> Result<(), GauntletError> {
         self.validate_stored_structure()?;
@@ -358,6 +378,7 @@ impl OracleVersionContract {
             11 => ORACLE_V11_DEPENDENCY_CONTRACT_HASH_DOMAIN,
             12 => ORACLE_V12_DEPENDENCY_CONTRACT_HASH_DOMAIN,
             13 => ORACLE_V13_DEPENDENCY_CONTRACT_HASH_DOMAIN,
+            14 => ORACLE_V14_DEPENDENCY_CONTRACT_HASH_DOMAIN,
             _ => unreachable!("validated oracle dependency contract has an unknown schema"),
         };
         let mut hasher = Sha256::new();
@@ -1026,9 +1047,10 @@ mod tests {
         mutated.schema_version = 2;
         mutations.push(mutated);
         let mut mutated = contract.clone();
-        // 0.26.1 is the current version, so a version mutation must move
-        // elsewhere — the retired v3 git line is the realistic substitution.
-        mutated.tantivy_version = "0.27.0".to_owned();
+        // 0.27.0 is the current version, so a version mutation must move
+        // elsewhere — the retired v13 registry label is the realistic
+        // substitution.
+        mutated.tantivy_version = ORACLE_V8_TANTIVY_VERSION.to_owned();
         mutations.push(mutated);
         let mut mutated = contract.clone();
         mutated.tantivy_source = "git+https://example.invalid/tantivy".to_owned();
@@ -1387,7 +1409,7 @@ mod tests {
     fn retained_v10_oracle_contract_is_exact_but_never_current() {
         let contract = OracleVersionContract {
             schema_version: 10,
-            tantivy_version: CURRENT_ORACLE_TANTIVY_VERSION.to_owned(),
+            tantivy_version: ORACLE_V8_TANTIVY_VERSION.to_owned(),
             tantivy_source: ORACLE_V8_TANTIVY_SOURCE.to_owned(),
             tantivy_checksum_sha256: ORACLE_V8_TANTIVY_CHECKSUM_SHA256.to_owned(),
             lexical_package: ORACLE_V8_LEXICAL_PACKAGE.to_owned(),
@@ -1417,7 +1439,7 @@ mod tests {
     fn retained_v11_oracle_contract_is_exact_but_never_current() {
         let contract = OracleVersionContract {
             schema_version: 11,
-            tantivy_version: CURRENT_ORACLE_TANTIVY_VERSION.to_owned(),
+            tantivy_version: ORACLE_V8_TANTIVY_VERSION.to_owned(),
             tantivy_source: ORACLE_V8_TANTIVY_SOURCE.to_owned(),
             tantivy_checksum_sha256: ORACLE_V8_TANTIVY_CHECKSUM_SHA256.to_owned(),
             lexical_package: ORACLE_V8_LEXICAL_PACKAGE.to_owned(),
@@ -1447,7 +1469,7 @@ mod tests {
     fn retained_v12_oracle_contract_is_exact_but_never_current() {
         let contract = OracleVersionContract {
             schema_version: 12,
-            tantivy_version: CURRENT_ORACLE_TANTIVY_VERSION.to_owned(),
+            tantivy_version: ORACLE_V8_TANTIVY_VERSION.to_owned(),
             tantivy_source: ORACLE_V8_TANTIVY_SOURCE.to_owned(),
             tantivy_checksum_sha256: ORACLE_V8_TANTIVY_CHECKSUM_SHA256.to_owned(),
             lexical_package: ORACLE_V8_LEXICAL_PACKAGE.to_owned(),
@@ -1486,24 +1508,75 @@ mod tests {
     }
 
     #[test]
-    fn current_v13_oracle_contract_identity_is_pinned() {
-        let contract = oracle_version_contract().expect("valid oracle contract");
-        assert_eq!(contract.schema_version, 13);
-        // GOLDEN-CHANGE (0.5 synchronized release): v13 binds lexical 0.5.0 at
-        // audit revision 29b6abf8. 70b94927... was recomputed outside the code
-        // (domain v13 + compact JSON), the computation that reproduces the v10,
-        // v11 and v12 pins.
+    fn retained_v13_oracle_contract_is_exact_but_never_current() {
+        let contract = OracleVersionContract {
+            schema_version: 13,
+            tantivy_version: ORACLE_V8_TANTIVY_VERSION.to_owned(),
+            tantivy_source: ORACLE_V8_TANTIVY_SOURCE.to_owned(),
+            tantivy_checksum_sha256: ORACLE_V8_TANTIVY_CHECKSUM_SHA256.to_owned(),
+            lexical_package: ORACLE_V8_LEXICAL_PACKAGE.to_owned(),
+            lexical_package_version: ORACLE_V13_LEXICAL_PACKAGE_VERSION.to_owned(),
+            lexical_contract_audit_revision: ORACLE_V13_LEXICAL_CONTRACT_AUDIT_REVISION.to_owned(),
+        };
+        contract
+            .validate_retained_structure()
+            .expect("retained v13");
+        assert!(contract.validate_stored_structure().is_err());
+        assert!(contract.validate_current_dependency().is_err());
         assert_eq!(
-            contract.identity_sha256().expect("current identity"),
+            contract.identity_sha256().expect("retained identity"),
             "70b94927faace0611f0369d5d3ee566e93fdd3ea1b7b3130e917f6647523fa90",
-            "v13 binds the 0.5.0 wrapper without changing any archived identity",
+            "v13 retains the Tantivy 0.26.2 / lexical 0.5.0 identity",
         );
+        // The v13 record still rejects the relabels its current-identity test
+        // pinned while v13 was current.
         let mut relabeled = contract.clone();
         relabeled.schema_version = 12;
         assert!(relabeled.validate_retained_structure().is_err());
         relabeled = contract.clone();
         relabeled.lexical_contract_audit_revision =
             ORACLE_V12_LEXICAL_CONTRACT_AUDIT_REVISION.to_owned();
+        assert!(relabeled.validate_retained_structure().is_err());
+        // Neither half of the v14 artifact may be grafted onto the v13 record.
+        relabeled = contract.clone();
+        relabeled.schema_version = 14;
+        assert!(relabeled.validate_retained_structure().is_err());
+        relabeled = contract.clone();
+        relabeled.tantivy_version = CURRENT_ORACLE_TANTIVY_VERSION.to_owned();
+        assert!(relabeled.validate_retained_structure().is_err());
+        relabeled = contract;
+        relabeled.tantivy_checksum_sha256 = ORACLE_V14_TANTIVY_CHECKSUM_SHA256.to_owned();
+        assert!(relabeled.validate_retained_structure().is_err());
+        assert!(relabeled.identity_sha256().is_err());
+    }
+
+    #[test]
+    fn current_v14_oracle_contract_identity_is_pinned() {
+        let contract = oracle_version_contract().expect("valid oracle contract");
+        assert_eq!(contract.schema_version, 14);
+        assert_eq!(contract.tantivy_version, "0.27.0");
+        // GOLDEN-CHANGE (Tantivy 0.27.0): v14 binds the registry 0.27.0
+        // artifact and keeps v13's wrapper version and audit revision.
+        // 4f6be136... was recomputed outside the code (domain v14 + compact
+        // JSON), the same computation that reproduces the v13 pin above.
+        assert_eq!(
+            contract.identity_sha256().expect("current identity"),
+            "4f6be136bfd33c6fbfaa306d20281e4f780b6feb62be79f6258fe6392ca2c0b3",
+            "v14 binds the 0.27.0 artifact without changing any archived identity",
+        );
+        let mut relabeled = contract.clone();
+        relabeled.schema_version = 13;
+        assert!(relabeled.validate_retained_structure().is_err());
+        // The v3 git pre-release carried the same version label; its source
+        // and checksum must not admit under the v14 schema.
+        relabeled = contract.clone();
+        relabeled.tantivy_source = ORACLE_V3_TANTIVY_SOURCE.to_owned();
+        assert!(relabeled.validate_retained_structure().is_err());
+        relabeled = contract.clone();
+        relabeled.tantivy_checksum_sha256 = ORACLE_V3_TANTIVY_CHECKSUM_SHA256.to_owned();
+        assert!(relabeled.validate_retained_structure().is_err());
+        relabeled = contract.clone();
+        relabeled.tantivy_checksum_sha256 = ORACLE_V8_TANTIVY_CHECKSUM_SHA256.to_owned();
         assert!(relabeled.validate_retained_structure().is_err());
         relabeled = contract;
         relabeled.lexical_package_version = ORACLE_V12_LEXICAL_PACKAGE_VERSION.to_owned();
