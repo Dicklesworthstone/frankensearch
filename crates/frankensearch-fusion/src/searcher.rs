@@ -614,6 +614,9 @@ struct RefinementPools {
     /// Eligible lexical budget to restore if another arm supplies previously
     /// unknown metadata that changes a candidate's filter membership.
     lexical_budget: usize,
+    /// Dense fusion weight selected for this request from the Initial lexical
+    /// pool. Refinement must not record a second observation in the NQC sketch.
+    query_semantic_weight: f64,
     /// Semantic pool after calibration, exclusion filtering, and pool
     /// corrections — exactly what Phase-1 fusion consumed.
     fast_hits: Vec<VectorHit>,
@@ -3295,7 +3298,7 @@ impl TwoTierSearcher {
             scaled_budget(base_candidates, query_class.lexical_budget_multiplier())
         };
 
-        let rrf_config = RrfConfig {
+        let mut rrf_config = RrfConfig {
             k: self.effective_rrf_k(query_class),
             lexical_weight: self.rrf_lexical_weight,
             semantic_weight: self.rrf_semantic_weight,
@@ -3824,8 +3827,10 @@ impl TwoTierSearcher {
                     None
                 };
 
-                // RRF fusion if lexical results are available.
                 let fuse_start = Instant::now();
+                if let Some(lexical) = lexical_results.as_ref() {
+                    rrf_config.semantic_weight = self.effective_semantic_weight(lexical);
+                }
                 let mut results = lexical_results.as_ref().map_or_else(
                     || {
                         graph_candidates.as_ref().map_or_else(
@@ -3870,13 +3875,6 @@ impl TwoTierSearcher {
                         )
                     },
                     |lexical| {
-                        // Opt-in NQC dense down-weight (default off = byte-identical): scale the
-                        // dense tier's phase-1 fusion weight per query. Only where lexical is
-                        // present; the no-lexical arm above keeps the base weight.
-                        let rrf_config = RrfConfig {
-                            semantic_weight: self.effective_semantic_weight(lexical),
-                            ..rrf_config.clone()
-                        };
                         let graph = graph_candidates.as_deref().unwrap_or_default();
                         let fused = fuse_by_strategy_for_vector_lane(
                             self.config.fusion_strategy,
@@ -3927,6 +3925,7 @@ impl TwoTierSearcher {
                     pools: Some(RefinementPools {
                         semantic_budget,
                         lexical_budget,
+                        query_semantic_weight: rrf_config.semantic_weight,
                         fast_hits,
                         fast_query: query_vec,
                         fast_retrieval_limit,
@@ -5035,9 +5034,8 @@ impl TwoTierSearcher {
             let rrf_config = RrfConfig {
                 k: self.effective_rrf_k(query_class),
                 lexical_weight: self.rrf_lexical_weight,
-                semantic_weight: lexical_pool.map_or(self.rrf_semantic_weight, |lexical| {
-                    self.effective_semantic_weight(lexical)
-                }),
+                semantic_weight: pools
+                    .map_or(self.rrf_semantic_weight, |pool| pool.query_semantic_weight),
                 tiebreak: self.rrf_tiebreak,
             };
             let lexical_pool = lexical_pool.map_or(&[][..], Vec::as_slice);
@@ -21860,6 +21858,52 @@ mod tests {
             weight < searcher.rrf_semantic_weight,
             "high-NQC query down-weighted after the online sketch warms up, got {weight}"
         );
+    }
+
+    #[test]
+    fn progressive_refinement_uses_one_adaptive_weight_per_query() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let (_directory, index) = build_promotion_index();
+            let searcher = TwoTierSearcher::new(
+                index,
+                Arc::new(StubEmbedder::new("fast", 4)),
+                TwoTierConfig {
+                    fusion_strategy: frankensearch_core::FusionStrategy::Rrf,
+                    ..TwoTierConfig::default()
+                },
+            )
+            .with_quality_embedder(Arc::new(StubEmbedder::new("quality", 4)))
+            .with_lexical(Arc::new(StubLexical))
+            .with_rrf_weights(1.0, 1.5)
+            .with_nqc_dense_downweight_adaptive(0.5, 0.5, 8, 2, 1);
+
+            // Distinct lexical and vector IDs expose the actual winning arm.
+            // Two prior requests warm the sketch; only the third request
+            // should reduce the dense weight from 1.5 to 0.75.
+            for lexical_wins in [false, false, true] {
+                let mut phases = Vec::new();
+                searcher
+                    .search(
+                        &cx,
+                        "natural language retrieval query",
+                        1,
+                        |_| None,
+                        |phase| phases.push(phase),
+                    )
+                    .await
+                    .unwrap();
+                let [
+                    SearchPhase::Initial { results: initial, .. },
+                    SearchPhase::Refined { results: refined, .. },
+                ] = phases.as_slice() else {
+                    panic!("expected both hybrid rankings: {phases:?}");
+                };
+                for page in [initial, refined] {
+                    assert_eq!(page.len(), 1);
+                    assert_eq!(page[0].doc_id.starts_with("lex-doc-"), lexical_wins);
+                }
+            }
+        });
     }
 
     #[test]
