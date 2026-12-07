@@ -4,7 +4,8 @@
 //! rediscovered through a pathname, and a later authority activation cannot
 //! change the bytes used by an already-admitted reader.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -35,6 +36,7 @@ use frankensearch_quill::{
     DEFAULT_SCHEMA, KeeperSnapshot, QuillConfig, QuillIndexError, QuillScoreExplanation,
     QuillSnapshotIndex, SchemaDescriptor,
 };
+use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
 use super::builder::{
@@ -57,6 +59,199 @@ mod source_recovery;
 pub use source_recovery::{
     NativeGenerationQualityCompletionSource, NativeGenerationSource, NativeGenerationVectorSource,
 };
+
+/// One exact document window from an admitted retained source.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeSourceWindow {
+    doc_id: String,
+    #[serde(default)]
+    offset_bytes: usize,
+    #[serde(default = "NativeSourceWindow::default_bytes")]
+    max_bytes: usize,
+    #[serde(default)]
+    include_metadata: bool,
+}
+
+impl NativeSourceWindow {
+    /// Maximum windows in one source-fetch request.
+    pub const MAX_DOCUMENTS: usize = 32;
+    /// Maximum content bytes per window before UTF-8 rounding.
+    pub const MAX_CONTENT_BYTES: usize = 64 * 1024;
+    /// Maximum encoded fetch reply including its envelope and newline.
+    pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+    /// Default content bytes when the caller supplies no explicit limit.
+    #[must_use]
+    pub const fn default_bytes() -> usize {
+        8 * 1024
+    }
+
+    /// Construct and validate a single literal document window.
+    ///
+    /// # Errors
+    /// Refuses an invalid identifier or content limit.
+    pub fn new(
+        doc_id: String,
+        offset_bytes: usize,
+        max_bytes: usize,
+        include_metadata: bool,
+    ) -> SearchResult<Self> {
+        let window = Self {
+            doc_id,
+            offset_bytes,
+            max_bytes,
+            include_metadata,
+        };
+        Self::validate_many(std::slice::from_ref(&window))?;
+        Ok(window)
+    }
+
+    /// Exact ID on the selected reader.
+    #[must_use]
+    pub fn doc_id(&self) -> &str {
+        &self.doc_id
+    }
+
+    /// Admit requested identifiers and window sizes before loading any source.
+    ///
+    /// # Errors
+    /// Refuses invalid identifiers, invalid limits, or excess windows or ID bytes.
+    pub fn validate_many(windows: &[Self]) -> SearchResult<()> {
+        if windows.is_empty() || windows.len() > Self::MAX_DOCUMENTS {
+            return Err(source_window_error(
+                "fetch requires between 1 and 32 document windows",
+            ));
+        }
+        let mut remaining_ids = 64 * 1024;
+        for window in windows {
+            if window.doc_id.trim().is_empty()
+                || window.doc_id.contains('\0')
+                || window.doc_id.len() > usize::from(u16::MAX)
+                || window.doc_id.len() > remaining_ids
+            {
+                return Err(source_window_error(
+                    "fetch IDs must be nonblank, NUL-free, at most 65535 bytes each and 64 KiB in total",
+                ));
+            }
+            remaining_ids -= window.doc_id.len();
+            // Four bytes always accommodate the next UTF-8 scalar.
+            if !(4..=Self::MAX_CONTENT_BYTES).contains(&window.max_bytes) {
+                return Err(source_window_error(
+                    "fetch max_bytes must be between 4 and 65536",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Borrow the requested UTF-8 window from the exact document, if available.
+    ///
+    /// # Errors
+    /// Refuses invalid window values, a foreign document ID or an invalid offset.
+    pub fn resolve<'a>(
+        &'a self,
+        document: Option<&'a IndexableDocument>,
+    ) -> SearchResult<NativeSourceWindowResult<'a>> {
+        Self::validate_many(std::slice::from_ref(self))?;
+        let Some(document) = document else {
+            return Ok(NativeSourceWindowResult::Unavailable {
+                doc_id: &self.doc_id,
+            });
+        };
+        if document.id != self.doc_id {
+            return Err(source_window_error(
+                "retained source lookup returned a different document ID",
+            ));
+        }
+        let start = self.offset_bytes;
+        let text = &document.content;
+        if start > text.len() || !text.is_char_boundary(start) {
+            return Err(source_window_error(
+                "fetch offset_bytes must be a UTF-8 boundary within the document",
+            ));
+        }
+        let mut end = start.saturating_add(self.max_bytes).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok(NativeSourceWindowResult::Found {
+            doc_id: &document.id,
+            content: &text[start..end],
+            offset_bytes: start,
+            end_offset_bytes: end,
+            total_bytes: text.len(),
+            next_offset_bytes: (end < text.len()).then_some(end),
+            title: if self.include_metadata {
+                document.title.as_deref()
+            } else {
+                None
+            },
+            metadata: self.include_metadata.then_some(&document.metadata),
+        })
+    }
+
+    /// Encode a complete fetch reply within the shared wire limit.
+    ///
+    /// # Errors
+    /// Refuses serialization failure or overflow before returning any bytes.
+    pub fn encode_reply(value: &impl Serialize, pretty: bool) -> SearchResult<Vec<u8>> {
+        struct ReplyBuffer(Vec<u8>);
+
+        impl Write for ReplyBuffer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if bytes.len() > NativeSourceWindow::MAX_RESPONSE_BYTES.saturating_sub(self.0.len())
+                {
+                    return Err(io::Error::other("JSON output exceeds its byte limit"));
+                }
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut output = ReplyBuffer(Vec::new());
+        let encoded = if pretty {
+            serde_json::to_writer_pretty(&mut output, value)
+        } else {
+            serde_json::to_writer(&mut output, value)
+        };
+        encoded.map_err(|source| crate::SearchError::SubsystemError {
+            subsystem: "native_ann.source_window",
+            source: Box::new(source),
+        })?;
+        output.write_all(b"\n")?;
+        Ok(output.0)
+    }
+}
+
+/// Borrowed wire representation of a source fetch response.
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum NativeSourceWindowResult<'a> {
+    /// Requested source and exact byte bounds.
+    Found {
+        doc_id: &'a str,
+        content: &'a str,
+        offset_bytes: usize,
+        end_offset_bytes: usize,
+        total_bytes: usize,
+        next_offset_bytes: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        metadata: Option<&'a HashMap<String, String>>,
+    },
+    /// A missing or excluded document, without any retained source fields.
+    Unavailable { doc_id: &'a str },
+}
+
+fn source_window_error(reason: &str) -> crate::SearchError {
+    invalid("native_ann.source_window", "fetch", reason)
+}
 
 // The selected metadata image authenticates the full owner-bound native receipt.
 // Single-tier ANN components retain their raw graph image. Complete two-tier

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use frankensearch::native_ann::NativeSourceWindow;
 use frankensearch_core::{SearchError, SearchResult};
 
 use crate::config::{CliOverrides, PressureProfile, TuiTheme, UpgradeReusePolicy};
@@ -151,6 +152,8 @@ pub enum CliCommand {
     Delete,
     /// Export the complete source selected by a native authority receipt.
     Export,
+    /// Fetch a document window from a native authority receipt.
+    Fetch,
     /// Merge WAL into main FSVI file.
     Compact,
     /// Start daemon that polls WAL and hot-reloads index.
@@ -181,6 +184,7 @@ impl CliCommand {
         "append-batch",
         "delete",
         "export",
+        "fetch",
         "compact",
         "daemon",
     ];
@@ -218,6 +222,8 @@ pub struct CliInput {
     pub authority_receipt: Option<PathBuf>,
     /// Independently trusted current receipt when searching an authenticated ancestor.
     pub authority_current_receipt: Option<PathBuf>,
+    /// One exact retained source window for `fetch`.
+    pub authority_fetch: Option<NativeSourceWindow>,
     /// Trusted retained target receipt for a native authority rollback.
     pub authority_target_receipt: Option<PathBuf>,
     /// Native receipt query mode: lexical, fast, quality, full, or partial.
@@ -354,9 +360,10 @@ impl CliInput {
     pub(crate) fn authority_selection_requested(&self) -> bool {
         matches!(
             self.command,
-            CliCommand::Recover | CliCommand::Rollback | CliCommand::Export
+            CliCommand::Recover | CliCommand::Rollback | CliCommand::Export | CliCommand::Fetch
         ) || self.authority_receipt.is_some()
             || self.authority_current_receipt.is_some()
+            || self.authority_fetch.is_some()
             || self.authority_target_receipt.is_some()
             || self.authority_mode.is_some()
             || self.authority_max_image_bytes.is_some()
@@ -402,10 +409,11 @@ impl CliInput {
                     | CliCommand::Recover
                     | CliCommand::Rollback
                     | CliCommand::Export
+                    | CliCommand::Fetch
             )
         {
             Some(
-                "--authority-receipt supports search, status, doctor, append-batch, delete, export, recover, rollback and index --complete-quality; source indexing, explain, watch, serve and daemon commands are not supported",
+                "--authority-receipt supports search, status, doctor, append-batch, delete, export, fetch, recover, rollback and index --complete-quality; source indexing, explain, watch, serve and daemon commands are not supported",
             )
         } else if quality_completion
             && (self.authority_work_dir.is_none() || self.authority_output_receipt.is_none())
@@ -429,6 +437,19 @@ impl CliInput {
             Some(
                 "authority quality completion uses locally installed matching producers; omit --online and install models separately",
             )
+        } else if self.command == CliCommand::Fetch && self.authority_fetch.is_none() {
+            Some("authority fetch requires --doc-id ID")
+        } else if self.command != CliCommand::Fetch && self.authority_fetch.is_some() {
+            Some("authority document windows require fetch")
+        } else if self.command == CliCommand::Fetch && search_options_requested {
+            Some(
+                "authority fetch accepts one exact ID without search, ranking, filtering or streaming options",
+            )
+        } else if self.command == CliCommand::Fetch
+            && self.format_explicit
+            && !matches!(self.format, OutputFormat::Json | OutputFormat::Jsonl)
+        {
+            Some("authority fetch supports --format json or --format jsonl")
         } else if self.command == CliCommand::Export && search_options_requested {
             Some(
                 "authority export writes the complete inventory; query, ranking, filtering and streaming options are not applicable",
@@ -907,10 +928,19 @@ where
     let mut input = CliInput {
         command,
         command_source,
+        format: if command == CliCommand::Fetch {
+            OutputFormat::Json
+        } else {
+            OutputFormat::default()
+        },
         ..CliInput::default()
     };
     let mut daemon_preference: Option<bool> = None;
     let mut duplicate_input_file = false;
+    let mut fetch_id = None;
+    let mut fetch_offset = None;
+    let mut fetch_limit = None;
+    let mut fetch_metadata = false;
 
     if command == CliCommand::Help {
         return Ok(input);
@@ -1366,6 +1396,33 @@ where
                 input.filter = Some(value.to_string());
                 idx += 2;
             }
+            "--doc-id" if command == CliCommand::Fetch => {
+                let value = expect_value(&tokens, idx, flag)?;
+                if fetch_id.replace(value.to_owned()).is_some() {
+                    return Err(duplicate_fetch_flag(flag));
+                }
+                idx += 2;
+            }
+            "--offset-bytes" | "--max-bytes" if command == CliCommand::Fetch => {
+                let value = expect_value(&tokens, idx, flag)?;
+                let bytes =
+                    parse_flag_usize(value, "cli.fetch", "expected a non-negative byte count")?;
+                let slot = if flag == "--offset-bytes" {
+                    &mut fetch_offset
+                } else {
+                    &mut fetch_limit
+                };
+                if slot.replace(bytes).is_some() {
+                    return Err(duplicate_fetch_flag(flag));
+                }
+                idx += 2;
+            }
+            "--include-metadata" if command == CliCommand::Fetch => {
+                if std::mem::replace(&mut fetch_metadata, true) {
+                    return Err(duplicate_fetch_flag(flag));
+                }
+                idx += 1;
+            }
             "--profile" => {
                 let value = expect_value(&tokens, idx, "--profile")?;
                 input.overrides.profile = Some(PressureProfile::from_str(value).map_err(|()| {
@@ -1411,6 +1468,7 @@ where
                         | CliCommand::Rollback
                         | CliCommand::AppendBatch
                         | CliCommand::Export
+                        | CliCommand::Fetch
                 );
                 if (strict_path_value
                     || matches!(flag, "--authority-output-receipt" | "--authority-work-dir"))
@@ -1627,6 +1685,16 @@ where
             reason: "supply --file only once for an authority append-batch operation".into(),
         });
     }
+    input.authority_fetch = fetch_id
+        .map(|id| {
+            NativeSourceWindow::new(
+                id,
+                fetch_offset.unwrap_or_default(),
+                fetch_limit.unwrap_or_else(NativeSourceWindow::default_bytes),
+                fetch_metadata,
+            )
+        })
+        .transpose()?;
     normalize_stream_settings(&mut input)?;
     apply_daemon_settings(&mut input, daemon_preference);
     validate_required_args(&input)?;
@@ -1641,6 +1709,14 @@ where
     }
 
     Ok(input)
+}
+
+fn duplicate_fetch_flag(flag: &str) -> SearchError {
+    SearchError::InvalidConfig {
+        field: "cli.fetch".into(),
+        value: flag.into(),
+        reason: "supply each fetch option only once".into(),
+    }
 }
 
 fn apply_daemon_settings(input: &mut CliInput, daemon_preference: Option<bool>) {
@@ -1779,6 +1855,7 @@ fn parse_command(token: &str) -> SearchResult<CliCommand> {
         "append-batch" | "append" | "ab" => Ok(CliCommand::AppendBatch),
         "delete" | "del" => Ok(CliCommand::Delete),
         "export" => Ok(CliCommand::Export),
+        "fetch" => Ok(CliCommand::Fetch),
         "compact" => Ok(CliCommand::Compact),
         "daemon" => Ok(CliCommand::Daemon),
         _ => Err(SearchError::InvalidConfig {
@@ -1915,6 +1992,7 @@ fn split_long_flag_values(tokens: Vec<String>) -> Vec<String> {
                 "--acquire-models"
                     | "--previous"
                     | "--authority-replace-source"
+                    | "--include-metadata"
                     | "--authority-allow-coverage-transition"
                     | "--authority-allow-damaged-current"
             )
@@ -1997,6 +2075,10 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--authority-work-dir"
                 | "--authority-source-high"
                 | "--authority-replace-source"
+                | "--doc-id"
+                | "--offset-bytes"
+                | "--max-bytes"
+                | "--include-metadata"
                 | "--authority-allow-coverage-transition"
                 | "--authority-allow-damaged-current"
                 | "--generation"
@@ -2674,6 +2756,49 @@ mod tests {
                 "{extra:?}"
             );
         }
+    }
+
+    #[test]
+    fn authority_fetch_parses_one_literal_window_and_refuses_conflicting_flags() {
+        let base = [
+            "fetch",
+            "--authority-receipt=current.json",
+            "--doc-id",
+            "./nested/id",
+        ];
+        let input = parse_cli_args(base.into_iter().chain([
+            "--offset-bytes=4",
+            "--max-bytes=8",
+            "--include-metadata",
+            "--format=jsonl",
+        ]))
+        .unwrap();
+        assert_eq!(input.command, CliCommand::Fetch);
+        assert_eq!(input.format, OutputFormat::Jsonl);
+        assert_eq!(
+            input.authority_fetch.unwrap(),
+            NativeSourceWindow::new("./nested/id".to_owned(), 4, 8, true).unwrap()
+        );
+        assert_eq!(parse_cli_args(base).unwrap().format, OutputFormat::Json);
+        for extra in [
+            ["--offset-bytes=-1"].as_slice(),
+            &["--max-bytes=3"],
+            &["--max-bytes=65537"],
+            &["--doc-id=extra"],
+            &["--include-metadata=true"],
+            &["--include-metadata", "--include-metadata"],
+            &["--format=csv"],
+            &["--filter=path:src"],
+            &["--authority-output-receipt=unrelated.json"],
+        ] {
+            assert!(
+                parse_cli_args(base.into_iter().chain(extra.iter().copied())).is_err(),
+                "{extra:?}"
+            );
+        }
+        assert!(parse_cli_args(["fetch", "--doc-id=requires-receipt"]).is_err());
+        assert!(parse_cli_args(["fetch", "--authority-receipt=current.json"]).is_err());
+        assert!(parse_cli_args(["search", "query", "--doc-id=unrelated"]).is_err());
     }
 
     #[test]
@@ -5122,6 +5247,14 @@ mod tests {
                 "explain" => parse_cli_args(["explain", "result-id"]),
                 "completions" => parse_cli_args(["completions", "bash"]),
                 "delete" => parse_cli_args(["delete", "doc-id"]),
+                "export" => parse_cli_args(["export", "--authority-receipt", "current.json"]),
+                "fetch" => parse_cli_args([
+                    "fetch",
+                    "--authority-receipt",
+                    "current.json",
+                    "--doc-id",
+                    "doc-id",
+                ]),
                 "recover" => parse_cli_args(["recover", "--authority-receipt", "attempt.json"]),
                 "rollback" => parse_cli_args([
                     "rollback",

@@ -9368,6 +9368,7 @@ impl FsfsRuntime {
                         | CliCommand::AppendBatch
                         | CliCommand::Delete
                         | CliCommand::Export
+                        | CliCommand::Fetch
                         | CliCommand::Compact
                         | CliCommand::Flush
                         | CliCommand::Download
@@ -31037,6 +31038,7 @@ Commands:
                             --verify-loader checks files and opens the exact model offline
   doctor                    Run local health checks
   export --authority-receipt PATH  Write the complete retained source as JSONL
+  fetch --authority-receipt PATH --doc-id ID  Read a retained document window
   tui [--quality-only]      Search interactively; quality-only uses its independent tier
   recover [options]         Inspect, prepare, restore or repair a receipted generation (see recover --help)
   rollback [options]        Restore an authenticated native ancestor under a new authority sequence
@@ -31059,14 +31061,15 @@ Search flags: --limit/-l <n|all> --filter \"lang:rust path:src\" --fast-only --q
               --generation ID --manifest-sha256 HASH --index-dir STORE searches an exact retained generation locally.
               Copy both values from one trusted publication receipt. The same selectors support the follow-up explain command.
               --previous --index-dir STORE searches the most recent distinct predecessor; also supported by explain.
-              --authority-receipt PATH selects one trusted native fixed-authority generation for search, status, doctor, append-batch, delete, export, recover or rollback.
-              Add --authority-current-receipt HEAD to read an authenticated ancestor with search, status, doctor or export.
+              --authority-receipt PATH selects one trusted native fixed-authority generation for search, status, doctor, append-batch, delete, export, fetch, recover or rollback.
+              Add --authority-current-receipt HEAD to read an authenticated ancestor with search, status, doctor, export or fetch.
               Authority status verifies component admission; doctor also validates every retained source document without loading models.
               --authority-mode lexical|fast|quality|full|partial selects its query tier; default follows the receipt (partial defaults to fast).
               --authority-max-image-bytes N (default 268435456) and --authority-max-source-bytes N (default 16777216) bound admission and hydration.
               Native receipt search returns the final page, or emits live phases with --stream --format jsonl|toon.
               Full and partial streams flush fast hits before loading quality. Each phase uses the same retained generation.
               Native search supports --limit all, --no-fast-only, --filter and --explain; it runs locally with the selected receipt.
+Fetch flags:  --offset-bytes N (default 0) --max-bytes N (default 8192, range 4..65536) --include-metadata --format json|jsonl
               --recover-source DIR --index-dir STORE always rebuilds locally, verifies the original query, then publishes and searches once.
               Recovery uses installed models by default. Add --acquire-models to download missing required models first; --offline still forbids acquisition.
               After provisioning, recovery captures the current selection; changes during rebuilding or preview prevent publication. It never retries automatically.
@@ -31121,7 +31124,7 @@ pub(crate) const fn completion_script(shell: CompletionShell) -> &'static str {
         CompletionShell::Bash => {
             r#"_fsfs_complete() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
-    local choices="search serve index watch explain status flush config download-models download doctor recover rollback update completions uninstall help tui version append-batch delete export compact daemon --upgrade-reuse"
+    local choices="search serve index watch explain status flush config download-models download doctor recover rollback update completions uninstall help tui version append-batch delete export fetch compact daemon --upgrade-reuse"
     if (( COMP_CWORD > 0 )) && [[ "${COMP_WORDS[COMP_CWORD-1]}" == "--upgrade-reuse" ]]; then
         choices="same-executable compatible-contract"
     fi
@@ -31130,10 +31133,10 @@ pub(crate) const fn completion_script(shell: CompletionShell) -> &'static str {
 complete -F _fsfs_complete fsfs"#
         }
         CompletionShell::Zsh => {
-            r#"compdef '_arguments "1: :((search serve index watch explain status flush config download-models download doctor recover rollback update completions uninstall help tui version append-batch delete export compact daemon))" "--upgrade-reuse[Executable upgrade reuse policy]:policy:(same-executable compatible-contract)"' fsfs"#
+            r#"compdef '_arguments "1: :((search serve index watch explain status flush config download-models download doctor recover rollback update completions uninstall help tui version append-batch delete export fetch compact daemon))" "--upgrade-reuse[Executable upgrade reuse policy]:policy:(same-executable compatible-contract)"' fsfs"#
         }
         CompletionShell::Fish => {
-            r#"complete -c fsfs -f -a "search serve index watch explain status flush config download-models download doctor recover rollback update completions uninstall help tui version append-batch delete export compact daemon"
+            r#"complete -c fsfs -f -a "search serve index watch explain status flush config download-models download doctor recover rollback update completions uninstall help tui version append-batch delete export fetch compact daemon"
 complete -c fsfs -l upgrade-reuse -x -a "same-executable compatible-contract" -d "Executable upgrade reuse policy""#
         }
         CompletionShell::PowerShell => {
@@ -31143,7 +31146,7 @@ complete -c fsfs -l upgrade-reuse -x -a "same-executable compatible-contract" -d
     $choices = if ($previous -and $previous.Extent.Text -eq '--upgrade-reuse') {
         'same-executable','compatible-contract'
     } else {
-        'search','serve','index','watch','explain','status','flush','config','download-models','download','doctor','recover','rollback','update','completions','uninstall','help','tui','version','append-batch','delete','export','compact','daemon','--upgrade-reuse'
+        'search','serve','index','watch','explain','status','flush','config','download-models','download','doctor','recover','rollback','update','completions','uninstall','help','tui','version','append-batch','delete','export','fetch','compact','daemon','--upgrade-reuse'
     }
     $choices | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)

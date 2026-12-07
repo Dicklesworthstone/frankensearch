@@ -3,8 +3,7 @@
 //! No document ID is interpreted as a path. Hybrid and keyword-only serving
 //! supply their retained source lookup, not a new read of the current filesystem.
 
-use std::collections::HashMap;
-
+use frankensearch::native_ann::NativeSourceWindowResult;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -12,76 +11,11 @@ use crate::{
     filter, query, serve,
 };
 
-pub const MAX_DOCUMENTS: usize = 32;
-pub const MAX_CONTENT_BYTES: usize = 64 * 1024;
-pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-const MAX_ID_BYTES: usize = 64 * 1024;
+pub use frankensearch::native_ann::NativeSourceWindow as DocumentRequest;
 
-const fn default_content_bytes() -> usize {
-    8 * 1024
-}
-
-/// A UTF-8 byte window in one selected document, not an arbitrary file read.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DocumentRequest {
-    doc_id: String,
-    #[serde(default)]
-    offset_bytes: usize,
-    #[serde(default = "default_content_bytes")]
-    max_bytes: usize,
-    #[serde(default)]
-    include_metadata: bool,
-}
-
-impl DocumentRequest {
-    /// Construct one window using the same limits as the JSON protocol.
-    pub(crate) fn new(
-        doc_id: String,
-        offset_bytes: usize,
-        max_bytes: usize,
-        include_metadata: bool,
-    ) -> Result<Self> {
-        let window = Self {
-            doc_id,
-            offset_bytes,
-            max_bytes,
-            include_metadata,
-        };
-        validate_windows(std::slice::from_ref(&window))?;
-        Ok(window)
-    }
-
-    pub(crate) fn doc_id(&self) -> &str {
-        &self.doc_id
-    }
-}
-
-/// Validate the bounded windows before any retained source is materialized.
-pub fn validate_windows(documents: &[DocumentRequest]) -> Result<()> {
-    if documents.is_empty() || documents.len() > MAX_DOCUMENTS {
-        return Err(bad("fetch requires between 1 and 32 document windows"));
-    }
-    let mut remaining = MAX_ID_BYTES;
-    for document in documents {
-        if document.doc_id.trim().is_empty()
-            || document.doc_id.contains('\0')
-            || document.doc_id.len() > usize::from(u16::MAX)
-            || document.doc_id.len() > remaining
-        {
-            return Err(bad(
-                "fetch IDs must be nonblank, NUL-free, at most 65535 bytes each and 64 KiB in total",
-            ));
-        }
-        remaining -= document.doc_id.len();
-        // Four bytes fit any one UTF-8 scalar. End rounding can therefore
-        // never return a non-final empty window that makes no progress.
-        if !(4..=MAX_CONTENT_BYTES).contains(&document.max_bytes) {
-            return Err(bad("fetch max_bytes must be between 4 and 65536"));
-        }
-    }
-    Ok(())
-}
+pub const MAX_DOCUMENTS: usize = DocumentRequest::MAX_DOCUMENTS;
+pub const MAX_CONTENT_BYTES: usize = DocumentRequest::MAX_CONTENT_BYTES;
+pub const MAX_RESPONSE_BYTES: usize = DocumentRequest::MAX_RESPONSE_BYTES;
 
 /// The expected generation is mandatory: a later live selection must not answer
 /// a request for the text behind an earlier search result, even for the same ID.
@@ -114,34 +48,12 @@ impl Request {
         serve::validate_id(self.id())?;
         expected_generation.validate()?;
         query::validate_timeout(*timeout_ms)?;
-        validate_windows(documents)?;
+        DocumentRequest::validate_many(documents)?;
         if let Some(filter) = filter {
             filter.validate()?;
         }
         Ok(())
     }
-}
-
-#[derive(Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-enum DocumentResponse<'a> {
-    Found {
-        doc_id: &'a str,
-        content: &'a str,
-        offset_bytes: usize,
-        end_offset_bytes: usize,
-        total_bytes: usize,
-        next_offset_bytes: Option<usize>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        title: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        metadata: Option<&'a HashMap<String, String>>,
-    },
-    // Missing and out-of-scope sources have the identical response shape. No
-    // source length, title, metadata, or reason can disclose which case occurred.
-    Unavailable {
-        doc_id: &'a str,
-    },
 }
 
 #[derive(Serialize)]
@@ -163,7 +75,7 @@ struct Response<'a> {
 struct DocumentFrame<'a, T> {
     #[serde(flatten)]
     envelope: T,
-    documents: Vec<DocumentResponse<'a>>,
+    documents: Vec<NativeSourceWindowResult<'a>>,
 }
 
 fn checkpoint(cx: &Cx) -> Result<()> {
@@ -230,72 +142,34 @@ pub fn render_documents<'a>(
     envelope: &impl Serialize,
 ) -> Result<Vec<u8>> {
     checkpoint(cx)?;
-    validate_windows(documents)?;
+    DocumentRequest::validate_many(documents)?;
     for filter in [base_filter, request_filter].into_iter().flatten() {
         filter.validate()?;
     }
     let mut responses = Vec::with_capacity(documents.len());
     for window in documents {
         checkpoint(cx)?;
-        let document = lookup(&window.doc_id);
+        let document = lookup(window.doc_id());
         checkpoint(cx)?;
-        let Some(document) = document.filter(|document| {
+        let document = document.filter(|document| {
             [base_filter, request_filter]
                 .into_iter()
                 .flatten()
                 .all(|filter| filter.matches(document))
-        }) else {
-            responses.push(DocumentResponse::Unavailable {
-                doc_id: &window.doc_id,
-            });
-            continue;
-        };
-        // The supplied reader must resolve the requested ID, never merely the
-        // same ordinal in another partition. Do not echo foreign source fields.
-        if document.id != window.doc_id {
-            return Err(bad(
-                "retained source lookup returned a different document ID",
-            ));
-        }
-        let start = window.offset_bytes;
-        let text = &document.content;
-        if start > text.len() || !text.is_char_boundary(start) {
-            return Err(bad(
-                "fetch offset_bytes must be a UTF-8 boundary within the document",
-            ));
-        }
-        let mut end = start.saturating_add(window.max_bytes).min(text.len());
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        responses.push(DocumentResponse::Found {
-            doc_id: &document.id,
-            content: &text[start..end],
-            offset_bytes: start,
-            end_offset_bytes: end,
-            total_bytes: text.len(),
-            next_offset_bytes: (end < text.len()).then_some(end),
-            title: if window.include_metadata {
-                document.title.as_deref()
-            } else {
-                None
-            },
-            metadata: window.include_metadata.then_some(&document.metadata),
         });
+        responses.push(window.resolve(document)?);
     }
     checkpoint(cx)?;
-    // Borrow source bodies and metadata directly. The existing LimitedBuffer
-    // bounds encoded bytes (including escaping and the newline) BEFORE output;
-    // do not first clone unbounded fields into a serde_json::Value.
-    let outcome = encode(
+    // Borrow source bodies and metadata directly into the bounded encoder.
+    let outcome = DocumentRequest::encode_reply(
         &DocumentFrame {
             envelope,
             documents: responses,
         },
-        MAX_RESPONSE_BYTES,
+        false,
     );
     checkpoint(cx)?;
-    outcome
+    outcome.map_err(Into::into)
 }
 
 /// Execute on one already-pinned source owner. The server retains that owner

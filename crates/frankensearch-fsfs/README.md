@@ -145,8 +145,8 @@ fsfs --tui
 ## Inspecting and maintaining native authority generations
 
 An explicit trusted native selection receipt selects its physical root and
-immutable generation. Search, status, doctor, append-batch, and delete support
-this selection; recover reconciles the receipt's original publication attempt:
+immutable generation. Search, status, doctor, fetch, export, append-batch, and
+delete support this selection. Recover reconciles the original publication attempt.
 
 ```bash
 fsfs status --authority-receipt /data/receipts/current.json --format json
@@ -167,6 +167,27 @@ document. These checks do not load models or establish that a model can execute.
 For an authenticated historical read, add
 `--authority-current-receipt /data/receipts/current.json` alongside the older
 `--authority-receipt`; append and deletion require the current receipt directly.
+
+### Read a retained document window
+
+Pass the exact `doc_id` from a search result and its selection receipt.
+
+```bash
+fsfs fetch --authority-receipt /data/receipts/current.json \
+  --doc-id doc-42 --offset-bytes 0 --max-bytes 8192 --include-metadata
+```
+
+The response identifies the generation and authority digest. `data.document`
+contains the exact window and a `next_offset_bytes` cursor, which is `null` at
+the end. Offsets are UTF-8 byte boundaries. The end rounds down to a complete
+character, and `--max-bytes` accepts 4 through 65536. Title and metadata are
+opt-in. An absent or deleted document returns `status: "unavailable"` with its
+requested ID. Output defaults to JSON and also supports `--format jsonl`.
+
+Fetch reads only the requested document's stored fields and loads no models.
+The full document must fit `--authority-max-source-bytes` even when the requested
+window is smaller. The complete encoded reply is capped at 1 MiB. Use the same
+explicit current receipt as above to anchor a historical fetch.
 
 ### Append and update retained documents
 

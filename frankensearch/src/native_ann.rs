@@ -55,7 +55,7 @@ mod scoring_tests;
 pub use generation::{
     NativeGenerationPreview, NativeGenerationQualityCompletionSource, NativeGenerationSnapshot,
     NativeGenerationSource, NativeGenerationTopology, NativeGenerationVectorSource,
-    NativeLexicalRerankWindow, NativeSourceSnippet,
+    NativeLexicalRerankWindow, NativeSourceSnippet, NativeSourceWindow, NativeSourceWindowResult,
 };
 #[cfg(feature = "quill")]
 pub use publication::{

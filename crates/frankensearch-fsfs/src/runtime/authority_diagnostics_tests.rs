@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 
+use frankensearch::native_ann::NativeSourceWindow;
 use frankensearch_core::generation::GenerationComponentRole;
 use frankensearch_index::generation_root::generation_reader::component_object_name_v1;
 use frankensearch_index::native_hnsw::HnswParams;
@@ -301,8 +302,108 @@ fn authority_diagnostics_use_exact_history_and_total_image_budget() {
                     "the history anchor is charged to the aggregate budget"
                 );
             }
+            let mut fetch = diagnostic_runtime(&fixture, CliCommand::Fetch);
+            fetch.cli_input.authority_fetch =
+                Some(NativeSourceWindow::new("quality-leader".to_owned(), 0, 64, true).unwrap());
+            let mut output = Vec::new();
+            assert!(
+                fetch
+                    .run_authority_fetch_with_writer(&cx, &mut output)
+                    .await
+                    .is_err()
+            );
+            assert!(output.is_empty());
+            fetch.cli_input.authority_current_receipt = Some(head_path.clone());
+            fetch
+                .run_authority_fetch_with_writer(&cx, &mut output)
+                .await
+                .unwrap();
+            let data = payload(&output);
+            assert_eq!(
+                data["generation"],
+                serde_json::json!(fixture.receipt.generation)
+            );
+            assert_eq!(
+                data["selected_history_of_sha256"],
+                sha256_digest_hex(head.authority().unwrap().fingerprint())
+            );
+            assert_eq!(data["document"]["doc_id"], "quality-leader");
+            assert_eq!(data["document"]["metadata"]["version"], "original");
             assert_eq!(file_bytes(&fixture.root_path), before);
         }
+    });
+}
+
+#[test]
+fn authority_fetch_reads_one_utf8_window_without_loading_a_corpus_or_models() {
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::with_documents(
+            &cx,
+            Topology::Fast,
+            vec![
+                IndexableDocument::new("./literal/id", "abcé🙂tail")
+                    .with_title("Saved title")
+                    .with_metadata("edition", "original"),
+                IndexableDocument::new("large-unrelated", "unrelated token ".repeat(512)),
+            ],
+        )
+        .await;
+        let before = file_bytes(&fixture.root_path);
+        let mut fetch = diagnostic_runtime(&fixture, CliCommand::Fetch);
+        fetch.cli_input.authority_max_source_bytes = Some(96);
+        let mut output = Vec::new();
+        for (offset, metadata, content, end) in
+            [(0, false, "abc", 3), (3, true, "é", 5), (5, false, "🙂", 9)]
+        {
+            fetch.cli_input.authority_fetch = Some(
+                NativeSourceWindow::new("./literal/id".to_owned(), offset, 4, metadata).unwrap(),
+            );
+            output.clear();
+            fetch
+                .run_authority_fetch_with_writer(&cx, &mut output)
+                .await
+                .unwrap();
+            let data = payload(&output);
+            assert_eq!(data["source"], "retained_snapshot");
+            let document = &data["document"];
+            assert_eq!(document["status"], "found");
+            assert_eq!(document["content"], content);
+            assert_eq!(document["offset_bytes"], offset);
+            assert_eq!(document["end_offset_bytes"], end);
+            assert_eq!(document["next_offset_bytes"], end);
+            if metadata {
+                assert_eq!(document["title"], "Saved title");
+                assert_eq!(document["metadata"]["edition"], "original");
+            } else {
+                assert!(document.get("title").is_none());
+                assert!(document.get("metadata").is_none());
+            }
+        }
+        for (id, offset) in [("./literal/id", 4), ("large-unrelated", 0)] {
+            fetch.cli_input.authority_fetch =
+                Some(NativeSourceWindow::new(id.to_owned(), offset, 4, false).unwrap());
+            output.clear();
+            assert!(
+                fetch
+                    .run_authority_fetch_with_writer(&cx, &mut output)
+                    .await
+                    .is_err()
+            );
+            assert!(output.is_empty());
+        }
+        fetch.cli_input.authority_fetch =
+            Some(NativeSourceWindow::new("missing".to_owned(), 0, 4, true).unwrap());
+        fetch.cli_input.authority_max_source_bytes = Some(1);
+        fetch
+            .run_authority_fetch_with_writer(&cx, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            payload(&output)["document"],
+            serde_json::json!({"status":"unavailable","doc_id":"missing"})
+        );
+        assert_eq!(file_bytes(&fixture.root_path), before);
+        assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
     });
 }
 

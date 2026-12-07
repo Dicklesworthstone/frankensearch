@@ -3,6 +3,7 @@
 //! Status admits the exact retained component closure. Doctor additionally
 //! decodes every retained source document under an aggregate payload budget.
 //! Export serializes that authenticated inventory for a later replacement.
+//! Fetch materializes only the stored fields of one exact retained document.
 //! These operations never discover a legacy catalog, load models, infer vectors,
 //! write an explanation or cache, repair artifacts, or change the selection.
 
@@ -13,6 +14,7 @@ use asupersync::Cx;
 use frankensearch::native_ann::builder::NativeBuildRetrieval;
 use frankensearch::native_ann::{
     NativeGenerationReceipt, NativeGenerationSnapshot, NativeGenerationTopology,
+    NativeSourceWindow, NativeSourceWindowResult,
 };
 use frankensearch_core::generation::{
     ArtifactGenerationIdentityV1, CommitRange, EmbedderTierTag, FrozenEmbeddingIdentityBundleV1,
@@ -36,6 +38,17 @@ struct AuthorityComponentDiagnostic {
     role: &'static str,
     bytes: u64,
     sha256: String,
+}
+
+#[derive(Serialize)]
+struct AuthorityFetch<'a> {
+    schema: &'static str,
+    source: &'static str,
+    generation: ArtifactGenerationIdentityV1,
+    authority_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_history_of_sha256: Option<String>,
+    document: NativeSourceWindowResult<'a>,
 }
 
 #[derive(Serialize)]
@@ -278,12 +291,83 @@ impl FsfsRuntime {
                 self.run_authority_export_with_writer(cx, &mut io::stdout())
                     .await
             }
+            CliCommand::Fetch => {
+                self.run_authority_fetch_with_writer(cx, &mut io::stdout())
+                    .await
+            }
             CliCommand::Status | CliCommand::Doctor => {
                 self.run_authority_diagnostics_with_writer(cx, &mut io::stdout())
                     .await
             }
             _ => Err(refused("unsupported authority command")),
         }
+    }
+
+    #[allow(clippy::future_not_send)]
+    pub(super) async fn run_authority_fetch_with_writer<W: Write>(
+        &self,
+        cx: &Cx,
+        writer: &mut W,
+    ) -> SearchResult<()> {
+        self.cli_input.validate_authority_selection()?;
+        retained_search_checkpoint(cx)?;
+        let path = self
+            .cli_input
+            .authority_receipt
+            .clone()
+            .ok_or_else(|| refused("fetch requires --authority-receipt PATH"))?;
+        let window = self
+            .cli_input
+            .authority_fetch
+            .clone()
+            .ok_or_else(|| refused("fetch requires --doc-id ID"))?;
+        NativeSourceWindow::validate_many(std::slice::from_ref(&window))?;
+        let current = self.cli_input.authority_current_receipt.clone();
+        let max_image_bytes = self
+            .cli_input
+            .authority_max_image_bytes
+            .unwrap_or(DEFAULT_IMAGE_BYTES);
+        let max_source_bytes = self
+            .cli_input
+            .authority_max_source_bytes
+            .unwrap_or(DEFAULT_SOURCE_BYTES);
+        let format = if self.cli_input.format == OutputFormat::Jsonl {
+            OutputFormat::Jsonl
+        } else {
+            OutputFormat::Json
+        };
+        let context = cx.clone();
+        let fetch = move || {
+            let receipt = NativeGenerationReceipt::read(&path)?;
+            let (_root, snapshot) =
+                receipt.open_read_selection(&context, current.as_deref(), max_image_bytes)?;
+            let document = snapshot.source_document(&context, window.doc_id(), max_source_bytes)?;
+            let envelope = OutputEnvelope::success(
+                AuthorityFetch {
+                    schema: "fsfs.native-authority-fetch.v1",
+                    source: "retained_snapshot",
+                    generation: snapshot.retained_snapshot().manifest().generation(),
+                    authority_sha256: sha256_digest_hex(snapshot.authority().fingerprint()),
+                    selected_history_of_sha256: snapshot
+                        .retained_snapshot()
+                        .selected_history_of()
+                        .map(|head| sha256_digest_hex(head.fingerprint())),
+                    document: window.resolve(document.as_ref())?,
+                },
+                meta_for_format("fetch", format),
+                iso_timestamp_now(),
+            );
+            NativeSourceWindow::encode_reply(&envelope, format == OutputFormat::Json)
+        };
+        let bytes = if cx.blocking_pool_handle().is_some() {
+            Self::search_blocking(cx, fetch).await??
+        } else {
+            fetch()?
+        };
+        retained_search_checkpoint(cx)?;
+        writer.write_all(&bytes)?;
+        writer.flush()?;
+        Ok(())
     }
 
     #[allow(clippy::future_not_send)]

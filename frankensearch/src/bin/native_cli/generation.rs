@@ -1149,6 +1149,7 @@ impl Options {
             self.max_bytes,
             self.include_metadata,
         )
+        .map_err(Into::into)
     }
 
     fn build_retrieval(&self, previous: Option<NativeBuildRetrieval>) -> NativeBuildRetrieval {
@@ -4405,7 +4406,7 @@ impl AuthoritySession {
         if expected != self.snapshot.authority() {
             return Err(serve_refused("stale_expected_authority"));
         }
-        source::validate_windows(&request.documents)
+        source::DocumentRequest::validate_many(&request.documents)
             .map_err(|_| serve_refused("invalid_fetch_windows"))?;
         if let Some(filter) = &request.filter {
             filter

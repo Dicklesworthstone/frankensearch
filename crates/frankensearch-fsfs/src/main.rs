@@ -90,13 +90,20 @@ impl ProcessErrorContext {
             };
         }
 
+        let command = fallback_command_name(args);
+        let format = requested_output_format(args).unwrap_or_else(|| {
+            let default = if command == "fetch" {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Table
+            };
+            resolve_output_format(default, false, stdout_is_tty)
+        });
         Self {
-            command: fallback_command_name(args),
+            command,
             query: String::new(),
             stream: false,
-            format: requested_output_format(args).unwrap_or_else(|| {
-                resolve_output_format(OutputFormat::Table, false, stdout_is_tty)
-            }),
+            format,
             search_recovery: None,
         }
     }
@@ -363,6 +370,7 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
                 | CliCommand::Delete
                 | CliCommand::AppendBatch
                 | CliCommand::Export
+                | CliCommand::Fetch
                 | CliCommand::Recover
                 | CliCommand::Rollback
         );
@@ -434,6 +442,7 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
                 | CliCommand::AppendBatch
                 | CliCommand::Delete
                 | CliCommand::Export
+                | CliCommand::Fetch
                 | CliCommand::Compact
                 | CliCommand::Flush
                 | CliCommand::Download
@@ -1005,6 +1014,7 @@ const fn cli_command_name(command: CliCommand) -> &'static str {
         CliCommand::AppendBatch => "append-batch",
         CliCommand::Delete => "delete",
         CliCommand::Export => "export",
+        CliCommand::Fetch => "fetch",
         CliCommand::Compact => "compact",
         CliCommand::Daemon => "daemon",
     }
