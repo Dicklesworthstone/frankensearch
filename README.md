@@ -724,6 +724,32 @@ queue their inputs for the original quality producer and explicit completion.
 Stores first indexed from an empty corpus under forced deferral preserve that
 producer choice too, so their later appends can complete quality normally.
 
+Native fixed-authority generations can complete absent or partial quality
+coverage through the same command, using their current trusted receipt:
+
+```bash
+fsfs index --complete-quality \
+  --authority-receipt ./current.json \
+  --authority-work-dir ./quality-completion-work \
+  --authority-output-receipt ./completed.json \
+  --no-fast-only --format json
+```
+
+The work directory and output receipt must be new destinations outside the
+sealed root. Completion uses authenticated retained source, preserves all fast
+vectors and existing quality vectors, and computes only missing quality rows.
+It preserves the source checkpoint, lexical image and retrieval policies, then
+publishes a complete successor against the exact original authority. Install
+the matching models separately; this operation never downloads models. Quality
+must be enabled by the configured pressure policy. An already complete or
+quality-only generation is refused before model loading.
+
+Keep the returned receipt for subsequent native reads or mutations. If another
+publisher wins, completion does not rebase automatically. Its saved publication
+receipt supports explicit recovery; a failed output stream after a successful
+commit reports that publication separately from the delivery error. Existing
+readers retain their original generation throughout completion.
+
 To build a standalone quality-tier index, select a registered quality model in
 the configuration and run:
 

@@ -20116,10 +20116,8 @@ impl FsfsRuntime {
             suggestion: None,
         });
 
-        let readiness = Self::derive_doctor_semantic_readiness(
-            &semantic_facts,
-            self.doctor_requested_mode(),
-        );
+        let readiness =
+            Self::derive_doctor_semantic_readiness(&semantic_facts, self.doctor_requested_mode());
         if scope != SearchExecutionMode::Full && !readiness.semantic_available() {
             checks.push(DoctorCheck {
                 name: "semantic.requested_tier".to_owned(),
@@ -31067,6 +31065,9 @@ Index flags:  --watch --force/--full --roots <a,b> --exclude <glob,glob> --index
               Other platforms retain indexed work within the same process.
               --full/--force always bypass retained reuse and rebuild from source.
               --complete-quality --index-dir STORE finishes deferred quality from retained inputs.
+              Native completion uses --complete-quality --authority-receipt CURRENT with
+              --authority-work-dir NEW_DIR --authority-output-receipt NEW. It computes only missing quality vectors.
+              Native completion preserves retained source, fast vectors and existing quality rows; install matching models separately.
               Quality completion is one-shot and requires no source path or discovery flags.
 ",
     )?;
@@ -70469,7 +70470,9 @@ mod tests {
             assert_eq!(payload.overall, super::DoctorVerdict::Fail);
             assert_eq!(
                 payload.semantic_readiness,
-                Some(SemanticReadiness::ModelMissing { tier: expected_tier })
+                Some(SemanticReadiness::ModelMissing {
+                    tier: expected_tier
+                })
             );
             let has = |name: &str| payload.checks.iter().any(|check| check.name == name);
             assert!(has(requested_check));

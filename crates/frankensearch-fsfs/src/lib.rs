@@ -61,6 +61,7 @@ pub mod runtime {
     mod authority_append;
     pub(crate) mod authority_delete;
     mod authority_diagnostics;
+    mod authority_quality_completion;
     pub(crate) mod authority_recovery;
     mod authority_rollback;
     mod authority_search;

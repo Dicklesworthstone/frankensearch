@@ -11,7 +11,7 @@ use crate::output_schema::output_error_from;
 
 use super::*;
 
-async fn append_fixture(cx: &Cx, topology: Topology, graph: bool) -> Fixture {
+pub(super) async fn append_fixture(cx: &Cx, topology: Topology, graph: bool) -> Fixture {
     let mut fixture = Fixture::new(cx, topology).await;
     if !graph {
         return fixture;
