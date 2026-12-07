@@ -5665,8 +5665,14 @@ impl CassQueryParser {
                 return Err(QueryDiagnosticKind::DroppedFragment);
             }
         }
+        // The index keeps a hyphen only inside a word. Quoted command flags
+        // and repeated hyphens must use the same token positions as the document.
         if cass_needs_indexed_fragments(raw)
             || parts.iter().any(|part| cass_has_mixed_ascii_cjk(part))
+            || (raw.is_ascii()
+                && parts.iter().any(|part| {
+                    part.starts_with('-') || part.ends_with('-') || part.contains("--")
+                }))
         {
             let fragments = cass_analyzed_fragments(&parts.join(" "))?;
             return Ok(self.lower_indexed_fragments(&fragments, false));
