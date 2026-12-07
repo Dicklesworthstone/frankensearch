@@ -1,11 +1,11 @@
 //! Authenticated retained source for replacing damaged derived components.
 //!
 //! This route admits the selected metadata and complete Quill source cohort
-//! without opening a vector or ANN image. It deliberately provides no search
-//! interface. A caller must build and admit a new complete generation before
-//! publishing against the retained physical authority pair.
+//! without opening a vector or ANN image. A dedicated reader supports explicit
+//! keyword queries over this selected source. Publishing a replacement requires
+//! building and admitting a new complete generation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use frankensearch_core::generation::{
@@ -28,7 +28,7 @@ use super::{
     NATIVE_QUALITY_COVERAGE_KEY, NativeGenerationTopology, checkpoint,
     declared_partial_quality_document_ids, lower_hex, refused, validate_artifact_metadata,
 };
-use crate::{Cx, IndexableDocument, SearchResult};
+use crate::{Cx, IndexableDocument, LexicalRead, ScoredResult, SearchResult};
 
 /// Authenticated source from an explicitly selected, possibly damaged generation.
 ///
@@ -50,6 +50,97 @@ pub struct NativeGenerationSource {
     quality: Option<FsviV2IdentityBinding>,
     tier: EmbedderTierTag,
     topology: NativeGenerationTopology,
+}
+
+/// Read-only keyword search over the receipt-selected current Quill and metadata images.
+/// This capability retains the authenticated corpus even across a later publication.
+pub struct NativeGenerationKeywordReader {
+    source: NativeGenerationSource,
+}
+
+impl NativeGenerationKeywordReader {
+    pub(in crate::native_ann) fn new(source: NativeGenerationSource) -> Self {
+        Self { source }
+    }
+
+    /// Physical authority selected when the reader was opened.
+    #[must_use]
+    pub fn authority(&self) -> AuthorityRefV1 {
+        self.source.authority()
+    }
+
+    /// Number of authenticated live documents in this Quill image.
+    #[must_use]
+    pub fn document_count(&self) -> usize {
+        usize::try_from(self.source.metadata().total_documents).unwrap_or(usize::MAX)
+    }
+
+    pub(in crate::native_ann) fn lexical(&self) -> &dyn LexicalRead {
+        &self.source.components.lexical
+    }
+
+    pub(in crate::native_ann) fn has_live_document(&self, id: &str) -> SearchResult<bool> {
+        let snapshot = self
+            .source
+            .components
+            .lexical
+            .snapshot()
+            .map_err(|_| refused("source-keywords", "lexical-snapshot-failed"))?;
+        Ok(snapshot
+            .resolve_document_id(id)
+            .map_err(|_| refused("source-keywords", "invalid-lexical-identity"))?
+            .is_some())
+    }
+
+    /// Search the admitted Quill image and hydrate its BM25 winners.
+    ///
+    /// # Errors
+    /// Propagates parser, admission, cancellation and hydration errors.
+    pub async fn search(&self, cx: &Cx, query: &str, k: usize) -> SearchResult<Vec<ScoredResult>> {
+        super::keywords::search(
+            cx,
+            self.lexical(),
+            query,
+            k.min(self.document_count()),
+            |id| self.has_live_document(id),
+        )
+        .await
+    }
+
+    /// Select eligible original documents, then retrieve the top matching BM25 hits.
+    /// Exact IDs and a literal prefix constrain which stored fields consume the
+    /// cumulative source budget. Scores use corpus-wide statistics.
+    ///
+    /// # Errors
+    /// Propagates field decoding, budget, query, hydration and cancellation errors.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_filtered(
+        &self,
+        cx: &Cx,
+        query: &str,
+        k: usize,
+        ids: Option<&BTreeSet<String>>,
+        prefix: Option<&str>,
+        max_source_bytes: usize,
+        mut matches: impl FnMut(&IndexableDocument) -> bool,
+    ) -> SearchResult<(Vec<ScoredResult>, usize)> {
+        let mut allowed = BTreeSet::new();
+        self.source
+            .components
+            .visit_documents(cx, ids, prefix, max_source_bytes, |doc| {
+                if matches(&doc) {
+                    allowed.insert(doc.id);
+                }
+                Ok(())
+            })?;
+        let eligible = allowed.len();
+        let scoped = crate::native_ann::builder::scope::keyword_scope(self, allowed);
+        let hits = super::keywords::search(cx, &scoped, query, k.min(eligible), |id| {
+            self.has_live_document(id)
+        })
+        .await?;
+        Ok((hits, eligible))
+    }
 }
 
 /// Authenticated source for explicitly rebuilding partial quality as full coverage.
@@ -306,6 +397,10 @@ impl NativeGenerationVectorSource {
     #[must_use]
     pub const fn source(&self) -> &NativeGenerationSource {
         &self.source
+    }
+
+    pub(in crate::native_ann) fn into_source(self) -> NativeGenerationSource {
+        self.source
     }
 
     /// Exact qualified source/vector capability retained by this repair.
@@ -904,44 +999,73 @@ impl SourceComponents {
         max_source_bytes: usize,
     ) -> SearchResult<Vec<IndexableDocument>> {
         checkpoint(cx, "native_ann.generation.recovery_source")?;
-        let snapshot = self
-            .lexical
-            .snapshot()
-            .map_err(|_| refused("source-recovery", "lexical-snapshot-failed"))?;
+        let mut documents = Vec::new();
         let count = usize::try_from(self.metadata.total_documents)
             .map_err(|_| refused("source-recovery", "live-count-overflow"))?;
-        if snapshot.doc_count() != self.metadata.total_documents || count > max_source_bytes {
+        if count > max_source_bytes {
             return Err(refused("source-recovery", "stored-payload-limit"));
         }
-        let fields = Self::source_fields()?;
-        let mut documents = Vec::new();
         documents
             .try_reserve_exact(count)
             .map_err(|_| refused("source-recovery", "source-allocation-failed"))?;
-        let mut remaining = max_source_bytes;
-        for segment in snapshot.segments() {
-            let manifest = segment.manifest();
-            for global_id in manifest.docid_lo..manifest.docid_hi {
-                checkpoint(cx, "native_ann.generation.recovery_source_row")?;
-                let global_id = u32::try_from(global_id)
-                    .map_err(|_| refused("source-recovery", "invalid-document-id"))?;
-                let Some(id) = segment.materialize_document_id(global_id) else {
-                    continue;
-                };
-                documents.push(self.read_source_document(
-                    cx,
-                    global_id,
-                    &id,
-                    fields,
-                    &mut remaining,
-                )?);
-            }
-        }
-        checkpoint(cx, "native_ann.generation.recovery_source_complete")?;
+        self.visit_documents(cx, None, None, max_source_bytes, |doc| {
+            documents.push(doc);
+            Ok(())
+        })?;
         if documents.len() != count {
             return Err(refused("source-recovery", "live-count-mismatch"));
         }
         Ok(documents)
+    }
+
+    fn visit_documents(
+        &self,
+        cx: &Cx,
+        ids: Option<&BTreeSet<String>>,
+        prefix: Option<&str>,
+        mut remaining: usize,
+        mut visit: impl FnMut(IndexableDocument) -> SearchResult<()>,
+    ) -> SearchResult<()> {
+        checkpoint(cx, "native_ann.generation.recovery_source")?;
+        let snapshot = self
+            .lexical
+            .snapshot()
+            .map_err(|_| refused("source-recovery", "lexical-snapshot-failed"))?;
+        if snapshot.doc_count() != self.metadata.total_documents {
+            return Err(refused("source-recovery", "live-count-mismatch"));
+        }
+        let prefix = prefix.unwrap_or_default();
+        let fields = Self::source_fields()?;
+        let mut read = |global_id, id: &str| {
+            visit(self.read_source_document(cx, global_id, id, fields, &mut remaining)?)
+        };
+        if let Some(ids) = ids {
+            for id in ids {
+                checkpoint(cx, "native_ann.generation.recovery_source_row")?;
+                if id.starts_with(prefix)
+                    && let Some(row) = snapshot
+                        .resolve_document_id(id)
+                        .map_err(|_| refused("source-recovery", "invalid-lexical-identity"))?
+                {
+                    read(row.global_docid, id)?;
+                }
+            }
+        } else {
+            for segment in snapshot.segments() {
+                let manifest = segment.manifest();
+                for global_id in manifest.docid_lo..manifest.docid_hi {
+                    checkpoint(cx, "native_ann.generation.recovery_source_row")?;
+                    let global_id = u32::try_from(global_id)
+                        .map_err(|_| refused("source-recovery", "invalid-document-id"))?;
+                    if let Some(id) = segment.materialize_document_id(global_id)
+                        && id.starts_with(prefix)
+                    {
+                        read(global_id, &id)?;
+                    }
+                }
+            }
+        }
+        checkpoint(cx, "native_ann.generation.recovery_source_complete")
     }
 
     fn source_fields() -> SearchResult<[u16; 4]> {

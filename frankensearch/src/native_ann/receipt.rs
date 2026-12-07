@@ -30,8 +30,8 @@ use frankensearch_quill::{DEFAULT_SCHEMA, QuillConfig};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    NativeGenerationSnapshot, NativeGenerationSource, NativeGenerationTopology,
-    NativeGenerationVectorSource,
+    NativeGenerationKeywordReader, NativeGenerationSnapshot, NativeGenerationSource,
+    NativeGenerationTopology, NativeGenerationVectorSource,
 };
 use crate::{Cx, IndexableDocument, SearchError, SearchResult};
 
@@ -769,9 +769,8 @@ impl NativeGenerationReceipt {
         max_image_bytes: usize,
         max_source_bytes: usize,
     ) -> SearchResult<Vec<IndexableDocument>> {
-        self.with_current_source(cx, max_image_bytes, |source| {
-            source.source_documents(cx, max_source_bytes)
-        })
+        self.open_current_source(cx, max_image_bytes)?
+            .source_documents(cx, max_source_bytes)
     }
 
     /// Read one exact document from the authenticated current source.
@@ -789,22 +788,36 @@ impl NativeGenerationReceipt {
         max_image_bytes: usize,
         max_source_bytes: usize,
     ) -> SearchResult<Option<IndexableDocument>> {
-        self.with_current_source(cx, max_image_bytes, |source| {
-            source.source_document(cx, id, max_source_bytes)
-        })
+        self.open_current_source(cx, max_image_bytes)?
+            .source_document(cx, id, max_source_bytes)
     }
 
-    fn with_current_source<T>(
+    /// Open an explicitly selected current source for model-free keyword search.
+    /// Admission authenticates the root head, manifest, metadata and Quill
+    /// document set. Legacy partial coverage also requires its vector membership proof.
+    ///
+    /// # Errors
+    /// Refuses stale receipts, invalid source images, missing membership evidence,
+    /// insufficient image budget and cancellation.
+    pub fn open_current_keywords(
         &self,
         cx: &Cx,
         max_image_bytes: usize,
-        read: impl FnOnce(&NativeGenerationSource) -> SearchResult<T>,
-    ) -> SearchResult<T> {
+    ) -> SearchResult<NativeGenerationKeywordReader> {
+        self.open_current_source(cx, max_image_bytes)
+            .map(NativeGenerationKeywordReader::new)
+    }
+
+    fn open_current_source(
+        &self,
+        cx: &Cx,
+        max_image_bytes: usize,
+    ) -> SearchResult<NativeGenerationSource> {
         self.validate()?;
         checkpoint(cx)?;
         let root = admit_root(&self.root)?;
         match self.open_recovery_source_on_root(cx, &root, max_image_bytes) {
-            Ok(source) => read(&source),
+            Ok(source) => Ok(source),
             Err(SearchError::InvalidConfig {
                 ref field,
                 ref value,
@@ -816,7 +829,7 @@ impl NativeGenerationReceipt {
                 // Only missing legacy coverage evidence authorizes a second
                 // open. It still proves the same exact head and generation.
                 let vectors = self.open_recovery_vectors_on_root(cx, &root, max_image_bytes)?;
-                read(vectors.source())
+                Ok(vectors.into_source())
             }
             Err(error) => Err(error),
         }

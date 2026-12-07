@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use asupersync::runtime::blocking_pool::BlockingPoolHandle;
 
+use frankensearch_core::ParsedQuery;
 use frankensearch_core::generation::{
     ActivationManifest, ArtifactGenerationIdentityV1, AuthorityRefV1, CanonicalDocsetV1,
     EmbedderTierTag, ExactComponentReceiptV1, ExactGenerationComponentsV1,
@@ -18,7 +19,6 @@ use frankensearch_core::generation::{
     GenerationRootSecurityProfileV1, InvariantKind, SourceCheckpointV1, resolve_authority_slots_v1,
     validate_manifest,
 };
-use frankensearch_core::{ParsedQuery, with_cancellation};
 use frankensearch_index::ann_cohort::NativeAnnCohortV1;
 use frankensearch_index::exact_component_adapters::{
     ann_component_receipt, vector_component_receipt,
@@ -48,16 +48,17 @@ use super::{
     invalid, lower_hex,
 };
 use crate::{
-    Cx, Embedder, GenerationCandidateV1, IndexableDocument, LexicalRead, ScoreSource, ScoredResult,
-    SearchResult,
+    Cx, Embedder, GenerationCandidateV1, IndexableDocument, LexicalRead, ScoredResult, SearchResult,
 };
 
 #[cfg(test)]
 mod tests;
 
+mod keywords;
 mod source_recovery;
 pub use source_recovery::{
-    NativeGenerationQualityCompletionSource, NativeGenerationSource, NativeGenerationVectorSource,
+    NativeGenerationKeywordReader, NativeGenerationQualityCompletionSource, NativeGenerationSource,
+    NativeGenerationVectorSource,
 };
 
 /// One exact document window from an admitted retained source.
@@ -2557,75 +2558,14 @@ impl CompositeReaders {
         text: &str,
         k: usize,
     ) -> SearchResult<Vec<ScoredResult>> {
-        checkpoint(cx, "native_ann.generation.lexical_search")?;
-        let k = self.bounded_limit(k);
-        if k == 0 {
-            return Ok(Vec::new());
-        }
-        let response = with_cancellation(cx, "native_ann.generation.lexical_response", async {
-            super::hybrid::immutable_candidates(cx, lexical, text, k).await
+        keywords::search(cx, lexical, text, self.bounded_limit(k), |id| {
+            self.vector
+                .owner
+                .find_live_row_by_doc_id(id)
+                .map(|row| row.is_some())
+                .map_err(|_| refused("lexical-search", "invalid-vector-row"))
         })
-        .await;
-        checkpoint(cx, "native_ann.generation.lexical_response")?;
-        let batch = response?;
-        if batch.results().len() > k {
-            return Err(refused("lexical-search", "overfull-response"));
-        }
-        let mut seen = BTreeSet::new();
-        for hit in batch.results() {
-            checkpoint(cx, "native_ann.generation.lexical_candidate")?;
-            self.validate_lexical_hit(hit)?;
-            if !seen.insert(hit.doc_id.as_str()) {
-                return Err(refused("lexical-search", "duplicate-document"));
-            }
-        }
-        drop(seen);
-        let (mut results, context) = batch.into_parts();
-        let identities: Vec<_> = results
-            .iter()
-            .map(|hit| (hit.doc_id.clone(), hit.score.to_bits()))
-            .collect();
-        let hydrated = with_cancellation(cx, "native_ann.generation.lexical_hydrated", async {
-            lexical
-                .hydrate_candidates(cx, context.as_ref(), &mut results)
-                .await
-        })
-        .await;
-        checkpoint(cx, "native_ann.generation.lexical_hydrated")?;
-        hydrated?;
-        for (hit, (id, score)) in results.iter_mut().zip(identities) {
-            checkpoint(cx, "native_ann.generation.lexical_result")?;
-            if hit.doc_id != id || hit.score.to_bits() != score {
-                return Err(refused("lexical-search", "hydration-changed-winner"));
-            }
-            self.validate_lexical_hit(hit)?;
-            // A lexical document coordinate is not a physical vector address.
-            hit.index = None;
-        }
-        checkpoint(cx, "native_ann.generation.lexical_complete")?;
-        Ok(results)
-    }
-
-    fn validate_lexical_hit(&self, hit: &ScoredResult) -> SearchResult<()> {
-        if !hit.score.is_finite()
-            || hit.lexical_score.map(f32::to_bits) != Some(hit.score.to_bits())
-            || hit.source != ScoreSource::Lexical
-            || hit.fast_score.is_some()
-            || hit.quality_score.is_some()
-            || hit.rerank_score.is_some()
-        {
-            return Err(refused("lexical-search", "invalid-score-provenance"));
-        }
-        if self
-            .vector
-            .owner
-            .find_live_row_by_doc_id(hit.doc_id.as_str())
-            .map_err(|_| refused("lexical-search", "invalid-vector-row"))?
-            .is_none()
-        {
-            return Err(refused("lexical-search", "nonlive-document"));
-        }
-        Ok(())
+        .await
     }
 
     fn source_context(&self, cx: &Cx) -> SearchResult<(Arc<KeeperSnapshot>, usize, [u16; 4])> {

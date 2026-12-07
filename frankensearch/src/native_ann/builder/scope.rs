@@ -1623,6 +1623,7 @@ async fn collect(mut stream: NativeProgressiveSearch<'_>) -> SearchResult<Vec<Sc
 // repeated search_candidates calls on a mutable reader could mix generations.
 #[derive(Clone)]
 enum ScopeSource<'a> {
+    Keywords(&'a crate::native_ann::NativeGenerationKeywordReader),
     Single(&'a NativeBuiltHybridIndex),
     Sharded(&'a NativeBuiltShardedHybridIndex),
     Authority(Arc<NativeGenerationSnapshot>),
@@ -1635,6 +1636,7 @@ enum ScopeSource<'a> {
 impl ScopeSource<'_> {
     fn lexical(&self) -> &dyn LexicalRead {
         match self {
+            Self::Keywords(reader) => reader.lexical(),
             Self::Single(index) => index.lexical(),
             Self::Sharded(index) => index.lexical(),
             Self::Authority(snapshot) => snapshot.scoped_lexical(),
@@ -1646,6 +1648,7 @@ impl ScopeSource<'_> {
     // how deep to refill nor proves a noneligible global candidate is invalid.
     fn document_count(&self) -> SearchResult<usize> {
         let count = match self {
+            Self::Keywords(reader) => return Ok(reader.document_count()),
             Self::Single(index) => return Ok(index.vectors().documents().len()),
             Self::Sharded(index) => return Ok(index.vectors().document_count()),
             Self::Authority(snapshot) => snapshot.metadata().total_documents,
@@ -1657,6 +1660,7 @@ impl ScopeSource<'_> {
 
     fn has_live_document(&self, id: &str) -> SearchResult<bool> {
         match self {
+            Self::Keywords(reader) => reader.has_live_document(id),
             Self::Authority(snapshot) => snapshot.scope_readers().has_live_document(id),
             Self::Preview { preview, .. } => preview.scope_readers().has_live_document(id),
             Self::Single(_) | Self::Sharded(_) => Ok(self.cached_document(id).is_some()),
@@ -1667,7 +1671,7 @@ impl ScopeSource<'_> {
         match self {
             Self::Single(index) => index.vectors().document(id),
             Self::Sharded(index) => index.vectors().document(id),
-            Self::Authority(_) => None,
+            Self::Authority(_) | Self::Keywords(_) => None,
             Self::Preview { documents, .. } => documents.get(id),
         }
     }
@@ -1678,6 +1682,16 @@ impl ScopeSource<'_> {
 struct ScopedLexical<'a> {
     index: ScopeSource<'a>,
     allowed: Arc<BTreeSet<String>>,
+}
+
+pub(in crate::native_ann) fn keyword_scope(
+    reader: &crate::native_ann::NativeGenerationKeywordReader,
+    allowed: BTreeSet<String>,
+) -> impl LexicalRead + '_ {
+    ScopedLexical {
+        index: ScopeSource::Keywords(reader),
+        allowed: Arc::new(allowed),
+    }
 }
 
 impl LexicalRead for ScopedLexical<'_> {
