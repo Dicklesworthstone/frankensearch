@@ -10,6 +10,7 @@ use frankensearch_index::generation_root::generation_reader::component_object_na
 use frankensearch_index::native_hnsw::HnswParams;
 
 use super::*;
+use crate::runtime::sha256_digest_hex;
 
 fn diagnostic_runtime(fixture: &Fixture, command: CliCommand) -> FsfsRuntime {
     let mut runtime = fixture.runtime(None, "unused", 10);
