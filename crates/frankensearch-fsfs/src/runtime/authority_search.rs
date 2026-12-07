@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use asupersync::Cx;
 use frankensearch::native_ann::{
-    NativeGenerationReceipt, NativeGenerationSnapshot, NativeGenerationTopology,
-    NativePhaseCandidates, NativeSearchPhase,
+    NativeGenerationKeywordReader, NativeGenerationReceipt, NativeGenerationSnapshot,
+    NativeGenerationTopology, NativePhaseCandidates, NativeSearchPhase,
 };
 use frankensearch_core::parsed_query::normalize_query_negations;
 use frankensearch_core::{
@@ -47,6 +47,10 @@ pub(super) const DEFAULT_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 pub(super) const DEFAULT_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 const SNIPPET_CHARS: usize = 480;
 
+#[path = "authority_keyword_search.rs"]
+mod keywords;
+use keywords::AuthorityRead;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AuthorityMode {
     Lexical,
@@ -59,7 +63,7 @@ enum AuthorityMode {
 impl AuthorityMode {
     fn select(receipt: &NativeGenerationReceipt, requested: Option<&str>) -> SearchResult<Self> {
         let mode = match requested {
-            Some("lexical") => Self::Lexical,
+            Some("lexical" | "source-only") => Self::Lexical,
             Some("fast") => Self::Fast,
             Some("quality") => Self::Quality,
             Some("full") => Self::Full,
@@ -73,7 +77,7 @@ impl AuthorityMode {
             Some(_) => {
                 return Err(refused(
                     "mode",
-                    "expected lexical|fast|quality|full|partial",
+                    "expected lexical|source-only|fast|quality|full|partial",
                 ));
             }
         };
@@ -515,7 +519,7 @@ impl FsfsRuntime {
         &self,
         cx: &Cx,
         mut load: F,
-        mut publish: impl FnMut(AuthorityPage, &NativeGenerationSnapshot) -> SearchResult<()>,
+        mut publish: impl FnMut(AuthorityPage, AuthorityRead<'_>) -> SearchResult<()>,
     ) -> SearchResult<()>
     where
         F: FnMut(EmbedderTierTag) -> Fut,
@@ -560,6 +564,26 @@ impl FsfsRuntime {
             .cli_input
             .authority_max_source_bytes
             .unwrap_or(DEFAULT_SOURCE_BYTES);
+        if requested == Some("source-only") {
+            if rerank_requested {
+                return Err(refused(
+                    "rerank",
+                    "source-only search requires model-free BM25; use --no-rerank",
+                ));
+            }
+            return self
+                .execute_source_keywords(
+                    cx,
+                    &receipt,
+                    &query,
+                    filter,
+                    max_image_bytes,
+                    max_source_bytes,
+                    explain,
+                    publish,
+                )
+                .await;
+        }
         let current = self.cli_input.authority_current_receipt.clone();
         let selected = receipt.clone();
         let context = cx.clone();
@@ -644,7 +668,7 @@ impl FsfsRuntime {
                     authority_payload(
                         &context,
                         &selected,
-                        &snapshot,
+                        AuthorityRead::Complete(&snapshot),
                         &query,
                         mode,
                         phase,
@@ -660,7 +684,7 @@ impl FsfsRuntime {
                 authority_payload(
                     cx,
                     &receipt,
-                    &snapshot,
+                    AuthorityRead::Complete(&snapshot),
                     &query,
                     mode,
                     phase,
@@ -698,7 +722,7 @@ impl FsfsRuntime {
                     let initial = window.results().iter().take(limit).cloned().collect();
                     let payload = hydrate("initial", initial, None, 0).await?;
                     retained_search_checkpoint(cx)?;
-                    publish(payload, &snapshot)?;
+                    publish(payload, AuthorityRead::Complete(&snapshot))?;
                     retained_search_checkpoint(cx)?;
                 }
                 let started = Instant::now();
@@ -834,7 +858,7 @@ impl FsfsRuntime {
                 if progressive_delivery {
                     let payload = hydrate(page.0, page.1, page.2, page.3).await?;
                     retained_search_checkpoint(cx)?;
-                    publish(payload, &snapshot)?;
+                    publish(payload, AuthorityRead::Complete(&snapshot))?;
                     retained_search_checkpoint(cx)?;
                     published_phase = true;
                 } else {
@@ -871,7 +895,7 @@ impl FsfsRuntime {
         retained_search_checkpoint(cx)?;
         let payload = hydrate(phase, results, candidates, evaluated).await?;
         retained_search_checkpoint(cx)?;
-        publish(payload, &snapshot)
+        publish(payload, AuthorityRead::Complete(&snapshot))
     }
 }
 
@@ -879,7 +903,7 @@ impl FsfsRuntime {
 fn authority_payload(
     cx: &Cx,
     receipt: &NativeGenerationReceipt,
-    snapshot: &NativeGenerationSnapshot,
+    snapshot: AuthorityRead<'_>,
     query: &str,
     mode: AuthorityMode,
     phase: &'static str,
@@ -937,7 +961,7 @@ fn authority_payload(
         "root_id": receipt.root_id,
         "authority": snapshot.authority().canonical_bytes().as_slice(),
         "profile": receipt.profile,
-        "total_documents": snapshot.metadata().total_documents,
+        "total_documents": snapshot.total_documents(),
         "returned_hits": hits.len(),
     });
     if explain {
@@ -953,25 +977,32 @@ fn authority_payload(
             "fast": candidates.fast, "quality": candidates.quality, "lexical": candidates.lexical,
         });
     }
-    let retained = snapshot.retained_snapshot();
-    if let Some(current) = retained.selected_history_of() {
-        payload["selected_history_of"] = serde_json::json!(current.canonical_bytes().as_slice());
-        payload["selection_kind"] = if retained.selected_predecessor_of().is_some() {
-            serde_json::json!("retained_predecessor")
-        } else {
-            serde_json::json!("retained_ancestor")
-        };
-    }
-    if let NativeGenerationTopology::PartialQuality {
-        quality_documents,
-        total_documents,
-        coverage_ppm,
-    } = snapshot.topology()
-    {
-        payload["quality_coverage"] = serde_json::json!({
-            "kind": "partial_quality", "quality_documents": quality_documents,
-            "total_documents": total_documents, "parts_per_million": coverage_ppm,
-        });
+    if let AuthorityRead::Complete(complete) = snapshot {
+        let retained = complete.retained_snapshot();
+        if let Some(current) = retained.selected_history_of() {
+            payload["selected_history_of"] =
+                serde_json::json!(current.canonical_bytes().as_slice());
+            payload["selection_kind"] = if retained.selected_predecessor_of().is_some() {
+                serde_json::json!("retained_predecessor")
+            } else {
+                serde_json::json!("retained_ancestor")
+            };
+        }
+        if let NativeGenerationTopology::PartialQuality {
+            quality_documents,
+            total_documents,
+            coverage_ppm,
+        } = complete.topology()
+        {
+            payload["quality_coverage"] = serde_json::json!({
+                "kind": "partial_quality", "quality_documents": quality_documents,
+                "total_documents": total_documents, "parts_per_million": coverage_ppm,
+            });
+        }
+    } else {
+        payload["source_admission"] = "authenticated_source_only".into();
+        payload["semantic_components_verified"] = false.into();
+        payload["semantic_used"] = false.into();
     }
     Ok(AuthorityPage {
         evidence: payload,
@@ -995,7 +1026,7 @@ fn authority_lexical_query(query: &str) -> std::borrow::Cow<'_, str> {
 /// this step never reconstructs them from the displayed page or reopens a path.
 fn explain_authority_results(
     cx: &Cx,
-    snapshot: &NativeGenerationSnapshot,
+    snapshot: AuthorityRead<'_>,
     query: &str,
     mode: AuthorityMode,
     results: &mut [ScoredResult],

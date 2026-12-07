@@ -47,6 +47,7 @@ fsfs search "retry timeout" --authority-mode lexical --format json \
 | Authority mode | Required topology and work |
 |---|---|
 | `lexical` | Any admitted topology. Quill supplies the BM25 candidates. Optional `--rerank` scores them with a cross-encoder without loading either embedding model. |
+| `source-only` | Current receipt with an authenticated Quill source. Runs BM25 with filesystem filters, excerpts and optional `--explain`, including when a vector or ANN image is missing. Reranking must be disabled. |
 | `fast` | A fast primary tier; invokes only the fast provider. |
 | `quality` | A standalone quality tier or complete progressive generation; invokes only the quality provider. |
 | `full` | Complete progressive coverage; retrieves both independently bound tiers. |

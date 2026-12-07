@@ -895,6 +895,39 @@ enum SourceContent {
     DeferredExcerpt,
 }
 
+fn fill_ranked_excerpts(
+    cx: &Cx,
+    lexical: &QuillSnapshotIndex,
+    lexical_query: &str,
+    hits: &[ScoredResult],
+    rows: &mut [Option<NativeSourceSnippet>],
+    max_chars: usize,
+    max_source_bytes: usize,
+) -> SearchResult<()> {
+    let lexical_rows: Vec<_> = rows
+        .iter_mut()
+        .zip(hits)
+        .filter(|(_, hit)| hit.lexical_score.is_some())
+        .filter_map(|(row, _)| row.as_mut())
+        .collect();
+    if !lexical_rows.is_empty() {
+        let ids: Vec<_> = lexical_rows.iter().map(|row| row.id.as_str()).collect();
+        let query = lexical.query_text(lexical_query);
+        let excerpts = lexical
+            .plain_excerpts_for_documents(cx, &query, &ids, max_chars, max_source_bytes)
+            .map_err(|error| match error {
+                QuillIndexError::StoredFieldBudgetExceeded { .. } => {
+                    refused("source", "stored-payload-limit")
+                }
+                error => crate::SearchError::from(error),
+            })?;
+        for (row, excerpt) in lexical_rows.into_iter().zip(excerpts) {
+            row.snippet = excerpt.ok_or_else(|| refused("source", "missing-stored-field"))?;
+        }
+    }
+    checkpoint(cx, "native_ann.generation.excerpts_complete")
+}
+
 impl NativeGenerationSnapshot {
     /// Admit the actual search components retained by a qualified root snapshot.
     ///
@@ -1276,30 +1309,15 @@ impl NativeGenerationSnapshot {
             }),
             &mut max_source_bytes,
         )?;
-        let lexical_rows: Vec<_> = rows
-            .iter_mut()
-            .zip(hits)
-            .filter(|(_, hit)| hit.lexical_score.is_some())
-            .filter_map(|(row, _)| row.as_mut())
-            .collect();
-        if !lexical_rows.is_empty() {
-            let ids: Vec<_> = lexical_rows.iter().map(|row| row.id.as_str()).collect();
-            let query = self.readers.lexical.query_text(lexical_query);
-            let excerpts = self
-                .readers
-                .lexical
-                .plain_excerpts_for_documents(cx, &query, &ids, max_chars, max_source_bytes)
-                .map_err(|error| match error {
-                    QuillIndexError::StoredFieldBudgetExceeded { .. } => {
-                        refused("source", "stored-payload-limit")
-                    }
-                    error => crate::SearchError::from(error),
-                })?;
-            for (row, excerpt) in lexical_rows.into_iter().zip(excerpts) {
-                row.snippet = excerpt.ok_or_else(|| refused("source", "missing-stored-field"))?;
-            }
-        }
-        checkpoint(cx, "native_ann.generation.excerpts_complete")?;
+        fill_ranked_excerpts(
+            cx,
+            &self.readers.lexical,
+            lexical_query,
+            hits,
+            &mut rows,
+            max_chars,
+            max_source_bytes,
+        )?;
         Ok(rows)
     }
 
@@ -2839,7 +2857,8 @@ impl CompositeReaders {
                 documents.push(None);
                 continue;
             }
-            let document = self.read_source_fields(
+            let document = Self::read_source_fields(
+                &self.lexical,
                 cx,
                 &snapshot,
                 field_ids,
@@ -2861,7 +2880,8 @@ impl CompositeReaders {
         doc_id: &str,
         remaining_bytes: &mut usize,
     ) -> SearchResult<IndexableDocument> {
-        self.read_source_fields(
+        Self::read_source_fields(
+            &self.lexical,
             cx,
             snapshot,
             field_ids,
@@ -2872,7 +2892,7 @@ impl CompositeReaders {
     }
 
     fn read_source_fields(
-        &self,
+        lexical: &QuillSnapshotIndex,
         cx: &Cx,
         snapshot: &KeeperSnapshot,
         field_ids: [u16; 4],
@@ -2889,15 +2909,14 @@ impl CompositeReaders {
             checkpoint(cx, "native_ann.generation.source_field")?;
             let bytes = match content {
                 SourceContent::DeferredExcerpt if field_id == field_ids[1] => continue,
-                SourceContent::Prefix(chars) if field_id == field_ids[1] => {
-                    self.lexical.stored_text_prefix_bounded(
+                SourceContent::Prefix(chars) if field_id == field_ids[1] => lexical
+                    .stored_text_prefix_bounded(
                         field_id,
                         resolved.global_docid,
                         chars,
                         *remaining_bytes,
-                    )
-                }
-                _ => self.lexical.stored_field_value_bounded(
+                    ),
+                _ => lexical.stored_field_value_bounded(
                     field_id,
                     resolved.global_docid,
                     *remaining_bytes,

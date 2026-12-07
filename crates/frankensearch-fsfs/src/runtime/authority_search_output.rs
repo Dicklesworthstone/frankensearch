@@ -3,11 +3,10 @@
 
 use std::io::Write;
 
-use frankensearch::native_ann::NativeGenerationSnapshot;
 use frankensearch_core::SearchResult;
 
 use super::super::sha256_digest_hex;
-use super::{AuthorityPage, refused};
+use super::{AuthorityPage, AuthorityRead, refused};
 use crate::adapters::format_emitter::{
     collect_query_terms, detect_terminal_width, focused_preview, terminal_safe, write_csv_row,
     write_err,
@@ -23,14 +22,13 @@ struct Selection {
 }
 
 impl Selection {
-    fn from_snapshot(snapshot: &NativeGenerationSnapshot) -> Self {
+    fn from_snapshot(snapshot: AuthorityRead<'_>) -> Self {
         let authority = snapshot.authority();
-        let retained = snapshot.retained_snapshot();
         Self {
             sequence: authority.sequence,
-            generation: retained.manifest().generation().sequence,
+            generation: snapshot.generation(),
             authority_sha256: sha256_digest_hex(authority.fingerprint()),
-            head_sha256: retained
+            head_sha256: snapshot
                 .selected_history_of()
                 .map(|head| sha256_digest_hex(head.fingerprint())),
         }
@@ -39,7 +37,7 @@ impl Selection {
 
 pub(super) fn write_table(
     page: &AuthorityPage,
-    snapshot: &NativeGenerationSnapshot,
+    snapshot: AuthorityRead<'_>,
     elapsed_ms: u64,
     writer: &mut impl Write,
 ) -> SearchResult<()> {
@@ -67,6 +65,9 @@ pub(super) fn write_table(
         selection.sequence, selection.authority_sha256
     )
     .map_err(write_err)?;
+    if matches!(snapshot, AuthorityRead::Keywords(..)) {
+        writeln!(writer, "Authenticated source-only BM25").map_err(write_err)?;
+    }
     if let Some(head) = selection.head_sha256 {
         writeln!(writer, "Authenticated by {head}").map_err(write_err)?;
     }
@@ -74,7 +75,7 @@ pub(super) fn write_table(
         writeln!(
             writer,
             "Eligible documents  {eligible} of {}",
-            snapshot.metadata().total_documents
+            snapshot.total_documents()
         )
         .map_err(write_err)?;
     }
@@ -134,7 +135,7 @@ pub(super) fn write_table(
 
 pub(super) fn write_csv(
     page: &AuthorityPage,
-    snapshot: &NativeGenerationSnapshot,
+    snapshot: AuthorityRead<'_>,
     writer: &mut impl Write,
 ) -> SearchResult<()> {
     write_csv_row(

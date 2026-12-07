@@ -587,9 +587,16 @@ impl CliInput {
         {
             Some("authority receipt, work directory and input paths must be nonempty")
         } else if self.authority_mode.as_deref().is_some_and(|mode| {
-            !matches!(mode, "lexical" | "fast" | "quality" | "full" | "partial")
+            !matches!(
+                mode,
+                "lexical" | "source-only" | "fast" | "quality" | "full" | "partial"
+            )
         }) {
-            Some("--authority-mode expects lexical|fast|quality|full|partial")
+            Some("--authority-mode expects lexical|source-only|fast|quality|full|partial")
+        } else if self.authority_mode.as_deref() == Some("source-only")
+            && self.authority_current_receipt.is_some()
+        {
+            Some("source-only keyword search requires the current authority receipt")
         } else if self.authority_max_image_bytes == Some(0)
             || self.authority_max_source_bytes == Some(0)
         {

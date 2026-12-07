@@ -30,6 +30,8 @@ use super::{
 };
 use crate::{Cx, IndexableDocument, LexicalRead, ScoredResult, SearchResult};
 
+mod keyword_display;
+
 /// Authenticated source from an explicitly selected, possibly damaged generation.
 ///
 /// The fixed-authority capability authenticates the exact metadata and lexical

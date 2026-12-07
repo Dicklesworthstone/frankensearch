@@ -31103,7 +31103,8 @@ Search flags: --limit/-l <n|all> --filter \"lang:rust path:src\" --fast-only --q
               --authority-receipt PATH selects one trusted native fixed-authority generation for search, status, doctor, append-batch, delete, export, fetch, recover or rollback.
               Add --authority-current-receipt HEAD to read an authenticated ancestor with search, status, doctor, export or fetch.
               Authority status verifies component admission; doctor also validates every retained source document without loading models.
-              --authority-mode lexical|fast|quality|full|partial selects its query tier; default follows the receipt (partial defaults to fast).
+              --authority-mode lexical|source-only|fast|quality|full|partial selects its query tier; default follows the receipt (partial defaults to fast).
+              source-only authenticates the current Quill source for BM25 when a vector or ANN image is unavailable.
               --authority-max-image-bytes N (default 268435456) and --authority-max-source-bytes N (default 16777216) bound admission and hydration.
               Native receipt search returns the final page, or emits live phases with --stream --format jsonl|toon.
               Full and partial streams flush fast hits before loading quality. Each phase uses the same retained generation.

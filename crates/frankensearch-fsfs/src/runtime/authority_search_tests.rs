@@ -1317,6 +1317,97 @@ fn authority_search_reads_authenticated_history_with_one_total_budget() {
 }
 
 #[test]
+fn current_source_keywords_keep_filesystem_search_available_after_vector_loss() {
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Fast).await;
+        let snapshot = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+        let no_model = |_| -> std::future::Ready<SearchResult<Arc<dyn Embedder>>> {
+            panic!("authenticated source search cannot load an embedding model")
+        };
+        let mut runtime = fixture.runtime(Some("lexical"), "retry", 1);
+        runtime.cli_input.filter = Some("path:ordinary".to_owned());
+        runtime.cli_input.overrides.explain = Some(true);
+        let mut output = Vec::new();
+        runtime
+            .run_authority_search_with_writer_and_loader(&cx, &mut output, no_model)
+            .await
+            .unwrap();
+        let healthy = payload(&output);
+        let vector = fixture
+            .receipt
+            .root
+            .join(&snapshot.metadata().vector_artifacts[0].path);
+        fs::rename(vector, fixture.parent.path().join("lost-vector")).unwrap();
+        output.clear();
+        assert!(
+            runtime
+                .run_authority_search_with_writer_and_loader(&cx, &mut output, no_model)
+                .await
+                .is_err()
+        );
+        assert!(output.is_empty());
+        runtime.cli_input.authority_mode = Some("source-only".to_owned());
+        runtime
+            .run_authority_search_with_writer_and_loader(&cx, &mut output, no_model)
+            .await
+            .unwrap();
+        let recovered = payload(&output);
+        assert_eq!(recovered["authority"], healthy["authority"]);
+        assert_eq!(recovered["results"], healthy["results"]);
+        assert_eq!(recovered["scope"]["eligible_documents"], 1);
+        assert_eq!(recovered["results"][0]["doc_id"], "ordinary");
+        assert_eq!(recovered["results"][0]["title"], "retained ordinary");
+        assert!(
+            recovered["results"][0]["snippet"]
+                .as_str()
+                .unwrap()
+                .contains("retry")
+        );
+        assert_eq!(recovered["source_admission"], "authenticated_source_only");
+        assert_eq!(recovered["semantic_components_verified"], false);
+        runtime.cli_input.stream = true;
+        runtime.cli_input.format = OutputFormat::Jsonl;
+        output.clear();
+        runtime
+            .run_authority_search_with_writer_and_loader(&cx, &mut output, no_model)
+            .await
+            .unwrap();
+        let stream: Vec<serde_json::Value> = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            stream
+                .iter()
+                .any(|frame| frame["native_authority"]["source_admission"]
+                    == "authenticated_source_only")
+        );
+        assert_eq!(stream.last().unwrap()["event"], "terminal");
+        runtime.cli_input.stream = false;
+        runtime.cli_input.format = OutputFormat::Json;
+        runtime.cli_input.authority_max_source_bytes = Some(1);
+        output.clear();
+        assert!(
+            runtime
+                .run_authority_search_with_writer_and_loader(&cx, &mut output, no_model)
+                .await
+                .is_err()
+        );
+        assert!(output.is_empty());
+        runtime.cli_input.authority_max_source_bytes = None;
+        runtime.cli_input.authority_current_receipt = Some(fixture.receipt_path.clone());
+        assert!(
+            runtime
+                .run_authority_search_with_writer_and_loader(&cx, &mut output, no_model)
+                .await
+                .is_err()
+        );
+        assert!(output.is_empty());
+    });
+}
+
+#[test]
 fn authority_search_refuses_receipt_and_image_budget_before_loading_models() {
     run_test_with_cx(|cx| async move {
         let fixture = Fixture::new(&cx, Topology::Fast).await;
