@@ -4,6 +4,8 @@
 //! decodes every retained source document under an aggregate payload budget.
 //! Export serializes that authenticated inventory for a later replacement.
 //! Fetch materializes only the stored fields of one exact retained document.
+//! Current export and fetch can admit authenticated source independently of
+//! vector and ANN availability.
 //! These operations never discover a legacy catalog, load models, infer vectors,
 //! write an explanation or cache, repair artifacts, or change the selection.
 
@@ -339,19 +341,32 @@ impl FsfsRuntime {
         let context = cx.clone();
         let fetch = move || {
             let receipt = NativeGenerationReceipt::read(&path)?;
-            let (_root, snapshot) =
-                receipt.open_read_selection(&context, current.as_deref(), max_image_bytes)?;
-            let document = snapshot.source_document(&context, window.doc_id(), max_source_bytes)?;
+            let (document, selected_history_of_sha256) = if current.is_some() {
+                let (_root, snapshot) =
+                    receipt.open_read_selection(&context, current.as_deref(), max_image_bytes)?;
+                let document =
+                    snapshot.source_document(&context, window.doc_id(), max_source_bytes)?;
+                let history = snapshot
+                    .retained_snapshot()
+                    .selected_history_of()
+                    .map(|head| sha256_digest_hex(head.fingerprint()));
+                (document, history)
+            } else {
+                let document = receipt.current_source_document(
+                    &context,
+                    window.doc_id(),
+                    max_image_bytes,
+                    max_source_bytes,
+                )?;
+                (document, None)
+            };
             let envelope = OutputEnvelope::success(
                 AuthorityFetch {
                     schema: "fsfs.native-authority-fetch.v1",
                     source: "retained_snapshot",
-                    generation: snapshot.retained_snapshot().manifest().generation(),
-                    authority_sha256: sha256_digest_hex(snapshot.authority().fingerprint()),
-                    selected_history_of_sha256: snapshot
-                        .retained_snapshot()
-                        .selected_history_of()
-                        .map(|head| sha256_digest_hex(head.fingerprint())),
+                    generation: receipt.generation,
+                    authority_sha256: sha256_digest_hex(receipt.authority()?.fingerprint()),
+                    selected_history_of_sha256,
                     document: window.resolve(document.as_ref())?,
                 },
                 meta_for_format("fetch", format),

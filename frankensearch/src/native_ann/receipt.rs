@@ -769,11 +769,42 @@ impl NativeGenerationReceipt {
         max_image_bytes: usize,
         max_source_bytes: usize,
     ) -> SearchResult<Vec<IndexableDocument>> {
+        self.with_current_source(cx, max_image_bytes, |source| {
+            source.source_documents(cx, max_source_bytes)
+        })
+    }
+
+    /// Read one exact document from the authenticated current source.
+    ///
+    /// The same image and membership admission as current source export
+    /// applies. Only this document's stored fields consume the source budget.
+    ///
+    /// # Errors
+    /// Refuses stale or invalid selections, invalid source, unproven legacy
+    /// partial membership, insufficient budgets, and cancellation.
+    pub fn current_source_document(
+        &self,
+        cx: &Cx,
+        id: &str,
+        max_image_bytes: usize,
+        max_source_bytes: usize,
+    ) -> SearchResult<Option<IndexableDocument>> {
+        self.with_current_source(cx, max_image_bytes, |source| {
+            source.source_document(cx, id, max_source_bytes)
+        })
+    }
+
+    fn with_current_source<T>(
+        &self,
+        cx: &Cx,
+        max_image_bytes: usize,
+        read: impl FnOnce(&NativeGenerationSource) -> SearchResult<T>,
+    ) -> SearchResult<T> {
         self.validate()?;
         checkpoint(cx)?;
         let root = admit_root(&self.root)?;
         match self.open_recovery_source_on_root(cx, &root, max_image_bytes) {
-            Ok(source) => source.source_documents(cx, max_source_bytes),
+            Ok(source) => read(&source),
             Err(SearchError::InvalidConfig {
                 ref field,
                 ref value,
@@ -785,7 +816,7 @@ impl NativeGenerationReceipt {
                 // Only missing legacy coverage evidence authorizes a second
                 // open. It still proves the same exact head and generation.
                 let vectors = self.open_recovery_vectors_on_root(cx, &root, max_image_bytes)?;
-                vectors.source().source_documents(cx, max_source_bytes)
+                read(vectors.source())
             }
             Err(error) => Err(error),
         }
