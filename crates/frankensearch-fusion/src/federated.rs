@@ -25,12 +25,6 @@ use crate::searcher::{
 
 const DEFAULT_FEDERATED_RRF_K: f64 = 60.0;
 
-#[derive(Debug, Clone, Copy)]
-enum FederatedSearchMode {
-    Progressive,
-    QualityOnly,
-}
-
 /// Fusion methods supported by [`FederatedSearcher`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FederatedFusion {
@@ -490,7 +484,7 @@ impl FederatedSearcher {
             cx,
             query,
             limit,
-            FederatedSearchMode::Progressive,
+            SearchExecutionMode::Progressive,
             filter_fn,
             text_fn,
         )
@@ -610,19 +604,27 @@ impl FederatedSearcher {
             cx,
             query,
             limit,
-            FederatedSearchMode::QualityOnly,
+            SearchExecutionMode::QualityOnly,
             filter_fn,
             text_fn,
         )
         .await
     }
 
-    async fn search_with_mode<'filter, F, P>(
+    /// Search each participating shard with the same request-level semantic mode.
+    /// The filter and text providers receive the shard name. Fast-only and quality-only
+    /// requests admit the selected producer on each shard even when no hits are requested.
+    /// The configured coverage policy governs shard failures.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::search_with_index_filter`] and [`Self::search_quality_only`].
+    pub async fn search_with_mode<'filter, F, P>(
         &self,
         cx: &Cx,
         query: &str,
         limit: usize,
-        mode: FederatedSearchMode,
+        mode: SearchExecutionMode,
         filter_fn: P,
         text_fn: F,
     ) -> SearchResult<FederatedResponse>
@@ -632,7 +634,7 @@ impl FederatedSearcher {
     {
         cancellation_checkpoint(cx, "federated_admission")?;
         if self.indices.is_empty()
-            || (matches!(mode, FederatedSearchMode::Progressive)
+            || (matches!(mode, SearchExecutionMode::Progressive)
                 && (query.is_empty() || limit == 0))
         {
             return Ok(FederatedResponse {
@@ -685,7 +687,7 @@ impl FederatedSearcher {
         query: &str,
         per_index_limit: usize,
         timeout_budget: Duration,
-        mode: FederatedSearchMode,
+        mode: SearchExecutionMode,
         filter_fn: &P,
         text_fn: &F,
     ) -> SearchResult<(Vec<ShardResult>, FederatedCoverage)>
@@ -739,17 +741,13 @@ impl FederatedSearcher {
                                 refinement_error = Some(error.diagnostic_code());
                             }
                         };
-                        let execution_mode = match mode {
-                            FederatedSearchMode::Progressive => SearchExecutionMode::Progressive,
-                            FederatedSearchMode::QualityOnly => SearchExecutionMode::QualityOnly,
-                        };
                         let future = Box::pin(searcher.search_with_filter_state(
                             cx,
                             query,
                             per_index_limit,
                             shard_text,
                             on_phase,
-                            execution_mode,
+                            mode,
                             &mut request_filter,
                         ));
                         timeout(timeout_start, timeout_budget, future).await
@@ -3994,7 +3992,27 @@ mod tests {
             assert_same_federated_hits(&indexed_filtered.hits, &filtered.hits);
             assert_eq!(filter_calls.load(Ordering::Relaxed), 1);
             assert_eq!(fast_calls.load(Ordering::SeqCst), 0);
-            assert!(quality_calls.load(Ordering::SeqCst) > 0);
+            let previous_quality_calls = quality_calls.load(Ordering::SeqCst);
+            assert!(previous_quality_calls > 0);
+
+            let fast = federated
+                .search_with_mode(
+                    &cx,
+                    query,
+                    1,
+                    SearchExecutionMode::FastOnly,
+                    |_| None,
+                    |_, _| None,
+                )
+                .await
+                .unwrap();
+            assert!(fast.coverage.is_complete());
+            assert_eq!(fast.hits.len(), 1);
+            assert_eq!(fast.hits[0].result.doc_id, "fast-winner");
+            assert!(fast.hits[0].result.fast_score.is_some());
+            assert!(fast.hits[0].result.quality_score.is_none());
+            assert!(fast_calls.load(Ordering::SeqCst) > 0);
+            assert_eq!(quality_calls.load(Ordering::SeqCst), previous_quality_calls);
         });
     }
 
