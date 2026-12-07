@@ -1880,6 +1880,8 @@ impl HybridIndexParts {
     /// Construct a searcher with the reopened lexical arm and all available
     /// semantic tiers. The searcher inherits the index's configuration.
     /// Producer admission runs before this returns and again for each query.
+    /// For an unstamped legacy tier, construction also checks a concrete
+    /// stored model ID against the configured producer's operational ID.
     ///
     /// # Errors
     ///
@@ -3781,6 +3783,10 @@ mod tests {
                 parts.clone().into_searcher(&cx, &wrong),
                 Err(SearchError::InvalidConfig { .. })
             ));
+            let mut renamed = IdentityStubEmbedder::new("identity-fast", 4);
+            renamed.id = "new-display-id";
+            let same_producer = EmbedderStack::from_parts(Arc::new(renamed), stack.quality_arc());
+            parts.clone().into_searcher(&cx, &same_producer).unwrap();
             parts.into_searcher(&cx, &stack).unwrap();
         });
     }
@@ -7346,6 +7352,29 @@ mod tests {
                     found: 3
                 })
             ));
+            for (fast, quality, field) in [
+                (
+                    "different-fast",
+                    "stub-quality",
+                    "search_activation.fast.producer_id",
+                ),
+                ("", "stub-quality", "search_activation.fast.producer_id"),
+                (
+                    "stub-fast",
+                    "different-quality",
+                    "search_activation.quality.producer_id",
+                ),
+            ] {
+                let wrong = EmbedderStack::from_parts(
+                    Arc::new(StubEmbedder { id: fast, dim: 4 }),
+                    Some(Arc::new(StubEmbedder { id: quality, dim: 4 })),
+                );
+                assert!(matches!(
+                    parts.clone().into_searcher(&cx, &wrong),
+                    Err(SearchError::InvalidConfig { field: actual, .. }) if actual == field
+                ));
+            }
+            parts.clone().into_searcher(&cx, &stub_stack()).unwrap();
             let lexical = parts.lexical.expect("lexical arm must be attached");
             let hits = lexical.search(&cx, "Alpha", 5).await.unwrap();
             assert!(!hits.is_empty(), "trait-object search must answer");
