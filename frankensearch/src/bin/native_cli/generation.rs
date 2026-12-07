@@ -3641,24 +3641,37 @@ fn fetch(cx: &Cx, options: &Options, output: &mut impl Write) -> Result<()> {
     let receipt = Receipt::read(&options.receipt)?;
     // Fresh-process admission must select this exact receipt. Never follow a
     // newer authority, load a model, or interpret the document ID as a path.
-    let (_, snapshot) = open_read_selection(
-        cx,
-        &receipt,
-        options.current_receipt.as_deref(),
-        options.max_image_bytes,
-    )?;
-    let document = snapshot.source_document(cx, window.doc_id(), options.max_source_bytes)?;
     let mut response = serde_json::json!({
         "schema": SCHEMA, "event": "terminal", "operation": "fetch",
         "status": "complete", "ok": true, "partial_results": false,
         "request": 1, "id": null, "seq": 0,
-        "authority": snapshot.authority().canonical_bytes().as_slice(),
-        "generation": snapshot.retained_snapshot().manifest().generation(),
-        "tier": snapshot.tier(), "profile": receipt.profile,
-        "source": "retained_snapshot",
+        "authority": receipt.authority, "generation": receipt.generation,
+        "tier": receipt.tier, "profile": receipt.profile, "source": "retained_snapshot",
     });
-    annotate_snapshot_retrieval(&mut response, &snapshot, None);
-    annotate_selection(&mut response, &snapshot);
+    let document = match open_read_selection(
+        cx,
+        &receipt,
+        options.current_receipt.as_deref(),
+        options.max_image_bytes,
+    ) {
+        Ok((_, snapshot)) => {
+            annotate_snapshot_retrieval(&mut response, &snapshot, None);
+            annotate_selection(&mut response, &snapshot);
+            snapshot.source_document(cx, window.doc_id(), options.max_source_bytes)?
+        }
+        Err(_) if options.current_receipt.is_none() => {
+            // Admitting the current source separately proves the same exact head,
+            // identities and live set. No retrieval tier is certified here.
+            response["source_admission"] = serde_json::json!("authenticated_source_only");
+            receipt.current_source_document(
+                cx,
+                window.doc_id(),
+                options.max_image_bytes,
+                options.max_source_bytes,
+            )?
+        }
+        Err(error) => return Err(error),
+    };
     if options.filter.is_some() {
         response["scope"] = serde_json::json!({ "filtered": true });
     }
