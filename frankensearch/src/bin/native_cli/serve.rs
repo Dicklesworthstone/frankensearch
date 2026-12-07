@@ -18,7 +18,7 @@ use super::{
 pub(super) mod activation;
 
 #[path = "warm_update.rs"]
-mod warm_update;
+pub(super) mod warm_update;
 
 #[path = "model_migration.rs"]
 mod model_migration;

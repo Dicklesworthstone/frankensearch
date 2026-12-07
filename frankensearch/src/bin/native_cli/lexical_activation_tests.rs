@@ -219,10 +219,9 @@ fn cancellation_refuses_activation_and_a_lost_acknowledgement_keeps_the_installe
         let receipt = root.path().join("new.json");
         save_selection(&selection, &receipt).unwrap();
         let request = activate("switch", &receipt, old);
-        let allowed = serve::ActivationPermission::Enabled;
         let control: Control = serde_json::from_value(request.clone()).unwrap();
         cx.set_cancel_requested(true);
-        let cancelled = index.apply_control(&cx, &control, allowed).await;
+        let cancelled = index.apply_control(&cx, &control, true).await;
         cx.set_cancel_requested(false);
         assert!(cancelled.is_err());
         assert_eq!(index.generation, old);
@@ -235,7 +234,10 @@ fn cancellation_refuses_activation_and_a_lost_acknowledgement_keeps_the_installe
         let result = run_opened(
             &cx,
             &mut index,
-            allowed,
+            serve::Controls {
+                activation: true,
+                updates: false,
+            },
             &mut input,
             &mut output,
             10,

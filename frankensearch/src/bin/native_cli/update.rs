@@ -17,7 +17,7 @@ use super::{
 };
 
 #[path = "keyword_update.rs"]
-mod keyword_update;
+pub(super) mod keyword_update;
 
 pub type Edits = BTreeMap<String, Option<IndexableDocument>>;
 
@@ -131,7 +131,7 @@ pub fn remove_omitted_documents(
     remove_omitted_source(cx, cohort_documents(index), edits)
 }
 
-fn remove_omitted_source<'a>(
+pub(super) fn remove_omitted_source<'a>(
     cx: &Cx,
     documents: impl IntoIterator<Item = &'a IndexableDocument>,
     edits: &mut Edits,
@@ -143,7 +143,7 @@ fn remove_omitted_source<'a>(
     Ok(())
 }
 
-fn cohort_documents<'a>(
+pub(super) fn cohort_documents<'a>(
     index: cohort::Index<'a>,
 ) -> Box<dyn Iterator<Item = &'a IndexableDocument> + 'a> {
     match index {

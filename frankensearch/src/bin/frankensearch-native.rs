@@ -99,7 +99,8 @@ const HELP: &str = "frankensearch-native: native HNSW + FSVI v2 + Quill\n\n\
          [--allow-model-migration (sealed model replacement or quality completion)]\n\
          [--reranker-dir DIR] [--rerank-window N]\n\
          [--query-cache-entries N (0..1024 per model, default 0)]\n\
-         [--lexical-only (model-free; --allow-activation enables receipt switching)]\n\n\
+         [--lexical-only (model-free; --allow-activation enables receipt switching;\n\
+           --allow-updates permits edits to standalone keyword receipts)]\n\n\
   update --receipt OLD_JSON --index-dir NEW_DIR --new-receipt NEW_JSON\n\
          [--input JSONL] [--replace-source] [--lexical-only | --model-dir DIR] [--batch-size N]\n\
          [--shard-size N (required for sharded receipts)]\n\n\
@@ -450,7 +451,6 @@ impl Options {
                 "--mode",
                 "--reranker-dir",
                 "--rerank-window",
-                "--allow-updates",
                 "--allow-model-migration",
                 "--full-query",
                 "--query-cache-entries",
@@ -459,7 +459,7 @@ impl Options {
             .any(|flag| seen.contains(*flag))
         {
             return Err(bad(
-                "--lexical-only cannot be combined with vector, model, reranking, or serving write options",
+                "--lexical-only cannot be combined with vector, model, reranking, or model-migration options",
             ));
         }
         options.quality.validate_usage(!options.fast_only)?;

@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use super::serve::activation::{Request as Control, read_successor};
-use super::serve::source;
+use super::serve::{source, warm_update};
 use frankensearch::native_ann::builder::NativeHybridReopenLimits;
 use frankensearch::native_ann::builder::sharded::{
     NativeBuiltShardedHybridIndex, NativeShardedHybridReopenLimits,
@@ -56,8 +56,9 @@ pub(super) async fn build(
     })
 }
 
-struct Opened {
-    generation: ArtifactGenerationIdentityV1,
+pub(super) struct Opened {
+    keyword_directory: Option<std::path::PathBuf>,
+    pub(super) generation: ArtifactGenerationIdentityV1,
     reader: QuillSearchIndex,
     documents: Vec<IndexableDocument>,
     layout: &'static str,
@@ -76,19 +77,20 @@ pub(super) async fn verified_documents(cx: &Cx, selection: &Selection) -> Result
 }
 
 impl Opened {
-    async fn open(cx: &Cx, selection: &Selection) -> Result<Self> {
+    pub(super) async fn open(cx: &Cx, selection: &Selection) -> Result<Self> {
         checkpoint(cx)?;
         let expected = GenerationComponentReceiptV1 {
             byte_len: selection.snapshot.byte_len,
             sha256: selection.snapshot.sha256,
         };
-        let (generation, reader, documents, layout) = match selection.schema.as_str() {
+        let (generation, reader, documents, layout, keyword_directory) = match selection.schema.as_str() {
             super::KEYWORD_SELECTION_SCHEMA => {
+                let directory = std::fs::canonicalize(&selection.directory)?;
                 let (generation, reader, documents) = frankensearch::native_ann::builder::keyword::open_selected(
                     cx, &selection.directory, &expected, limits(),
                 )
                 .await?;
-                (generation, reader, documents, "keyword")
+                (generation, reader, documents, "keyword", Some(directory))
             }
             SELECTION_SCHEMA => {
                 let limits = limits();
@@ -100,7 +102,7 @@ impl Opened {
                         limits,
                     )
                     .await?;
-                (generation, reader, documents, "single")
+                (generation, reader, documents, "single", None)
             }
             sharded::SELECTION_SCHEMA => {
                 let mut limits = NativeShardedHybridReopenLimits::default();
@@ -117,7 +119,7 @@ impl Opened {
                         limits,
                     )
                     .await?;
-                (generation, reader, documents, "sharded")
+                (generation, reader, documents, "sharded", None)
             }
             _ => {
                 return Err(bad(
@@ -132,6 +134,7 @@ impl Opened {
         }
         checkpoint(cx)?;
         Ok(Self {
+            keyword_directory,
             generation,
             reader,
             documents,
@@ -139,15 +142,19 @@ impl Opened {
         })
     }
 
+    pub(super) fn keyword_source(&self) -> Option<(&std::path::Path, &[IndexableDocument])> {
+        self.keyword_directory.as_deref().map(|path| (path, self.documents.as_slice()))
+    }
+
     async fn apply_control(
         &mut self,
         cx: &Cx,
         request: &Control,
-        activation: serve::ActivationPermission,
+        allow_activation: bool,
     ) -> Result<()> {
         serve::validate_id(request.id())?;
         if let Control::Activate { receipt, expected_generation, .. } = request {
-            if activation != serve::ActivationPermission::Enabled {
+            if !allow_activation {
                 return Err(bad("activation is disabled; start serve with --allow-activation"));
             }
             checkpoint(cx)?;
@@ -463,6 +470,7 @@ enum Message {
     Search(serve::Request),
     Fetch(source::Request),
     Control(Control),
+    Update(warm_update::Request),
 }
 
 pub async fn serve_with_io<R: BufRead, W: Write>(
@@ -472,9 +480,9 @@ pub async fn serve_with_io<R: BufRead, W: Write>(
     output: &mut W,
 ) -> Result<()> {
     checkpoint(cx)?;
-    if options.allow_updates || options.allow_model_migration {
+    if options.allow_model_migration {
         return Err(bad(
-            "keyword-only serving does not accept index writes or model migrations",
+            "keyword-only serving does not accept model migrations",
         ));
     }
     let selection = Selection::read(&options.receipt)?;
@@ -484,7 +492,10 @@ pub async fn serve_with_io<R: BufRead, W: Write>(
     run_opened(
         cx,
         &mut index,
-        options.activation,
+        serve::Controls {
+            activation: options.activation == serve::ActivationPermission::Enabled,
+            updates: options.allow_updates,
+        },
         input,
         output,
         options.limit,
@@ -496,18 +507,18 @@ pub async fn serve_with_io<R: BufRead, W: Write>(
 
 fn describe(
     index: &Opened,
-    activation: serve::ActivationPermission,
+    controls: serve::Controls,
     base_filter: Option<&filter::Filter>,
     policy: &query::Policy,
 ) -> serde_json::Value {
-    let enabled = activation == serve::ActivationPermission::Enabled;
+    let updates = controls.updates && index.keyword_source().is_some();
     serde_json::json!({
         "schema": SCHEMA, "ok": true, "generation": index.generation,
         "documents": index.documents.len(), "source_layout": index.layout,
         "retrieval": "lexical", "semantic_components_verified": false,
-        "selection_policy": if enabled { "explicit_activation" } else { "fixed_snapshot" },
-        "activation_enabled": enabled, "activation_scope": "process_local",
-        "updates_enabled": false, "default_filter_applied": base_filter.is_some(),
+        "selection_policy": if controls.activation { "explicit_activation" } else if updates { "explicit_updates" } else { "fixed_snapshot" },
+        "activation_enabled": controls.activation, "activation_scope": "process_local",
+        "updates_enabled": updates, "updates_granted": controls.updates, "default_filter_applied": base_filter.is_some(),
         "maximum_timeout_ms": policy.maximum_ms(),
         "source_fetch_supported": true,
         "source_fetch_max_documents": source::MAX_DOCUMENTS,
@@ -520,7 +531,7 @@ fn describe(
 async fn run_opened<R: BufRead, W: Write>(
     cx: &Cx,
     index: &mut Opened,
-    activation: serve::ActivationPermission,
+    controls: serve::Controls,
     input: &mut R,
     output: &mut W,
     default_limit: usize,
@@ -534,7 +545,7 @@ async fn run_opened<R: BufRead, W: Write>(
     if let Some(filter) = base_filter {
         filter.validate()?;
     }
-    let mut ready = describe(index, activation, base_filter, policy);
+    let mut ready = describe(index, controls, base_filter, policy);
     ready["event"] = serde_json::json!("ready");
     emit(output, &ready)?;
     let mut record = Vec::new();
@@ -551,12 +562,15 @@ async fn run_opened<R: BufRead, W: Write>(
                     "event": "terminal", "ok": false, "status": "failed",
                     "partial_results": false, "retrieval": "lexical",
                     "semantic_components_verified": false,
-                    "error": format!("invalid keyword request ({:?} at column {}); expected a keyword search, fetch, status or activate operation", error.classify(), error.column()),
+                    "error": format!("invalid keyword request ({:?} at column {}); expected a keyword search, fetch, status, update or activate operation", error.classify(), error.column()),
                 }))?;
                 continue;
             }
         };
         match message {
+            Message::Update(request) => {
+                warm_update::execute_keyword(index, cx, request, ordinal, controls.updates, output).await?;
+            }
             Message::Fetch(request) => {
                 // Share the hybrid server's complete source protocol and byte
                 // limits, using this already-admitted model-free source owner.
@@ -591,9 +605,9 @@ async fn run_opened<R: BufRead, W: Write>(
             }
             Message::Control(control) => {
                 let previous = index.generation;
-                let mut payload = match index.apply_control(cx, &control, activation).await {
+                let mut payload = match index.apply_control(cx, &control, controls.activation).await {
                     Ok(()) => {
-                        let mut status = describe(index, activation, base_filter, policy);
+                        let mut status = describe(index, controls, base_filter, policy);
                         status["status"] = serde_json::json!("complete");
                         status
                     }

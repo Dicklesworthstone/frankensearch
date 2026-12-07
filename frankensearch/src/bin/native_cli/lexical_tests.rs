@@ -161,13 +161,6 @@ fn explicit_keyword_policy_rejects_semantic_options_instead_of_ignoring_them() {
     }
     for args in [
         vec![
-            "serve",
-            "--receipt",
-            "r",
-            "--lexical-only",
-            "--allow-updates",
-        ],
-        vec![
             "index",
             "--receipt",
             "r",
@@ -532,6 +525,7 @@ fn keyword_boolean_exclusions_and_normalized_query_bounds_use_real_quill() {
         writer.index_documents(&cx, &documents).await.unwrap();
         writer.commit(&cx).await.unwrap();
         let index = Opened {
+            keyword_directory: None,
             generation: ArtifactGenerationIdentityV1::new(1, [38; 16]).unwrap(),
             reader: QuillSearchIndex::open(&cx, &path, frankensearch_quill::QuillConfig::default())
                 .await
@@ -842,7 +836,7 @@ fn keyword_server_policy_is_explicit_read_only_and_model_free() {
         vec!["--quality-model-dir", "missing"],
         vec!["--reranker-dir", "missing"],
         vec!["--rerank-window", "10"],
-        vec!["--allow-updates"],
+        vec!["--allow-model-migration"],
         vec!["--stream"],
         vec!["--lexical-only"],
     ] {
@@ -1097,7 +1091,7 @@ fn keyword_server_deadlines_cannot_be_widened_and_expired_queries_do_not_poison_
         run_opened(
             &cx,
             &mut index,
-            serve::ActivationPermission::Disabled,
+            serve::Controls::default(),
             &mut keyword_input(&[
                 serde_json::json!({"query":"common", "id":"wide", "timeout_ms":100}),
                 serde_json::json!({"query":"common", "id":"short", "timeout_ms":1}),
@@ -1162,7 +1156,7 @@ fn keyword_server_broken_delivery_stops_before_reading_another_request() {
                 run_opened(
                     &cx,
                     &mut index,
-                    serve::ActivationPermission::Disabled,
+                    serve::Controls::default(),
                     &mut input,
                     &mut output,
                     100,
@@ -1254,3 +1248,6 @@ fn shared_request_reader_bounds_allocation_and_leaves_oversized_or_post_quit_inp
 
 #[path = "lexical_activation_tests.rs"]
 mod activation_tests;
+
+#[path = "lexical_warm_update_tests.rs"]
+mod warm_update_tests;

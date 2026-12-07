@@ -1,8 +1,10 @@
 //! Build a successor of a receipt-selected keyword index from its authenticated
 //! documents. The predecessor stays readable throughout the update.
 
+use std::borrow::Cow;
+
 use super::{Edits, remove_omitted_source, update_checkpoint, validate_final_source};
-use crate::{Cx, Path, Result, Selection, bad, lexical, new_generation};
+use crate::{ArtifactGenerationIdentityV1, Cx, IndexableDocument, Path, Result, Selection, bad, lexical, new_generation};
 
 pub(super) async fn apply(
     cx: &Cx,
@@ -11,7 +13,7 @@ pub(super) async fn apply(
     mut edits: Edits,
     replace_source: bool,
 ) -> Result<(usize, Selection)> {
-    let mut documents = lexical::verified_documents(cx, previous).await?;
+    let documents = lexical::verified_documents(cx, previous).await?;
     if replace_source {
         remove_omitted_source(cx, &documents, &mut edits)?;
     }
@@ -23,13 +25,29 @@ pub(super) async fn apply(
         .ok_or_else(|| bad("generation sequence exhausted"))?;
     let generation = new_generation(sequence)?;
     let edited_ids = edits.len();
-    // Move the original bodies directly into the builder, keeping unchanged
-    // titles and metadata. Every final upsert replaces the entire old row.
-    documents.retain(|previous| !edits.contains_key(&previous.id));
+    let selection = build_successor(cx, directory, generation, documents.into_iter().map(Cow::Owned), edits).await?;
+    Ok((edited_ids, selection))
+}
+
+pub(crate) async fn build_successor<'a>(
+    cx: &Cx,
+    directory: &Path,
+    generation: ArtifactGenerationIdentityV1,
+    previous: impl Iterator<Item = Cow<'a, IndexableDocument>>,
+    edits: Edits,
+) -> Result<Selection> {
+    // One-shot updates transfer their source bodies. Warm updates copy only
+    // unchanged rows so the live predecessor remains intact on every failure.
+    let mut documents = Vec::new();
+    for document in previous {
+        update_checkpoint(cx)?;
+        if !edits.contains_key(&document.id) {
+            documents.push(document.into_owned());
+        }
+    }
     documents.extend(edits.into_values().flatten());
     update_checkpoint(cx)?;
-    let selection = lexical::build(cx, directory, generation, documents).await?;
-    Ok((edited_ids, selection))
+    lexical::build(cx, directory, generation, documents).await
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

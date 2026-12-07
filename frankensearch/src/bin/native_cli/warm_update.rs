@@ -20,7 +20,7 @@ const BATCH_SIZE: usize = 16;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Request {
+pub(crate) enum Request {
     Update {
         id: Option<String>,
         expected_generation: ArtifactGenerationIdentityV1,
@@ -40,7 +40,11 @@ struct UpdateInput {
 }
 
 impl UpdateInput {
-    fn into_edits(self, cx: &Cx, base: &live::Snapshot) -> Result<update::Edits> {
+    fn into_edits<'a>(
+        self,
+        cx: &Cx,
+        previous: impl IntoIterator<Item = &'a crate::IndexableDocument>,
+    ) -> Result<update::Edits> {
         match (self.changes, self.documents) {
             (Some(changes), None) => {
                 if changes.is_empty() || changes.len() > MAX_MUTATIONS {
@@ -61,7 +65,7 @@ impl UpdateInput {
                     let document = document.into_document(&mut ids)?;
                     edits.insert(document.id.clone(), Some(document));
                 }
-                update::remove_omitted_documents(cx, base.index(), &mut edits)?;
+                update::remove_omitted_source(cx, previous, &mut edits)?;
                 Ok(edits)
             }
             _ => Err(bad(
@@ -120,6 +124,102 @@ fn validate_destination(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn destinations(old_root: &Path, directory: &Path, receipt: &Path) -> Result<(PathBuf, PathBuf)> {
+    validate_destination(directory)?;
+    validate_destination(receipt)?;
+    let directory = new_path(directory)?;
+    let receipt = new_path(receipt)?;
+    if directory.starts_with(old_root)
+        || receipt.starts_with(old_root)
+        || directory.starts_with(&receipt)
+        || receipt.starts_with(&directory)
+    {
+        return Err(bad(
+            "update destinations must be outside the predecessor and must not overlap",
+        ));
+    }
+    Ok((directory, receipt))
+}
+
+impl Progress {
+    fn admit(
+        &mut self,
+        expected: ArtifactGenerationIdentityV1,
+        current: ArtifactGenerationIdentityV1,
+    ) -> Result<()> {
+        expected.validate()?;
+        self.previous = Some(current);
+        if expected != current {
+            return Err(bad(
+                "expected_generation does not match the serving snapshot; no update started",
+            ));
+        }
+        Ok(())
+    }
+
+    fn successor(
+        &mut self,
+        expected: ArtifactGenerationIdentityV1,
+        receipt: &Path,
+    ) -> Result<ArtifactGenerationIdentityV1> {
+        let sequence = expected
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| bad("generation sequence exhausted"))?;
+        let generation = new_generation(sequence)?;
+        self.candidate = Some(generation);
+        self.receipt = Some(receipt.to_path_buf());
+        Ok(generation)
+    }
+
+    fn publish(&mut self, selection: &Selection, receipt: &Path) -> Result<()> {
+        self.stage = "writing_receipt";
+        self.receipt_state = "uncertain";
+        save_selection(selection, receipt)?;
+        self.receipt_state = "durable";
+        self.stage = "installing";
+        Ok(())
+    }
+
+    fn terminal(
+        &self,
+        result: Result<serde_json::Value>,
+        ordinal: u64,
+        id: Option<&str>,
+    ) -> serde_json::Value {
+        let mut payload = match result {
+            Ok(payload) => payload,
+            Err(error) => {
+                let mut payload = query::failure(error.as_ref());
+                payload["ok"] = serde_json::json!(false);
+                payload["stage"] = serde_json::json!(self.stage);
+                payload["previous_generation"] = serde_json::json!(self.previous);
+                payload["candidate_generation"] = serde_json::json!(self.candidate);
+                payload["receipt"] = serde_json::json!(self.receipt);
+                payload["receipt_state"] = serde_json::json!(self.receipt_state);
+                payload["saved_not_installed"] = serde_json::json!(self.receipt_state == "durable");
+                // Describes this request's effects, not a claim that no other owner
+                // changed the shared live handle while it was preparing the update.
+                payload["selection_changed"] = serde_json::json!(false);
+                payload
+            }
+        };
+        payload["schema"] = serde_json::json!(SCHEMA);
+        payload["event"] = serde_json::json!("terminal");
+        payload["operation"] = serde_json::json!("update");
+        payload["request"] = serde_json::json!(ordinal);
+        payload["id"] = serde_json::json!(id.filter(|id| validate_id(Some(id)).is_ok()));
+        payload["seq"] = serde_json::json!(0);
+        payload["partial_results"] = serde_json::json!(false);
+        payload["activation_scope"] = serde_json::json!("process_local");
+        payload
+    }
+}
+
+#[path = "warm_keyword_update.rs"]
+mod keyword;
+pub(crate) use keyword::execute as execute_keyword;
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare(
     base: &NativeHybridSnapshot,
@@ -149,42 +249,18 @@ async fn prepare_with_partition(
     progress: &mut Progress,
 ) -> Result<Prepared> {
     checkpoint(cx)?;
-    expected.validate()?;
-    progress.previous = Some(base.generation());
-    if expected != base.generation() {
-        return Err(bad(
-            "expected_generation does not match the serving snapshot; no update started",
-        ));
-    }
+    progress.admit(expected, base.generation())?;
     update::validate_partition_policy(matches!(base, live::Snapshot::Sharded(_)), shard_size)?;
     // Validate every operation, including overwritten entries, before touching
     // any path or starting a model. Final-cohort limits also apply to growth.
-    let edits = input.into_edits(cx, base)?;
+    let edits = input.into_edits(cx, update::cohort_documents(base.index()))?;
     let count = update::validate_final_cohort(cx, base.index(), &edits)?;
     if let Some(size) = shard_size {
         sharded::validate_size(size, count)?;
     }
-    validate_destination(directory)?;
-    validate_destination(receipt)?;
-    let directory = new_path(directory)?;
-    let receipt = new_path(receipt)?;
     let old_root = fs::canonicalize(update::source_directory(base.index()))?;
-    if directory.starts_with(&old_root)
-        || receipt.starts_with(&old_root)
-        || directory.starts_with(&receipt)
-        || receipt.starts_with(&directory)
-    {
-        return Err(bad(
-            "update destinations must be outside the predecessor and must not overlap",
-        ));
-    }
-    let sequence = expected
-        .sequence
-        .checked_add(1)
-        .ok_or_else(|| bad("generation sequence exhausted"))?;
-    let generation = new_generation(sequence)?;
-    progress.candidate = Some(generation);
-    progress.receipt = Some(receipt.clone());
+    let (directory, receipt) = destinations(&old_root, directory, receipt)?;
+    let generation = progress.successor(expected, &receipt)?;
     let edited_ids = edits.len();
     // No receipt is read and no model is loaded here. The original snapshot
     // supplies the only models, sources, precision and graph policy permitted.
@@ -213,11 +289,7 @@ async fn commit<'l>(
 ) -> Result<live::Snapshot> {
     let live = live.into();
     checkpoint(cx)?;
-    progress.stage = "writing_receipt";
-    progress.receipt_state = "uncertain";
-    save_selection(&prepared.selection, &prepared.receipt)?;
-    progress.receipt_state = "durable";
-    progress.stage = "installing";
+    progress.publish(&prepared.selection, &prepared.receipt)?;
     // Installation has its own final cancellation checkpoint and exact-Arc
     // predecessor comparison. Saving a receipt does not authorize a stale edit.
     // Failure here leaves a complete saved candidate, never a claimed rollback.
@@ -279,34 +351,8 @@ pub(super) async fn execute<'l, W: Write>(
         installed.index().annotate(&mut payload);
         Ok(payload)
     }.await;
-    let mut payload = match result {
-        Ok(payload) => payload,
-        Err(error) => {
-            let mut payload = query::failure(error.as_ref());
-            payload["ok"] = serde_json::json!(false);
-            payload["stage"] = serde_json::json!(progress.stage);
-            payload["previous_generation"] = serde_json::json!(progress.previous);
-            payload["candidate_generation"] = serde_json::json!(progress.candidate);
-            payload["receipt"] = serde_json::json!(progress.receipt);
-            payload["receipt_state"] = serde_json::json!(progress.receipt_state);
-            payload["saved_not_installed"] = serde_json::json!(progress.receipt_state == "durable");
-            // Describes this request's effects, not a claim that no other owner
-            // changed the shared live handle while it was preparing the update.
-            payload["selection_changed"] = serde_json::json!(false);
-            payload
-        }
-    };
-    payload["schema"] = serde_json::json!(SCHEMA);
-    payload["event"] = serde_json::json!("terminal");
-    payload["operation"] = serde_json::json!("update");
-    payload["request"] = serde_json::json!(ordinal);
-    payload["id"] = serde_json::json!(id.as_deref().filter(|id| validate_id(Some(id)).is_ok()));
-    payload["seq"] = serde_json::json!(0);
-    payload["partial_results"] = serde_json::json!(false);
-    payload["activation_scope"] = serde_json::json!("process_local");
-    // Never append a failure frame after a possibly partial success frame.
     // A lost acknowledgement is reconciled through status plus the named receipt.
-    emit(output, &payload)
+    emit(output, &progress.terminal(result, ordinal, id.as_deref()))
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
