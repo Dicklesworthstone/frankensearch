@@ -39,7 +39,7 @@ use frankensearch_durability::FileProtector;
 use frankensearch_durability::{DefaultSymbolCodec, DurabilityConfig, FsviProtector};
 use frankensearch_embed::DetectOptions;
 use frankensearch_embed::auto_detect::{EmbedderStack, TwoTierAvailability};
-use frankensearch_fusion::SyncTwoTierSearcher;
+use frankensearch_fusion::{SyncTwoTierSearcher, TwoTierSearcher};
 use frankensearch_index::{
     FsviV2IdentityBinding, TwoTierIndex, TwoTierIndexBuilder, TwoTierIndexPaths,
     VECTOR_INDEX_FALLBACK_FILENAME, VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_QUALITY_FILENAME,
@@ -1876,6 +1876,30 @@ pub struct HybridIndexParts {
     pub lexical_backend: Option<LexicalReaderBackend>,
 }
 
+impl HybridIndexParts {
+    /// Construct a searcher with the reopened lexical arm and all available
+    /// semantic tiers. The searcher inherits the index's configuration.
+    /// Producer admission runs before this returns and again for each query.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selected producers cannot search the persisted
+    /// generation, the search configuration is invalid, or the caller cancels.
+    pub fn into_searcher(self, cx: &Cx, stack: &EmbedderStack) -> SearchResult<TwoTierSearcher> {
+        let config = self.vectors.config().clone();
+        let has_quality = self.vectors.has_quality_index();
+        let mut searcher = TwoTierSearcher::new(self.vectors, stack.fast_arc(), config);
+        if has_quality && let Some(quality) = stack.quality_arc() {
+            searcher = searcher.with_quality_embedder(quality);
+        }
+        if let Some(lexical) = self.lexical {
+            searcher = searcher.with_lexical(lexical);
+        }
+        searcher.validate_semantic_producers(cx)?;
+        Ok(searcher)
+    }
+}
+
 impl std::fmt::Debug for HybridIndexParts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HybridIndexParts")
@@ -1986,10 +2010,7 @@ pub async fn open_lexical(
 ///
 /// ```rust,ignore
 /// let parts = open_hybrid(&cx, "./my_index", TwoTierConfig::default()).await?;
-/// let mut searcher = TwoTierSearcher::new(parts.vectors, fast_embedder, config);
-/// if let Some(lexical) = parts.lexical {
-///     searcher = searcher.with_lexical(lexical);
-/// }
+/// let searcher = parts.into_searcher(&cx, &stack)?;
 /// ```
 ///
 /// # Errors
@@ -3715,7 +3736,7 @@ mod tests {
             let stack = EmbedderStack::from_parts(Arc::new(fast), Some(Arc::new(quality)));
 
             let stats = IndexBuilder::new(dir.path())
-                .with_embedder_stack(stack)
+                .with_embedder_stack(stack.clone())
                 .add_document("doc-1", "Hello world")
                 .add_document("doc-2", "Distributed consensus")
                 .build(&cx)
@@ -3743,6 +3764,18 @@ mod tests {
                  legacy-unidentified, never fabricated from header strings"
             );
             assert_eq!(reopened.quality_space_fingerprint_hex(), None);
+            let parts = open_hybrid(&cx, dir.path(), TwoTierConfig::default())
+                .await
+                .unwrap();
+            let wrong = EmbedderStack::from_parts(
+                Arc::new(IdentityStubEmbedder::new("other-model", 4)),
+                stack.quality_arc(),
+            );
+            assert!(matches!(
+                parts.clone().into_searcher(&cx, &wrong),
+                Err(SearchError::InvalidConfig { .. })
+            ));
+            parts.into_searcher(&cx, &stack).unwrap();
         });
     }
 
@@ -5852,7 +5885,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let stack = EmbedderStack::from_parts(Arc::new(SelectiveFailEmbedder), None);
             let stats = IndexBuilder::new(dir.path())
-                .with_embedder_stack(stack)
+                .with_embedder_stack(stack.clone())
                 .with_batch_size(2)
                 .add_document("doc-first", "first-success sentinel")
                 .add_document("doc-failed", "fail-fast-embedding admitted sentinel")
@@ -5911,6 +5944,14 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(admitted_ids, vec!["doc-failed".to_owned()]);
+
+            let searcher = open_hybrid(&cx, dir.path(), TwoTierConfig::default())
+                .await
+                .unwrap()
+                .into_searcher(&cx, &stack)
+                .unwrap();
+            let (hits, _) = searcher.search_collect(&cx, "admitted", 5).await.unwrap();
+            assert!(hits.iter().any(|hit| hit.doc_id == "doc-failed"));
         });
     }
 
@@ -7285,6 +7326,14 @@ mod tests {
             assert_eq!(parts.vectors.doc_count(), 2);
             #[cfg(feature = "quill")]
             assert_eq!(parts.lexical_backend, Some(LexicalReaderBackend::Quill));
+            let wrong_width = EmbedderStack::from_parts(
+                Arc::new(StubEmbedder { id: "stub-fast", dim: 3 }),
+                None,
+            );
+            assert!(matches!(
+                parts.clone().into_searcher(&cx, &wrong_width),
+                Err(SearchError::DimensionMismatch { expected: 4, found: 3 })
+            ));
             let lexical = parts.lexical.expect("lexical arm must be attached");
             let hits = lexical.search(&cx, "Alpha", 5).await.unwrap();
             assert!(!hits.is_empty(), "trait-object search must answer");

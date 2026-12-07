@@ -21,37 +21,31 @@
 //! # Quick Start
 //!
 //! Production indexing and search need a verified semantic embedder.
-//! `HashEmbedder` is an explicit control double, not a semantic engine;
-//! `auto_detect` / `auto_detect_with` still return that control stack when
-//! no model is present.
+//! Auto-detection returns a model availability error if the fast producer is
+//! missing. With the `quill` feature, the same build and search also use BM25.
 //!
 //! ```rust,no_run
 //! use std::path::Path;
-//! use std::sync::Arc;
 //! use frankensearch::prelude::*;
-//! use frankensearch::{EmbedderStack, IndexBuilder, TwoTierIndex};
+//! use frankensearch::{EmbedderStack, IndexBuilder, open_hybrid};
 //!
 //! asupersync::test_utils::run_test_with_cx(|cx| async move {
 //!     let stack = EmbedderStack::auto_detect_semantic_with(Some(Path::new("./models")))
 //!         .expect("production search needs a verified semantic embedder");
 //!
 //!     IndexBuilder::new("./my_index")
-//!         .with_embedder_stack(stack)
+//!         .with_embedder_stack(stack.clone())
 //!         .add_document("doc-1", "Rust ownership and borrowing")
 //!         .add_document("doc-2", "Python garbage collection")
 //!         .build(&cx)
 //!         .await
 //!         .expect("build index");
 //!
-//!     let stack = EmbedderStack::auto_detect_semantic_with(Some(Path::new("./models")))
-//!         .expect("search must use the same semantic family the index was built with");
-//!     let index = Arc::new(
-//!         TwoTierIndex::open(Path::new("./my_index"), TwoTierConfig::default()).unwrap(),
-//!     );
-//!     let mut searcher = TwoTierSearcher::new(index, stack.fast_arc(), TwoTierConfig::default());
-//!     if let Some(quality) = stack.quality_arc() {
-//!         searcher = searcher.with_quality_embedder(quality);
-//!     }
+//!     let searcher = open_hybrid(&cx, "./my_index", TwoTierConfig::default())
+//!         .await
+//!         .expect("reopen index")
+//!         .into_searcher(&cx, &stack)
+//!         .expect("attach persisted arms and admit their producers");
 //!     let (results, _metrics) = searcher
 //!         .search_collect(&cx, "memory management", 10)
 //!         .await
@@ -59,28 +53,6 @@
 //!
 //!     for result in &results {
 //!         println!("{}: {:.4}", result.doc_id, result.score);
-//!     }
-//!
-//!     // With `--features quill`, IndexBuilder also emits a bulk-finalized
-//!     // native lexical index. `open_hybrid` reopens every arm and attaches
-//!     // the active lexical reader — the wiring earlier examples dropped.
-//!     #[cfg(feature = "quill")]
-//!     {
-//!         use frankensearch::LexicalRead;
-//!
-//!         let parts = frankensearch::open_hybrid(
-//!             &cx,
-//!             "./my_index",
-//!             frankensearch::TwoTierConfig::default(),
-//!         )
-//!         .await
-//!         .expect("open hybrid index");
-//!         let lexical = parts.lexical.expect("lexical arm attached");
-//!         let lexical_hits = lexical
-//!             .search(&cx, "ownership", 10)
-//!             .await
-//!             .expect("search lexical arm");
-//!         assert!(!lexical_hits.is_empty());
 //!     }
 //! });
 //! ```
