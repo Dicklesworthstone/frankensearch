@@ -306,6 +306,13 @@ new evidence generation now supports the reviewed decision.
 - Fixture: the four reproduced score-bit pairs above (bd-55mvg bead body); comparator typed-reason implementation and the generator unfence (groups, boosts, in-group negation except the bd-nqeb4 oracle-crash shape) tracked on bd-55mvg — blocked on active gauntlet file leases at ruling time.
 - Decision: accept (owner ruling; bounded)
 - Reviewer: SandyGrove (author of record for the ruling) · second-agent sign-off requested from LilacSquirrel (campaign author) via mail thread `bd-55mvg`
+- Observation 2026-12-07 (Tantivy 0.27.0 oracle plus Quill's port of its in-order union and conjunction
+  sums): the structure-aware campaign's smoke slice (two seeds of 96 generated queries each) and its
+  eight-leaf probe no longer produce a single `ScoreEpsilon` case. All of them are bit-exact. Against the
+  0.26.2 oracle the same slice always held at least one. `structure_aware_query_tree_campaign_is_exact_and_typed_on_unsupported`
+  therefore now requires zero DIV-007 classifications there, so a recurrence fails as a regression
+  instead of passing as an accepted case. This records an observation only: the class, its envelope and
+  the decision above are unchanged, and other shapes and corpora are not claimed to have converged.
 
 ### DIV-008: the DIV-007 mechanism reaches the zero-tolerance default-profile lane as a raw rank mismatch
 

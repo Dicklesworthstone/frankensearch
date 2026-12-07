@@ -21139,9 +21139,15 @@ mod tests {
                 boosted_group_negation_run.comparison.divergences
             );
             boosted_group_oracle_bug_cases += 1;
-            assert!(
-                summation_association_cases > 0,
-                "the smoke slice must observe at least one DIV-007 ScoreEpsilon classification"
+            // Against the Tantivy 0.26.2 oracle this slice always held at least
+            // one DIV-007 ScoreEpsilon case. Since the 0.27.0 oracle and Quill's
+            // port of its in-order union and conjunction sums, every seeded case
+            // and the eight-leaf probe are bit-exact. A ScoreEpsilon case here is
+            // therefore a REGRESSION of the summation-association mechanism and
+            // needs a new register observation, not a wider envelope.
+            assert_eq!(
+                summation_association_cases, 0,
+                "the smoke slice must stay bit-exact on DIV-007 shapes under the Tantivy 0.27 oracle"
             );
             assert!(
                 boosted_group_oracle_bug_cases > 0,
@@ -25132,14 +25138,64 @@ mod tests {
                 tantivy_counted_score.to_bits(),
                 "counted aggregate must preserve Tantivy exhaustive f32 accumulation order"
             );
+            // Tantivy 0.27's exhaustive union drops exhausted terms with an
+            // order-preserving retain, so a counted document adds its terms in
+            // clause order. 0.26.2's swap_remove gave 0x4005_5fc8 here.
             assert_eq!(
                 quill_counted_score.to_bits(),
-                0x4005_5fc8,
-                "fixture must keep exercising the exhaustive swap-remove order"
+                parse_order_sum.to_bits(),
+                "counted aggregate must add the target's terms in clause order"
             );
-            assert_ne!(
-                quill_ranked_score.to_bits(),
-                quill_counted_score.to_bits(),
+
+            // Every matching document, not only the target, must carry Tantivy's
+            // bits under both collectors.
+            let quill_bits = |hits: &[frankensearch_quill::QuillHit]| {
+                hits.iter()
+                    .map(|hit| (hit.document_id.clone(), hit.score.to_bits()))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let tantivy_bits = |hits: &[frankensearch_lexical::LexicalIdHit]| {
+                hits.iter()
+                    .map(|hit| (hit.doc_id.as_str().to_owned(), hit.bm25_score.to_bits()))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let ranked_bits = tantivy_bits(&tantivy_ranked[..]);
+            let counted_bits = tantivy_bits(&tantivy_counted[..]);
+            assert_eq!(
+                quill_bits(&quill_ranked.hits[..]),
+                ranked_bits,
+                "ranked aggregate bits must match Tantivy for every matching document"
+            );
+            assert_eq!(
+                quill_bits(&quill_counted.hits[..]),
+                counted_bits,
+                "counted aggregate bits must match Tantivy for every matching document"
+            );
+            assert_eq!(
+                ranked_bits.keys().collect::<Vec<_>>(),
+                counted_bits.keys().collect::<Vec<_>>(),
+                "both collectors must return every matching document"
+            );
+            // Block-WAND still swap-removes and re-sorts its term scorers, so
+            // some document must add its terms out of clause order on the
+            // ranked path. Without one, this fixture no longer tells the two
+            // collector contracts apart.
+            let distinguishing = ranked_bits
+                .iter()
+                .filter(|(document, ranked)| counted_bits.get(*document) != Some(*ranked))
+                .map(|(document, ranked)| (document.as_str(), *ranked, counted_bits[document]))
+                .collect::<Vec<_>>();
+            eprintln!(
+                "harvested-14 ranked/counted distinguishing documents: {:?}",
+                distinguishing
+                    .iter()
+                    .map(|(document, ranked, counted)| format!(
+                        "{document} ranked={ranked:#010x} counted={counted:#010x}"
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                !distinguishing.is_empty(),
                 "fixture must distinguish Tantivy's ranked and counted collector contracts"
             );
         });

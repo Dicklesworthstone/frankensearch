@@ -13213,7 +13213,7 @@ impl QuillReader {
         // (scorer-vector accumulation order). Lowering the counted tree with
         // the specialization produced the RANKED association on the counted
         // path — one ULP off Tantivy's counted aggregate
-        // (`harvested_14_score_bits_preserve_ranked_and_counted_orders`,
+        // (`harvested_14_score_bits_preserve_ranked_and_counted_orders`, Tantivy 0.26.2
         // counted pin 0x4005_5FC8 vs ranked 0x4005_5FC7; bd-r1-exact-repair-
         // or-residual-1i4j4).
         let topdocs_root = limit != 0 && (force_specialized_root || !exact_count);

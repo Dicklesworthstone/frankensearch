@@ -441,6 +441,11 @@ pub enum UnionTraceEvent {
     /// One f32 accumulation step.
     Add(UnionAddTrace),
     /// An exhausted child left the scorer vector.
+    ///
+    /// The name is historical: since the Tantivy 0.27 oracle the ordinary
+    /// fill removes exhausted children with an order-preserving `retain`, so
+    /// the survivors keep their relative order. One event is recorded per
+    /// removed child, with its index before the removal.
     SwapRemove {
         /// Runtime index removed.
         runtime_index: usize,
@@ -4667,10 +4672,25 @@ impl<'a> ReferenceScorer<'a> {
             return Ok(Self::empty());
         }
 
+        // Tantivy 0.27 ranks a root that is nothing but a conjunction of two or
+        // more frequency-bearing terms through `block_wand_intersection`
+        // (`SpecializedScorer::TermIntersection`), which sums leader-first and
+        // strictly left to right. Any SHOULD clause, exclusion or removed
+        // AllScorer sends Tantivy down the ordinary `Intersection` instead.
+        let topdocs_term_intersection = topdocs_root
+            && mode == BooleanMode::Scored
+            && must.len() >= 2
+            && should.is_empty()
+            && excluded.is_empty()
+            && must_all.is_none()
+            && should_all.is_none()
+            && must
+                .iter()
+                .all(ReferenceScorer::is_tantivy_topdocs_frequency_term);
         let required = if must.is_empty() {
             must_all
         } else {
-            Some(scorer_intersection(must)?)
+            Some(scorer_intersection(must, topdocs_term_intersection)?)
         };
         let include = match required {
             Some(required) => {
@@ -5083,8 +5103,12 @@ fn estimate_union(sizes: impl Iterator<Item = u32>, segment_num_docs: u32) -> u3
     estimate.min(f64::from(segment_num_docs)) as u32
 }
 
+/// `topdocs_term_sum` selects Tantivy's ranked pure-term conjunction summation
+/// (see [`IntersectionScorer::score`]); the caller decides whether the root
+/// qualifies.
 fn scorer_intersection(
     mut scorers: Vec<ReferenceScorer<'_>>,
+    topdocs_term_sum: bool,
 ) -> Result<ReferenceScorer<'_>, ArgusError> {
     match scorers.len() {
         0 => Ok(ReferenceScorer::empty()),
@@ -5095,7 +5119,7 @@ fn scorer_intersection(
             let subtree_nodes = scorers.iter().fold(1_usize, |count, scorer| {
                 count.saturating_add(scorer.subtree_nodes)
             });
-            let intersection = IntersectionScorer::new(scorers)?;
+            let intersection = IntersectionScorer::new(scorers, topdocs_term_sum)?;
             if intersection.doc().is_none() {
                 Ok(ReferenceScorer::empty())
             } else {
@@ -5562,16 +5586,26 @@ struct IntersectionScorer<'a> {
     scorers: Vec<ReferenceScorer<'a>>,
     current: Option<u32>,
     segment_num_docs: u32,
+    /// Ranked root over frequency-bearing terms only: score in the order of
+    /// Tantivy 0.27's `block_wand_intersection` rather than `Intersection`.
+    topdocs_term_sum: bool,
 }
 
 impl<'a> IntersectionScorer<'a> {
-    fn new(mut scorers: Vec<ReferenceScorer<'a>>) -> Result<Self, ArgusError> {
+    fn new(
+        mut scorers: Vec<ReferenceScorer<'a>>,
+        topdocs_term_sum: bool,
+    ) -> Result<Self, ArgusError> {
         let segment_num_docs = shared_segment_num_docs(&scorers)?;
+        // Stable, like Tantivy's `sort_by_key(cost)`. For direct terms `cost`
+        // equals `size_hint`, the key `block_wand_intersection` sorts by, so
+        // the leader and the secondary order agree on both routes.
         scorers.sort_by_key(ReferenceScorer::cost);
         let mut scorer = Self {
             scorers,
             current: None,
             segment_num_docs,
+            topdocs_term_sum,
         };
         scorer.align()?;
         Ok(scorer)
@@ -5680,6 +5714,17 @@ impl<'a> IntersectionScorer<'a> {
         let doc = self.current.ok_or(ArgusError::CursorInvariant(
             "cannot score exhausted intersection",
         ))?;
+        if self.topdocs_term_sum {
+            // `block_wand_intersection`: the leader's score, then each
+            // secondary added in turn. From four terms on this rounds
+            // differently from `Intersection`'s `(left + right) + sum(others)`.
+            let (leader, secondaries) = self.scorers.split_at_mut(1);
+            let mut total = leader[0].score()?;
+            for scorer in secondaries {
+                total += scorer.score()?;
+            }
+            return finite_score(total, doc);
+        }
         let (left_slice, rest) = self.scorers.split_at_mut(1);
         let left = left_slice[0].score()?;
         let (right_slice, others) = rest.split_at_mut(1);
@@ -6217,20 +6262,14 @@ impl<'a> BufferedUnionScorer<'a> {
             return self.fill_tantivy_topdocs_term_window(window_start, horizon_end);
         }
 
-        let mut index = 0;
-        while index < self.active.len() {
-            loop {
-                let Some(doc) = self.active[index].doc() else {
-                    #[cfg(feature = "pruning-conformance")]
-                    self.trace(UnionTraceEvent::SwapRemove {
-                        runtime_index: index,
-                        child_construction_ordinal: self.trace_ordinal(index),
-                    });
-                    self.active.swap_remove(index);
-                    break;
-                };
+        // Tantivy's `BufferedUnionScorer::refill` drains every scorer up to the
+        // horizon in vector order, then drops the exhausted ones with an
+        // order-preserving `retain`. Each document therefore accumulates its
+        // contributions in the surviving clause order, and exhausting one
+        // clause never reorders the others.
+        for index in 0..self.active.len() {
+            while let Some(doc) = self.active[index].doc() {
                 if u64::from(doc) >= horizon_end {
-                    index += 1;
                     break;
                 }
                 let offset = usize::try_from(u64::from(doc) - u64::from(window_start))
@@ -6252,18 +6291,26 @@ impl<'a> BufferedUnionScorer<'a> {
                     result_bits: total.to_bits(),
                 }));
                 self.active[index].next()?;
-                if self.active[index].doc().is_none() {
-                    #[cfg(feature = "pruning-conformance")]
-                    self.trace(UnionTraceEvent::SwapRemove {
-                        runtime_index: index,
-                        child_construction_ordinal: self.trace_ordinal(index),
-                    });
-                    self.active.swap_remove(index);
-                    break;
-                }
             }
         }
+        self.retain_live_children();
         Ok(())
+    }
+
+    /// Drop exhausted children while keeping the survivors in their current
+    /// order, as Tantivy's `BufferedUnionScorer` does after a refill or a
+    /// seek past the horizon (`Vec::retain`).
+    fn retain_live_children(&mut self) {
+        #[cfg(feature = "pruning-conformance")]
+        for index in 0..self.active.len() {
+            if self.active[index].doc().is_none() {
+                self.trace(UnionTraceEvent::SwapRemove {
+                    runtime_index: index,
+                    child_construction_ordinal: self.trace_ordinal(index),
+                });
+            }
+        }
+        self.active.retain(|scorer| scorer.doc().is_some());
     }
 
     /// Fill one exhaustive window in the same evolving scorer order as
@@ -6750,16 +6797,12 @@ impl<'a> BufferedUnionScorer<'a> {
         // visit selected documents in their current scorer-vector order, so
         // pruning cannot regroup ordinary exhaustive contributions. That holds
         // for the ordinary buffered union only; a ranked direct-term root pins
-        // Tantivy's doc-major order and takes the branch above.
-        let mut index = 0;
-        while index < self.active.len() {
-            loop {
-                let Some(doc) = self.active[index].doc() else {
-                    self.active.swap_remove(index);
-                    break;
-                };
+        // Tantivy's doc-major order and takes the branch above. Exhausted
+        // children leave afterwards through the same order-preserving retain
+        // as the exhaustive fill.
+        for index in 0..self.active.len() {
+            while let Some(doc) = self.active[index].doc() {
                 if u64::from(doc) >= horizon_end {
-                    index += 1;
                     break;
                 }
                 let candidate_index = candidates.partition_point(|candidate| *candidate < doc);
@@ -6771,11 +6814,6 @@ impl<'a> BufferedUnionScorer<'a> {
                         false,
                     );
                     Self::advance_scorer_to_horizon(&mut self.active[index], horizon_end)?;
-                    if self.active[index].doc().is_none() {
-                        self.active.swap_remove(index);
-                    } else {
-                        index += 1;
-                    }
                     break;
                 };
                 if doc < candidate {
@@ -6800,12 +6838,9 @@ impl<'a> BufferedUnionScorer<'a> {
                     true,
                 );
                 self.active[index].next()?;
-                if self.active[index].doc().is_none() {
-                    self.active.swap_remove(index);
-                    break;
-                }
             }
         }
+        self.retain_live_children();
         Ok(())
     }
 
@@ -7257,17 +7292,12 @@ impl<'a> BufferedUnionScorer<'a> {
         }
 
         self.clear_buffer();
-        let mut index = 0;
-        while index < self.active.len() {
-            if self.active[index].doc().is_some_and(|doc| doc < target) {
-                self.active[index].advance(target)?;
-            }
-            if self.active[index].doc().is_none() {
-                self.active.swap_remove(index);
-            } else {
-                index += 1;
+        for scorer in &mut self.active {
+            if scorer.doc().is_some_and(|doc| doc < target) {
+                scorer.advance(target)?;
             }
         }
+        self.retain_live_children();
         if !self.refill()? {
             return Ok(None);
         }
@@ -12024,14 +12054,30 @@ mod tests {
 
         assert_eq!(query.doc(), Some(0));
         assert_eq!(query.next()?, Some(20_000));
-        let small = expected_term_score(&snapshot, 3, fieldnorm_to_id(1), 1, 1.0);
+        // Reaching 20_000 seeks the optional union past its horizon. Its first
+        // and third clauses run out there. Tantivy 0.27 seeks every clause in
+        // order and then retains the survivors in order, so the sum is
+        // ((0 + -1e8) + 1e8) + small. Every other clause scores zero.
+        let score = |boost| expected_term_score(&snapshot, 3, fieldnorm_to_id(1), 1, boost);
+        let small = score(1.0);
         assert_ne!(small.to_bits(), 0.0_f32.to_bits());
-        assert_eq!(query.score()?.to_bits(), 0.0_f32.to_bits());
+        let mut retained = 0.0_f32;
+        retained += score(-1.0e8);
+        retained += score(1.0e8);
+        retained += small;
+        // 0.26.2's swap_remove moved the last clause forward instead, so the
+        // sum was ((0 + small) + -1e8) + 1e8 and the small score was lost.
+        let mut swap_removed = 0.0_f32;
+        swap_removed += small;
+        swap_removed += score(-1.0e8);
+        swap_removed += score(1.0e8);
+        assert_ne!(retained.to_bits(), swap_removed.to_bits());
+        assert_eq!(query.score()?.to_bits(), retained.to_bits());
         Ok(())
     }
 
     #[test]
-    fn buffered_union_reproduces_oracle_swap_remove_order_across_horizon()
+    fn buffered_union_reproduces_oracle_retain_order_across_horizon()
     -> Result<(), Box<dyn std::error::Error>> {
         let lengths = vec![Some(1); 5_001];
         let encoded =
@@ -12053,12 +12099,112 @@ mod tests {
         let small = expected_term_score(&snapshot, 1, fieldnorm_to_id(1), 1, 1.0);
         let positive = expected_term_score(&snapshot, 1, fieldnorm_to_id(1), 1, 1.0e8);
         let negative = expected_term_score(&snapshot, 1, fieldnorm_to_id(1), 1, -1.0e8);
-        // The doc-0 scorer exhausts in the first window and `swap_remove`
-        // moves the final small scorer ahead of the two large scorers.
-        let expected = ((0.0_f32 + small) + positive) + negative;
-        let parse_order = ((0.0_f32 + positive) + negative) + small;
-        assert_ne!(expected.to_bits(), parse_order.to_bits());
+        // The doc-0 scorer exhausts in the first window. Tantivy 0.27 drops it
+        // with an order-preserving `retain`, so the survivors still sum in
+        // clause order. Tantivy 0.26's `swap_remove` would have moved the
+        // final small scorer ahead of the two large ones.
+        let expected = ((0.0_f32 + positive) + negative) + small;
+        let swap_remove_order = ((0.0_f32 + small) + positive) + negative;
+        assert_ne!(expected.to_bits(), swap_remove_order.to_bits());
         assert_eq!(query.score()?.to_bits(), expected.to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn buffered_union_seek_past_horizon_keeps_clause_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lengths = vec![Some(1); 9_001];
+        let encoded =
+            EncodedDocLenSection::encode(0, 9_001, &[1], &[DocLenFieldInput::new(1, &lengths)])?;
+        let section = encoded.section(&[1])?;
+        let field = section.field(1).expect("field exists");
+        let snapshot = snapshot(1, 9_001, 9_001)?;
+        // The first clause survives the first window (its 5_000 posting lies
+        // past the horizon) and only exhausts during the seek to 9_000, which
+        // lands outside the buffered window and so moves every child directly.
+        let clauses = vec![
+            ScorerClause::should(term(postings(&[0, 5_000]), field, &snapshot, 2, 2, 1.0)?),
+            ScorerClause::should(term(postings(&[9_000]), field, &snapshot, 1, 1, 1.0e8)?),
+            ScorerClause::should(term(postings(&[9_000]), field, &snapshot, 1, 1, -1.0e8)?),
+            ScorerClause::should(term(postings(&[9_000]), field, &snapshot, 1, 1, 1.0)?),
+        ];
+        let mut query = ReferenceScorer::boolean(clauses)?;
+        assert_eq!(query.doc(), Some(0));
+        assert_eq!(query.advance(9_000)?, Some(9_000));
+
+        let small = expected_term_score(&snapshot, 1, fieldnorm_to_id(1), 1, 1.0);
+        let positive = expected_term_score(&snapshot, 1, fieldnorm_to_id(1), 1, 1.0e8);
+        let negative = expected_term_score(&snapshot, 1, fieldnorm_to_id(1), 1, -1.0e8);
+        // Tantivy 0.27's seek moves every child, then retains the live ones in
+        // order. Tantivy 0.26 swap-removed the exhausted first clause, moving
+        // the last clause to the front.
+        let retained = ((0.0_f32 + positive) + negative) + small;
+        let swap_removed = ((0.0_f32 + small) + positive) + negative;
+        assert_ne!(retained.to_bits(), swap_removed.to_bits());
+        assert_eq!(query.score()?.to_bits(), retained.to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn ranked_pure_term_conjunction_sums_leader_first() -> Result<(), Box<dyn std::error::Error>> {
+        fn must_clauses<'a>(
+            field: DocLenField<'a>,
+            snapshot: &Bm25FieldSnapshot,
+        ) -> Result<Vec<ScorerClause<'a>>, ArgusError> {
+            // Cost order (the leader first): boosts 1e8, 1, 3, 3.
+            let boosts = [3.0_f32, 1.0e8, 3.0, 1.0];
+            let costs = [30_u64, 1, 40, 2];
+            let mut clauses = Vec::new();
+            for (&boost, &cost) in boosts.iter().zip(&costs) {
+                clauses.push(ScorerClause::must(term(
+                    postings(&[0]),
+                    field,
+                    snapshot,
+                    1,
+                    cost,
+                    boost,
+                )?));
+            }
+            Ok(clauses)
+        }
+
+        let lengths = [Some(1), Some(1)];
+        let encoded =
+            EncodedDocLenSection::encode(0, 2, &[1], &[DocLenFieldInput::new(1, &lengths)])?;
+        let section = encoded.section(&[1])?;
+        let field = section.field(1).expect("field exists");
+        let snapshot = snapshot(1, 2, 2)?;
+        let make_must = || must_clauses(field, &snapshot);
+        let score = |boost| expected_term_score(&snapshot, 1, fieldnorm_to_id(1), 1, boost);
+        let leader_first = ((score(1.0e8) + score(1.0)) + score(3.0)) + score(3.0);
+        let intersection = (score(1.0e8) + score(1.0)) + (score(3.0) + score(3.0));
+        assert_ne!(leader_first.to_bits(), intersection.to_bits());
+
+        // A ranked root of frequency terms only is Tantivy 0.27's
+        // `block_wand_intersection`: leader first, strictly left to right.
+        let mut ranked = ReferenceScorer::boolean_topdocs(make_must()?)?;
+        assert_eq!(ranked.doc(), Some(0));
+        assert_eq!(ranked.score()?.to_bits(), leader_first.to_bits());
+
+        // A nested or counted conjunction keeps `Intersection`'s
+        // `(left + right) + sum(others)`.
+        let mut plain = ReferenceScorer::boolean(make_must()?)?;
+        assert_eq!(plain.score()?.to_bits(), intersection.to_bits());
+
+        // So does a ranked root with an exclusion: Tantivy wraps the boxed
+        // `Intersection` in `Exclude` and never reaches the block-max path.
+        let mut with_exclusion = make_must()?;
+        with_exclusion.push(ScorerClause::must_not(term(
+            postings(&[1]),
+            field,
+            &snapshot,
+            1,
+            1,
+            1.0,
+        )?));
+        let mut excluded = ReferenceScorer::boolean_topdocs(with_exclusion)?;
+        assert_eq!(excluded.doc(), Some(0));
+        assert_eq!(excluded.score()?.to_bits(), intersection.to_bits());
         Ok(())
     }
 
@@ -13905,8 +14051,8 @@ mod tests {
     }
 
     #[test]
-    fn maxscore_two_pass_preserves_swap_remove_score_bits() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn maxscore_two_pass_preserves_retained_union_score_bits()
+    -> Result<(), Box<dyn std::error::Error>> {
         const NUM_DOCS: u32 = 5_001;
         let lengths = vec![Some(1); usize::try_from(NUM_DOCS).expect("fixture count fits usize")];
         let encoded_doclens = EncodedDocLenSection::encode(
@@ -13969,21 +14115,22 @@ mod tests {
 
         let small = expected_term_score(&snapshot, 1, fieldnorm_id, 1, 2.0);
         let huge = expected_term_score(&snapshot, 1, fieldnorm_id, 1, 1.0e8);
-        // Every singleton scorer that exhausts at doc 5_000 is replaced in
-        // place with the active vector's last scorer. That cascade scores all
-        // six small terms before the huge term, rather than parse order's
-        // huge-then-small sequence.
-        let mut union_order = 0.0_f32;
-        for _ in 0..6 {
-            union_order += small;
-        }
-        union_order += huge;
-        let mut parse_order = huge;
+        // Every singleton scorer exhausts at doc 5_000. Tantivy 0.27 removes
+        // exhausted scorers only after the window, with an order-preserving
+        // `retain`, so the window sums in parse order: the huge term, then the
+        // six small ones. Tantivy 0.26's in-place `swap_remove` cascade scored
+        // all six small terms before the huge one, which rounds differently.
+        let mut parse_order = 0.0_f32 + huge;
         for _ in 0..6 {
             parse_order += small;
         }
-        assert_ne!(union_order.to_bits(), parse_order.to_bits());
-        assert_eq!(candidate_hits[0].score.to_bits(), union_order.to_bits());
+        let mut swap_remove_cascade = 0.0_f32;
+        for _ in 0..6 {
+            swap_remove_cascade += small;
+        }
+        swap_remove_cascade += huge;
+        assert_ne!(parse_order.to_bits(), swap_remove_cascade.to_bits());
+        assert_eq!(candidate_hits[0].score.to_bits(), parse_order.to_bits());
         Ok(())
     }
 

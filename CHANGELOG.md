@@ -24,6 +24,15 @@
   as an existence query instead of an error. The Quill gauntlet's oracle
   dependency contract moves to v14, its QG-1 incumbent screen schema to v7,
   and the language contract to 1.0.5; earlier records stay decode-only.
+- Quill (the default lexical backend) keeps matching Tantivy's score bits
+  under 0.27.0, so its scores move the same way. An OR query now adds
+  per-term scores in clause order after a term runs out of postings when it
+  is counted, nested, has an exclusion, or has a clause that is not a single
+  term (an unfielded term searched across several fields is such a clause).
+  A ranked query made only of four or more required single-field terms adds
+  them one at a time from the rarest term. Either can change a score by one
+  unit in the last place of the f32 and reorder exact ties. A ranked OR of
+  single-field terms is unchanged.
 
 ### Fixed
 
