@@ -330,26 +330,41 @@ if (rail) {
     }
     return i;
   };
+  const read = () => upto((h) => h.getBoundingClientRect().top <= 150);
   // Once as the page starts, then as headings cross that line: an observer whose root runs from far above the view
   // down to the line sees each heading as it passes it either way, so no script reads a position while the page
   // scrolls (read in each frame, the headings' boxes made the browser restyle the page early).
-  show(upto((h) => h.getBoundingClientRect().top <= 150));
-  const above = new Set();
+  // It watches two headings, the marked section's and the next: headings stand in page order, so the section being
+  // read changes only as one of those two crosses the line. Watching every heading cost the browser a check of each in
+  // every frame of a scroll (on a phone, for a rail it hides). A jump can cross many at once, so at a crossing the
+  // line is read from the boxes, as at the start, and the two to watch are picked again.
+  show(read());
   let crossing;
+  const watched = new Set();
+  const follow = () => {
+    const pair = [marks[now], marks[now + 1]].filter(Boolean);
+    for (const h of watched)
+      if (!pair.includes(h)) {
+        crossing.unobserve(h);
+        watched.delete(h);
+      }
+    for (const h of pair)
+      if (!watched.has(h)) {
+        crossing.observe(h);
+        watched.add(h);
+      }
+  };
   const watch = () => {
     crossing?.disconnect();
-    above.clear();
+    watched.clear();
     crossing = new IntersectionObserver(
-      (entries) => {
-        for (const e of entries) {
-          if (e.isIntersecting) above.add(e.target);
-          else above.delete(e.target);
-        }
-        show(upto((h) => above.has(h)));
+      () => {
+        show(read());
+        follow();
       },
       { rootMargin: `1000000px 0px ${150 - innerHeight}px 0px` },
     );
-    for (const h of marks) if (h) crossing.observe(h);
+    follow();
   };
   watch();
   addEventListener("resize", watch);
