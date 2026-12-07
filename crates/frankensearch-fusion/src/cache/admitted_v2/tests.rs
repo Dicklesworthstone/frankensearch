@@ -302,10 +302,16 @@ fn directory_bootstrap_pins_admitted_paths_and_reloads_without_rediscovery() {
             for (name, path, dimension) in std::iter::once(("fast", fast_path.as_path(), 2))
                 .chain(paths.quality_index().map(|p| ("quality", p, 3)))
             {
-                VectorIndex::create_with_revision(path, name, "legacy", dimension, Quantization::F32)
-                    .unwrap()
-                    .finish()
-                    .unwrap();
+                VectorIndex::create_with_revision(
+                    path,
+                    name,
+                    "legacy",
+                    dimension,
+                    Quantization::F32,
+                )
+                .unwrap()
+                .finish()
+                .unwrap();
             }
             let cache = IndexCache::open(
                 dir.path(),
@@ -320,7 +326,8 @@ fn directory_bootstrap_pins_admitted_paths_and_reloads_without_rediscovery() {
             if let Some(quality) = &quality {
                 write(paths.quality_index().unwrap(), quality, &["new"], 1);
             }
-            let candidate = open_exact(&paths, cache.config.clone(), &fast, quality.as_ref()).unwrap();
+            let candidate =
+                open_exact(&paths, cache.config.clone(), &fast, quality.as_ref()).unwrap();
             if with_quality {
                 assert!(cache.replace_if_current(&seed, candidate).unwrap());
             } else {
@@ -329,14 +336,30 @@ fn directory_bootstrap_pins_admitted_paths_and_reloads_without_rediscovery() {
             assert_eq!(cache.index_paths(), Some(paths.clone()));
 
             // Directory discovery would now prefer this different artifact.
-            write(&dir.path().join(VECTOR_INDEX_FAST_FILENAME), &fast, &["unselected"], 1);
+            write(
+                &dir.path().join(VECTOR_INDEX_FAST_FILENAME),
+                &fast,
+                &["unselected"],
+                1,
+            );
             cache.reload().unwrap();
             let installed = cache.current();
             assert_eq!(installed.fast_index_path(), fast_path);
             assert_eq!(installed.fast_admitted_binding(), Some(&fast));
             assert_eq!(installed.quality_admitted_binding(), quality.as_ref());
-            assert_eq!(installed.fast_admitted_owner().unwrap().doc_id_at(0).unwrap(), "new");
-            assert!(cache.reload_admitted_v2_if_current(&cx, &installed, &fast, quality.as_ref()).unwrap());
+            assert_eq!(
+                installed
+                    .fast_admitted_owner()
+                    .unwrap()
+                    .doc_id_at(0)
+                    .unwrap(),
+                "new"
+            );
+            assert!(
+                cache
+                    .reload_admitted_v2_if_current(&cx, &installed, &fast, quality.as_ref())
+                    .unwrap()
+            );
             assert_eq!(seed.doc_count(), 0);
             assert!(seed.fast_admitted_binding().is_none());
         }

@@ -7333,12 +7333,18 @@ mod tests {
             #[cfg(feature = "quill")]
             assert_eq!(parts.lexical_backend, Some(LexicalReaderBackend::Quill));
             let wrong_width = EmbedderStack::from_parts(
-                Arc::new(StubEmbedder { id: "stub-fast", dim: 3 }),
+                Arc::new(StubEmbedder {
+                    id: "stub-fast",
+                    dim: 3,
+                }),
                 None,
             );
             assert!(matches!(
                 parts.clone().into_searcher(&cx, &wrong_width),
-                Err(SearchError::DimensionMismatch { expected: 4, found: 3 })
+                Err(SearchError::DimensionMismatch {
+                    expected: 4,
+                    found: 3
+                })
             ));
             let lexical = parts.lexical.expect("lexical arm must be attached");
             let hits = lexical.search(&cx, "Alpha", 5).await.unwrap();

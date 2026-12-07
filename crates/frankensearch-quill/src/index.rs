@@ -22806,13 +22806,14 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let documents =
-                    [(id, "codex"), ("outside-filter", "other")].map(|(id, agent)| SchemaDocument {
+                let documents = [(id, "codex"), ("outside-filter", "other")].map(|(id, agent)| {
+                    SchemaDocument {
                         id: id.to_owned(),
                         indexed: vec![(0, agent.to_owned()), (7, "needle".to_owned())],
                         stored: vec![(3, id.as_bytes().to_vec())],
                         ..SchemaDocument::default()
-                    });
+                    }
+                });
                 index.index_schema_documents(&cx, &documents).await.unwrap();
                 index.commit(&cx).await.unwrap();
             }
