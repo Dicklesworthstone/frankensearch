@@ -389,6 +389,25 @@ fn terminal_lexical_candidate_error(error: &SearchError) -> bool {
         )
 }
 
+fn check_legacy_producer_id(tier: &str, stored: &str, configured: &str) -> SearchResult<()> {
+    // TwoTierIndex::create supplies generic labels until its caller selects
+    // a producer. Such a header does not identify a conflicting model.
+    if stored.is_empty()
+        || matches!(
+            (tier, stored),
+            ("fast", "fast-tier") | ("quality", "quality-tier")
+        )
+        || stored == configured
+    {
+        return Ok(());
+    }
+    Err(SearchError::InvalidConfig {
+        field: format!("search_activation.{tier}.producer_id"),
+        value: configured.to_owned(),
+        reason: format!("the legacy {tier} index names a different producer: {stored}"),
+    })
+}
+
 /// Check the v1 producer fingerprint and stored width without manufacturing
 /// an admitted owner. A declared semantic producer needs a matching stamp.
 /// Identity-less, unstamped providers retain their legacy behavior.
@@ -1243,6 +1262,25 @@ impl TwoTierSearcher {
                 model: self.fast_embedder.id().to_owned(),
                 reason: "hybrid retrieval requires a semantic fast producer".to_owned(),
             });
+        }
+        // The checked opener can rule out an obvious misconfiguration even
+        // for an unstamped tier. A matching operational name is not a typed
+        // identity. When a typed identity exists, its fingerprint governs.
+        if identities.fast.is_none() {
+            check_legacy_producer_id(
+                "fast",
+                self.index.fast_embedder_id(),
+                self.fast_embedder.id(),
+            )?;
+        }
+        if identities.quality_enabled
+            && identities.quality.is_none()
+            && let (Some(stored), Some(embedder)) = (
+                self.index.quality_embedder_id(),
+                self.quality_embedder.as_deref(),
+            )
+        {
+            check_legacy_producer_id("quality", stored, embedder.id())?;
         }
         cancellation_checkpoint(cx, "semantic searcher admitted")
     }
@@ -8368,6 +8406,17 @@ mod tests {
             );
             assert_eq!(embedder.embed_count(), 0, "refused before any inference");
         });
+    }
+
+    #[test]
+    fn checked_searcher_allows_unspecified_legacy_producer_ids() {
+        for (tier, stored) in [
+            ("fast", ""),
+            ("fast", "fast-tier"),
+            ("quality", "quality-tier"),
+        ] {
+            check_legacy_producer_id(tier, stored, "custom-model").unwrap();
+        }
     }
 
     /// bd-ctzo C1: the legacy path must survive. Every canonical production
