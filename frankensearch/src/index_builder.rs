@@ -2609,7 +2609,13 @@ async fn build_tantivy_lexical_index(
         let stale_ids: Vec<_> = stale_ids.iter().map(String::as_str).collect();
         let opstamp = lexical.commit_with_deletions(cx, &stale_ids).await?;
         build_checkpoint(cx, "Tantivy lexical replacement complete")?;
-        return lexical_replacement_receipt(&lexical, "tantivy", data_dir, documents.len(), opstamp);
+        return lexical_replacement_receipt(
+            &lexical,
+            "tantivy",
+            data_dir,
+            documents.len(),
+            opstamp,
+        );
     }
     let mut indexed = 0usize;
     let mut errors: Vec<(String, String)> = Vec::new();

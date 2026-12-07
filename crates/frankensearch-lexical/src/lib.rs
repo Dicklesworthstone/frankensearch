@@ -6144,7 +6144,13 @@ mod tests {
             let reopened = read();
             assert_eq!(reopened.doc_count().unwrap(), 2);
             assert_eq!(reopened.search(&cx, "successor", 4).await.unwrap().len(), 2);
-            assert!(reopened.search(&cx, "predecessor", 4).await.unwrap().is_empty());
+            assert!(
+                reopened
+                    .search(&cx, "predecessor", 4)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         });
     }
 
