@@ -228,7 +228,7 @@ pub struct CliInput {
     pub authority_max_source_bytes: Option<usize>,
     /// New durable selection/recovery receipt for an authority mutation.
     pub authority_output_receipt: Option<PathBuf>,
-    /// New private work directory for constructing an authority append or deletion successor.
+    /// New private work directory for constructing an authority mutation successor.
     pub authority_work_dir: Option<PathBuf>,
     /// Nondecreasing source checkpoint upper bound for an authority append or deletion.
     pub authority_source_high: Option<u64>,
@@ -373,6 +373,7 @@ impl CliInput {
         if !self.authority_selection_requested() {
             return Ok(());
         }
+        let quality_completion = self.command == CliCommand::Index && self.complete_quality;
         let build_options_requested =
             self.authority_work_dir.is_some() || self.authority_source_high.is_some();
         let rollback_options_requested =
@@ -386,22 +387,47 @@ impl CliInput {
             || self.overrides.explain.is_some()
             || self.overrides.rerank.is_some()
             || self.overrides.ranking_priors.is_some()
-            || self.overrides.fast_only.is_some();
+            || (self.overrides.fast_only.is_some()
+                && !(quality_completion && self.overrides.fast_only == Some(false)));
         let reason = if self.authority_receipt.is_none() {
             Some("authority options require --authority-receipt PATH")
-        } else if !matches!(
-            self.command,
-            CliCommand::Search
-                | CliCommand::Status
-                | CliCommand::Doctor
-                | CliCommand::Delete
-                | CliCommand::AppendBatch
-                | CliCommand::Recover
-                | CliCommand::Rollback
-                | CliCommand::Export
-        ) {
+        } else if !quality_completion
+            && !matches!(
+                self.command,
+                CliCommand::Search
+                    | CliCommand::Status
+                    | CliCommand::Doctor
+                    | CliCommand::Delete
+                    | CliCommand::AppendBatch
+                    | CliCommand::Recover
+                    | CliCommand::Rollback
+                    | CliCommand::Export
+            )
+        {
             Some(
-                "--authority-receipt supports search, status, doctor, append-batch, delete, export, recover and rollback; explain, indexing, watch, serve and daemon commands are not supported",
+                "--authority-receipt supports search, status, doctor, append-batch, delete, export, recover, rollback and index --complete-quality; source indexing, explain, watch, serve and daemon commands are not supported",
+            )
+        } else if quality_completion
+            && (self.authority_work_dir.is_none() || self.authority_output_receipt.is_none())
+        {
+            Some(
+                "authority quality completion requires --authority-work-dir PATH and --authority-output-receipt PATH",
+            )
+        } else if quality_completion && self.authority_source_high.is_some() {
+            Some(
+                "authority quality completion preserves the source checkpoint; omit --authority-source-high",
+            )
+        } else if quality_completion && self.authority_current_receipt.is_some() {
+            Some(
+                "authority quality completion requires the current receipt directly; retained history cannot authorize a successor",
+            )
+        } else if quality_completion && search_options_requested {
+            Some(
+                "authority quality completion fills missing quality vectors from retained source; query, ranking, filtering and streaming options are not applicable",
+            )
+        } else if quality_completion && self.overrides.offline == Some(false) {
+            Some(
+                "authority quality completion uses locally installed matching producers; omit --online and install models separately",
             )
         } else if self.command == CliCommand::Export && search_options_requested {
             Some(
@@ -450,16 +476,18 @@ impl CliInput {
         } else if !matches!(
             self.command,
             CliCommand::Delete | CliCommand::AppendBatch | CliCommand::Rollback
-        ) && self.authority_output_receipt.is_some()
+        ) && !quality_completion
+            && self.authority_output_receipt.is_some()
         {
             Some(
-                "--authority-output-receipt requires an authority append-batch, delete or rollback operation",
+                "--authority-output-receipt requires an authority append-batch, delete, rollback or quality completion operation",
             )
         } else if !matches!(self.command, CliCommand::Delete | CliCommand::AppendBatch)
+            && !quality_completion
             && build_options_requested
         {
             Some(
-                "authority work directory and source checkpoint options require append-batch or delete",
+                "authority work directory options require append-batch, delete or quality completion; source checkpoint options require append-batch or delete",
             )
         } else if self.authority_allow_coverage_transition
             && !(self.command == CliCommand::Delete
@@ -587,7 +615,7 @@ impl CliInput {
             )
         } else if self.watch
             || self.full_reindex
-            || self.complete_quality
+            || (self.complete_quality && !quality_completion)
             || self.target_path.is_some()
             || (self.command != CliCommand::AppendBatch && self.input_file.is_some())
             || (self.command != CliCommand::Delete
@@ -595,7 +623,8 @@ impl CliInput {
             || self.overrides.roots.is_some()
             || self.overrides.exclude_patterns.is_some()
             || self.overrides.upgrade_reuse.is_some()
-            || self.overrides.allow_background_indexing.is_some()
+            || (self.overrides.allow_background_indexing.is_some()
+                && !(quality_completion && self.overrides.allow_background_indexing == Some(false)))
         {
             Some(
                 "authority receipt operations cannot accept source indexing or unrelated mutation options",
@@ -774,11 +803,16 @@ impl CliInput {
         if !self.complete_quality {
             return Ok(());
         }
+        let store_selected = self
+            .index_dir
+            .as_ref()
+            .is_some_and(|root| !root.as_os_str().is_empty());
+        let authority_selected = self
+            .authority_receipt
+            .as_ref()
+            .is_some_and(|receipt| !receipt.as_os_str().is_empty());
         if self.command != CliCommand::Index
-            || self
-                .index_dir
-                .as_ref()
-                .is_none_or(|root| root.as_os_str().is_empty())
+            || store_selected == authority_selected
             || self.target_path.is_some()
             || self.full_reindex
             || self.watch
@@ -790,7 +824,7 @@ impl CliInput {
             return Err(SearchError::InvalidConfig {
                 field: "cli.index.complete_quality".into(),
                 value: "--complete-quality".into(),
-                reason: "use `fsfs index --complete-quality --index-dir STORE` without a source path, --full, --watch, discovery overrides or --upgrade-reuse; quality completion uses the selected generation's retained inputs".into(),
+                reason: "quality completion requires index --complete-quality with either --index-dir STORE or --authority-receipt PATH, without a source path, --full, --watch, discovery overrides or --upgrade-reuse; it uses the selected generation's retained inputs".into(),
             });
         }
         Ok(())
@@ -4045,6 +4079,130 @@ mod tests {
             assert!(parse_cli_args(arguments).is_err());
         }
         assert!(!parse_cli_args(["index", "."]).unwrap().complete_quality);
+    }
+
+    fn authority_quality_completion_arguments() -> Vec<&'static str> {
+        vec![
+            "index",
+            "--complete-quality",
+            "--authority-receipt=current.json",
+            "--authority-work-dir=new-work",
+            "--authority-output-receipt=next.json",
+        ]
+    }
+
+    #[test]
+    fn authority_quality_completion_selects_retained_inputs_and_explicit_destinations() {
+        let mut arguments = authority_quality_completion_arguments();
+        arguments.extend([
+            "--no-fast-only",
+            "--no-watch-mode",
+            "--offline",
+            "--authority-max-image-bytes=16777216",
+            "--authority-max-source-bytes=1048576",
+            "--format=json",
+        ]);
+        let input = parse_cli_args(arguments).expect("native retained quality completion");
+        assert_eq!(input.command, CliCommand::Index);
+        assert!(input.complete_quality);
+        assert!(input.index_dir.is_none());
+        assert!(input.target_path.is_none());
+        assert_eq!(
+            input.authority_receipt.as_deref(),
+            Some(Path::new("current.json"))
+        );
+        assert_eq!(
+            input.authority_work_dir.as_deref(),
+            Some(Path::new("new-work"))
+        );
+        assert_eq!(
+            input.authority_output_receipt.as_deref(),
+            Some(Path::new("next.json"))
+        );
+        assert_eq!(input.authority_max_image_bytes, Some(16_777_216));
+        assert_eq!(input.authority_max_source_bytes, Some(1_048_576));
+        assert_eq!(input.overrides.fast_only, Some(false));
+        assert_eq!(input.overrides.allow_background_indexing, Some(false));
+        assert_eq!(input.format, OutputFormat::Json);
+    }
+
+    #[test]
+    fn authority_quality_completion_requires_current_receipt_work_and_output() {
+        for omitted in [
+            "--complete-quality",
+            "--authority-receipt=current.json",
+            "--authority-work-dir=new-work",
+            "--authority-output-receipt=next.json",
+        ] {
+            let arguments: Vec<_> = authority_quality_completion_arguments()
+                .into_iter()
+                .filter(|argument| *argument != omitted)
+                .collect();
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        for command in [
+            "search",
+            "status",
+            "watch",
+            "serve",
+            "append-batch",
+            "delete",
+        ] {
+            let mut arguments = authority_quality_completion_arguments();
+            arguments[0] = command;
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn authority_quality_completion_refuses_source_changes_history_and_search_options() {
+        for extra in [
+            vec!["source-path"],
+            vec!["--authority-current-receipt=head.json"],
+            vec!["--authority-target-receipt=old.json"],
+            vec!["--authority-source-high=9"],
+            vec!["--authority-mode=quality"],
+            vec!["--authority-replace-source"],
+            vec!["--authority-allow-coverage-transition"],
+            vec!["--authority-allow-damaged-current"],
+            vec!["--authority-max-image-bytes=0"],
+            vec!["--authority-max-source-bytes=0"],
+            vec!["--index-dir=legacy"],
+            vec!["--previous"],
+            vec!["--file=input.jsonl"],
+            vec!["--filter=path:src"],
+            vec!["--stream", "--format=jsonl"],
+            vec!["--limit=10"],
+            vec!["--explain"],
+            vec!["--no-explain"],
+            vec!["--rerank"],
+            vec!["--no-rerank"],
+            vec!["--ranking-priors"],
+            vec!["--no-ranking-priors"],
+            vec!["--fast-only"],
+            vec!["--quality-only"],
+            vec!["--watch"],
+            vec!["--watch-mode"],
+            vec!["--full"],
+            vec!["--roots=sources"],
+            vec!["--exclude=generated"],
+            vec!["--upgrade-reuse=same-executable"],
+            vec!["--recover-source=sources"],
+            vec!["--acquire-models"],
+            vec!["--online"],
+            vec!["--daemon"],
+        ] {
+            let mut arguments = authority_quality_completion_arguments();
+            arguments.extend(extra);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        let input = parse_cli_args(authority_quality_completion_arguments()).unwrap();
+        let mut query = input.clone();
+        query.query = Some("a library caller cannot supply a query".into());
+        assert!(query.validate_authority_selection().is_err());
+        let mut result = input;
+        result.result_id = Some("R1".into());
+        assert!(result.validate_authority_selection().is_err());
     }
 
     #[test]

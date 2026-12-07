@@ -16493,12 +16493,8 @@ impl FsfsRuntime {
         let lexical_start = Instant::now();
         // One complete membership census constrains every retrieval lane
         // before candidate cutoffs, including a separate lexical OR branch.
-        let excluded_doc_ids = Self::query_exclusions(
-            cx,
-            resources.lexical_index.as_ref(),
-            &parsed_query,
-            lexical_doc_count.unwrap_or(0),
-        )?;
+        let excluded_doc_ids =
+            Self::query_exclusions(cx, resources.lexical_index.as_ref(), &parsed_query)?;
         let lexical_budget =
             if matches!(mode, SearchExecutionMode::LexicalOnly) && filter_expr.is_none() {
                 planning_limit.saturating_mul(2).max(planning_limit)
@@ -17584,18 +17580,24 @@ impl FsfsRuntime {
                 continue;
             }
 
+            let installed = Self::registered_model_cache_path(&manifest, &model_root)?;
+            if matches!(operation, "verify" | "verify-loader") {
+                // These two operations publish verification receipts. Reading
+                // an alternate cache does not confer write access to a sealed index.
+                crate::lifecycle::reject_sealed_ancestry(&installed)?;
+            }
             // ubs:ignore -- public CLI operation tag, not secret material.
             let (present, verified, verify_message) = if operation == "verify-loader" {
                 let model = manifest.clone();
-                let path = destination.clone();
+                let path = installed.clone();
                 spawn_blocking(move || Self::verify_installed_loader(&model, &path)).await?;
                 Self::semantic_retry_checkpoint(cx, "download_models.verify_loader")?;
                 (true, Some(true), None)
             } else if operation == "verify" {
-                verify_dir_and_record(&manifest, &destination)?;
+                verify_dir_and_record(&manifest, &installed)?;
                 (true, Some(true), None)
             } else {
-                Self::inspect_manifest_installation(&manifest, &destination)
+                Self::inspect_manifest_installation(&manifest, &installed)
             };
 
             let entry = match operation {
@@ -17610,24 +17612,24 @@ impl FsfsRuntime {
                     Self::download_model_entry(
                         &manifest,
                         &install_dir,
-                        &destination,
+                        &installed,
                         state,
                         verified,
-                        Self::path_bytes(&destination)?,
+                        Self::path_bytes(&installed)?,
                         verify_message,
                     )
                 }
                 "verify" | "verify-loader" => Self::download_model_entry(
                     &manifest,
                     &install_dir,
-                    &destination,
+                    &installed,
                     if operation == "verify-loader" {
                         "loadable"
                     } else {
                         "verified"
                     },
                     Some(true),
-                    Self::path_bytes(&destination)?,
+                    Self::path_bytes(&installed)?,
                     None,
                 ),
                 _ => {
@@ -17635,10 +17637,10 @@ impl FsfsRuntime {
                         Self::download_model_entry(
                             &manifest,
                             &install_dir,
-                            &destination,
+                            &installed,
                             "cached",
                             Some(true),
-                            Self::path_bytes(&destination)?,
+                            Self::path_bytes(&installed)?,
                             Some("already present and verified".to_owned()),
                         )
                     } else {
@@ -20116,10 +20118,8 @@ impl FsfsRuntime {
             suggestion: None,
         });
 
-        let readiness = Self::derive_doctor_semantic_readiness(
-            &semantic_facts,
-            self.doctor_requested_mode(),
-        );
+        let readiness =
+            Self::derive_doctor_semantic_readiness(&semantic_facts, self.doctor_requested_mode());
         if scope != SearchExecutionMode::Full && !readiness.semantic_available() {
             checks.push(DoctorCheck {
                 name: "semantic.requested_tier".to_owned(),
@@ -22461,6 +22461,30 @@ impl FsfsRuntime {
     ) -> SearchResult<PathBuf> {
         let install_name = Self::manifest_install_dir_name(manifest);
         let canonical_path = model_root.join(&install_name);
+        let candidates = frankensearch_embed::model_registry::model_installation_candidates(
+            model_root,
+            &install_name,
+            &manifest.repo,
+        );
+        let mut complete = candidates.iter().filter(|dir| {
+            manifest
+                .files
+                .iter()
+                .all(|file| dir.join(&file.name).is_file())
+        });
+        if let Some(first) = complete.next() {
+            // Each caller verifies the returned directory. Only hash here if a
+            // competing installation could rescue a stale preferred copy.
+            let mut others = complete.peekable();
+            if others.peek().is_none() {
+                return Ok(first.clone());
+            }
+            let preferred = std::iter::once(first)
+                .chain(others)
+                .find(|dir| verify_dir_cached(manifest, dir).is_ok())
+                .unwrap_or(first);
+            return Ok(preferred.clone());
+        }
         if complete_cli::complete_entry_exists(&canonical_path)? {
             return Ok(canonical_path);
         }
@@ -27666,12 +27690,8 @@ impl FsfsRuntime {
                         zero_signal: Some(ZeroSignalReason::CallerRequestedZeroK),
                     });
                 }
-                let excluded = Self::query_exclusions(
-                    cx,
-                    resources.lexical_index.as_ref(),
-                    &parsed,
-                    lexical_stats.map_or(0, |stats| stats.live_docs),
-                )?;
+                let excluded =
+                    Self::query_exclusions(cx, resources.lexical_index.as_ref(), &parsed)?;
                 self.quality_candidates(
                     cx,
                     resources,
@@ -28009,7 +28029,6 @@ impl FsfsRuntime {
         cx: &Cx,
         lexical: Option<&QuillSearchIndex>,
         parsed: &ParsedQuery,
-        live_docs: usize,
     ) -> SearchResult<Option<Arc<HashSet<String>>>> {
         Self::validate_query_exclusions(parsed, lexical.is_some())?;
         let Some(lexical) = lexical.filter(|_| parsed.has_negations()) else {
@@ -28040,10 +28059,29 @@ impl FsfsRuntime {
                         .to_owned(),
             });
         }
-        let hits = lexical.search_doc_ids(cx, &excluded, live_docs.max(1))?;
-        Ok(Some(Arc::new(
-            hits.iter().map(|hit| hit.document_id.clone()).collect(),
-        )))
+        // Exclusions need complete membership, independent of a ranked window or
+        // document count sampled before refresh. Resolve IDs on the same pin.
+        let session = lexical.pin_search(cx)?;
+        let matches = session.collect_docids(cx, &excluded)?;
+        let mut ids = HashSet::new();
+        ids.try_reserve(matches.len())
+            .map_err(|source| SearchError::SubsystemError {
+                subsystem: "fsfs.search.exclusions",
+                source: Box::new(source),
+            })?;
+        for chunk in matches.chunks(256) {
+            Self::exclusion_membership_checkpoint(cx)?;
+            for &global_docid in chunk {
+                let id = session.materialize_document_id(global_docid).ok_or_else(|| {
+                    QuillIndexError::from(frankensearch_quill::argus::ArgusError::MissingExternalDocId {
+                        global_docid,
+                    })
+                })?;
+                ids.insert(id.to_string());
+            }
+        }
+        Self::exclusion_membership_checkpoint(cx)?;
+        Ok(Some(Arc::new(ids)))
     }
 
     /// The mirror of the fast-candidate completion in [`Self::quality_candidates`]:
@@ -31067,6 +31105,9 @@ Index flags:  --watch --force/--full --roots <a,b> --exclude <glob,glob> --index
               Other platforms retain indexed work within the same process.
               --full/--force always bypass retained reuse and rebuild from source.
               --complete-quality --index-dir STORE finishes deferred quality from retained inputs.
+              Native completion uses --complete-quality --authority-receipt CURRENT with
+              --authority-work-dir NEW_DIR --authority-output-receipt NEW. It computes only missing quality vectors.
+              Native completion preserves retained source, fast vectors and existing quality rows; install matching models separately.
               Quality completion is one-shot and requires no source path or discovery flags.
 ",
     )?;
@@ -50863,6 +50904,44 @@ mod tests {
     }
 
     #[test]
+    fn exclusion_census_includes_every_match_after_reader_refresh() {
+        run_on_runtime_task(|cx| async move {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("lexical");
+            let writer = create_test_quill(&cx, &path).await;
+            writer
+                .index_document(&cx, &IndexableDocument::new("first", "sensitive"))
+                .await
+                .unwrap();
+            writer.commit(&cx).await.unwrap();
+            let reader = QuillSearchIndex::open(&cx, &path, QuillConfig::default())
+                .await
+                .unwrap();
+            let previous_count = usize::try_from(reader.doc_count().unwrap()).unwrap();
+            let parsed = super::ParsedQuery::parse("needle -sensitive");
+            for (id, text) in [("second", "sensitive"), ("third", "sensitive"), ("safe", "needle")] {
+                writer
+                    .index_document(&cx, &IndexableDocument::new(id, text))
+                    .await
+                    .unwrap();
+            }
+            writer.commit(&cx).await.unwrap();
+            assert!(reader.refresh(&cx).await.unwrap());
+            assert_eq!(
+                reader.search_doc_ids(&cx, "sensitive", previous_count).unwrap().len(),
+                1
+            );
+            let excluded = FsfsRuntime::query_exclusions(&cx, Some(&reader), &parsed)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                *excluded,
+                ["first", "second", "third"].into_iter().map(str::to_owned).collect()
+            );
+        });
+    }
+
+    #[test]
     fn escaped_phrase_exclusions_preserve_quill_matches_through_query_expansion() {
         run_on_runtime_task(|cx| async move {
             let temp = tempfile::tempdir().unwrap();
@@ -50894,7 +50973,7 @@ mod tests {
                 original.negative_phrases,
                 [r#"alpha "quoted" beta"#, r"gamma path\"],
             );
-            let excluded = FsfsRuntime::query_exclusions(&cx, Some(&lexical), &original, 7)
+            let excluded = FsfsRuntime::query_exclusions(&cx, Some(&lexical), &original)
                 .unwrap()
                 .expect("two explicit phrase exclusions");
             assert_eq!(excluded.len(), 2, "{excluded:?}");
@@ -50920,7 +50999,7 @@ mod tests {
             assert_eq!(reparsed.negative_terms, original.negative_terms);
             assert_eq!(reparsed.negative_phrases, original.negative_phrases);
             let expanded_excluded =
-                FsfsRuntime::query_exclusions(&cx, Some(&lexical), &reparsed, 7)
+                FsfsRuntime::query_exclusions(&cx, Some(&lexical), &reparsed)
                     .unwrap()
                     .expect("expanded query keeps its exclusions");
             assert_eq!(expanded_excluded, excluded);
@@ -50967,7 +51046,7 @@ mod tests {
                 ] {
                     let normalized = FsfsRuntime::normalize_search_query(&query);
                     let parsed = super::ParsedQuery::parse(&normalized);
-                    let excluded = FsfsRuntime::query_exclusions(&cx, Some(&lexical), &parsed, 4)
+                    let excluded = FsfsRuntime::query_exclusions(&cx, Some(&lexical), &parsed)
                         .unwrap()
                         .expect("explicit exclusion");
                     assert_eq!(
@@ -65649,6 +65728,43 @@ mod tests {
     }
 
     #[test]
+    fn runtime_download_list_and_status_inspect_the_same_versioned_model() {
+        run_test_with_cx(|cx| async move {
+            let temp = tempfile::tempdir().unwrap();
+            let manifest = ModelManifest::potion_128m();
+            let version = temp
+                .path()
+                .join(FsfsRuntime::manifest_install_dir_name(&manifest))
+                .join("v1");
+            // A full set of wrong bytes must be diagnosed at the version
+            // the loader would open, even with an empty flat layout.
+            for artifact in &manifest.files {
+                let path = version.join(&artifact.name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"corrupt").unwrap();
+            }
+            let mut config = FsfsConfig::default();
+            config.indexing.model_dir = temp.path().display().to_string();
+            let runtime = FsfsRuntime::new(config).with_cli_input(CliInput {
+                command: CliCommand::Download,
+                model_name: Some(manifest.id.clone()),
+                download_list: true,
+                ..CliInput::default()
+            });
+            let listed = runtime.collect_download_models_payload(&cx).await.unwrap();
+            assert_eq!(listed.models.len(), 1);
+            assert_eq!(listed.models[0].destination, version.display().to_string());
+            assert_eq!(listed.models[0].state, "corrupt");
+            let status =
+                FsfsRuntime::inspect_registered_model_cache("fast", &manifest.id, temp.path())
+                    .unwrap();
+            assert_eq!(status.path, version);
+            assert_eq!(status.state, super::ModelCacheVerificationState::Mismatch);
+            assert!(!version.join(".verified").exists());
+        });
+    }
+
+    #[test]
     fn runtime_download_models_list_reports_missing_models() {
         run_test_with_cx(|cx| async move {
             let temp = tempfile::tempdir().expect("tempdir");
@@ -70469,7 +70585,9 @@ mod tests {
             assert_eq!(payload.overall, super::DoctorVerdict::Fail);
             assert_eq!(
                 payload.semantic_readiness,
-                Some(SemanticReadiness::ModelMissing { tier: expected_tier })
+                Some(SemanticReadiness::ModelMissing {
+                    tier: expected_tier
+                })
             );
             let has = |name: &str| payload.checks.iter().any(|check| check.name == name);
             assert!(has(requested_check));

@@ -37,10 +37,9 @@ use frankensearch_core::types::{EmbeddingMetrics, IndexMetrics, IndexableDocumen
 use frankensearch_durability::FileProtector;
 #[cfg(feature = "durability")]
 use frankensearch_durability::{DefaultSymbolCodec, DurabilityConfig, FsviProtector};
-#[cfg(any(feature = "native", feature = "rerank"))]
 use frankensearch_embed::DetectOptions;
 use frankensearch_embed::auto_detect::{EmbedderStack, TwoTierAvailability};
-use frankensearch_fusion::SyncTwoTierSearcher;
+use frankensearch_fusion::{SyncTwoTierSearcher, TwoTierSearcher};
 use frankensearch_index::{
     FsviV2IdentityBinding, TwoTierIndex, TwoTierIndexBuilder, TwoTierIndexPaths,
     VECTOR_INDEX_FALLBACK_FILENAME, VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_QUALITY_FILENAME,
@@ -86,9 +85,8 @@ pub struct LexicalArmReceipt {
     pub indexed: usize,
     /// Per-document lexical errors (`doc_id`, error message).
     pub errors: Vec<(String, String)>,
-    /// Published manifest generation. Currently `None`: the keeper snapshot
-    /// does not expose its generation publicly yet; the root-bound reader
-    /// work (bd-8nqz.2) adds that accessor and fills this in.
+    /// Durable Quill manifest generation or Tantivy commit opstamp. Compare
+    /// generations only within the same backend and index directory.
     pub generation: Option<u64>,
     /// Whether the lexical index was published (bulk seal / commit reached).
     pub published: bool,
@@ -300,10 +298,11 @@ pub struct IndexBuilder {
     config: TwoTierConfig,
     documents: Vec<IndexableDocument>,
     embedder_stack: Option<EmbedderStack>,
+    model_root: Option<PathBuf>,
     #[cfg(any(feature = "quill", feature = "lexical-tantivy"))]
     lexical_backend: Option<IndexLexicalBackend>,
     #[cfg(any(feature = "native", feature = "rerank"))]
-    native_quality: Option<(PathBuf, BlockingPoolHandle)>,
+    native_quality: Option<BlockingPoolHandle>,
     batch_size: usize,
     on_progress: Option<Box<dyn FnMut(IndexProgress) + Send>>,
     #[cfg(all(
@@ -322,6 +321,7 @@ impl IndexBuilder {
             config: TwoTierConfig::default(),
             documents: Vec::new(),
             embedder_stack: None,
+            model_root: None,
             #[cfg(feature = "quill")]
             lexical_backend: Some(IndexLexicalBackend::Quill),
             #[cfg(all(feature = "lexical-tantivy", not(feature = "quill")))]
@@ -356,6 +356,16 @@ impl IndexBuilder {
     #[must_use]
     pub fn with_embedder_stack(mut self, stack: EmbedderStack) -> Self {
         self.embedder_stack = Some(stack);
+        self
+    }
+
+    /// Restrict model discovery to a particular installation for this build.
+    /// By default each tier checks for installed models in the output directory
+    /// first, then uses the shared model cache. A supplied embedder stack takes
+    /// precedence over discovery.
+    #[must_use]
+    pub fn with_model_root(mut self, model_root: impl Into<PathBuf>) -> Self {
+        self.model_root = Some(model_root.into());
         self
     }
 
@@ -397,7 +407,8 @@ impl IndexBuilder {
         model_root: impl Into<PathBuf>,
         pool: BlockingPoolHandle,
     ) -> Self {
-        self.native_quality = Some((model_root.into(), pool));
+        self.model_root = Some(model_root.into());
+        self.native_quality = Some(pool);
         self
     }
 
@@ -624,13 +635,13 @@ impl IndexBuilder {
             Some(stack) => stack,
             #[cfg(any(feature = "native", feature = "rerank"))]
             None if self.native_quality.is_some() => {
-                let (root, pool) = self
+                let pool = self
                     .native_quality
                     .take()
                     .expect("native quality configured");
                 match detect_embedder_stack_with_pool(
                     cx,
-                    Some(&root),
+                    self.model_root.as_deref(),
                     &DetectOptions::default(),
                     pool,
                 )
@@ -643,7 +654,11 @@ impl IndexBuilder {
                     }
                 }
             }
-            None => match EmbedderStack::auto_detect_semantic_with(Some(&self.data_dir)) {
+            None => match EmbedderStack::auto_detect_for_index(
+                &self.data_dir,
+                self.model_root.as_deref(),
+                &DetectOptions::default(),
+            ) {
                 Ok(stack) => stack,
                 Err(error) => {
                     export_error(metrics_exporter.as_ref(), &error);
@@ -1807,15 +1822,26 @@ fn compute_size_breakdown(data_dir: &Path) -> IndexSizeBreakdown {
 
 /// Recursive byte size of a directory tree; 0 when the directory is absent.
 fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(metadata) = std::fs::symlink_metadata(dir) else {
+        return 0;
+    };
+    if !is_plain_lexical_directory(&metadata) {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
-    entries.filter_map(Result::ok).fold(0u64, |acc, entry| {
-        let path = entry.path();
-        let size = if path.is_dir() {
-            dir_size_bytes(&path)
+    entries.filter_map(Result::ok).fold(0, |acc, entry| {
+        // DirEntry::metadata does not follow a symlink to another corpus.
+        let Ok(metadata) = entry.metadata() else {
+            return acc;
+        };
+        let size = if metadata.is_file() {
+            metadata.len()
+        } else if is_plain_lexical_directory(&metadata) {
+            dir_size_bytes(&entry.path())
         } else {
-            file_size_bytes(&path)
+            0
         };
         acc.saturating_add(size)
     })
@@ -1848,6 +1874,30 @@ pub struct HybridIndexParts {
     /// this is [`Some(LexicalReaderBackend::TantivyOracle)`]. It is `None`
     /// exactly when [`Self::lexical`] is absent.
     pub lexical_backend: Option<LexicalReaderBackend>,
+}
+
+impl HybridIndexParts {
+    /// Construct a searcher with the reopened lexical arm and all available
+    /// semantic tiers. The searcher inherits the index's configuration.
+    /// Producer admission runs before this returns and again for each query.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selected producers cannot search the persisted
+    /// generation, the search configuration is invalid, or the caller cancels.
+    pub fn into_searcher(self, cx: &Cx, stack: &EmbedderStack) -> SearchResult<TwoTierSearcher> {
+        let config = self.vectors.config().clone();
+        let has_quality = self.vectors.has_quality_index();
+        let mut searcher = TwoTierSearcher::new(self.vectors, stack.fast_arc(), config);
+        if has_quality && let Some(quality) = stack.quality_arc() {
+            searcher = searcher.with_quality_embedder(quality);
+        }
+        if let Some(lexical) = self.lexical {
+            searcher = searcher.with_lexical(lexical);
+        }
+        searcher.validate_semantic_producers(cx)?;
+        Ok(searcher)
+    }
 }
 
 impl std::fmt::Debug for HybridIndexParts {
@@ -1960,10 +2010,7 @@ pub async fn open_lexical(
 ///
 /// ```rust,ignore
 /// let parts = open_hybrid(&cx, "./my_index", TwoTierConfig::default()).await?;
-/// let mut searcher = TwoTierSearcher::new(parts.vectors, fast_embedder, config);
-/// if let Some(lexical) = parts.lexical {
-///     searcher = searcher.with_lexical(lexical);
-/// }
+/// let searcher = parts.into_searcher(&cx, &stack)?;
 /// ```
 ///
 /// # Errors
@@ -2203,6 +2250,7 @@ fn lexical_replacement_receipt(
     backend: &'static str,
     data_dir: &Path,
     attempted: usize,
+    generation: u64,
 ) -> SearchResult<LexicalArmReceipt> {
     let actual = index.doc_count()?;
     if actual != attempted {
@@ -2217,7 +2265,7 @@ fn lexical_replacement_receipt(
         attempted,
         indexed: attempted,
         errors: Vec::new(),
-        generation: None,
+        generation: Some(generation),
         published: true,
     })
 }
@@ -2320,15 +2368,26 @@ async fn build_lexical_index(
     if replacement {
         // The whole batch must succeed: an updated vector must never be
         // reported as successfully rebuilt beside a rejected old lexical body.
-        lexical.upsert_documents(cx, documents).await?;
-        build_checkpoint(cx, "Quill lexical replacement publication")?;
-        let _ = lexical.finish_bulk_load(cx).await?;
-        if !stale_ids.is_empty() {
-            let stale_ids: Vec<&str> = stale_ids.iter().map(String::as_str).collect();
-            lexical.delete_documents(cx, &stale_ids).await?;
+        if stale_ids.is_empty() {
+            lexical.upsert_documents(cx, documents).await?;
+        } else {
+            // Publish incoming rows and omitted-ID tombstones as one corpus.
+            // Even a budget-triggered seal publishes the complete mutation set.
+            let removed: Vec<_> = stale_ids.iter().map(String::as_str).collect();
+            lexical
+                .apply_disjoint_mutations_visible(cx, documents, &removed)
+                .await?;
         }
+        build_checkpoint(cx, "Quill lexical replacement publication")?;
+        let snapshot = lexical.finish_bulk_load(cx).await?;
         build_checkpoint(cx, "Quill lexical replacement complete")?;
-        return lexical_replacement_receipt(&lexical, "quill", data_dir, documents.len());
+        return lexical_replacement_receipt(
+            &lexical,
+            "quill",
+            data_dir,
+            documents.len(),
+            snapshot.loaded_manifest().manifest.generation,
+        );
     }
 
     // Per-document indexing so one rejected document (duplicate id, oversized
@@ -2395,7 +2454,7 @@ async fn build_lexical_index(
         }
     }
     build_checkpoint(cx, "Quill lexical publication")?;
-    let _ = lexical.finish_bulk_load(cx).await?;
+    let snapshot = lexical.finish_bulk_load(cx).await?;
     build_checkpoint(cx, "Quill lexical publication complete")?;
     Ok(LexicalArmReceipt {
         backend: "quill",
@@ -2403,7 +2462,7 @@ async fn build_lexical_index(
         attempted: documents.len(),
         indexed,
         errors,
-        generation: None,
+        generation: Some(snapshot.loaded_manifest().manifest.generation),
         published: true,
     })
 }
@@ -2444,9 +2503,8 @@ fn prepare_tantivy_lexical_index(
     if let Some(index) = prepare_existing_tantivy_lexical_index(data_dir, documents)? {
         return Ok(index);
     }
-    let index = TantivyIndex::create(data_dir)?;
-    validate_tantivy_adapter_schema(&index, data_dir)?;
-    PreparedLexicalIndex::new(index, Vec::new(), documents)
+    let writer = TantivyIndex::create(data_dir)?;
+    prepare_admitted_tantivy_writer(writer, data_dir, documents)
 }
 
 #[cfg(feature = "lexical-tantivy")]
@@ -2464,17 +2522,24 @@ fn prepare_existing_tantivy_lexical_index(
     // damaged content. Retain its writer through embedding: a read-only probe
     // would admit an existing writer conflict until after vector publication.
     let writer = TantivyIndex::open(data_dir)?;
+    prepare_admitted_tantivy_writer(writer, data_dir, documents).map(Some)
+}
+
+#[cfg(feature = "lexical-tantivy")]
+fn prepare_admitted_tantivy_writer(
+    writer: TantivyIndex,
+    data_dir: &Path,
+    documents: &[IndexableDocument],
+) -> SearchResult<PreparedLexicalIndex<TantivyIndex>> {
+    // Creation can open a generation installed since the empty-directory
+    // probe. Derive replacement IDs from the writer we actually acquired.
     validate_tantivy_adapter_schema(&writer, data_dir)?;
     let previous_ids = writer
         .all_doc_ids()?
         .into_iter()
         .map(|id| id.to_string())
         .collect();
-    Ok(Some(PreparedLexicalIndex::new(
-        writer,
-        previous_ids,
-        documents,
-    )?))
+    PreparedLexicalIndex::new(writer, previous_ids, documents)
 }
 
 #[cfg(feature = "lexical-tantivy")]
@@ -2541,13 +2606,10 @@ async fn build_tantivy_lexical_index(
     if replacement {
         lexical.index_documents(cx, documents).await?;
         build_checkpoint(cx, "Tantivy lexical replacement publication")?;
-        lexical.commit(cx).await?;
-        if !stale_ids.is_empty() {
-            let stale_ids: Vec<&str> = stale_ids.iter().map(String::as_str).collect();
-            lexical.delete_documents(cx, &stale_ids).await?;
-        }
+        let stale_ids: Vec<_> = stale_ids.iter().map(String::as_str).collect();
+        let opstamp = lexical.commit_with_deletions(cx, &stale_ids).await?;
         build_checkpoint(cx, "Tantivy lexical replacement complete")?;
-        return lexical_replacement_receipt(&lexical, "tantivy", data_dir, documents.len());
+        return lexical_replacement_receipt(&lexical, "tantivy", data_dir, documents.len(), opstamp);
     }
     let mut indexed = 0usize;
     let mut errors: Vec<(String, String)> = Vec::new();
@@ -2578,7 +2640,7 @@ async fn build_tantivy_lexical_index(
         }
     }
     build_checkpoint(cx, "Tantivy lexical publication")?;
-    lexical.commit(cx).await?;
+    let opstamp = lexical.commit_with_deletions(cx, &[]).await?;
     build_checkpoint(cx, "Tantivy lexical publication complete")?;
     Ok(LexicalArmReceipt {
         backend: "tantivy",
@@ -2586,7 +2648,7 @@ async fn build_tantivy_lexical_index(
         attempted: documents.len(),
         indexed,
         errors,
-        generation: None,
+        generation: Some(opstamp),
         published: true,
     })
 }
@@ -3674,7 +3736,7 @@ mod tests {
             let stack = EmbedderStack::from_parts(Arc::new(fast), Some(Arc::new(quality)));
 
             let stats = IndexBuilder::new(dir.path())
-                .with_embedder_stack(stack)
+                .with_embedder_stack(stack.clone())
                 .add_document("doc-1", "Hello world")
                 .add_document("doc-2", "Distributed consensus")
                 .build(&cx)
@@ -3702,6 +3764,18 @@ mod tests {
                  legacy-unidentified, never fabricated from header strings"
             );
             assert_eq!(reopened.quality_space_fingerprint_hex(), None);
+            let parts = open_hybrid(&cx, dir.path(), TwoTierConfig::default())
+                .await
+                .unwrap();
+            let wrong = EmbedderStack::from_parts(
+                Arc::new(IdentityStubEmbedder::new("other-model", 4)),
+                stack.quality_arc(),
+            );
+            assert!(matches!(
+                parts.clone().into_searcher(&cx, &wrong),
+                Err(SearchError::InvalidConfig { .. })
+            ));
+            parts.into_searcher(&cx, &stack).unwrap();
         });
     }
 
@@ -5811,7 +5885,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let stack = EmbedderStack::from_parts(Arc::new(SelectiveFailEmbedder), None);
             let stats = IndexBuilder::new(dir.path())
-                .with_embedder_stack(stack)
+                .with_embedder_stack(stack.clone())
                 .with_batch_size(2)
                 .add_document("doc-first", "first-success sentinel")
                 .add_document("doc-failed", "fail-fast-embedding admitted sentinel")
@@ -5870,6 +5944,14 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(admitted_ids, vec!["doc-failed".to_owned()]);
+
+            let searcher = open_hybrid(&cx, dir.path(), TwoTierConfig::default())
+                .await
+                .unwrap()
+                .into_searcher(&cx, &stack)
+                .unwrap();
+            let (hits, _) = searcher.search_collect(&cx, "admitted", 5).await.unwrap();
+            assert!(hits.iter().any(|hit| hit.doc_id == "doc-failed"));
         });
     }
 
@@ -7244,10 +7326,37 @@ mod tests {
             assert_eq!(parts.vectors.doc_count(), 2);
             #[cfg(feature = "quill")]
             assert_eq!(parts.lexical_backend, Some(LexicalReaderBackend::Quill));
+            let wrong_width = EmbedderStack::from_parts(
+                Arc::new(StubEmbedder { id: "stub-fast", dim: 3 }),
+                None,
+            );
+            assert!(matches!(
+                parts.clone().into_searcher(&cx, &wrong_width),
+                Err(SearchError::DimensionMismatch { expected: 4, found: 3 })
+            ));
             let lexical = parts.lexical.expect("lexical arm must be attached");
             let hits = lexical.search(&cx, "Alpha", 5).await.unwrap();
             assert!(!hits.is_empty(), "trait-object search must answer");
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lexical_byte_accounting_excludes_symlinked_files_and_directory_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lexical = dir.path().join("lexical");
+        std::fs::create_dir(&lexical).unwrap();
+        std::fs::write(lexical.join("segment"), b"abc").unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("foreign"), b"outside contents").unwrap();
+        symlink(&outside, lexical.join("foreign-directory")).unwrap();
+        symlink(outside.join("foreign"), lexical.join("foreign-file")).unwrap();
+        symlink(&lexical, lexical.join("cycle")).unwrap();
+
+        assert_eq!(dir_size_bytes(&lexical), 3);
     }
 
     #[cfg(any(feature = "quill", feature = "lexical-tantivy"))]
@@ -7294,6 +7403,7 @@ mod tests {
                     .unwrap();
                 assert!(replacement.published && replacement.errors.is_empty());
                 assert_eq!(replacement.indexed, 2);
+                assert!(replacement.generation.unwrap() > first.generation.unwrap());
                 for filename in [
                     VECTOR_INDEX_FAST_FILENAME,
                     VECTOR_INDEX_FALLBACK_FILENAME,
@@ -7327,6 +7437,42 @@ mod tests {
                 assert_eq!(reopened.doc_count().unwrap(), 2);
                 assert!(reopened.search(&cx, "unexpected", 1).await.unwrap().is_empty());
             }
+        });
+    }
+
+    #[cfg(feature = "quill")]
+    #[test]
+    fn quill_replacement_never_leaves_a_mixed_corpus_in_the_recovery_slot() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let builder = || IndexBuilder::new(dir.path());
+            builder()
+                .add_document("keep", "predecessor")
+                .add_document("omit", "predecessor")
+                .build_lexical(&cx)
+                .await
+                .unwrap();
+            let receipt = builder()
+                .add_document("keep", "successor")
+                .add_document("add", "successor")
+                .build_lexical(&cx)
+                .await
+                .unwrap();
+            let lexical = &receipt.path;
+            assert_eq!(
+                receipt.generation,
+                Some(load_manifest_pair(lexical).unwrap().manifest.generation)
+            );
+            // Recover directly from the last preceding MANIFEST. Maintenance
+            // may already have sealed another complete copy of the successor.
+            std::fs::rename(lexical.join("MANIFEST"), lexical.join("latest.saved")).unwrap();
+            let (previous, _) = crate::open_lexical(&cx, dir.path()).await.unwrap();
+            let old = previous.search(&cx, "predecessor", 4).await.unwrap().len();
+            let new = previous.search(&cx, "successor", 4).await.unwrap().len();
+            assert!(
+                matches!((old, new), (2, 0) | (0, 2)),
+                "recovered {old} old, {new} new"
+            );
         });
     }
 

@@ -236,8 +236,9 @@ fn merge_mrl_partials(
 impl VectorIndex {
     /// Search using MRL-accelerated truncated scan with full-dimension rescore.
     ///
-    /// If `config.search_dims >= self.dimension()`, this falls back to the
-    /// standard classified exact search (no truncation benefit).
+    /// A prefix with no query signal cannot select candidates. If the query
+    /// has signal in the rescore dimensions, scan those dimensions directly.
+    /// A full-width scan uses the standard classified exact search.
     ///
     /// # Errors
     ///
@@ -287,8 +288,23 @@ impl VectorIndex {
 
         let dim = self.dimension();
 
-        // Fall back to standard search if truncation wouldn't help.
-        if config.search_dims >= dim {
+        let rescore_dims = config.effective_rescore_dims(dim);
+        // A zero prefix ties every row. Shortlisting on that tie would drop
+        // relevant documents solely by physical row order before rescoring.
+        let search_dims = if config.search_dims < dim
+            && query[..config.search_dims]
+                .iter()
+                .all(|&value| value == 0.0)
+            && query[config.search_dims..rescore_dims]
+                .iter()
+                .any(|&value| value != 0.0)
+        {
+            rescore_dims
+        } else {
+            config.search_dims
+        };
+
+        if search_dims >= dim {
             let classified = self.search_top_k_classified(query, limit, filter)?;
             let stats = MrlSearchStats {
                 scan_dims: dim,
@@ -321,8 +337,8 @@ impl VectorIndex {
 
         let rescore_top_k = config.effective_rescore_top_k(limit);
         let mut stats = MrlSearchStats {
-            scan_dims: config.search_dims,
-            rescore_dims: config.effective_rescore_dims(dim),
+            scan_dims: search_dims,
+            rescore_dims,
             ..MrlSearchStats::default()
         };
         let classified = classified_candidates(
@@ -333,7 +349,8 @@ impl VectorIndex {
                     query,
                     candidate_limit,
                     rescore_top_k.max(candidate_limit),
-                    config,
+                    search_dims,
+                    rescore_dims,
                     filter,
                 )?;
                 stats.records_scanned = stats.records_scanned.saturating_add(row_count);
@@ -352,12 +369,10 @@ impl VectorIndex {
         query: &[f32],
         limit: usize,
         rescore_top_k: usize,
-        config: &MrlConfig,
+        search_dims: usize,
+        rescore_dims: usize,
         filter: Option<&dyn SearchFilter>,
     ) -> SearchResult<(Vec<VectorHit>, usize)> {
-        let search_dims = config.search_dims;
-        let rescore_dims = config.effective_rescore_dims(self.dimension());
-
         // A durable WAL replacement can outlive the main row's tombstone.
         // Exclude every superseded main identity BEFORE either the truncated
         // heap or the rescore limit is applied. Dropping stale winners at final
@@ -1313,6 +1328,47 @@ mod tests {
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].doc_id, "tail-signal");
             assert_eq!(hits[0].score.to_bits(), 1.0_f32.to_bits());
+        }
+    }
+
+    #[test]
+    fn zero_prefix_cannot_hide_a_winner_outside_the_rescore_window() {
+        let path = temp_index_path("zero-prefix-cutoff");
+        write_index(&path, &[("decoy", vec![1.0, 0.0, 0.0])]).unwrap();
+        let mut writer = VectorIndex::open_writer(&path).unwrap();
+        writer.append("projected", &[0.0, 1.0, 0.0]).unwrap();
+        writer.append("full", &[0.0, 0.0, 1.0]).unwrap();
+        drop(writer);
+        let index = VectorIndex::open_read_only(&path).unwrap();
+        let query = [-0.0, 1.0, 2.0];
+        let exclude_full = PredicateFilter::new("exclude-full", |id| id != "full");
+
+        for (rescore_dims, filter, expected_id, expected_score, scan_dims) in [
+            (0, None, "full", 2.0_f32, 3),
+            (2, None, "projected", 1.0, 2),
+            (
+                0,
+                Some(&exclude_full as &dyn SearchFilter),
+                "projected",
+                1.0,
+                3,
+            ),
+        ] {
+            let config = MrlConfig {
+                search_dims: 1,
+                rescore_dims,
+                rescore_top_k: 1,
+            };
+            let (hits, stats) = index
+                .mrl_search_with_stats(&query, 1, &config, filter)
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].doc_id, expected_id);
+            assert_eq!(hits[0].score.to_bits(), expected_score.to_bits());
+            assert_eq!(stats.scan_dims, scan_dims);
+            assert_eq!(stats.rescore_dims, scan_dims);
+            assert_eq!(stats.fell_back_to_full, scan_dims == query.len());
+            assert_eq!(stats.zero_signal, None);
         }
     }
 

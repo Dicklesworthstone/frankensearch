@@ -268,8 +268,7 @@ impl LiveSearchSource for QuillSource {
         let parsed = ParsedQuery::parse(query);
         if self.filter.is_some() || parsed.has_negations() {
             let live_docs = usize::try_from(snapshot.reader.doc_count()?).unwrap_or(usize::MAX);
-            let excluded =
-                FsfsRuntime::query_exclusions(cx, Some(&snapshot.reader), &parsed, live_docs)?;
+            let excluded = FsfsRuntime::query_exclusions(cx, Some(&snapshot.reader), &parsed)?;
             let candidates = FsfsRuntime::gather_lexical_candidates(
                 cx,
                 &snapshot.reader,

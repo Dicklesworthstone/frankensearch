@@ -401,7 +401,18 @@ fn admit_legacy_tier_embedder(
 ) -> SearchResult<()> {
     let identity = match identity {
         Some(identity) => identity,
-        None if revision.is_empty() => return Ok(()),
+        None if revision.is_empty() => {
+            // Legacy semantic producers still have to fit the stored vectors.
+            // Explicit nonsemantic controls may serve a lexical-only query.
+            let found = embedder.dimension();
+            if embedder.is_semantic() && found != stored_dimension {
+                return Err(SearchError::DimensionMismatch {
+                    expected: stored_dimension,
+                    found,
+                });
+            }
+            return Ok(());
+        }
         None => {
             return Err(SearchError::InvalidConfig {
                 field: format!("search_activation.{tier}.producer_revision"),
@@ -1211,6 +1222,29 @@ impl TwoTierSearcher {
             }
             None => hits,
         }
+    }
+
+    /// Check that this searcher can run semantic queries with its configured
+    /// producers. Uses the same tier, identity and refinement checks as a
+    /// request, without embedding a query or reading candidate vectors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for cancellation, invalid configuration, incompatible
+    /// producers or a fast tier that can only provide nonsemantic scores.
+    pub fn validate_semantic_producers(&self, cx: &Cx) -> SearchResult<()> {
+        cancellation_checkpoint(cx, "semantic searcher admission")?;
+        self.config.validate()?;
+        let (_, identities) = self.admit_semantic_query(cx)?;
+        if identities.fast_kind.hash_control
+            || (identities.fast_kind.producer_kind.is_none() && !self.fast_embedder.is_semantic())
+        {
+            return Err(SearchError::EmbedderUnavailable {
+                model: self.fast_embedder.id().to_owned(),
+                reason: "hybrid retrieval requires a semantic fast producer".to_owned(),
+            });
+        }
+        cancellation_checkpoint(cx, "semantic searcher admitted")
     }
 
     /// Decide whether this query may touch this index's vectors, before it is

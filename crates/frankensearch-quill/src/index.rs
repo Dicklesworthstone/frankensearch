@@ -6574,6 +6574,7 @@ impl QuillSnapshotIndex {
 #[derive(Clone)]
 pub struct RootBoundQuillSearchIndex {
     lexical_root: PathBuf,
+    schema: SchemaDescriptor,
     config: QuillConfig,
     state: Arc<ArcSwap<RootBoundQuillReaderState>>,
     #[cfg(test)]
@@ -8441,6 +8442,11 @@ impl QuillWriterState {
                 cx.set_cancel_requested(true);
             }
             check_cancel(cx, "visible delete analysis")?;
+            if replacement_ids.contains(document_id) {
+                return Err(invalid_state(
+                    "visible mutation cannot both upsert and delete the same document id",
+                ));
+            }
             if !seen.insert(document_id) || current.resolve_document_id(document_id)?.is_none() {
                 continue;
             }
@@ -15701,6 +15707,37 @@ impl QuillIndex {
             .await
     }
 
+    /// Publish borrowed upsert documents and disjoint deletions in one transaction.
+    ///
+    /// Use this when the caller already owns a contiguous batch with unique
+    /// upsert IDs and has determined which other IDs to remove. Quill analyzes
+    /// the input slice directly, without cloning document bodies into a second
+    /// batch. New global IDs follow input order. Duplicate or absent deletions
+    /// are idempotent. The outcome counts distinct live rows removed.
+    ///
+    /// Visibility, reader pinning, budget-triggered sealing and commit retry
+    /// follow [`Self::apply_mutations_visible`]. For operations whose ordering
+    /// decides which version of a repeated ID survives, use that method.
+    ///
+    /// # Errors
+    ///
+    /// Repeated upsert IDs or IDs present in both slices are refused before
+    /// publication. Validation or cancellation during private analysis leaves
+    /// the previous reader snapshot and document-ID frontier intact.
+    pub async fn apply_disjoint_mutations_visible(
+        &self,
+        cx: &Cx,
+        documents: &[IndexableDocument],
+        deleted_ids: &[&str],
+    ) -> Result<QuillMutationOutcome, QuillIndexError> {
+        let mut writer = self
+            .lock_writer(cx, "disjoint visible mutation writer lock")
+            .await?;
+        writer
+            .mutate_visible_batch(cx, IngestBatch::Default(documents), true, deleted_ids)
+            .await
+    }
+
     /// Apply mixed schema-projected upserts and deletions atomically, including
     /// indexed, numeric and stored columns.
     ///
@@ -16642,10 +16679,29 @@ impl RootBoundQuillSearchIndex {
         lexical_root: impl Into<PathBuf>,
         config: QuillConfig,
     ) -> Result<Self, QuillIndexError> {
+        Self::open_with_schema(cx, lexical_root, DEFAULT_SCHEMA, config).await
+    }
+
+    /// Follow a lexical root using the caller's compiled schema on every open.
+    ///
+    /// For a CASS root, pass [`crate::schema::CASS_SEMANTIC_SCHEMA`], build
+    /// queries with [`crate::CassQueryParser`], and run them through
+    /// [`Self::pin_search`]. Each replacement must match the same descriptor.
+    ///
+    /// # Errors
+    /// Returns the layout and snapshot errors of [`Self::open`] or a schema
+    /// mismatch when the selected engine was built with a different descriptor.
+    pub async fn open_with_schema(
+        cx: &Cx,
+        lexical_root: impl Into<PathBuf>,
+        schema: SchemaDescriptor,
+        config: QuillConfig,
+    ) -> Result<Self, QuillIndexError> {
         let lexical_root = lexical_root.into();
-        let state = Self::open_state(cx, &lexical_root, &config).await?;
+        let state = Self::open_state(cx, &lexical_root, schema, &config).await?;
         Ok(Self {
             lexical_root,
+            schema,
             config,
             state: Arc::new(ArcSwap::from_pointee(state)),
             #[cfg(test)]
@@ -16669,6 +16725,18 @@ impl RootBoundQuillSearchIndex {
     #[must_use]
     pub fn keeper_generation(&self) -> u64 {
         self.state.load().generation
+    }
+
+    /// Pin the active engine and its publication for related native searches.
+    ///
+    /// Pages, exact counts, explanations and stored fields in this session keep
+    /// using the selected engine even if a refresh switches `CURRENT` to a
+    /// child with a different document at the same global ID.
+    ///
+    /// # Errors
+    /// Returns typed cancellation or publication-state admission failures.
+    pub fn pin_search(&self, cx: &Cx) -> Result<QuillSearchSession, QuillIndexError> {
+        self.state.load().reader.pin_search(cx)
     }
 
     /// Refresh this reader from the lexical root's current layout.
@@ -16701,6 +16769,7 @@ impl RootBoundQuillSearchIndex {
         let replacement = Self::open_state_inner(
             cx,
             &self.lexical_root,
+            self.schema,
             &self.config,
             #[cfg(test)]
             Some(self.refresh_pause.as_ref()),
@@ -16761,11 +16830,13 @@ impl RootBoundQuillSearchIndex {
     async fn open_state(
         cx: &Cx,
         lexical_root: &Path,
+        schema: SchemaDescriptor,
         config: &QuillConfig,
     ) -> Result<RootBoundQuillReaderState, QuillIndexError> {
         Self::open_state_inner(
             cx,
             lexical_root,
+            schema,
             config,
             #[cfg(test)]
             None,
@@ -16782,6 +16853,7 @@ impl RootBoundQuillSearchIndex {
     async fn open_state_inner(
         cx: &Cx,
         lexical_root: &Path,
+        schema: SchemaDescriptor,
         config: &QuillConfig,
         #[cfg(test)] pause: Option<&RootRefreshPause>,
     ) -> Result<RootBoundQuillReaderState, QuillIndexError> {
@@ -16830,8 +16902,10 @@ impl RootBoundQuillSearchIndex {
             }
         };
 
-        let reader =
-            Arc::new(QuillSearchIndex::open(cx, active_path.clone(), config.clone()).await?);
+        let reader = Arc::new(
+            QuillSearchIndex::open_with_schema(cx, active_path.clone(), schema, config.clone())
+                .await?,
+        );
         #[cfg(test)]
         if let Some(pause) = pause {
             pause.wait_at(RootRefreshPause::STAGE_VALIDATION).await;
@@ -22670,11 +22744,36 @@ mod tests {
                 "old"
             );
 
+            let old_pin = reader.pin_search(&cx).unwrap();
+            let old_page = old_pin.search_paginated(&cx, "token", 1, 0, true).unwrap();
+            assert_eq!(old_page.total_count, Some(1));
+            let ordinal = old_page.hits[0].global_docid;
+
             let v2 =
                 create_root_generation(&cx, &lexical_root, "quill-v2", "new", "new token").await;
             publish_current(&lexical_root, &root_pointer("quill-v2"))
                 .expect("publish replacement root generation");
             assert!(reader.refresh(&cx).await.expect("refresh root reader"));
+            let new_pin = reader.pin_search(&cx).unwrap();
+            let new_page = new_pin.search_paginated(&cx, "token", 1, 0, true).unwrap();
+            assert_eq!(new_page.hits[0].global_docid, ordinal);
+            for (pin, id, content) in [
+                (&old_pin, "old", "old token"),
+                (&new_pin, "new", "new token"),
+            ] {
+                assert_eq!(pin.materialize_document_id(ordinal).as_deref(), Some(id));
+                assert_eq!(
+                    pin.stored_field_value_bounded(CONTENT_FIELD, ordinal, 64)
+                        .unwrap()
+                        .as_deref(),
+                    Some(content.as_bytes())
+                );
+                let page = pin.search_paginated(&cx, "token", 1, 0, true).unwrap();
+                let hit = &page.hits[0];
+                assert_eq!(hit.document_id, id);
+                let explanation = pin.explain_document(&cx, "token", id).unwrap().unwrap();
+                assert_eq!(explanation.score.to_bits(), hit.score.to_bits());
+            }
             assert_eq!(reader.active_path(), v2);
             assert_eq!(
                 LexicalRead::search(&reader, &cx, "new", 10)
@@ -22690,6 +22789,81 @@ mod tests {
                     .is_empty(),
                 "refresh must switch the root reader rather than reopening the original child"
             );
+        });
+    }
+
+    #[test]
+    fn root_bound_cass_reader_keeps_its_schema_across_child_replacement() {
+        run_with_blocking_cx(|cx| async move {
+            let root = tempfile::tempdir().unwrap();
+            let schema = crate::schema::CASS_SEMANTIC_SCHEMA;
+            for (child, id) in [("quill-v1", "before"), ("quill-v2", "after")] {
+                let index = QuillIndex::create_with_schema(
+                    &cx,
+                    root.path().join(child),
+                    schema,
+                    deterministic_config(),
+                )
+                .await
+                .unwrap();
+                let documents =
+                    [(id, "codex"), ("outside-filter", "other")].map(|(id, agent)| SchemaDocument {
+                        id: id.to_owned(),
+                        indexed: vec![(0, agent.to_owned()), (7, "needle".to_owned())],
+                        stored: vec![(3, id.as_bytes().to_vec())],
+                        ..SchemaDocument::default()
+                    });
+                index.index_schema_documents(&cx, &documents).await.unwrap();
+                index.commit(&cx).await.unwrap();
+            }
+
+            publish_current(root.path(), &root_pointer("quill-v1")).unwrap();
+            assert!(
+                RootBoundQuillSearchIndex::open(&cx, root.path(), deterministic_config())
+                    .await
+                    .is_err()
+            );
+            let reader = RootBoundQuillSearchIndex::open_with_schema(
+                &cx,
+                root.path(),
+                schema,
+                deterministic_config(),
+            )
+            .await
+            .unwrap();
+            let original = reader.pin_search(&cx).unwrap();
+            let parsed = crate::CassQueryParser::new(schema).unwrap().parse(
+                "needle",
+                &crate::query::CassQueryFilters {
+                    agents: vec!["codex".to_owned()],
+                    ..Default::default()
+                },
+            );
+            let check = |pin: &QuillSearchSession, expected: &str| {
+                let page = pin
+                    .search_preparsed_paginated(&cx, &parsed.query, 1, 0, true)
+                    .unwrap();
+                assert_eq!(page.total_count, Some(1));
+                assert_eq!(page.hits[0].document_id, expected);
+                assert_eq!(
+                    pin.stored_field_value_bounded(3, page.hits[0].global_docid, 64)
+                        .unwrap()
+                        .as_deref(),
+                    Some(expected.as_bytes())
+                );
+            };
+            check(&original, "before");
+
+            create_root_generation(&cx, root.path(), "quill-v3", "default", "needle").await;
+            publish_current(root.path(), &root_pointer("quill-v3")).unwrap();
+            assert!(reader.refresh(&cx).await.is_err());
+            assert_eq!(reader.active_path(), root.path().join("quill-v1"));
+            check(&reader.pin_search(&cx).unwrap(), "before");
+
+            publish_current(root.path(), &root_pointer("quill-v2")).unwrap();
+            assert!(reader.refresh(&cx).await.unwrap());
+            check(&reader.pin_search(&cx).unwrap(), "after");
+            check(&original, "before");
         });
     }
 
@@ -22926,6 +23100,7 @@ mod tests {
             let replacement = RootBoundQuillSearchIndex::open_state(
                 &setup_cx,
                 &lexical_root,
+                DEFAULT_SCHEMA,
                 &deterministic_config(),
             )
             .await
@@ -32899,6 +33074,81 @@ mod tests {
                     .total_count,
                 Some(2)
             );
+        });
+    }
+
+    #[test]
+    fn disjoint_visible_batch_preserves_pins_and_refuses_conflicting_inputs() {
+        run_with_cx(|cx| async move {
+            let mut index = QuillIndex::in_memory(QuillConfig {
+                delta_budget_bytes: usize::MAX,
+                max_visibility_lag_ms: u64::MAX,
+                ..deterministic_config()
+            })
+            .unwrap();
+            index
+                .index_documents(
+                    &cx,
+                    &[
+                        IndexableDocument::new("keep", "original"),
+                        IndexableDocument::new("remove", "original"),
+                    ],
+                )
+                .await
+                .unwrap();
+            index.commit(&cx).await.unwrap();
+            let pinned = index.pin_search(&cx).unwrap();
+            let before = index.search_snapshot().unwrap();
+            let frontier = index.writer_mut().next_lease_base;
+            let successor = [
+                IndexableDocument::new("keep", "replacement"),
+                IndexableDocument::new("new", "replacement"),
+            ];
+            let duplicate = [
+                IndexableDocument::new("new", "first"),
+                IndexableDocument::new("new", "second"),
+            ];
+            for (docs, deletions) in [
+                (duplicate.as_slice(), &["remove"][..]),
+                (successor.as_slice(), &["remove", "keep"][..]),
+                (successor.as_slice(), &["remove", "new"][..]),
+            ] {
+                assert!(
+                    index
+                        .apply_disjoint_mutations_visible(&cx, docs, deletions)
+                        .await
+                        .is_err()
+                );
+                assert!(Arc::ptr_eq(&before, &index.search_snapshot().unwrap()));
+                assert_eq!(index.writer_mut().next_lease_base, frontier);
+            }
+
+            let outcome = index
+                .apply_disjoint_mutations_visible(&cx, &successor, &["remove", "absent", "remove"])
+                .await
+                .unwrap();
+            assert_eq!(outcome.upserted, 2);
+            assert_eq!(outcome.deleted, 1);
+            assert_eq!(
+                index.search_doc_ids(&cx, "replacement", 10).unwrap().len(),
+                2
+            );
+            assert!(
+                index
+                    .search_doc_ids(&cx, "original", 10)
+                    .unwrap()
+                    .is_empty()
+            );
+            index.commit(&cx).await.unwrap();
+            assert_eq!(
+                pinned
+                    .search_paginated(&cx, "original", 10, 0, true)
+                    .unwrap()
+                    .total_count,
+                Some(2)
+            );
+            assert!(index.document_witness("remove").unwrap().is_none());
+            assert!(index.document_witness("new").unwrap().is_some());
         });
     }
 

@@ -385,9 +385,17 @@ pub(crate) fn model_directory_variants(model_name: &str) -> Vec<String> {
     variants
 }
 
+/// Enumerate installations under a caller-selected model root in loader order.
+///
+/// Returned paths can be absent or incomplete. Verify the chosen directory
+/// against its registered manifest before loading any model artifacts.
+#[must_use]
+pub fn model_installation_candidates(root: &Path, model_name: &str, hf_id: &str) -> Vec<PathBuf> {
+    embedder_candidate_directories(Some(root), model_name, hf_id)
+}
+
 /// Enumerate every local candidate so verification of an early, stale install
 /// cannot hide another copy of the registered model. Discovery is read-only.
-#[cfg(any(feature = "model2vec", feature = "fastembed"))]
 pub(crate) fn embedder_candidate_directories(
     explicit_root: Option<&Path>,
     model_name: &str,
