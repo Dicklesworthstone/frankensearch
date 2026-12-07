@@ -16,6 +16,9 @@ use super::{
     fs, io, models, new_generation, new_path, save_selection, sharded,
 };
 
+#[path = "keyword_update.rs"]
+mod keyword_update;
+
 pub type Edits = BTreeMap<String, Option<IndexableDocument>>;
 
 #[derive(Debug, Deserialize)]
@@ -125,7 +128,15 @@ pub fn remove_omitted_documents(
     index: cohort::Index<'_>,
     edits: &mut Edits,
 ) -> Result<()> {
-    for document in cohort_documents(index) {
+    remove_omitted_source(cx, cohort_documents(index), edits)
+}
+
+fn remove_omitted_source<'a>(
+    cx: &Cx,
+    documents: impl IntoIterator<Item = &'a IndexableDocument>,
+    edits: &mut Edits,
+) -> Result<()> {
+    for document in documents {
         update_checkpoint(cx)?;
         edits.entry(document.id.clone()).or_insert(None);
     }
@@ -357,7 +368,7 @@ pub async fn execute(
     output: &mut impl Write,
     pool: Option<BlockingPoolHandle>,
 ) -> Result<()> {
-    let context = execution_context(cx, pool)?;
+    let context = if options.lexical_only { cx.clone() } else { execution_context(cx, pool)? };
     let cx = &context;
     let pool = cx.blocking_pool_handle();
     execute_with_loader(cx, options, output, |root, quality| {
@@ -377,6 +388,12 @@ where
 {
     update_checkpoint(cx)?;
     let previous = Selection::read(&options.receipt)?;
+    let keyword = previous.schema == super::KEYWORD_SELECTION_SCHEMA;
+    if keyword != options.lexical_only {
+        return Err(bad(
+            "--lexical-only is required for a keyword update and conflicts with a semantic predecessor",
+        ));
+    }
     validate_partition_policy(
         previous.schema == sharded::SELECTION_SCHEMA,
         options.shard_size,
@@ -411,36 +428,41 @@ where
         None => read_update_input(&mut io::stdin().lock(), options.replace_source)?,
     };
     update_checkpoint(cx)?;
-    let models = load(
-        options.models.as_deref(),
-        previous.quality_producer.is_some(),
-    )?;
-    let index = sharded::Opened::open(cx, &previous, models).await?;
-    if options.replace_source {
-        remove_omitted_documents(cx, index.borrow(), &mut edits)?;
-    }
-    let edited_ids = edits.len();
-    let selection = match &index {
-        sharded::Opened::Single(index) => {
-            apply(cx, &previous, index, &directory, edits, options.batch_size)
+    let (edited_ids, selection) = if keyword {
+        keyword_update::apply(cx, &previous, &directory, edits, options.replace_source).await?
+    } else {
+        let models = load(
+            options.models.as_deref(),
+            previous.quality_producer.is_some(),
+        )?;
+        let index = sharded::Opened::open(cx, &previous, models).await?;
+        if options.replace_source {
+            remove_omitted_documents(cx, index.borrow(), &mut edits)?;
+        }
+        let edited_ids = edits.len();
+        let selection = match &index {
+            sharded::Opened::Single(index) => {
+                apply(cx, &previous, index, &directory, edits, options.batch_size)
+                    .await?
+                    .1
+            }
+            sharded::Opened::Sharded(index) => {
+                apply_sharded(
+                    cx,
+                    &previous,
+                    index,
+                    &directory,
+                    edits,
+                    options.batch_size,
+                    options
+                        .shard_size
+                        .ok_or_else(|| bad("missing shard size"))?,
+                )
                 .await?
                 .1
-        }
-        sharded::Opened::Sharded(index) => {
-            apply_sharded(
-                cx,
-                &previous,
-                index,
-                &directory,
-                edits,
-                options.batch_size,
-                options
-                    .shard_size
-                    .ok_or_else(|| bad("missing shard size"))?,
-            )
-            .await?
-            .1
-        }
+            }
+        };
+        (edited_ids, selection)
     };
     update_checkpoint(cx)?;
     save_selection(&selection, &receipt)?;

@@ -101,7 +101,7 @@ const HELP: &str = "frankensearch-native: native HNSW + FSVI v2 + Quill\n\n\
          [--query-cache-entries N (0..1024 per model, default 0)]\n\
          [--lexical-only (fixed snapshot; no models or write controls)]\n\n\
   update --receipt OLD_JSON --index-dir NEW_DIR --new-receipt NEW_JSON\n\
-         [--input JSONL] [--replace-source] [--model-dir DIR] [--batch-size N]\n\
+         [--input JSONL] [--replace-source] [--lexical-only | --model-dir DIR] [--batch-size N]\n\
          [--shard-size N (required for sharded receipts)]\n\n\
   rebuild --receipt OLD_JSON --index-dir NEW_DIR --new-receipt NEW_JSON\n\
           [--model-dir DIR] [--fast-only] [--exact] [--batch-size N]\n\
@@ -127,6 +127,7 @@ The original query deadline covers all requested phases.\n\n\
 Input: one {\"id\":\"...\",\"content\":\"...\",\"title\":null,\"metadata\":{}} per line.\n\
 Updates use op=upsert with those fields, or {\"op\":\"delete\",\"id\":\"...\"}.\n\
 The last update for an ID wins; every input record must be valid.\n\
+Use update --lexical-only to persist edits to a keyword corpus.\n\
 With update --replace-source, supply index documents with unique IDs. Omitted\n\
 IDs are removed from the successor; an empty inventory selects zero documents.\n\
 Omit --input to read stdin. Content is passed to the models without hidden\n\
@@ -302,7 +303,7 @@ impl Options {
                     options.exact = true;
                 }
                 "--stream" if command == Command::Search => options.stream = true,
-                "--lexical-only" if matches!(command, Command::Index | Command::Search | Command::Serve) => {
+                "--lexical-only" if matches!(command, Command::Index | Command::Search | Command::Serve | Command::Update) => {
                     options.lexical_only = true;
                 }
                 "--allow-activation" if command == Command::Serve => {

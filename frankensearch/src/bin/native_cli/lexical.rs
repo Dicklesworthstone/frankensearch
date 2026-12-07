@@ -70,6 +70,10 @@ fn checkpoint(cx: &Cx) -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn verified_documents(cx: &Cx, selection: &Selection) -> Result<Vec<IndexableDocument>> {
+    Ok(Opened::open(cx, selection).await?.documents)
+}
+
 impl Opened {
     async fn open(cx: &Cx, selection: &Selection) -> Result<Self> {
         checkpoint(cx)?;
