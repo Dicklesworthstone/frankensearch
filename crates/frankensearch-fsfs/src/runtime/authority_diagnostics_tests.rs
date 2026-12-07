@@ -537,6 +537,24 @@ fn authority_diagnostics_refuse_invalid_inputs_corruption_and_cancellation_witho
         );
         assert_eq!(file_bytes(&fixture.root_path), corrupt);
 
+        output.clear();
+        let mut bounded = fetch.clone();
+        bounded.cli_input.authority_max_image_bytes = Some(1);
+        assert!(
+            bounded
+                .run_authority_fetch_with_writer(&cx, &mut output)
+                .await
+                .is_err()
+        );
+        assert!(output.is_empty());
+        cx.set_cancel_requested(true);
+        let cancelled = fetch
+            .run_authority_fetch_with_writer(&cx, &mut output)
+            .await;
+        cx.set_cancel_requested(false);
+        assert!(matches!(cancelled, Err(SearchError::Cancelled { .. })));
+        assert!(output.is_empty());
+
         let lexical_receipt = snapshot
             .retained_snapshot()
             .manifest()
