@@ -6,7 +6,7 @@
 import type { FusedRank, Ranked } from "../client/bridge";
 import { ready, start, type Ask } from "../client/connection";
 import { escape } from "../parts";
-import { $, $$, calm, slider, time } from "./lib";
+import { $, $$, calm, setText, slider, time } from "./lib";
 
 /** A recorded hit: its key, its short path, and its 0-based place in the keyword and meaning lists. */
 export type Doc = { k: string; p: string; l: number | null; s: number | null };
@@ -92,11 +92,15 @@ export default function mount(root: HTMLElement) {
 
   const draw = (ranked: Merged[], k: number, ms: number | "js") => {
     const top = ranked[0]!.v;
+    // Only what changed is written: the engine's first merge, as the figure mounts below the view, gives the build's
+    // ranks, bars and scores, and rewriting all eight rows restyled and laid them out for nothing.
     ranked.forEach((m, i) => {
       const li = rows.get(m.d.k)!;
-      $(".rk", li).textContent = String(i + 1);
-      $(".bar", li).setAttribute("style", parts(m, k, top));
-      $("b", li).textContent = m.v.toFixed(6);
+      setText($(".rk", li), String(i + 1));
+      const bar = $(".bar", li);
+      const style = parts(m, k, top);
+      if (bar.getAttribute("style") !== style) bar.setAttribute("style", style);
+      setText($("b", li), m.v.toFixed(6));
     });
     const next = ranked.map((m) => m.d.k);
     if (next.join() !== shown.join()) {

@@ -1,5 +1,5 @@
 /** The query classifier from frankensearch-core (`QueryClass::classify`), with the candidate budgets it sets. */
-import { $, $$ } from "./lib";
+import { $, $$, setText } from "./lib";
 
 export type QueryClass = "Empty" | "Identifier" | "ShortKeyword" | "NaturalLanguage";
 
@@ -67,15 +67,21 @@ export default function mount(root: HTMLElement) {
   const lex = $("[data-lex]", root);
   const sem = $("[data-sem]", root);
   const bars = $$(".bud i", root);
+  const width = (bar: HTMLElement, w: string) => {
+    if (bar.style.getPropertyValue("--w") !== w) bar.style.setProperty("--w", w);
+  };
+  // Only what changed is written. The first update, as the figure mounts below the view, finds the build's verdict
+  // for the build's query already there: rewritten, it was restyled, laid out and repainted for nothing (and read out
+  // again by a screen reader, the verdict being a live region).
   const update = () => {
     const { cls, why: reason } = classify(input.value);
     const [l, s] = budgets(cls);
-    name.textContent = NAMES[cls];
-    why.textContent = reason;
-    lex.textContent = String(l);
-    sem.textContent = String(s);
-    bars[0]!.style.setProperty("--w", `${(l / FULL) * 100}%`);
-    bars[1]!.style.setProperty("--w", `${(s / FULL) * 100}%`);
+    setText(name, NAMES[cls]);
+    setText(why, reason);
+    setText(lex, String(l));
+    setText(sem, String(s));
+    width(bars[0]!, `${(l / FULL) * 100}%`);
+    width(bars[1]!, `${(s / FULL) * 100}%`);
   };
   input.addEventListener("input", update);
   $("[data-examples]", root).addEventListener("click", (e) => {

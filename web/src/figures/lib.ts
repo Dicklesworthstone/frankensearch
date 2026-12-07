@@ -31,6 +31,18 @@ export function setText(el: Element, text: string) {
   else if ((node as Text).data !== text) (node as Text).data = text;
 }
 
+/**
+ * Sets the markup inside an element only if it would change what is there. The markup is parsed into a detached copy
+ * (no style, no layout) and compared node by node, so markup that the browser would write back differently (an SVG
+ * path closed with "/>", say) still counts as the same. Written over with the same nodes, a panel was restyled, laid
+ * out and repainted whole for nothing.
+ */
+export function setHTML(el: Element, html: string) {
+  const fresh = el.cloneNode(false) as Element;
+  fresh.innerHTML = html;
+  if (!fresh.isEqualNode(el)) el.replaceChildren(...fresh.childNodes);
+}
+
 /** Calls `on` with the pressed value whenever a segmented control changes. */
 export function segment(root: HTMLElement, name: string, on: (value: string) => void) {
   const group = $(`[data-seg="${name}"]`, root);

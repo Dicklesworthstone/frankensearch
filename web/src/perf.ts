@@ -273,6 +273,12 @@ async function measure(profile: (typeof PROFILES)[number], trace: boolean): Prom
   // data-phase="live" on the hero, once per answer: that is "lit" here, as the fused list's mutation is "drawn" above.
   await page.goto(base + "/", { waitUntil: "load" });
   await page.waitForTimeout(2500);
+  // Builds from before the console took questions (content round 4) have no box: no hero phase for them, so they can
+  // still be measured against today's for the other phases.
+  if (!(await page.locator("#hero-ask").count())) {
+    await context.close();
+    return run;
+  }
   await page.evaluate(() => {
     const w = window as any;
     w.__hero = { focus: 0, typed: [], lit: [] };
@@ -378,11 +384,15 @@ for (const profile of PROFILES.filter((p) => !only || p.name === only)) {
       : {
           live: { keystrokeToResults: frameStats(rs.flatMap((r) => r.live.keystrokeToResults)) },
           docs: { lcp: median(rs.map((r) => r.docs.lcp)), cls: +median(rs.map((r) => r.docs.cls * 1000)) / 1000, ...frameStats(rs.flatMap((r) => r.docs.frames)), busyPerSecond: median(rs.map((r) => r.docs.busy.task / r.docs.seconds)) },
-          hero: {
-            focusToFirstLit: median(rs.map((r) => r.hero.focusToFirstLit)),
-            coldLastKeyToLit: median(rs.map((r) => r.hero.coldLastKeyToLit)),
-            keystrokeToLit: frameStats(rs.flatMap((r) => r.hero.keystrokeToLit)),
-          },
+          ...(rs.every((r) => r.hero)
+            ? {
+                hero: {
+                  focusToFirstLit: median(rs.map((r) => r.hero.focusToFirstLit)),
+                  coldLastKeyToLit: median(rs.map((r) => r.hero.coldLastKeyToLit)),
+                  keystrokeToLit: frameStats(rs.flatMap((r) => r.hero.keystrokeToLit)),
+                },
+              }
+            : {}),
         }),
   };
 }

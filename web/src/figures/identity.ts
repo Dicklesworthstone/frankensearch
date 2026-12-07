@@ -7,7 +7,7 @@
 import type { Identity } from "../client/bridge";
 import { ready, start, type Ask } from "../client/connection";
 import { copy, escape, icon } from "../parts";
-import { $, $$, segment, time } from "./lib";
+import { $, $$, segment, setHTML, time } from "./lib";
 
 /** The model that built the index. */
 export const INDEX_MODEL = "potion-multilingual-128m";
@@ -102,7 +102,9 @@ export default function mount(root: HTMLElement) {
     answered.set(id, null);
     try {
       const r = await ask<Identity>({ op: "identity", index: INDEX_MODEL, query: id });
-      $(`[data-panel="${id}"]`, root).innerHTML = panelBody(CANDIDATES.find((c) => c.id === id)!, r);
+      // The first check, made as the figure mounts below the view, is the build's (the same fields from the same
+      // engine), so its panel is usually there already.
+      setHTML($(`[data-panel="${id}"]`, root), panelBody(CANDIDATES.find((c) => c.id === id)!, r));
       answered.set(id, r.ms);
       if (id === current) by.textContent = checker(r.ms);
     } catch {
