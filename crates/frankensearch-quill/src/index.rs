@@ -16707,6 +16707,18 @@ impl RootBoundQuillSearchIndex {
         self.state.load().generation
     }
 
+    /// Pin the active engine and its publication for related native searches.
+    ///
+    /// Pages, exact counts, explanations and stored fields in this session keep
+    /// using the selected engine even if a refresh switches `CURRENT` to a
+    /// child with a different document at the same global ID.
+    ///
+    /// # Errors
+    /// Returns typed cancellation or publication-state admission failures.
+    pub fn pin_search(&self, cx: &Cx) -> Result<QuillSearchSession, QuillIndexError> {
+        self.state.load().reader.pin_search(cx)
+    }
+
     /// Refresh this reader from the lexical root's current layout.
     ///
     /// The replacement is fully inspected and opened before the final
@@ -22706,11 +22718,36 @@ mod tests {
                 "old"
             );
 
+            let old_pin = reader.pin_search(&cx).unwrap();
+            let old_page = old_pin.search_paginated(&cx, "token", 1, 0, true).unwrap();
+            assert_eq!(old_page.total_count, Some(1));
+            let ordinal = old_page.hits[0].global_docid;
+
             let v2 =
                 create_root_generation(&cx, &lexical_root, "quill-v2", "new", "new token").await;
             publish_current(&lexical_root, &root_pointer("quill-v2"))
                 .expect("publish replacement root generation");
             assert!(reader.refresh(&cx).await.expect("refresh root reader"));
+            let new_pin = reader.pin_search(&cx).unwrap();
+            let new_page = new_pin.search_paginated(&cx, "token", 1, 0, true).unwrap();
+            assert_eq!(new_page.hits[0].global_docid, ordinal);
+            for (pin, id, content) in [
+                (&old_pin, "old", "old token"),
+                (&new_pin, "new", "new token"),
+            ] {
+                assert_eq!(pin.materialize_document_id(ordinal).as_deref(), Some(id));
+                assert_eq!(
+                    pin.stored_field_value_bounded(CONTENT_FIELD, ordinal, 64)
+                        .unwrap()
+                        .as_deref(),
+                    Some(content.as_bytes())
+                );
+                let page = pin.search_paginated(&cx, "token", 1, 0, true).unwrap();
+                let hit = &page.hits[0];
+                assert_eq!(hit.document_id, id);
+                let explanation = pin.explain_document(&cx, "token", id).unwrap().unwrap();
+                assert_eq!(explanation.score.to_bits(), hit.score.to_bits());
+            }
             assert_eq!(reader.active_path(), v2);
             assert_eq!(
                 LexicalRead::search(&reader, &cx, "new", 10)
