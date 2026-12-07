@@ -10,14 +10,20 @@
    face, ~6% narrower, lines rewrapped when Inter came and the page shifted (0.06 on the manual over a slow
    connection). The scales were measured over the site's own text (bold text in Arial Bold, which runs nearer Inter's
    width); the heights are Inter's. The range is the one Inter's file covers, so a character Inter lacks still falls
-   through to the system face, as before. */
+   through to the system face, as before. Inter narrows its letters as the size grows (an optical-size axis, 14 to
+   32 px) and Arial does not, so the match is closest at reading sizes, 16 to 17 px. Regular text runs at 105.9%, not
+   106%: at 106% a line of the hero's lede on a 414 px phone came within 0.1 px of its edge in Safari and Firefox,
+   broke a word early, and the map below jumped 27 px when Inter came. Its heights are given to four places because
+   Firefox rounds them: at two, some boxes grew or shrank a pixel at the swap. ArialMT, the face's own name, comes
+   first: Safari takes local("Arial") as the whole family and, for weight 550 (the console's question), drew Arial
+   Bold. */
 @font-face {
   font-family: "Inter fallback";
-  src: local("Arial"), local("ArialMT");
+  src: local("ArialMT"), local("Arial");
   font-weight: 100 550;
-  size-adjust: 106%;
-  ascent-override: 91.39%;
-  descent-override: 22.76%;
+  size-adjust: 105.9%;
+  ascent-override: 91.4778%;
+  descent-override: 22.7772%;
   line-gap-override: 0%;
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
