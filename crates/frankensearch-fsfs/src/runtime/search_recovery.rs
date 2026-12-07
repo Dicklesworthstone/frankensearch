@@ -118,9 +118,8 @@ impl FsfsRuntime {
                 // selecting acquisition must not download bundled defaults.
                 continue;
             }
-            // Inference also accepts a direct installation at model_root.
-            // Reuse that exact layout when valid; repairs still publish into
-            // the canonical child, never over the root holding their staging.
+            // Reuse the same verified installations as inference. Repairs
+            // still publish into the canonical child.
             let installed = Self::registered_model_cache_path(&manifest, model_root)?;
             let (_, verified, _) = Self::inspect_manifest_installation(&manifest, &installed);
             if verified != Some(true) {
@@ -851,13 +850,15 @@ mod tests {
 
         fs::create_dir(&destination).unwrap();
         fs::write(destination.join("model.bin"), b"corrupt child").unwrap();
-        let missing = FsfsRuntime::missing_search_recovery_models(vec![manifest], &root).unwrap();
         assert_eq!(
-            missing.len(),
-            1,
-            "an existing child takes precedence for inference"
+            FsfsRuntime::registered_model_cache_path(&manifest, &root).unwrap(),
+            root
         );
-        assert_eq!(missing[0].1, destination);
+        assert!(
+            FsfsRuntime::missing_search_recovery_models(vec![manifest.clone()], &root)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             fs::read(root.join("model.bin")).unwrap(),
             b"verified model fixture"
@@ -866,6 +867,48 @@ mod tests {
             fs::read(destination.join("model.bin")).unwrap(),
             b"corrupt child"
         );
+        fs::write(root.join("model.bin"), b"corrupt direct").unwrap();
+        let missing = FsfsRuntime::missing_search_recovery_models(vec![manifest], &root).unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].1, destination);
+    }
+
+    #[test]
+    fn search_recovery_reuses_verified_versions_and_hub_snapshots_before_acquisition() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let manifest = acquisition_manifest();
+        let canonical = root.join(&manifest.id);
+        let version = canonical.join("v2");
+        let snapshot = root.join("huggingface/hub/models--fixture--model/snapshots/qualified");
+        fs::create_dir_all(&version).unwrap();
+        fs::create_dir_all(&snapshot).unwrap();
+        let valid = b"verified model fixture";
+        fs::write(canonical.join("model.bin"), valid).unwrap();
+        fs::write(version.join("model.bin"), valid).unwrap();
+        fs::write(snapshot.join("model.bin"), valid).unwrap();
+        assert_eq!(
+            FsfsRuntime::registered_model_cache_path(&manifest, root).unwrap(),
+            canonical
+        );
+        fs::write(canonical.join("model.bin"), b"stale canonical").unwrap();
+
+        for expected in [&version, &snapshot] {
+            assert_eq!(
+                FsfsRuntime::registered_model_cache_path(&manifest, root).unwrap(),
+                *expected
+            );
+            assert!(
+                FsfsRuntime::missing_search_recovery_models(vec![manifest.clone()], root)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(fs::read_dir(expected).unwrap().count(), 1);
+            fs::write(expected.join("model.bin"), b"corrupt").unwrap();
+        }
+        let missing = FsfsRuntime::missing_search_recovery_models(vec![manifest], root).unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].1, canonical);
     }
 
     #[cfg(feature = "semantic-support")]

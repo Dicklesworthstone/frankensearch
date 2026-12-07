@@ -17580,18 +17580,24 @@ impl FsfsRuntime {
                 continue;
             }
 
+            let installed = Self::registered_model_cache_path(&manifest, &model_root)?;
+            if matches!(operation, "verify" | "verify-loader") {
+                // These two operations publish verification receipts. Reading
+                // an alternate cache does not confer write access to a sealed index.
+                crate::lifecycle::reject_sealed_ancestry(&installed)?;
+            }
             // ubs:ignore -- public CLI operation tag, not secret material.
             let (present, verified, verify_message) = if operation == "verify-loader" {
                 let model = manifest.clone();
-                let path = destination.clone();
+                let path = installed.clone();
                 spawn_blocking(move || Self::verify_installed_loader(&model, &path)).await?;
                 Self::semantic_retry_checkpoint(cx, "download_models.verify_loader")?;
                 (true, Some(true), None)
             } else if operation == "verify" {
-                verify_dir_and_record(&manifest, &destination)?;
+                verify_dir_and_record(&manifest, &installed)?;
                 (true, Some(true), None)
             } else {
-                Self::inspect_manifest_installation(&manifest, &destination)
+                Self::inspect_manifest_installation(&manifest, &installed)
             };
 
             let entry = match operation {
@@ -17606,24 +17612,24 @@ impl FsfsRuntime {
                     Self::download_model_entry(
                         &manifest,
                         &install_dir,
-                        &destination,
+                        &installed,
                         state,
                         verified,
-                        Self::path_bytes(&destination)?,
+                        Self::path_bytes(&installed)?,
                         verify_message,
                     )
                 }
                 "verify" | "verify-loader" => Self::download_model_entry(
                     &manifest,
                     &install_dir,
-                    &destination,
+                    &installed,
                     if operation == "verify-loader" {
                         "loadable"
                     } else {
                         "verified"
                     },
                     Some(true),
-                    Self::path_bytes(&destination)?,
+                    Self::path_bytes(&installed)?,
                     None,
                 ),
                 _ => {
@@ -17631,10 +17637,10 @@ impl FsfsRuntime {
                         Self::download_model_entry(
                             &manifest,
                             &install_dir,
-                            &destination,
+                            &installed,
                             "cached",
                             Some(true),
-                            Self::path_bytes(&destination)?,
+                            Self::path_bytes(&installed)?,
                             Some("already present and verified".to_owned()),
                         )
                     } else {
@@ -22455,6 +22461,30 @@ impl FsfsRuntime {
     ) -> SearchResult<PathBuf> {
         let install_name = Self::manifest_install_dir_name(manifest);
         let canonical_path = model_root.join(&install_name);
+        let candidates = frankensearch_embed::model_registry::model_installation_candidates(
+            model_root,
+            &install_name,
+            &manifest.repo,
+        );
+        let mut complete = candidates.iter().filter(|dir| {
+            manifest
+                .files
+                .iter()
+                .all(|file| dir.join(&file.name).is_file())
+        });
+        if let Some(first) = complete.next() {
+            // Each caller verifies the returned directory. Only hash here if a
+            // competing installation could rescue a stale preferred copy.
+            let mut others = complete.peekable();
+            if others.peek().is_none() {
+                return Ok(first.clone());
+            }
+            let preferred = std::iter::once(first)
+                .chain(others)
+                .find(|dir| verify_dir_cached(manifest, dir).is_ok())
+                .unwrap_or(first);
+            return Ok(preferred.clone());
+        }
         if complete_cli::complete_entry_exists(&canonical_path)? {
             return Ok(canonical_path);
         }
@@ -65694,6 +65724,43 @@ mod tests {
                 runtime.run_flush_command(&cx).await,
                 Err(SearchError::IndexNotFound { .. })
             ));
+        });
+    }
+
+    #[test]
+    fn runtime_download_list_and_status_inspect_the_same_versioned_model() {
+        run_test_with_cx(|cx| async move {
+            let temp = tempfile::tempdir().unwrap();
+            let manifest = ModelManifest::potion_128m();
+            let version = temp
+                .path()
+                .join(FsfsRuntime::manifest_install_dir_name(&manifest))
+                .join("v1");
+            // A full set of wrong bytes must be diagnosed at the version
+            // the loader would open, even with an empty flat layout.
+            for artifact in &manifest.files {
+                let path = version.join(&artifact.name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"corrupt").unwrap();
+            }
+            let mut config = FsfsConfig::default();
+            config.indexing.model_dir = temp.path().display().to_string();
+            let runtime = FsfsRuntime::new(config).with_cli_input(CliInput {
+                command: CliCommand::Download,
+                model_name: Some(manifest.id.clone()),
+                download_list: true,
+                ..CliInput::default()
+            });
+            let listed = runtime.collect_download_models_payload(&cx).await.unwrap();
+            assert_eq!(listed.models.len(), 1);
+            assert_eq!(listed.models[0].destination, version.display().to_string());
+            assert_eq!(listed.models[0].state, "corrupt");
+            let status =
+                FsfsRuntime::inspect_registered_model_cache("fast", &manifest.id, temp.path())
+                    .unwrap();
+            assert_eq!(status.path, version);
+            assert_eq!(status.state, super::ModelCacheVerificationState::Mismatch);
+            assert!(!version.join(".verified").exists());
         });
     }
 
