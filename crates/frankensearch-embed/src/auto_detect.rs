@@ -288,6 +288,25 @@ fn classify_stack_availability(
     }
 }
 
+#[derive(Clone, Copy)]
+struct DetectionRoots<'a> {
+    // Installed models bundled alongside an index take priority for that corpus.
+    index: Option<&'a Path>,
+    // None selects normal shared model discovery and the shared acquisition cache.
+    configured: Option<&'a Path>,
+}
+
+impl DetectionRoots<'_> {
+    fn installed(
+        self,
+        detect: impl Fn(Option<&Path>) -> Option<Arc<dyn Embedder>>,
+    ) -> Option<Arc<dyn Embedder>> {
+        self.index
+            .and_then(|path| detect(Some(path)))
+            .or_else(|| detect(self.configured))
+    }
+}
+
 impl EmbedderStack {
     /// Build from explicit parts.
     ///
@@ -541,6 +560,36 @@ impl EmbedderStack {
         model_root: Option<&Path>,
         options: &DetectOptions,
     ) -> SearchResult<Self> {
+        Self::detect_at_roots(
+            DetectionRoots {
+                index: None,
+                configured: model_root,
+            },
+            options,
+        )
+    }
+
+    /// Resolve producers for an index build. With no explicit model root,
+    /// each tier tries installed models alongside the corpus and then normal
+    /// shared model discovery. An explicit root limits local discovery to that
+    /// root. Allowed deferred acquisition uses the configured or shared cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same model and policy errors as [`Self::auto_detect_with_options`].
+    pub fn auto_detect_for_index(
+        index_dir: &Path,
+        model_root: Option<&Path>,
+        options: &DetectOptions,
+    ) -> SearchResult<Self> {
+        let roots = DetectionRoots {
+            index: model_root.is_none().then_some(index_dir),
+            configured: model_root,
+        };
+        Self::detect_at_roots(roots, options)?.require_semantic()
+    }
+
+    fn detect_at_roots(roots: DetectionRoots<'_>, options: &DetectOptions) -> SearchResult<Self> {
         let remote_env = RemoteIntentEnv::from_environment();
         let (offline, remote) = resolve_remote_intent(*options, &remote_env)?;
 
@@ -550,14 +599,14 @@ impl EmbedderStack {
         ))]
         {
             let policy = download_policy_from_environment(offline);
-            Self::auto_detect_with_policy(model_root, policy, remote)
+            Self::auto_detect_with_policy(roots, policy, remote)
         }
         #[cfg(not(all(
             feature = "download",
             any(feature = "model2vec", feature = "fastembed")
         )))]
         {
-            Self::auto_detect_with_policy(model_root, offline, remote)
+            Self::auto_detect_with_policy(roots, offline, remote)
         }
     }
 
@@ -566,16 +615,19 @@ impl EmbedderStack {
         any(feature = "model2vec", feature = "fastembed")
     ))]
     fn auto_detect_with_policy(
-        model_root: Option<&Path>,
+        roots: DetectionRoots<'_>,
         policy: DownloadPolicy,
         remote: Option<Arc<dyn Embedder>>,
     ) -> SearchResult<Self> {
-        let fast = detect_fast_embedder(model_root)
+        let model_root = roots.configured;
+        let fast = roots
+            .installed(detect_fast_embedder)
             .or_else(|| maybe_lazy_fast_embedder(model_root, policy))
             .ok_or_else(|| missing_fast_semantic_error(model_root, policy.offline))?;
         // A quality model cannot make a missing fast tier semantic. Admit the
         // required producer before paying for unrelated quality-model startup.
-        let quality = detect_quality_embedder(model_root)
+        let quality = roots
+            .installed(detect_quality_embedder)
             .or_else(|| maybe_lazy_quality_embedder(model_root, policy))
             .or(remote);
 
@@ -589,13 +641,14 @@ impl EmbedderStack {
         any(feature = "model2vec", feature = "fastembed")
     )))]
     fn auto_detect_with_policy(
-        model_root: Option<&Path>,
+        roots: DetectionRoots<'_>,
         offline: bool,
         remote: Option<Arc<dyn Embedder>>,
     ) -> SearchResult<Self> {
-        let fast = detect_fast_embedder(model_root)
-            .ok_or_else(|| missing_fast_semantic_error(model_root, offline))?;
-        let quality = detect_quality_embedder(model_root).or(remote);
+        let fast = roots
+            .installed(detect_fast_embedder)
+            .ok_or_else(|| missing_fast_semantic_error(roots.configured, offline))?;
+        let quality = roots.installed(detect_quality_embedder).or(remote);
 
         let stack = Self::from_parts(fast, quality);
         stack.report_readiness();
@@ -2555,7 +2608,10 @@ mod tests {
         ))]
         {
             EmbedderStack::auto_detect_with_policy(
-                Some(model_root),
+                DetectionRoots {
+                    index: None,
+                    configured: Some(model_root),
+                },
                 DownloadPolicy::for_tests(
                     DownloadConsent::denied(Some(ConsentSource::Programmatic)),
                     true,
@@ -2569,7 +2625,14 @@ mod tests {
             any(feature = "model2vec", feature = "fastembed")
         )))]
         {
-            EmbedderStack::auto_detect_with_policy(Some(model_root), true, None)
+            EmbedderStack::auto_detect_with_policy(
+                DetectionRoots {
+                    index: None,
+                    configured: Some(model_root),
+                },
+                true,
+                None,
+            )
         }
     }
 
@@ -2780,7 +2843,10 @@ mod tests {
     fn auto_detect_prefers_lazy_fast_embedder_when_download_enabled() {
         let temp = tempfile::tempdir().unwrap();
         let stack = EmbedderStack::auto_detect_with_policy(
-            Some(temp.path()),
+            DetectionRoots {
+                index: None,
+                configured: Some(temp.path()),
+            },
             DownloadPolicy::for_tests(
                 DownloadConsent::granted(ConsentSource::Programmatic),
                 false,
@@ -2867,6 +2933,47 @@ mod tests {
                 earlier,
                 later,
             ]
+        );
+    }
+
+    #[cfg(feature = "bundled-default-models")]
+    #[test]
+    fn index_build_discovers_shared_models_and_honors_an_isolated_override() {
+        const INDEX_ENV: &str = "FRANKENSEARCH_TEST_SHARED_MODEL_INDEX";
+        if let Some(index) = std::env::var_os(INDEX_ENV) {
+            let index = Path::new(&index);
+            let offline = DetectOptions {
+                offline: Some(true),
+            };
+            let stack = EmbedderStack::auto_detect_for_index(index, None, &offline).unwrap();
+            assert!(stack.fast().is_semantic());
+            assert_eq!(stack.fast().id(), POTION_MODEL_NAME);
+            assert!(matches!(
+                EmbedderStack::auto_detect_for_index(index, Some(index), &offline),
+                Err(SearchError::EmbedderUnavailable { .. })
+            ));
+            assert!(!index.exists());
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let shared = temp.path().join("models");
+        crate::bundled_default_models::ensure_default_semantic_models(Some(&shared)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("index_build_discovers_shared_models_and_honors_an_isolated_override")
+            .arg("--nocapture")
+            .env(INDEX_ENV, temp.path().join("new-corpus"))
+            .env("FRANKENSEARCH_MODEL_DIR", shared)
+            .env_remove("FRANKENSEARCH_API_PROVIDER")
+            .env_remove("FRANKENSEARCH_API_MODEL")
+            .env_remove("FRANKENSEARCH_API_DIMENSION")
+            .env_remove("FRANKENSEARCH_API_IDENTITY_JSON")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 

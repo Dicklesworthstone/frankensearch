@@ -37,7 +37,6 @@ use frankensearch_core::types::{EmbeddingMetrics, IndexMetrics, IndexableDocumen
 use frankensearch_durability::FileProtector;
 #[cfg(feature = "durability")]
 use frankensearch_durability::{DefaultSymbolCodec, DurabilityConfig, FsviProtector};
-#[cfg(any(feature = "native", feature = "rerank"))]
 use frankensearch_embed::DetectOptions;
 use frankensearch_embed::auto_detect::{EmbedderStack, TwoTierAvailability};
 use frankensearch_fusion::SyncTwoTierSearcher;
@@ -299,10 +298,11 @@ pub struct IndexBuilder {
     config: TwoTierConfig,
     documents: Vec<IndexableDocument>,
     embedder_stack: Option<EmbedderStack>,
+    model_root: Option<PathBuf>,
     #[cfg(any(feature = "quill", feature = "lexical-tantivy"))]
     lexical_backend: Option<IndexLexicalBackend>,
     #[cfg(any(feature = "native", feature = "rerank"))]
-    native_quality: Option<(PathBuf, BlockingPoolHandle)>,
+    native_quality: Option<BlockingPoolHandle>,
     batch_size: usize,
     on_progress: Option<Box<dyn FnMut(IndexProgress) + Send>>,
     #[cfg(all(
@@ -321,6 +321,7 @@ impl IndexBuilder {
             config: TwoTierConfig::default(),
             documents: Vec::new(),
             embedder_stack: None,
+            model_root: None,
             #[cfg(feature = "quill")]
             lexical_backend: Some(IndexLexicalBackend::Quill),
             #[cfg(all(feature = "lexical-tantivy", not(feature = "quill")))]
@@ -355,6 +356,16 @@ impl IndexBuilder {
     #[must_use]
     pub fn with_embedder_stack(mut self, stack: EmbedderStack) -> Self {
         self.embedder_stack = Some(stack);
+        self
+    }
+
+    /// Restrict model discovery to a particular installation for this build.
+    /// By default each tier checks for installed models in the output directory
+    /// first, then uses the shared model cache. A supplied embedder stack takes
+    /// precedence over discovery.
+    #[must_use]
+    pub fn with_model_root(mut self, model_root: impl Into<PathBuf>) -> Self {
+        self.model_root = Some(model_root.into());
         self
     }
 
@@ -396,7 +407,8 @@ impl IndexBuilder {
         model_root: impl Into<PathBuf>,
         pool: BlockingPoolHandle,
     ) -> Self {
-        self.native_quality = Some((model_root.into(), pool));
+        self.model_root = Some(model_root.into());
+        self.native_quality = Some(pool);
         self
     }
 
@@ -623,13 +635,13 @@ impl IndexBuilder {
             Some(stack) => stack,
             #[cfg(any(feature = "native", feature = "rerank"))]
             None if self.native_quality.is_some() => {
-                let (root, pool) = self
+                let pool = self
                     .native_quality
                     .take()
                     .expect("native quality configured");
                 match detect_embedder_stack_with_pool(
                     cx,
-                    Some(&root),
+                    self.model_root.as_deref(),
                     &DetectOptions::default(),
                     pool,
                 )
@@ -642,7 +654,11 @@ impl IndexBuilder {
                     }
                 }
             }
-            None => match EmbedderStack::auto_detect_semantic_with(Some(&self.data_dir)) {
+            None => match EmbedderStack::auto_detect_for_index(
+                &self.data_dir,
+                self.model_root.as_deref(),
+                &DetectOptions::default(),
+            ) {
                 Ok(stack) => stack,
                 Err(error) => {
                     export_error(metrics_exporter.as_ref(), &error);
