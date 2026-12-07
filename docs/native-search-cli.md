@@ -61,6 +61,11 @@ the ordinary `--fast-only` and `--quality-only` aliases are refused. If a
 configuration file enables `search.fast_only`, `--no-fast-only` allows an
 explicit quality, full, partial, or reranked request to override that policy.
 
+An exclusion-only query such as `fsfs search '-garden' --authority-receipt
+g1.json` uses lexical retrieval by default on every topology. It returns the
+live documents outside the exclusion from the selected generation and loads
+no models. Explicit authority modes retain their usual tier requirements.
+
 Semantic requests use the independently configured fsfs fast and quality models.
 Each selected model must match the generation's frozen producer identity;
 matching dimensions alone are insufficient. Missing or different producers
