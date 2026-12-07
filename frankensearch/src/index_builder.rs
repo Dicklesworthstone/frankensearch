@@ -49,7 +49,7 @@ use frankensearch_index::{
 use frankensearch_lexical::TantivyIndex;
 #[cfg(feature = "quill")]
 use frankensearch_quill::{
-    BlueGreenEngine, LexicalLayout, QuillConfig, QuillIndex, RootBoundQuillSearchIndex,
+    BlueGreenEngine, LexicalLayout, QuillConfig, QuillIndex, QuillMutation, RootBoundQuillSearchIndex,
     inspect_lexical_layout,
 };
 
@@ -86,9 +86,8 @@ pub struct LexicalArmReceipt {
     pub indexed: usize,
     /// Per-document lexical errors (`doc_id`, error message).
     pub errors: Vec<(String, String)>,
-    /// Published manifest generation. Currently `None`: the keeper snapshot
-    /// does not expose its generation publicly yet; the root-bound reader
-    /// work (bd-8nqz.2) adds that accessor and fills this in.
+    /// Durable Quill manifest generation or Tantivy commit opstamp. Compare
+    /// generations only within the same backend and index directory.
     pub generation: Option<u64>,
     /// Whether the lexical index was published (bulk seal / commit reached).
     pub published: bool,
@@ -2203,6 +2202,7 @@ fn lexical_replacement_receipt(
     backend: &'static str,
     data_dir: &Path,
     attempted: usize,
+    generation: u64,
 ) -> SearchResult<LexicalArmReceipt> {
     let actual = index.doc_count()?;
     if actual != attempted {
@@ -2217,7 +2217,7 @@ fn lexical_replacement_receipt(
         attempted,
         indexed: attempted,
         errors: Vec::new(),
-        generation: None,
+        generation: Some(generation),
         published: true,
     })
 }
@@ -2320,15 +2320,28 @@ async fn build_lexical_index(
     if replacement {
         // The whole batch must succeed: an updated vector must never be
         // reported as successfully rebuilt beside a rejected old lexical body.
-        lexical.upsert_documents(cx, documents).await?;
-        build_checkpoint(cx, "Quill lexical replacement publication")?;
-        let _ = lexical.finish_bulk_load(cx).await?;
-        if !stale_ids.is_empty() {
-            let stale_ids: Vec<&str> = stale_ids.iter().map(String::as_str).collect();
-            lexical.delete_documents(cx, &stale_ids).await?;
+        if stale_ids.is_empty() {
+            lexical.upsert_documents(cx, documents).await?;
+        } else {
+            // Publish incoming rows and omitted-ID tombstones as one corpus.
+            // Even a budget-triggered seal publishes the complete mutation set.
+            let changes: Vec<_> = documents
+                .iter()
+                .map(QuillMutation::Upsert)
+                .chain(stale_ids.iter().map(|id| QuillMutation::Delete(id.as_str())))
+                .collect();
+            lexical.apply_mutations_visible(cx, &changes).await?;
         }
+        build_checkpoint(cx, "Quill lexical replacement publication")?;
+        let snapshot = lexical.finish_bulk_load(cx).await?;
         build_checkpoint(cx, "Quill lexical replacement complete")?;
-        return lexical_replacement_receipt(&lexical, "quill", data_dir, documents.len());
+        return lexical_replacement_receipt(
+            &lexical,
+            "quill",
+            data_dir,
+            documents.len(),
+            snapshot.loaded_manifest().manifest.generation,
+        );
     }
 
     // Per-document indexing so one rejected document (duplicate id, oversized
@@ -2395,7 +2408,7 @@ async fn build_lexical_index(
         }
     }
     build_checkpoint(cx, "Quill lexical publication")?;
-    let _ = lexical.finish_bulk_load(cx).await?;
+    let snapshot = lexical.finish_bulk_load(cx).await?;
     build_checkpoint(cx, "Quill lexical publication complete")?;
     Ok(LexicalArmReceipt {
         backend: "quill",
@@ -2403,7 +2416,7 @@ async fn build_lexical_index(
         attempted: documents.len(),
         indexed,
         errors,
-        generation: None,
+        generation: Some(snapshot.loaded_manifest().manifest.generation),
         published: true,
     })
 }
@@ -2444,9 +2457,8 @@ fn prepare_tantivy_lexical_index(
     if let Some(index) = prepare_existing_tantivy_lexical_index(data_dir, documents)? {
         return Ok(index);
     }
-    let index = TantivyIndex::create(data_dir)?;
-    validate_tantivy_adapter_schema(&index, data_dir)?;
-    PreparedLexicalIndex::new(index, Vec::new(), documents)
+    let writer = TantivyIndex::create(data_dir)?;
+    prepare_admitted_tantivy_writer(writer, data_dir, documents)
 }
 
 #[cfg(feature = "lexical-tantivy")]
@@ -2464,17 +2476,24 @@ fn prepare_existing_tantivy_lexical_index(
     // damaged content. Retain its writer through embedding: a read-only probe
     // would admit an existing writer conflict until after vector publication.
     let writer = TantivyIndex::open(data_dir)?;
+    prepare_admitted_tantivy_writer(writer, data_dir, documents).map(Some)
+}
+
+#[cfg(feature = "lexical-tantivy")]
+fn prepare_admitted_tantivy_writer(
+    writer: TantivyIndex,
+    data_dir: &Path,
+    documents: &[IndexableDocument],
+) -> SearchResult<PreparedLexicalIndex<TantivyIndex>> {
+    // Creation can open a generation installed since the empty-directory
+    // probe. Derive replacement IDs from the writer we actually acquired.
     validate_tantivy_adapter_schema(&writer, data_dir)?;
     let previous_ids = writer
         .all_doc_ids()?
         .into_iter()
         .map(|id| id.to_string())
         .collect();
-    Ok(Some(PreparedLexicalIndex::new(
-        writer,
-        previous_ids,
-        documents,
-    )?))
+    PreparedLexicalIndex::new(writer, previous_ids, documents)
 }
 
 #[cfg(feature = "lexical-tantivy")]
@@ -2541,13 +2560,10 @@ async fn build_tantivy_lexical_index(
     if replacement {
         lexical.index_documents(cx, documents).await?;
         build_checkpoint(cx, "Tantivy lexical replacement publication")?;
-        lexical.commit(cx).await?;
-        if !stale_ids.is_empty() {
-            let stale_ids: Vec<&str> = stale_ids.iter().map(String::as_str).collect();
-            lexical.delete_documents(cx, &stale_ids).await?;
-        }
+        let stale_ids: Vec<_> = stale_ids.iter().map(String::as_str).collect();
+        let opstamp = lexical.commit_with_deletions(cx, &stale_ids).await?;
         build_checkpoint(cx, "Tantivy lexical replacement complete")?;
-        return lexical_replacement_receipt(&lexical, "tantivy", data_dir, documents.len());
+        return lexical_replacement_receipt(&lexical, "tantivy", data_dir, documents.len(), opstamp);
     }
     let mut indexed = 0usize;
     let mut errors: Vec<(String, String)> = Vec::new();
@@ -2578,7 +2594,7 @@ async fn build_tantivy_lexical_index(
         }
     }
     build_checkpoint(cx, "Tantivy lexical publication")?;
-    lexical.commit(cx).await?;
+    let opstamp = lexical.commit_with_deletions(cx, &[]).await?;
     build_checkpoint(cx, "Tantivy lexical publication complete")?;
     Ok(LexicalArmReceipt {
         backend: "tantivy",
@@ -2586,7 +2602,7 @@ async fn build_tantivy_lexical_index(
         attempted: documents.len(),
         indexed,
         errors,
-        generation: None,
+        generation: Some(opstamp),
         published: true,
     })
 }
@@ -7294,6 +7310,7 @@ mod tests {
                     .unwrap();
                 assert!(replacement.published && replacement.errors.is_empty());
                 assert_eq!(replacement.indexed, 2);
+                assert!(replacement.generation.unwrap() > first.generation.unwrap());
                 for filename in [
                     VECTOR_INDEX_FAST_FILENAME,
                     VECTOR_INDEX_FALLBACK_FILENAME,
@@ -7327,6 +7344,39 @@ mod tests {
                 assert_eq!(reopened.doc_count().unwrap(), 2);
                 assert!(reopened.search(&cx, "unexpected", 1).await.unwrap().is_empty());
             }
+        });
+    }
+
+    #[cfg(feature = "quill")]
+    #[test]
+    fn quill_replacement_never_leaves_a_mixed_corpus_in_the_recovery_slot() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let builder = || IndexBuilder::new(dir.path());
+            builder()
+                .add_document("keep", "predecessor")
+                .add_document("omit", "predecessor")
+                .build_lexical(&cx)
+                .await
+                .unwrap();
+            let receipt = builder()
+                .add_document("keep", "successor")
+                .add_document("add", "successor")
+                .build_lexical(&cx)
+                .await
+                .unwrap();
+            let lexical = &receipt.path;
+            assert_eq!(
+                receipt.generation,
+                Some(load_manifest_pair(lexical).unwrap().manifest.generation)
+            );
+            // Recover directly from the last preceding MANIFEST. Maintenance
+            // may already have sealed another complete copy of the successor.
+            std::fs::rename(lexical.join("MANIFEST"), lexical.join("latest.saved")).unwrap();
+            let (previous, _) = crate::open_lexical(&cx, dir.path()).await.unwrap();
+            let old = previous.search(&cx, "predecessor", 4).await.unwrap().len();
+            let new = previous.search(&cx, "successor", 4).await.unwrap().len();
+            assert!(matches!((old, new), (2, 0) | (0, 2)), "recovered {old} old, {new} new");
         });
     }
 

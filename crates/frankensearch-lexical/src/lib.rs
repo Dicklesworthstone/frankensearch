@@ -3371,18 +3371,44 @@ impl TantivyIndex {
     /// Returns a typed error if writer admission, commit, or reader refresh
     /// fails, including attempts to mutate a read-only index.
     pub async fn delete_documents(&self, cx: &Cx, doc_ids: &[&str]) -> SearchResult<()> {
+        self.commit_pending(cx, doc_ids, false).await.map(|_| ())
+    }
+
+    /// Commit staged document writes and the supplied ID deletions together.
+    ///
+    /// Returns the durable Tantivy commit opstamp after refreshing the reader.
+    /// A reader opening the index sees all changes in this commit together.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on writer admission, commit, or reader refresh failure.
+    pub async fn commit_with_deletions(&self, cx: &Cx, doc_ids: &[&str]) -> SearchResult<u64> {
+        self.commit_pending(cx, doc_ids, true).await
+    }
+
+    async fn commit_pending(
+        &self,
+        cx: &Cx,
+        doc_ids: &[&str],
+        persist_ordinals: bool,
+    ) -> SearchResult<u64> {
+        let (lock_phase, operation) = if persist_ordinals {
+            ("tantivy.commit", "commit")
+        } else {
+            ("tantivy.delete", "delete")
+        };
         let mut writer_guard = self
             .writer
             .lock(cx)
             .await
-            .map_err(|error| Self::map_writer_lock_error("tantivy.delete", error))?;
+            .map_err(|error| Self::map_writer_lock_error(lock_phase, error))?;
         let Some(writer) = writer_guard.as_mut() else {
-            return Err(Self::read_only_writer_error("delete"));
+            return Err(Self::read_only_writer_error(operation));
         };
         for doc_id in doc_ids {
             writer.delete_term(Term::from_field_text(self.fields.id, doc_id));
         }
-        writer
+        let opstamp = writer
             .commit()
             .map_err(|error| SearchError::SubsystemError {
                 subsystem: "tantivy",
@@ -3399,12 +3425,16 @@ impl TantivyIndex {
         let actual = Self::checked_searcher_doc_count(&self.reader.searcher())?;
         self.doc_count.store(actual, Ordering::Relaxed);
 
+        if persist_ordinals {
+            self.persist_ord_table();
+        }
         debug!(
             doc_count = actual,
-            requested = doc_ids.len(),
-            "tantivy delete committed and reloaded"
+            deleted_ids = doc_ids.len(),
+            opstamp,
+            "tantivy commit completed"
         );
-        Ok(())
+        Ok(opstamp)
     }
 
     /// Returns the directory path for this index, if on-disk.
@@ -4353,42 +4383,7 @@ impl frankensearch_core::traits::LexicalWrite for TantivyIndex {
     }
 
     fn commit<'a>(&'a self, cx: &'a Cx) -> SearchFuture<'a, ()> {
-        Box::pin(async move {
-            {
-                let mut writer_guard = self
-                    .writer
-                    .lock(cx)
-                    .await
-                    .map_err(|e| Self::map_writer_lock_error("tantivy.commit", e))?;
-                let Some(writer) = writer_guard.as_mut() else {
-                    return Err(Self::read_only_writer_error("commit"));
-                };
-
-                writer.commit().map_err(|e| SearchError::SubsystemError {
-                    subsystem: "tantivy",
-                    source: Box::new(e),
-                })?;
-            }
-
-            // Reload the reader to pick up committed changes.
-            self.reader
-                .reload()
-                .map_err(|e| SearchError::SubsystemError {
-                    subsystem: "tantivy",
-                    source: Box::new(e),
-                })?;
-
-            // Re-count after commit for accuracy.
-            let searcher = self.reader.searcher();
-            let actual = usize::try_from(searcher.num_docs()).unwrap_or(usize::MAX);
-            self.doc_count.store(actual, Ordering::Relaxed);
-
-            // Persist the ordinal→doc_id table so a reopen keeps the fast path.
-            self.persist_ord_table();
-
-            debug!(doc_count = actual, "tantivy commit completed");
-            Ok(())
-        })
+        Box::pin(async move { self.commit_with_deletions(cx, &[]).await.map(|_| ()) })
     }
 }
 
@@ -6118,6 +6113,38 @@ mod tests {
             idx.index_documents(&cx, &docs).await.expect("batch index");
             idx.commit(&cx).await.expect("commit");
             assert_eq!(idx.doc_count().expect("document count"), 5);
+        });
+    }
+
+    #[test]
+    fn commit_with_deletions_publishes_one_reopenable_replacement() {
+        run_with_cx(|cx| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let writer = TantivyIndex::create(dir.path()).unwrap();
+            let seed = [
+                IndexableDocument::new("keep", "predecessor"),
+                IndexableDocument::new("omit", "predecessor"),
+            ];
+            writer.index_documents(&cx, &seed).await.unwrap();
+            let first_stamp = writer.commit_with_deletions(&cx, &[]).await.unwrap();
+            let successor = [
+                IndexableDocument::new("keep", "successor"),
+                IndexableDocument::new("add", "successor"),
+            ];
+            writer.index_documents(&cx, &successor).await.unwrap();
+            let read = || TantivyIndex::open_read_only(dir.path()).unwrap();
+            assert_eq!(read().search(&cx, "predecessor", 4).await.unwrap().len(), 2);
+            assert!(read().search(&cx, "successor", 4).await.unwrap().is_empty());
+            let published = writer.commit_with_deletions(&cx, &["omit"]).await.unwrap();
+            assert!(published > first_stamp);
+            let meta: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.path().join("meta.json")).unwrap())
+                    .unwrap();
+            assert_eq!(meta["opstamp"].as_u64(), Some(published));
+            let reopened = read();
+            assert_eq!(reopened.doc_count().unwrap(), 2);
+            assert_eq!(reopened.search(&cx, "successor", 4).await.unwrap().len(), 2);
+            assert!(reopened.search(&cx, "predecessor", 4).await.unwrap().is_empty());
         });
     }
 
