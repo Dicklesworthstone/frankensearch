@@ -644,8 +644,9 @@ impl IndexCache {
     /// Atomically replace the cached index with a new one.
     ///
     /// Existing readers holding `Arc<TwoTierIndex>` from [`current()`](Self::current)
-    /// are unaffected. This does not rebind the cache's original directory or
-    /// explicit-path contract. Use [`Self::replace_if_current`] for a rebuild
+    /// are unaffected. When an empty directory-opened legacy index acquires
+    /// its first admitted v2 generation, the cache pins the actual tier paths
+    /// for subsequent identity-bound reloads. Use [`Self::replace_if_current`] for a rebuild
     /// derived from an earlier snapshot: this unconditional operation does not
     /// establish which concurrent legacy rebuild is newer.
     ///
@@ -714,6 +715,27 @@ impl IndexCache {
                 });
             }
             Self::validate_replacement(&guard.index, &candidate, &current_dir)?;
+            if guard.index.fast_admitted_binding().is_none()
+                && candidate.fast_admitted_binding().is_some()
+            {
+                let mut paths = TwoTierIndexPaths::new(candidate.fast_index_path());
+                if let Some(quality) = candidate.quality_index_path() {
+                    paths = paths.with_quality_index(quality);
+                }
+                match &guard.open_spec {
+                    // V2 cannot be reopened by v1 directory discovery.
+                    IndexOpenSpec::Directory(_) => guard.open_spec = IndexOpenSpec::Explicit(paths),
+                    IndexOpenSpec::Explicit(old) if old == &paths => {}
+                    IndexOpenSpec::Explicit(_) => {
+                        return Err(SearchError::InvalidConfig {
+                            field: "index_cache.replace".to_owned(),
+                            value: "admitted-v2".to_owned(),
+                            reason: "the retained explicit layout cannot reopen this exact v2 generation"
+                                .to_owned(),
+                        });
+                    }
+                }
+            }
             std::mem::replace(&mut guard.index, candidate)
         };
         debug!(
