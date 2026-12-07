@@ -103,9 +103,9 @@ const HELP: &str = "frankensearch-native: native HNSW + FSVI v2 + Quill\n\n\
   update --receipt OLD_JSON --index-dir NEW_DIR --new-receipt NEW_JSON\n\
          [--input JSONL] [--replace-source] [--lexical-only | --model-dir DIR] [--batch-size N]\n\
          [--shard-size N (required for sharded receipts)]\n\n\
-  rebuild --receipt OLD_JSON --index-dir NEW_DIR --new-receipt NEW_JSON\n\
+  rebuild --receipt OLD_JSON --index-dir NEW_DIR --new-receipt NEW_JSON [--lexical-only]\n\
           [--model-dir DIR] [--fast-only] [--exact] [--batch-size N]\n\
-          [--shard-size N (required for sharded receipts)]\n\n\
+          [--shard-size N (semantic output; required for sharded predecessors)]\n\n\
   complete-quality --receipt FAST_JSON --index-dir NEW_DIR --new-receipt NEW_JSON\n\
           [--model-dir DIR] [--quality-exact] [--batch-size N]\n\
           [--shard-size N (required for sharded receipts)]\n\n\
@@ -138,8 +138,9 @@ Semantic models are local-only. Both tiers are required for semantic builds\n\
 unless index/rebuild --fast-only is explicit. Native HNSW is used unless --exact.\n\
 Index creates a new directory and a new trusted selection receipt. Keep that\n\
 receipt outside the immutable index; search never discovers or repairs one.\n\
-Rebuild authenticates retained sources without opening old search artifacts,\n\
-then re-embeds every document. It never reads stdin or reuses old vectors.\n\
+Rebuild authenticates retained sources without opening old search artifacts.\n\
+Use --lexical-only to restore keyword search from any receipt without models.\n\
+A semantic rebuild re-embeds every document from the retained source.\n\
 Complete-quality admits a fast-only selection, preserves its fast vectors and\n\
 retrieval policy, and embeds an independent quality tier for every retained\n\
 document. --quality-exact changes only the new quality tier's retrieval policy.\n\
@@ -303,7 +304,11 @@ impl Options {
                     options.exact = true;
                 }
                 "--stream" if command == Command::Search => options.stream = true,
-                "--lexical-only" if matches!(command, Command::Index | Command::Search | Command::Serve | Command::Update) => {
+                "--lexical-only"
+                    if matches!(
+                        command,
+                        Command::Index | Command::Search | Command::Serve | Command::Update | Command::Rebuild
+                    ) => {
                     options.lexical_only = true;
                 }
                 "--allow-activation" if command == Command::Serve => {

@@ -485,7 +485,11 @@ pub async fn rebuild(
     output: &mut impl Write,
     pool: Option<BlockingPoolHandle>,
 ) -> Result<()> {
-    let context = execution_context(cx, pool)?;
+    let context = if options.lexical_only {
+        cx.clone()
+    } else {
+        execution_context(cx, pool)?
+    };
     let cx = &context;
     let pool = cx.blocking_pool_handle();
     rebuild_with_loader(cx, options, output, |root, quality| {
@@ -511,13 +515,13 @@ where
         (sharded::SELECTION_SCHEMA, Some(size)) => {
             sharded::validate_size(size, previous.documents)?;
         }
-        (sharded::SELECTION_SCHEMA, None) => {
+        (sharded::SELECTION_SCHEMA, None) if !options.lexical_only => {
             return Err(bad("a sharded rebuild requires an explicit --shard-size"));
         }
         (super::KEYWORD_SELECTION_SCHEMA, Some(size)) => {
             sharded::validate_size(size, previous.documents)?;
         }
-        (SELECTION_SCHEMA | super::KEYWORD_SELECTION_SCHEMA, None) => {}
+        (SELECTION_SCHEMA | sharded::SELECTION_SCHEMA | super::KEYWORD_SELECTION_SCHEMA, None) => {}
         (SELECTION_SCHEMA, Some(_)) => {
             return Err(bad("shard size cannot change an ordinary rebuild's layout"));
         }
@@ -559,23 +563,29 @@ where
         .ok_or_else(|| bad("generation sequence exhausted"))?;
     let generation = new_generation(sequence)?;
     rebuild_checkpoint(cx)?;
-    // Like a fresh index, rebuild explicitly chooses a new model/storage policy.
-    // Both tiers are required by default, even if the old cohort was fast-only.
-    let models = load(options.models.as_deref(), !options.fast_only)?;
-    rebuild_checkpoint(cx)?;
-    if models.quality.is_some() == options.fast_only {
-        return Err(bad(
-            "loaded model topology disagrees with the explicit rebuild policy",
-        ));
-    }
-    let selection = if let Some(size) = options.shard_size {
-        sharded::build_with_generation(cx, options, &directory, generation, documents, models, size)
-            .await?
-            .1
+    let selection = if options.lexical_only {
+        super::lexical::build(cx, &directory, generation, documents).await?
     } else {
-        build_with_generation(cx, options, &directory, generation, documents, models)
+        // Like a fresh index, rebuild explicitly chooses a new model/storage policy.
+        // Both tiers are required by default, even if the old cohort was fast-only.
+        let models = load(options.models.as_deref(), !options.fast_only)?;
+        rebuild_checkpoint(cx)?;
+        if models.quality.is_some() == options.fast_only {
+            return Err(bad(
+                "loaded model topology disagrees with the explicit rebuild policy",
+            ));
+        }
+        if let Some(size) = options.shard_size {
+            sharded::build_with_generation(
+                cx, options, &directory, generation, documents, models, size,
+            )
             .await?
             .1
+        } else {
+            build_with_generation(cx, options, &directory, generation, documents, models)
+                .await?
+                .1
+        }
     };
     // A cancelled seal can leave inert evidence, but must not get a success
     // receipt. No cancellation point follows saving the caller-visible receipt.
@@ -676,6 +686,10 @@ fn rebuild_checkpoint(cx: &Cx) -> Result<()> {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[path = "rebuild_tests.rs"]
 mod rebuild_tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "rebuild_keyword_tests.rs"]
+mod rebuild_keyword_tests;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[path = "rebuild_sharded_tests.rs"]
