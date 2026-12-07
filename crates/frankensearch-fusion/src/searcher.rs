@@ -2986,15 +2986,14 @@ impl TwoTierSearcher {
             detail: "queries containing only exclusions require a lexical backend with match-all support".to_owned(),
         })?;
         let started = Instant::now();
-        // `*` is intentional backend query syntax, not user free text. Do not
-        // rewrite it through query_text or search the excluded words instead.
+        let browse_query = lexical.match_all_query();
         let batch = frankensearch_core::with_cancellation(
             cx,
             "lexical_complement",
-            lexical.search_candidates(cx, "*", k),
+            lexical.search_candidates(cx, browse_query, k),
         )
         .await?;
-        let batch = request_filter.refill_lexical(cx, lexical, "*", k, batch, |doc_id| {
+        let batch = request_filter.refill_lexical(cx, lexical, browse_query, k, batch, |doc_id| {
             let text = text_fn(doc_id).ok_or_else(|| SearchError::QueryParseError {
                 query: query.to_owned(),
                 detail: "queries containing only exclusions require document text for every examined lexical candidate".to_owned(),
@@ -7303,6 +7302,10 @@ mod tests {
     }
 
     impl LexicalRead for RetainedMetadataLexical {
+        fn match_all_query(&self) -> &str {
+            ""
+        }
+
         fn search<'a>(
             &'a self,
             _cx: &'a Cx,
@@ -18434,7 +18437,7 @@ mod tests {
                         .lock()
                         .unwrap()
                         .iter()
-                        .all(|query| query == "*")
+                        .all(String::is_empty)
                 );
                 assert_eq!(
                     lexical.hydrated.lock().unwrap().as_slice(),

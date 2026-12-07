@@ -74,6 +74,23 @@ impl CassSearchSession {
         Ok(page)
     }
 
+    /// Collect every matching message ordinal without scoring or truncating it.
+    ///
+    /// Resolve ordinals with [`Self::publication`] to keep their generation.
+    ///
+    /// # Errors
+    /// Propagates cancellation, query lowering, cursor, allocation and storage errors.
+    pub fn collect_docids(
+        &self,
+        cx: &Cx,
+        query: &str,
+        filters: &CassQueryFilters,
+    ) -> Result<Vec<u32>, QuillIndexError> {
+        check_cancel(cx, "CASS document IDs")?;
+        let parsed = self.parser.parse(query, filters);
+        self.session.collect_preparsed_docids(cx, &parsed.query)
+    }
+
     /// Explain the score for a message under the same CASS query and filters as ranking.
     ///
     /// A missing message or one excluded by the query returns `None`.
@@ -120,6 +137,10 @@ impl CassSearchSession {
 }
 
 impl LexicalRead for CassSearchSession {
+    fn match_all_query(&self) -> &str {
+        ""
+    }
+
     fn pin_search<'a>(&'a self, cx: &'a Cx) -> SearchFuture<'a, Option<Arc<dyn LexicalRead>>> {
         Box::pin(async move {
             check_cancel(cx, "pin CASS search").map_err(SearchError::from)?;

@@ -22910,6 +22910,13 @@ mod tests {
                 );
                 let browse = cass.search_paginated(&cx, "", &filters, 0, 0, true).unwrap();
                 assert_eq!(browse.total_count, Some(1));
+                let ids = cass.collect_docids(&cx, cass.match_all_query(), &filters).unwrap();
+                assert_eq!(ids, [page.hits[0].global_docid]);
+                assert_eq!(
+                    cass.publication().materialize_document_id(ids[0]).as_deref(),
+                    Some(expected)
+                );
+                assert!(cass.collect_docids(&cx, "*", &filters).unwrap().is_empty());
                 let explanation = cass
                     .explain_document(&cx, "needle", &filters, expected)
                     .unwrap()

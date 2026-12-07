@@ -1681,6 +1681,10 @@ struct ScopedLexical<'a> {
 }
 
 impl LexicalRead for ScopedLexical<'_> {
+    fn match_all_query(&self) -> &str {
+        self.index.lexical().match_all_query()
+    }
+
     fn query_text<'q>(&self, query: &'q str) -> std::borrow::Cow<'q, str> {
         self.index.lexical().query_text(query)
     }
