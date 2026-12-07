@@ -36,6 +36,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod cass_session;
+
+pub use cass_session::CassSearchSession;
+
 use arc_swap::{ArcSwap, ArcSwapOption};
 use asupersync::Cx;
 use asupersync::runtime::spawn_blocking;
@@ -12708,6 +12712,16 @@ impl QuillReader {
             return Ok(Vec::new());
         }
         let search = self.search_paginated_on(cx, query, limit, 0, false, snapshot)?;
+        self.materialize_scored_page(cx, &search, hydrate_metadata, snapshot)
+    }
+
+    fn materialize_scored_page(
+        &self,
+        cx: &Cx,
+        search: &QuillSearchResult,
+        hydrate_metadata: bool,
+        snapshot: &QuillSearchSnapshot,
+    ) -> Result<Vec<ScoredResult>, QuillIndexError> {
         check_cancel(cx, "search")?;
         let mut results = Vec::new();
         results
@@ -14009,7 +14023,18 @@ impl QuillReader {
         }
         let mut parsed = self.default_parser()?.parse_lenient(query);
         let _canonicalization = canonicalize_query(&mut parsed.query);
-        validate_query_lowering(&parsed.query, 1.0, self.schema)?;
+        self.explain_preparsed_document_on(cx, &parsed.query, document_id, snapshot)
+    }
+
+    fn explain_preparsed_document_on(
+        &self,
+        cx: &Cx,
+        query: &Query,
+        document_id: &str,
+        snapshot: &QuillSearchSnapshot,
+    ) -> Result<Option<QuillScoreExplanation>, QuillIndexError> {
+        check_cancel(cx, "explain")?;
+        validate_query_lowering(query, 1.0, self.schema)?;
         let Some(global_docid) = snapshot.resolve_document_id(document_id)? else {
             return Ok(None);
         };
@@ -14080,7 +14105,7 @@ impl QuillReader {
                     Ok(None)
                 }
             };
-        let Some(score) = score_of(parsed.query.clone(), true)? else {
+        let Some(score) = score_of(query.clone(), true)? else {
             return Ok(None);
         };
         let field_name = |field_id: u16| {
@@ -14091,7 +14116,7 @@ impl QuillReader {
         };
         let doc_count = snapshot.bm25_doc_count();
         let mut terms = Vec::new();
-        let mut pending = vec![(parsed.query.root_id(), 1.0_f32, true)];
+        let mut pending = vec![(query.root_id(), 1.0_f32, true)];
         while let Some((node, boost, branch_matches)) = pending.pop() {
             check_cancel(cx, "explain")?;
             let contribution_of = |clause: Query| -> Result<f32, QuillIndexError> {
@@ -14101,7 +14126,7 @@ impl QuillReader {
                     Ok(0.0)
                 }
             };
-            match parsed.query.node(node) {
+            match query.node(node) {
                 QueryNode::Boolean { clauses, .. } => {
                     // The whole query has already matched. Every nested
                     // branch is admitted by the same evaluator, including
@@ -14109,10 +14134,10 @@ impl QuillReader {
                     // scores still match; testing score > 0 would incorrectly
                     // discard zero-boost branches.
                     let branch_matches = branch_matches
-                        && (node == parsed.query.root_id()
+                        && (node == query.root_id()
                             || score_of(
                                 Query::boost(
-                                    copy_explanation_subquery(cx, &parsed.query, node)?,
+                                    copy_explanation_subquery(cx, query, node)?,
                                     boost,
                                 ),
                                 false,
@@ -14126,7 +14151,7 @@ impl QuillReader {
                         let raw_all = branch_matches
                             && lower_explanation(
                                 &Query::boost(
-                                    copy_explanation_subquery(cx, &parsed.query, clause.query)?,
+                                    copy_explanation_subquery(cx, query, clause.query)?,
                                     boost,
                                 ),
                                 false,
@@ -22745,6 +22770,7 @@ mod tests {
             );
 
             let old_pin = reader.pin_search(&cx).unwrap();
+            assert!(old_pin.clone().into_cass().is_err());
             let old_page = old_pin.search_paginated(&cx, "token", 1, 0, true).unwrap();
             assert_eq!(old_page.total_count, Some(1));
             let ordinal = old_page.hits[0].global_docid;
@@ -22807,9 +22833,13 @@ mod tests {
                 .await
                 .unwrap();
                 let documents = [(id, "codex"), ("outside-filter", "other")].map(|(id, agent)| {
+                    let content = if agent == "codex" { "needle" } else { "needle hidden" };
                     SchemaDocument {
                         id: id.to_owned(),
-                        indexed: vec![(0, agent.to_owned()), (7, "needle".to_owned())],
+                        indexed: vec![
+                            (0, agent.to_owned()),
+                            (7, content.to_owned()),
+                        ],
                         stored: vec![(3, id.as_bytes().to_vec())],
                         ..SchemaDocument::default()
                     }
@@ -22833,17 +22863,35 @@ mod tests {
             .await
             .unwrap();
             let original = reader.pin_search(&cx).unwrap();
-            let parsed = crate::CassQueryParser::new(schema).unwrap().parse(
-                "needle",
-                &crate::query::CassQueryFilters {
-                    agents: vec!["codex".to_owned()],
-                    ..Default::default()
-                },
-            );
+            let filters = crate::CassQueryFilters {
+                agents: vec!["codex".to_owned()],
+                ..Default::default()
+            };
+            let parsed = crate::CassQueryParser::new(schema)
+                .unwrap()
+                .parse("needle", &filters);
             let check = |pin: &QuillSearchSession, expected: &str| {
-                let page = pin
-                    .search_preparsed_paginated(&cx, &parsed.query, 1, 0, true)
+                let cass = pin.clone().into_cass().unwrap();
+                let page = cass
+                    .search_paginated(&cx, "needle", &filters, 1, 0, true)
                     .unwrap();
+                assert_eq!(
+                    page,
+                    pin.search_preparsed_paginated(&cx, &parsed.query, 1, 0, true)
+                        .unwrap()
+                );
+                let browse = cass.search_paginated(&cx, "", &filters, 0, 0, true).unwrap();
+                assert_eq!(browse.total_count, Some(1));
+                let explanation = cass
+                    .explain_document(&cx, "needle", &filters, expected)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(explanation.score.to_bits(), page.hits[0].score.to_bits());
+                assert!(
+                    cass.explain_document(&cx, "needle", &filters, "outside-filter")
+                        .unwrap()
+                        .is_none()
+                );
                 assert_eq!(page.total_count, Some(1));
                 assert_eq!(page.hits[0].document_id, expected);
                 assert_eq!(
@@ -22865,6 +22913,19 @@ mod tests {
             assert!(reader.refresh(&cx).await.unwrap());
             check(&reader.pin_search(&cx).unwrap(), "after");
             check(&original, "before");
+
+            let cass = original.into_cass().unwrap();
+            let lexical = LexicalRead::pin_search(&cass, &cx).await.unwrap().unwrap();
+            let hits = lexical.search(&cx, "needle AND NOT hidden", 10).await.unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].doc_id, "before");
+            assert_eq!(lexical.doc_count().unwrap(), 2);
+            let malformed = cass
+                .search_paginated(&cx, &"α".repeat(11_000), &filters, 0, 0, true)
+                .unwrap();
+            assert!(malformed.diagnostics.iter().any(|diagnostic| {
+                diagnostic.kind == crate::query::QueryDiagnosticKind::Truncated
+            }));
         });
     }
 

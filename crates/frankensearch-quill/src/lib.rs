@@ -57,7 +57,7 @@ pub use index::{
     ConformancePruningTraceReceipt, ConformanceSegmentPruningReceipt,
 };
 pub use index::{
-    ParallelIngestTerminal, QUILL_LEXICAL_BACKEND, QuillClauseKind, QuillDocumentWitness, QuillHit,
+    CassSearchSession, ParallelIngestTerminal, QUILL_LEXICAL_BACKEND, QuillClauseKind, QuillDocumentWitness, QuillHit,
     QuillIndex, QuillIndexError, QuillMutation, QuillMutationOutcome, QuillObservedUpsert,
     QuillScaleoutRoute, QuillScaleoutWitness, QuillScoreExplanation, QuillSearchIndex,
     QuillSearchResult, QuillSearchSession, QuillSearchSnapshot, QuillSnapshotIndex,

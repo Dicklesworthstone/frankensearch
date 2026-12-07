@@ -1,0 +1,133 @@
+//! Pinned CASS message search over the native Quill reader.
+
+use std::sync::Arc;
+
+use asupersync::Cx;
+use frankensearch_core::{LexicalRead, ScoredResult, SearchError, SearchFuture, SearchResult};
+
+use super::{
+    QuillIndexError, QuillScoreExplanation, QuillSearchResult, QuillSearchSession, check_cancel,
+};
+use crate::query::{CassQueryFilters, CassQueryParser, CassQueryParserConfigError};
+
+/// The CASS message query language bound to one Quill publication.
+///
+/// Native pages accept agent, workspace, source and timestamp filters. As a
+/// [`LexicalRead`] this runs CASS free-text search for a hybrid searcher's
+/// lexical arm. Structured filters are supplied per native request.
+#[derive(Clone)]
+pub struct CassSearchSession {
+    session: QuillSearchSession,
+    parser: CassQueryParser,
+}
+
+impl QuillSearchSession {
+    /// Select CASS query syntax and validate its required fields once.
+    ///
+    /// # Errors
+    /// Returns a schema binding error if this publication cannot execute CASS queries.
+    pub fn into_cass(self) -> Result<CassSearchSession, CassQueryParserConfigError> {
+        let parser = CassQueryParser::new(self.reader.schema)?;
+        Ok(CassSearchSession {
+            session: self,
+            parser,
+        })
+    }
+}
+
+impl CassSearchSession {
+    /// Access stored fields and document identities on the publication that produced a page.
+    #[must_use]
+    pub fn publication(&self) -> &QuillSearchSession {
+        &self.session
+    }
+
+    /// Rank a CASS query with structured filters and optional exact count.
+    ///
+    /// Empty text browses all messages satisfying the filters. Parser recovery
+    /// diagnostics are attached to the returned page, including count-only pages.
+    ///
+    /// # Errors
+    /// Propagates cancellation, query lowering, collection and storage errors.
+    pub fn search_paginated(
+        &self,
+        cx: &Cx,
+        query: &str,
+        filters: &CassQueryFilters,
+        limit: usize,
+        offset: usize,
+        exact_count: bool,
+    ) -> Result<QuillSearchResult, QuillIndexError> {
+        check_cancel(cx, "CASS search")?;
+        let parsed = self.parser.parse(query, filters);
+        let mut page = self.session.search_preparsed_paginated(
+            cx, &parsed.query, limit, offset, exact_count,
+        )?;
+        page.diagnostics = parsed.diagnostics;
+        Ok(page)
+    }
+
+    /// Explain the score for a message under the same CASS query and filters as ranking.
+    ///
+    /// A missing message or one excluded by the query returns `None`.
+    ///
+    /// # Errors
+    /// Propagates cancellation, query lowering, scoring and storage errors.
+    pub fn explain_document(
+        &self,
+        cx: &Cx,
+        query: &str,
+        filters: &CassQueryFilters,
+        document_id: &str,
+    ) -> Result<Option<QuillScoreExplanation>, QuillIndexError> {
+        check_cancel(cx, "CASS explanation")?;
+        let parsed = self.parser.parse(query, filters);
+        self.session.reader.explain_preparsed_document_on(
+            cx,
+            &parsed.query,
+            document_id,
+            self.session.snapshot.as_ref(),
+        )
+    }
+}
+
+impl LexicalRead for CassSearchSession {
+    fn pin_search<'a>(&'a self, cx: &'a Cx) -> SearchFuture<'a, Option<Arc<dyn LexicalRead>>> {
+        Box::pin(async move {
+            check_cancel(cx, "pin CASS search").map_err(SearchError::from)?;
+            Ok(Some(Arc::new(self.clone()) as Arc<dyn LexicalRead>))
+        })
+    }
+
+    fn search<'a>(
+        &'a self,
+        cx: &'a Cx,
+        query: &'a str,
+        limit: usize,
+    ) -> SearchFuture<'a, Vec<ScoredResult>> {
+        Box::pin(async move {
+            check_cancel(cx, "CASS search").map_err(SearchError::from)?;
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let page =
+                self.search_paginated(cx, query, &CassQueryFilters::default(), limit, 0, false)?;
+            self.session
+                .reader
+                .materialize_scored_page(cx, &page, true, self.session.snapshot.as_ref())
+                .map_err(SearchError::from)
+        })
+    }
+
+    fn metadata_for_documents<'a>(
+        &'a self,
+        cx: &'a Cx,
+        document_ids: &'a [&str],
+    ) -> SearchFuture<'a, Vec<Option<Arc<serde_json::Value>>>> {
+        LexicalRead::metadata_for_documents(&self.session, cx, document_ids)
+    }
+
+    fn doc_count(&self) -> SearchResult<usize> {
+        LexicalRead::doc_count(&self.session)
+    }
+}
