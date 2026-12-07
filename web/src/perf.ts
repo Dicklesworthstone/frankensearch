@@ -11,6 +11,8 @@
  *           the scripts behind them, and main-thread time by kind (script, layout, style)
  *   live    the live demo: keystroke to results drawn, over the example queries
  *   docs    the manual scrolled the same way
+ *   hero    the hero console's own question, in a fresh page: focus to the first answer lit (the engine starts on that
+ *           focus on a phone), the last keystroke to its answer lit, then keystroke to lit with the engine warm
  * Frame intervals come from requestAnimationFrame, so they show the main thread's frames: a long
  * interval is a frame the page could not produce on time. With --trace, the first run of each profile
  * also writes a Chrome trace of the home-page scroll for paint and raster attribution.
@@ -250,7 +252,7 @@ async function measure(profile: (typeof PROFILES)[number], trace: boolean): Prom
   }
   run.live = { keystrokeToResults: latencies };
 
-  // The manual.
+  // The manual (below), then the hero's own question in a fresh page.
   await page.goto(base + "/docs/", { waitUntil: "load" });
   await page.waitForTimeout(1500);
   const docsLoad = await page.evaluate(() => (window as any).__perf);
@@ -265,6 +267,44 @@ async function measure(profile: (typeof PROFILES)[number], trace: boolean): Prom
     busy: busy(m0, await metrics(cdp)),
     seconds: (Date.now() - docsStarted) / 1000,
   };
+
+  // The hero's own question, in a page of its own so that nothing before it has started the engine (on a phone; a
+  // desktop's live demo starts it as the page loads). The console lights an answer's files by setting
+  // data-phase="live" on the hero, once per answer: that is "lit" here, as the fused list's mutation is "drawn" above.
+  await page.goto(base + "/", { waitUntil: "load" });
+  await page.waitForTimeout(2500);
+  await page.evaluate(() => {
+    const w = window as any;
+    w.__hero = { focus: 0, typed: [], lit: [] };
+    const box = document.getElementById("hero-ask")!;
+    box.addEventListener("focus", () => (w.__hero.focus ||= performance.now()));
+    box.addEventListener("input", () => w.__hero.typed.push(performance.now()), { capture: true });
+    const hero = document.querySelector(".hero")!;
+    new MutationObserver(() => hero.getAttribute("data-phase") === "live" && w.__hero.lit.push(performance.now())).observe(hero, { attributes: true, attributeFilter: ["data-phase"] });
+  });
+  const heroBox = page.locator("#hero-ask");
+  const litAfterLastKey = () =>
+    page
+      .waitForFunction(() => {
+        const h = (window as any).__hero;
+        return h.lit.length > 0 && h.typed.length > 0 && h.lit.at(-1) > h.typed.at(-1);
+      }, null, { timeout: 30000 })
+      .then(() => page.waitForTimeout(400))
+      .then(() => page.evaluate(() => (window as any).__hero as { focus: number; typed: number[]; lit: number[] }));
+  // Cold: the box is focused and a question typed straight away.
+  await heroBox.click();
+  await heroBox.pressSequentially("stop work when the caller cancels", { delay: 35 });
+  const cold = await litAfterLastKey();
+  const heroWarm: number[] = [];
+  for (const q of ["recover after a crash", "rrf_fuse", "stop work when the caller cancels"]) {
+    await heroBox.fill("");
+    await page.waitForTimeout(300);
+    await page.evaluate(() => Object.assign((window as any).__hero, { typed: [], lit: [] }));
+    await heroBox.pressSequentially(q, { delay: 35 });
+    const h = await litAfterLastKey();
+    heroWarm.push(h.lit.at(-1)! - h.typed.at(-1)!);
+  }
+  run.hero = { focusToFirstLit: cold.lit[0]! - cold.focus, coldLastKeyToLit: cold.lit.at(-1)! - cold.typed.at(-1)!, keystrokeToLit: heroWarm };
   await context.close();
   return run;
 }
@@ -338,6 +378,11 @@ for (const profile of PROFILES.filter((p) => !only || p.name === only)) {
       : {
           live: { keystrokeToResults: frameStats(rs.flatMap((r) => r.live.keystrokeToResults)) },
           docs: { lcp: median(rs.map((r) => r.docs.lcp)), cls: +median(rs.map((r) => r.docs.cls * 1000)) / 1000, ...frameStats(rs.flatMap((r) => r.docs.frames)), busyPerSecond: median(rs.map((r) => r.docs.busy.task / r.docs.seconds)) },
+          hero: {
+            focusToFirstLit: median(rs.map((r) => r.hero.focusToFirstLit)),
+            coldLastKeyToLit: median(rs.map((r) => r.hero.coldLastKeyToLit)),
+            keystrokeToLit: frameStats(rs.flatMap((r) => r.hero.keystrokeToLit)),
+          },
         }),
   };
 }
