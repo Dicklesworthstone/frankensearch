@@ -2,11 +2,17 @@
  * The hero: this repository's files, placed by their fsfs embeddings, with a recorded search played
  * over them. Initial lights the files the first pass returned; Refined re-ranks them, each at the
  * time fsfs delivered it (slowed down so the change can be followed).
+ *
+ * The console's query line is also a search box. A question typed there goes to the page's engine
+ * (client/connection.ts, started on the reader's first focus or keystroke there, never before) and lights
+ * the files that hold its answers, until Escape, the clear button or a chip goes back to the replays.
  */
+import type { ModelEvent } from "../client/connection";
+import type { Reply } from "../client/bridge";
 import { key, SLOW, source, type Hit, type Recorded, type Source } from "../hits";
 import map from "../recorded/map.json";
 import searches from "../recorded/searches.json";
-import { $, $$, calm, clamp, fmt, nearby, segment, setText, visible } from "./lib";
+import { $, $$, calm, clamp, fmt, nearby, segment, setText, time, visible } from "./lib";
 
 const queries = searches.queries as Recorded[];
 /** How long a finished search stays up before the next one plays, when nobody has picked one. */
@@ -43,14 +49,40 @@ const EDGE_SEARCHING = "rgba(196, 241, 53, 0.09)";
 export const short = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 export const crate = (i: number) => map.groups[points[i]![3]]!.name;
 
-/** The files a ranking lit, best rank first, one entry per file. */
-function lit(hits: Hit[]) {
-  const seen = new Map<number, { rank: number; src: Source; hit: Hit }>();
+/** The map's file for a path in this repository; undefined when the map holds no such file. */
+export const fileOf = (path: string) => index.get(path);
+
+/** The files a ranking lit, best rank first, one entry per file, each lit at `at` (a performance.now() time). */
+export function lit(hits: Hit[], at = 0) {
+  const seen = new Map<number, { rank: number; src: Source; hit: Hit; at: number }>();
   hits.forEach((h, rank) => {
     const i = index.get(h.path);
-    if (i !== undefined && !seen.has(i)) seen.set(i, { rank, src: source(h), hit: h });
+    if (i !== undefined && !seen.has(i)) seen.set(i, { rank, src: source(h), hit: h, at });
   });
   return seen;
+}
+
+/**
+ * How the hero asks the reader's question: for as many results as each recorded search holds, merged at the live
+ * demo's K (RRF_K in live.ts, which fsfs uses too). Kept here so the first screen loads none of the demo's code.
+ */
+export const ASK = { limit: 8, k: 60 } as const;
+
+/** A live answer's merged results as a recorded search lists its hits, so they light the map the same way. */
+export function asRecorded(r: Reply): Hit[] {
+  return r.fused.flatMap((h) => {
+    if (!h.path) return [];
+    const lex = h.lexicalRank ?? null;
+    const sem = h.semanticRank ?? null;
+    return [{ path: h.path, line: null, score: h.score, snippet: "", lex, sem, both: lex !== null && sem !== null }];
+  });
+}
+
+/** What the console shows for a live answer: its results, and how many came from both searches, keyword or meaning. */
+export function liveTally(r: Reply) {
+  const hits = asRecorded(r);
+  const by = (s: Source) => hits.filter((h) => source(h) === s).length;
+  return { results: r.fused.length, keyword: by("keyword"), meaning: by("meaning"), both: by("both") };
 }
 
 /** What the console shows once a search has been refined. */
@@ -78,8 +110,12 @@ export default function mount(root: HTMLElement) {
   const clock = $("[data-clock] > span", root);
   const fill = $(".track .fill", root);
   const ticks = { initial: $(".tick.initial", root), refined: $(".tick.refined", root) };
+  const label = { initial: $("span", ticks.initial), refined: $("span", ticks.refined) };
   const status = $("[data-status]", root);
   const pause = $<HTMLButtonElement>("[data-pause]", root);
+  const again = $<HTMLButtonElement>("[data-again]", root);
+  const ask = $<HTMLInputElement>("[data-ask]", root);
+  const addMeaning = $<HTMLButtonElement>("[data-add-meaning]", root);
   const out = Object.fromEntries($$("[data-tally]", root).map((el) => [el.dataset.tally!, el]));
   const bars = Object.fromEntries($$("[data-bar]", root).map((el) => [el.dataset.bar!, el]));
   const still = new URLSearchParams(location.search).get("still");
@@ -133,7 +169,9 @@ export default function mount(root: HTMLElement) {
   /* ---------- State of the search being shown ---------- */
   let shown: ReturnType<typeof lit> = new Map();
   let previous = new Map<number, number>();
-  let phase: "idle" | "waiting" | "initial" | "refined" = "idle";
+  // "live": the reader's own question, answered in this browser.
+  let phase: "idle" | "waiting" | "initial" | "refined" | "live" = "idle";
+  // When the newest of the lit files was lit; until half a second after it, their rings are still settling.
   let since = performance.now();
 
   const projected = new Float32Array(points.length * 4); // x, y, depth, scale
@@ -252,6 +290,9 @@ export default function mount(root: HTMLElement) {
       const hit = shown.get(i);
       const r = dot[i]! * s * zoom;
       if (hit) {
+        // Each file settles from when it was lit: in a replay all of a phase's files at once; as a reader types, only
+        // the files a new answer adds.
+        const fade = clamp((now - hit.at) / 500, 0, 1);
         const colour = SOURCE[hit.src];
         const size = (26 + (8 - Math.min(hit.rank, 8)) * 3) * s * zoom * (0.6 + 0.4 * fade);
         ctx.globalAlpha = 0.85;
@@ -289,32 +330,42 @@ export default function mount(root: HTMLElement) {
   // browser has laid the new labels out anyway: a ResizeObserver reports them after the frame's layout and before
   // it is painted, and they are placed then, in the frame they appear in. (Read straight after the labels were
   // added, the sizes made the browser lay out the page early, in the middle of the replay's frame.)
-  /** Each label, its file, its size, the whole-pixel place it was last given, and whether it is hidden. */
-  let tags: { el: HTMLElement; i: number; w: number; h: number; x: number; y: number; off: boolean }[] = [];
+  /**
+   * Each label, its file, what it says (`says`), its size, the whole-pixel place it was last given, and whether it
+   * is hidden.
+   */
+  let tags: { el: HTMLElement; i: number; says: string; w: number; h: number; x: number; y: number; off: boolean }[] = [];
   let sized = false;
   const measure = new ResizeObserver(() => {
     measure.disconnect();
-    for (const t of tags) [t.w, t.h] = [t.el.offsetWidth, t.el.offsetHeight];
+    for (const t of tags) if (!t.w) [t.w, t.h] = [t.el.offsetWidth, t.el.offsetHeight];
     sized = true;
     place();
   });
-  function setLabels(late = 0) {
+  /** `keep`: a label that would say what it says already stays as it is (as a reader types, most of them do). */
+  function setLabels(late = 0, keep = false) {
     const top = [...shown.entries()].sort((a, b) => a[1].rank - b[1].rank).slice(0, MAX_LABELS());
-    const els = top.map(([i, { rank, src }]) => {
+    const next = top.map(([i, { rank, src }]) => {
+      const was = previous.get(i);
+      const move = phase === "refined" ? (was === undefined ? "new" : was > rank ? `↑${was - rank}` : "") : "";
+      const html = `<b class="num">${rank + 1}</b><span>${short(map.files[i]!)}</span><i></i>${move ? `<em>${move}</em>` : ""}`;
+      const says = `${src} ${html}`;
+      const same = keep && tags.find((t) => t.i === i && t.says === says);
+      if (same) return same;
       const el = document.createElement("div");
       el.className = `tag ${src}`;
       // Labels drawn late, as a replay catches up, are as far into their entrance as they would have been.
       if (late) el.style.animationDelay = `${-late}ms`;
-      const was = previous.get(i);
-      const move = phase === "refined" ? (was === undefined ? "new" : was > rank ? `↑${was - rank}` : "") : "";
-      el.innerHTML = `<b class="num">${rank + 1}</b><span>${short(map.files[i]!)}</span><i></i>${move ? `<em>${move}</em>` : ""}`;
-      return el;
+      el.innerHTML = html;
+      return { el, i, says, w: 0, h: 0, x: NaN, y: NaN, off: false };
     });
-    labels.replaceChildren(...els);
-    tags = els.map((el, n) => ({ el, i: top[n]![0], w: 0, h: 0, x: NaN, y: NaN, off: false }));
+    for (const t of tags) if (!next.includes(t)) t.el.remove();
+    for (const t of next) if (!t.el.parentNode) labels.append(t.el);
+    tags = next;
     measure.disconnect();
-    sized = !els.length;
-    for (const el of els) measure.observe(el);
+    const fresh = next.filter((t) => !t.w);
+    sized = !fresh.length;
+    for (const t of fresh) measure.observe(t.el);
   }
   function place() {
     if (!sized) return;
@@ -348,6 +399,8 @@ export default function mount(root: HTMLElement) {
   let run = 0;
   let auto = !calm() && !still;
   let held = 0;
+  /** Whether the console replays recorded searches or answers the reader's own question (see below). */
+  let mode: "replay" | "live" = "replay";
   const scale = (q: Recorded) => q.ms.refined * 1.25;
   /** `late`: how long ago the phase began, when a replay catches up after the hero was out of view. */
   function show(next: typeof phase, q: Recorded, late = 0) {
@@ -355,11 +408,11 @@ export default function mount(root: HTMLElement) {
     since = performance.now() - late;
     root.dataset.phase = next;
     if (next === "initial") {
-      shown = lit(q.initial);
+      shown = lit(q.initial, since);
       previous = new Map();
     } else if (next === "refined") {
       previous = new Map([...lit(q.initial)].map(([i, v]) => [i, v.rank]));
-      shown = lit(q.refined);
+      shown = lit(q.refined, since);
     } else {
       shown = new Map();
     }
@@ -376,6 +429,7 @@ export default function mount(root: HTMLElement) {
     status.textContent = `Refined at ${fmt(q.ms.refined)} ms: ${out.moved!.textContent}`;
   }
   async function play(i: number) {
+    if (mode === "live") quit();
     const mine = ++run;
     current = i;
     const q = queries[i]!;
@@ -422,21 +476,26 @@ export default function mount(root: HTMLElement) {
       const next = () => {
         if (mine === run && auto) choose(String((current + 1) % queries.length));
       };
-      if (away) queued = next;
+      if (away || focused) queued = next;
       else next();
     }, HOLD - overdue);
   }
   // On a phone a query takes one line or two, so a new search can change the hero's height and move
   // the page under a reader further down. While the hero is out of view the next search waits, and
-  // starts when the hero is back.
+  // starts when the hero is back. It also waits while the reader is in the search box, where the next
+  // search would change the text under their cursor.
   let away = false;
+  let focused = false;
   let queued: (() => void) | null = null;
-  visible(root, (on) => {
-    away = !on;
-    if (!on || !queued) return;
+  const release = () => {
+    if (away || focused || !queued) return;
     const next = queued;
     queued = null;
     next();
+  };
+  visible(root, (on) => {
+    away = !on;
+    release();
   });
   // A replay running when the reader leaves stops a screen away from the view, and catches up when the hero
   // comes back that close: before it can be seen, so the reader finds it where it would have been.
@@ -461,10 +520,239 @@ export default function mount(root: HTMLElement) {
     const paused = pause.getAttribute("aria-pressed") !== "true";
     setPaused(paused);
     auto = !paused && !calm();
-    if (auto) choose(String((current + 1) % queries.length));
+    // While the reader's own question is up, the tour waits to go on until they go back to it.
+    if (auto && mode === "replay") choose(String((current + 1) % queries.length));
     else clearTimeout(held);
   });
-  $("[data-again]", root).addEventListener("click", () => void play(current));
+  // Replays this search; with the reader's own question up, clears it and goes back to the replays.
+  again.addEventListener("click", () => (mode === "live" ? back() : void play(current)));
+
+  /* ---------- The reader's own question, answered in this browser ---------- */
+  // Nothing here starts the engine until the reader is in the search box: focus or a first keystroke there imports
+  // the page's engine connection, starts the engine and indexes frankensearch's source. Until then the first screen
+  // fetches nothing for it (a phone's first screen measured so in the site's performance passes).
+  type Engine = typeof import("../client/connection");
+  let connecting: Promise<Engine> | undefined;
+  /** Whether the engine is running with the source indexed, and what went wrong if the last question failed. */
+  let up = false;
+  let trouble = "";
+  const wake = () =>
+    (connecting ??= import("../client/connection").then((c) => {
+      c.onModel(heard);
+      return c;
+    }));
+  /** Starts the engine (once for the page) and indexes the source (once); `up` from then on. */
+  const engineUp = async (c: Engine) => {
+    await c.start();
+    await c.collection("source");
+    if (!up) {
+      up = true;
+      say();
+    }
+  };
+  /** The answer on show, and whether the meaning model was loaded when it was asked. */
+  let answer: { r: Reply; q: string; meaning: boolean } | null = null;
+  let meaning = false;
+  /** The model's load as the console last heard it, wherever on the page it was asked for. */
+  let loading: { loaded: number; total: number } | null = null;
+  let modelTrouble = "";
+  let asked = 0;
+  let typing = 0;
+  let telling = 0;
+  const wasmMB = root.dataset.wasm ?? "";
+  const MB = (bytes: number) => fmt(bytes / 1e6);
+
+  /** Leaves the replays: the replay under way stops, and the console waits for the reader's answer. */
+  function enter() {
+    mode = "live";
+    root.dataset.mode = "live";
+    run++;
+    clearTimeout(held);
+    queued = null;
+    for (const b of $$("button", group)) b.setAttribute("aria-pressed", "false");
+    label.initial.textContent = "Your browser";
+    $("b", ticks.refined).textContent = "in fsfs";
+    // The browser runs the first pass; the refined pass is fsfs's, on the replays.
+    ticks.initial.style.left = "40%";
+    ticks.refined.style.left = "80%";
+    again.setAttribute("aria-label", "Clear your question and go back to the recorded searches");
+    answer = null;
+    paint(null);
+  }
+  /** Back to the replays' console: the caller plays one. */
+  function quit() {
+    mode = "replay";
+    delete root.dataset.mode;
+    asked++;
+    clearTimeout(typing);
+    clearTimeout(telling);
+    ask.value = "";
+    answer = null;
+    label.initial.textContent = "Initial";
+    again.setAttribute("aria-label", "Replay this search");
+  }
+  /**
+   * Escape, the clear button, or leaving an empty box: the replays come back as they were, the last one playing again
+   * and the tour going on from it if it was running.
+   */
+  function back() {
+    if (mode !== "live") return;
+    quit();
+    choose(String(current));
+  }
+
+  /** Lights the files that hold an answer's results, or none. A file the last answer lit the same way stays as it was. */
+  function paint(hits: Hit[] | null) {
+    const before = shown;
+    const now = performance.now();
+    // Reduced motion: the files are lit as they end up, with no ring settling.
+    shown = hits ? lit(hits, calm() ? now - 1000 : now) : new Map();
+    for (const [i, v] of shown) {
+      const was = before.get(i);
+      if (was && was.src === v.src && phase === "live") v.at = was.at;
+    }
+    phase = hits ? "live" : "idle";
+    root.dataset.phase = phase;
+    previous = new Map();
+    since = Math.max(-Infinity, ...[...shown.values()].map((v) => v.at));
+    if (!shown.size) since = now;
+    setLabels(0, true);
+    const t = answer ? liveTally(answer.r) : null;
+    out.results!.textContent = t ? String(t.results) : "…";
+    for (const s of ["keyword", "meaning", "both"] as const) {
+      bars[s]!.style.flexGrow = String(t?.[s] ?? 0);
+      out[s]!.textContent = t ? String(t[s]) : "–";
+    }
+    const ms = answer ? answer.r.ms.lexical + answer.r.ms.embed + answer.r.ms.vector + answer.r.ms.fuse : 0;
+    setText(clock, answer ? time(ms) : "");
+    $("b", ticks.initial).textContent = answer ? time(ms) : "…";
+    fill.style.transform = `scaleX(${answer ? 0.4 : 0})`;
+    say();
+  }
+  /** The line under the count: where the answer came from, or what the console is waiting for. */
+  function say() {
+    if (mode !== "live") return;
+    const q = ask.value.trim();
+    const line =
+      trouble ||
+      (!q
+        ? "Type a question"
+        : !answer
+          ? up
+            ? "Searching in your browser"
+            : `Starting the engine: ${wasmMB} MB`
+          : loading
+            ? `Loading meaning: ${MB(loading.loaded)} of ${MB(loading.total)} MB`
+            : modelTrouble ||
+              (answer.meaning ? "Ranked in your browser" : answer.r.fused.length ? "By keyword, in your browser" : "Nothing matches these words"));
+    setText(out.moved!, line);
+  }
+  /** Tells a screen reader the answer, once the reader pauses: not at every keystroke. */
+  function announce(text: string) {
+    clearTimeout(telling);
+    telling = window.setTimeout(() => (status.textContent = text), 700);
+  }
+
+  async function search() {
+    const mine = ++asked;
+    const q = ask.value.trim();
+    // A later keystroke, or a return to the replays, makes this answer moot.
+    const wanted = () => mine === asked && mode === "live";
+    if (!q) {
+      answer = null;
+      return paint(null);
+    }
+    if (answer?.q === q && answer.meaning === meaning) return;
+    say();
+    if (!up) announce("Starting frankensearch in your browser");
+    let r: Reply;
+    try {
+      const c = await wake();
+      await engineUp(c);
+      trouble = "";
+      if (!wanted()) return;
+      const asking = meaning;
+      r = await (await c.ready)<Reply>({ op: "search", collection: "source", q, limit: ASK.limit, k: ASK.k });
+      if (!wanted()) return;
+      answer = { r, q, meaning: asking };
+    } catch (error) {
+      if (!wanted()) return;
+      trouble = up ? "The search did not run" : "The engine did not start";
+      answer = null;
+      paint(null);
+      return announce(`${trouble}: ${(error as Error).message}`);
+    }
+    paint(asRecorded(r));
+    const t = liveTally(r);
+    const first = r.fused[0];
+    const ms = time(r.ms.lexical + r.ms.embed + r.ms.vector + r.ms.fuse);
+    announce(
+      t.results
+        ? `${t.results} results, ${answer.meaning ? "keyword and meaning" : "by keyword"}, in your browser in ${ms}. First: ${first!.kind} ${first!.name}, in ${short(first!.path ?? "")}.`
+        : "Nothing matches these words in your browser.",
+    );
+  }
+
+  /** The meaning model, loaded once for the whole page: by this console, the live demo or another figure. */
+  function heard(e: ModelEvent) {
+    if (e.type === "start") {
+      loading = { loaded: 0, total: 1 };
+      modelTrouble = "";
+      addMeaning.disabled = true;
+    } else if (e.type === "progress") {
+      loading = { loaded: e.loaded, total: e.total };
+      addMeaning.style.setProperty("--p", (e.loaded / e.total).toFixed(3));
+    } else if (e.type === "error") {
+      loading = null;
+      modelTrouble = "The model did not load";
+      addMeaning.disabled = false;
+      addMeaning.style.setProperty("--p", "0");
+    } else {
+      loading = null;
+      meaning = true;
+      root.dataset.meaning = "";
+      if (mode === "live") void search();
+    }
+    say();
+  }
+  addMeaning.addEventListener("click", () => {
+    void wake()
+      .then((c) => c.loadModel())
+      .catch(() => {});
+  });
+
+  // In the box is intent enough: the engine starts now, so it is often up before the first keystroke lands.
+  const intent = () => {
+    focused = true;
+    void wake()
+      .then(engineUp)
+      .catch(() => {});
+  };
+  ask.addEventListener("focus", intent);
+  // The search icon and the clock are part of the box too.
+  $(".qline", root).addEventListener("click", (e) => e.target !== ask && ask.focus());
+  ask.addEventListener("blur", () => {
+    focused = false;
+    if (mode === "live" && !ask.value.trim()) back();
+    release();
+  });
+  ask.addEventListener("input", () => {
+    if (mode !== "live") enter();
+    clearTimeout(typing);
+    typing = window.setTimeout(() => void search(), 40);
+  });
+  ask.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && mode === "live") {
+      // The browser would clear the box itself; going back clears it.
+      e.preventDefault();
+      back();
+    } else if (e.key === "Enter") {
+      clearTimeout(typing);
+      if (mode === "live") void search();
+      // On a touch screen the keyboard goes, so the map and the console can be seen.
+      if (matchMedia("(pointer: coarse)").matches) ask.blur();
+    }
+  });
 
   /* ---------- Pointer: a tooltip, and a drag turns the map ---------- */
   let drag: { x: number; y: number; yaw: number; pitch: number } | null = null;
@@ -554,5 +842,10 @@ export default function mount(root: HTMLElement) {
     return;
   }
   root.dataset.live = "";
-  choose("0");
+  // A reader quick enough to be in the box, or to have typed, before this script ran is answered as if it had been.
+  if (document.activeElement === ask) intent();
+  if (ask.value.trim()) {
+    enter();
+    void search();
+  } else choose("0");
 }

@@ -45,8 +45,13 @@ function poster() {
 }
 
 const t = tally(first);
-const hero = () => `
-<section class="hero" aria-labelledby="hero-title" data-fig="map" data-phase="refined">
+/**
+ * The console replays recorded searches, and its query line is a search box: a question typed there is asked of the
+ * page's engine, which lights the files that hold the answers (figures/map.ts). `data-wasm` is the engine's download,
+ * in MB, for the line that says it is starting.
+ */
+const hero = (l: Live) => `
+<section class="hero" aria-labelledby="hero-title" data-fig="map" data-phase="refined" data-wasm="${(l.wasmGzip / 1e6).toFixed(1)}">
 <div class="scene">${poster()}<canvas aria-hidden="true"></canvas><div class="labels" aria-hidden="true"></div><div class="tip" hidden></div></div>
 <div class="wrap hero-copy"><p class="pill"><span class="joint on" aria-hidden="true"></span>Hybrid search for Rust<i></i><span class="pill-v">fsfs ${version}</span></p>
 <h1 class="d1" id="hero-title">${title("Find it without knowing *what it’s called*.")}</h1>
@@ -57,14 +62,14 @@ ${command(install, "Copy the install command")}</div>
 <div class="console-pick"><p class="micro">Replay a recorded search</p><div class="seg chips" role="group" aria-label="Recorded searches" data-seg="query">${queries
   .map((q, i) => `<button type="button" data-v="${i}" aria-pressed="${i === 0}">${escape(q.label)}</button>`)
   .join("")}</div></div>
-<div class="console-run"><p class="qline">${icon("search")}<span class="q-text">${escape(first.q)}</span><span class="clock num" data-clock><span>${first.ms.refined.toFixed(1)} ms</span></span></p>
-<div class="phases"><div class="track"><i class="fill"></i><span class="tick initial" style="left:${(first.ms.initial / (first.ms.refined * 1.25)) * 100}%"><span>Initial</span><b>${Math.round(first.ms.initial)} ms</b></span><span class="tick refined" style="left:${(first.ms.refined / (first.ms.refined * 1.25)) * 100}%"><span>Refined</span><b>${Math.round(first.ms.refined)} ms</b></span></div><button type="button" class="again" data-again aria-label="Replay this search">${icon("redo")}</button></div></div>
+<div class="console-run"><p class="qline">${icon("search")}<span class="ask-field"><label class="sr" for="hero-ask">Ask frankensearch’s source a question</label><input type="search" id="hero-ask" data-ask placeholder="Ask your own question" maxlength="160" autocomplete="off" spellcheck="false" enterkeyhint="search" aria-describedby="hero-ask-how"><span class="q-text">${escape(first.q)}</span></span><span class="clock num" data-clock><span>${first.ms.refined.toFixed(1)} ms</span></span><span class="sr" id="hero-ask-how">Searches in your browser and lights the files that answer on the map. Escape goes back to the recorded searches.</span></p>
+<div class="phases"><div class="track"><i class="fill"></i><span class="tick initial" style="left:${(first.ms.initial / (first.ms.refined * 1.25)) * 100}%"><span>Initial</span><b>${Math.round(first.ms.initial)} ms</b></span><span class="tick refined" style="left:${(first.ms.refined / (first.ms.refined * 1.25)) * 100}%"><span>Refined</span><b>${Math.round(first.ms.refined)} ms</b></span></div><button type="button" class="again" data-again aria-label="Replay this search">${icon("redo")}${icon("cross")}</button></div></div>
 <div class="console-out"><p class="tally"><b class="num" data-tally="results">${t.results}</b> results <span data-tally="moved">${[t.promoted && `${t.promoted} promoted`, t.added && `${t.added} new`].filter(Boolean).join(" · ") || "order held"}</span></p>
 <div class="tallybar" aria-hidden="true"><i data-bar="both" style="flex-grow:${t.both}"></i><i data-bar="keyword" style="flex-grow:${t.keyword}"></i><i data-bar="meaning" style="flex-grow:${t.meaning}"></i></div>
-<p class="tallykeys"><span class="both"><b data-tally="both">${t.both}</b> both</span><span class="keyword"><b data-tally="keyword">${t.keyword}</b> keyword</span><span class="meaning"><b data-tally="meaning">${t.meaning}</b> meaning</span></p></div>
+<p class="tallykeys"><span class="both"><b data-tally="both">${t.both}</b> both</span><span class="keyword"><b data-tally="keyword">${t.keyword}</b> keyword</span><span class="meaning"><b data-tally="meaning">${t.meaning}</b> meaning</span><button type="button" class="add-meaning" data-add-meaning>Add meaning · ${Math.round(l.model.bytes / 1e6)} MB</button></p></div>
 <button type="button" class="console-pause" data-pause aria-pressed="false" aria-label="Pause the map">${icon("pause")}${icon("play")}</button></div>
 <p class="console-note">${copy(
-  `Every dot is one of the ${map.files.length} files in this repository, placed by its fsfs embedding; colour is the crate it lives in. Drag to turn it. Each search is a recorded fsfs ${data.fsfs} run, replayed ${SLOW}× slower.`,
+  `Every dot is one of the ${map.files.length} files in this repository, placed by its fsfs embedding; colour is the crate it lives in. Drag to turn it. Each chip replays a recorded fsfs ${data.fsfs} search, ${SLOW}× slower. Type your own question and frankensearch’s first pass answers it in your browser, over the ${l.items.toLocaleString("en-US")} documented functions and types in its source.`,
 )}<span class="sr" role="status" data-status></span></p></div>
 </section>
 <div class="wrap"><ul class="stats">${stats
@@ -117,7 +122,7 @@ const close = () => `
 
 export function home(ref: Refs, l: Live) {
   return (
-    hero() +
+    hero(l) +
     renderLive(ref, l) +
     fits(ref) +
     renderPasses(ref, l.ahead.fuse) +

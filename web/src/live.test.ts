@@ -16,6 +16,8 @@ import { fuseDocs } from "./chapters/passes";
 import { lists, merged, order, readout, type Doc } from "./figures/fuse";
 import { CANDIDATES, FIELDS, INDEX_MODEL } from "./figures/identity";
 import { against, PRECISION_CHIPS, PRECISION_COLLECTION } from "./figures/precision";
+import { ASK, asRecorded, fileOf, lit, liveTally } from "./figures/map";
+import map from "./recorded/map.json";
 import { key, type Recorded } from "./hits";
 import recorded from "./recorded/searches.json";
 import { corpus } from "./corpus";
@@ -143,6 +145,9 @@ index(call, "source", source);
 index(call, "std", std);
 // Keyword search runs before the model is loaded, as it does on the page.
 const beforeModel = search(call, "source", source, "rrf_fuse", LIMIT, RRF_K);
+// The hero's console asks the same way, before the reader adds meaning and after.
+const HERO_Q = "stop work when the caller cancels";
+const heroKeyword = search(call, "source", source, HERO_Q, ASK.limit, ASK.k);
 for (const { file, bytes } of (await fetchModel(model)).files) files.set(file.name, new File(bytes, { readonly: true }));
 const loaded = call("fs_load_model", "/model");
 embed(call, "source");
@@ -240,6 +245,59 @@ describe("the engine", () => {
     const snippet = r.fused[0]!.snippet!;
     expect([...snippet.matchAll(/\u0001([^\u0001\u0002]*)\u0002/g)].map((m) => m[1])).toEqual(["lighthouse"]);
     expect(snippet.replace(/\u0001lighthouse\u0002/, "")).not.toMatch(/[\u0001\u0002]/);
+  });
+});
+
+describe("the hero's own question", () => {
+  test("every item in frankensearch's source lights its own file on the map", () => {
+    const files = new Set<string>();
+    items.forEach((it, n) => {
+      // The engine's rows carry the item's path (fromSource), and the map holds that file: re-record map.json
+      // (src/record-map.ts) when a new source file appears.
+      expect(source[n]!.path).toBe(it.path);
+      const i = fileOf(it.path);
+      expect(i, `${it.path} is not on the map`).toBeDefined();
+      expect(map.files[i!]).toBe(it.path);
+      files.add(it.path);
+    });
+    expect(items.length).toBeGreaterThan(1500);
+    expect(files.size).toBeGreaterThan(150);
+  });
+
+  test("asks as the live demo merges, for as many results as each recorded search holds", () => {
+    expect(ASK.k).toBe(RRF_K);
+    for (const q of recorded.queries as Recorded[]) {
+      expect(q.initial.length).toBe(ASK.limit);
+      expect(q.refined.length).toBe(ASK.limit);
+    }
+  });
+
+  test("before the model, every result is a keyword result, and each lights a file on the map", () => {
+    const hits = asRecorded(heroKeyword);
+    expect(heroKeyword.fused.length).toBe(ASK.limit);
+    expect(hits.length).toBe(heroKeyword.fused.length);
+    expect(liveTally(heroKeyword)).toEqual({ results: ASK.limit, keyword: ASK.limit, meaning: 0, both: 0 });
+    const files = lit(hits);
+    expect(files.size).toBeGreaterThan(1);
+    // One entry per file, at its best rank, and no file twice.
+    expect([...files.values()].every((f) => f.src === "keyword")).toBe(true);
+    expect(new Set([...files.keys()]).size).toBe(files.size);
+    expect(Math.min(...[...files.values()].map((f) => f.rank))).toBe(0);
+  });
+
+  test("with the model, meaning joins in: the files light by keyword, meaning or both, and the answer changes", () => {
+    const r = search(call, "source", source, HERO_Q, ASK.limit, ASK.k);
+    const t = liveTally(r);
+    expect(t.results).toBe(ASK.limit);
+    expect(t.both + t.keyword + t.meaning).toBe(ASK.limit);
+    expect(t.both).toBeGreaterThan(0);
+    expect(t.meaning).toBeGreaterThan(0);
+    // Meaning puts with_cancellation first; keyword alone did not.
+    expect(source[Number(r.fused[0]!.id)]!.title).toBe("fn with_cancellation");
+    expect(source[Number(heroKeyword.fused[0]!.id)]!.title).not.toBe("fn with_cancellation");
+    const first = lit(asRecorded(r));
+    const top = [...first].find(([, f]) => f.rank === 0)!;
+    expect(map.files[top[0]]).toEndWith("/cancellation.rs");
   });
 });
 

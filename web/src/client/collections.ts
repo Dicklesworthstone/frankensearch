@@ -25,6 +25,8 @@ export interface Doc {
   href: string;
   /** What the row shows when the snippet marks no words. */
   blurb: string;
+  /** frankensearch's source only: the file in this repository that holds the item, which the hero's map lights. */
+  path?: string;
 }
 
 export const REPO = "https://github.com/Dicklesworthstone/frankensearch/blob/main/";
@@ -43,6 +45,7 @@ export function fromSource(it: SourceItem): Doc {
     href: `${REPO}${it.path}#L${it.line}`,
     // The indexed text leads with the signature, then ". ", then the doc comment.
     blurb: it.text.slice(it.text.indexOf(". ") + 2),
+    path: it.path,
   };
 }
 

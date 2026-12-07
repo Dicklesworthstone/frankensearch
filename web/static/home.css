@@ -296,11 +296,29 @@
   padding: 0 11px;
   font-size: 12.5px;
 }
+/* The query line is a search box (see figures/map.ts): the replay's question shows in it until the reader is in the
+   box or has typed, then their own question does. */
 .qline {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-height: 44px;
   margin: 0;
+  padding: 0 12px 0 13px;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  background: rgba(4, 6, 4, 0.62);
+  cursor: text;
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s;
+}
+.qline:hover {
+  border-color: var(--line-3);
+}
+.qline:focus-within {
+  border-color: color-mix(in srgb, var(--lime) 70%, transparent);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--lime) 12%, transparent);
 }
 .qline > svg {
   width: 16px;
@@ -308,8 +326,60 @@
   flex: none;
   color: var(--lime);
 }
+/* The box and the replay's question share one place; the box spans the line's height, so a click anywhere on it
+   lands in the box. */
+.ask-field {
+  flex: 1;
+  align-self: stretch;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  min-width: 0;
+}
+.ask-field > * {
+  grid-area: 1 / 1;
+}
+.ask-field input {
+  align-self: stretch;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: none;
+  color: var(--text);
+  font: 550 15px / 1.35 var(--sans);
+  text-overflow: ellipsis;
+  -webkit-appearance: none;
+  appearance: none;
+}
+/* The console has its own clear button. */
+.ask-field input::-webkit-search-cancel-button {
+  display: none;
+}
+.ask-field input::placeholder {
+  color: var(--dim);
+  opacity: 1;
+}
+.ask-field input:not(:focus)::placeholder {
+  color: transparent;
+}
+.ask-field .q-text {
+  pointer-events: none;
+}
+.ask-field input:focus + .q-text,
+.ask-field input:not(:placeholder-shown) + .q-text {
+  visibility: hidden;
+}
+/* Without scripts the line shows the recorded question only. */
+html:not(.js) .ask-field input {
+  display: none;
+}
+html:not(.js) .qline {
+  cursor: auto;
+}
 .console .phases {
-  margin: 4px 0 0;
+  margin: 8px 0 0;
   align-items: center;
 }
 .console .track {
@@ -334,6 +404,14 @@
   width: 16px;
   height: 16px;
 }
+/* Replay this search; with the reader's own question up, clear it (figures/map.ts). */
+.console .again svg + svg,
+.hero[data-mode="live"] .again svg:first-child {
+  display: none;
+}
+.hero[data-mode="live"] .again svg + svg {
+  display: block;
+}
 .tally {
   margin: 0;
   font-size: 14px;
@@ -346,11 +424,15 @@
   line-height: 1;
   color: var(--lime);
 }
+/* One line, whatever it says: what moved in a replay, or where the reader's answer came from. */
 .tally span {
   display: block;
   margin-top: 4px;
+  overflow: hidden;
   font-size: 13px;
   color: var(--mute);
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .tallybar {
   display: flex;
@@ -374,10 +456,13 @@
 .tallybar [data-bar="meaning"] {
   background: var(--mn);
 }
+/* As tall as the button that offers meaning, so the console keeps its height when the button comes and goes. */
 .tallykeys {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 3px 12px;
+  min-height: 24px;
   margin: 0;
   font-size: 12px;
   color: var(--mute);
@@ -403,6 +488,43 @@
 .tallykeys b {
   color: var(--text);
   font-variant-numeric: tabular-nums;
+}
+/* The reader's question before the meaning model is loaded: every result is keyword, and the both and meaning keys
+   give way to the offer to add meaning (the page's one model, shared with the live demo). Its fill is the load. */
+.add-meaning {
+  --p: 0;
+  display: none;
+  min-width: 0;
+  height: 24px;
+  padding: 0 10px;
+  overflow: hidden;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--mn) 55%, transparent);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--mn) 30%, transparent) calc(var(--p) * 100%), transparent 0);
+  color: var(--mn);
+  font: 600 12px / 22px var(--sans);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  transition: background-color 0.2s;
+}
+.add-meaning:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--mn) 12%, transparent);
+}
+.add-meaning:disabled {
+  cursor: progress;
+}
+.hero[data-mode="live"]:not([data-meaning]) .tallykeys :is(.both, .meaning) {
+  display: none;
+}
+/* One line, always: in a column too narrow for both, the offer's text gives way at its end. */
+.hero[data-mode="live"]:not([data-meaning]) .tallykeys {
+  flex-wrap: nowrap;
+}
+.hero[data-mode="live"]:not([data-meaning]) .tallykeys .keyword {
+  flex: none;
+}
+.hero[data-mode="live"]:not([data-meaning]) .add-meaning {
+  display: block;
 }
 .console-pause {
   position: absolute;
@@ -540,8 +662,9 @@
   }
 }
 @media (min-width: 640px) and (max-width: 999px) {
+  /* The tally's column is as wide as on a desktop, so the offer to add meaning fits beside the keyword count. */
   .console {
-    grid-template-columns: minmax(0, 1fr) 14rem;
+    grid-template-columns: minmax(0, 1fr) 15rem;
   }
   .console-pick {
     grid-column: 1 / -1;
@@ -1011,14 +1134,16 @@
   background: var(--ink-1);
 }
 :is(.replay, .hero)[data-phase="initial"] .tick.initial,
-:is(.replay, .hero)[data-phase="refined"] .tick.initial {
+:is(.replay, .hero)[data-phase="refined"] .tick.initial,
+.hero[data-phase="live"] .tick.initial {
   color: var(--mn);
 }
 :is(.replay, .hero)[data-phase="refined"] .tick.refined {
   color: var(--lime);
 }
 :is(.replay, .hero)[data-phase="initial"] .tick.initial::after,
-:is(.replay, .hero)[data-phase="refined"] .tick.initial::after {
+:is(.replay, .hero)[data-phase="refined"] .tick.initial::after,
+.hero[data-phase="live"] .tick.initial::after {
   background: var(--mn);
 }
 :is(.replay, .hero)[data-phase="refined"] .tick.refined::after {
@@ -1133,9 +1258,10 @@ ol.hits {
     line-height: 1.35;
     margin: 8px 0;
   }
-  /* The console keeps room for two lines, so a one-line search and a two-line one leave the console the same height. */
+  /* The console keeps room for two lines, so a one-line search and a two-line one leave the console the same height.
+     (The reader's own question is one line, in the middle.) */
   .console .qline {
-    min-height: calc(2 * 1.35 * 15px + 16px);
+    min-height: calc(2 * 1.35 * 15px + 18px);
   }
   .hit {
     grid-template-columns: 20px minmax(0, 1fr) 30px;

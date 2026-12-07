@@ -121,6 +121,44 @@ for (const size of sizes) {
   await context.close();
 }
 
+/* ---------- The hero's own question ---------- */
+// On a phone, the first screen fetches nothing for the engine; a question typed in the hero's console starts it, is
+// answered in the browser and lights files on the map; Escape goes back to the replays. On a desktop too.
+for (const size of [sizes[2]!, sizes[0]!]) {
+  const context = await browser.newContext({
+    viewport: { width: size.width, height: size.height },
+    deviceScaleFactor: size.mobile ? 2 : 1,
+    isMobile: size.mobile,
+    hasTouch: size.mobile,
+  });
+  const page = await context.newPage();
+  const said = (what: string) => problems.push(`hero ${size.name}: ${what}`);
+  page.on("pageerror", (e) => said(e.message));
+  const engine: string[] = [];
+  page.on("request", (r) => /\.wasm$|\/assets\/(engine|corpus)-/.test(r.url()) && engine.push(r.url()));
+  await page.goto(base + "/", { waitUntil: "networkidle" });
+  await page.waitForTimeout(1500);
+  if (size.mobile && engine.length) said(`the first screen fetched ${engine.join(", ")}`);
+  const hero = page.locator(".hero");
+  const box = hero.locator("[data-ask]");
+  await box.click();
+  await box.pressSequentially("stop work when the caller cancels", { delay: 20 });
+  const lit = await page
+    .waitForFunction(() => document.querySelector(".hero")?.getAttribute("data-phase") === "live" && document.querySelectorAll(".hero .labels .tag").length > 0, null, { timeout: 30000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!lit) said(`a typed question lit no files ("${await hero.locator('[data-tally="moved"]').innerText()}")`);
+  else if (!/in your browser/.test(await hero.locator('[data-tally="moved"]').innerText())) said("the answer does not say it ran in the browser");
+  if (lit && !(await hero.locator("[data-add-meaning]").isVisible())) said("the console does not offer to add meaning");
+  await box.press("Escape");
+  const back = await page
+    .waitForFunction(() => document.querySelector(".hero")?.getAttribute("data-phase") !== "live" && !!document.querySelector('.hero [data-seg="query"] [aria-pressed="true"]'), null, { timeout: 10000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!back) said("Escape did not go back to the replays");
+  await context.close();
+}
+
 /* ---------- The live demo when something fails, or arrives out of order ---------- */
 {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
