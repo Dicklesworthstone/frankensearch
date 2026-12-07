@@ -50,7 +50,7 @@ fn stopped_command_pool_is_refused_before_input_models_or_candidate_paths() {
                     quality_completion::execute(&cx, &options, &mut output, Some(handle.clone()))
                         .await
                 }
-                Command::Search | Command::Serve | Command::Export => unreachable!(),
+                Command::Search | Command::Serve | Command::Export | Command::Fetch => unreachable!(),
             }
             .unwrap_err();
             assert!(matches!(
@@ -125,6 +125,9 @@ fn parser_requires_explicit_destinations_and_rejects_inapplicable_options() {
             "x",
         ],
         vec!["index", "--index-dir", "--receipt", "r"],
+        vec!["fetch", "--receipt", "r"],
+        vec!["fetch", "--receipt", "r", "--doc-id", "a", "--max-bytes", "3"],
+        vec!["fetch", "--receipt", "r", "--doc-id", "a", "--model-dir", "models"],
         vec!["export"],
         vec!["export", "--receipt", "r", "--model-dir", "models"],
         vec!["export", "--receipt", "r", "--query", "needle"],
@@ -267,6 +270,14 @@ fn receipt_export_round_trips_original_documents_and_rejects_incomplete_sources(
             original[0].content.push_str("\n東京 \"quoted\"");
             let build_options = options(&["index", "--index-dir", "unused", "--receipt", "unused"]);
             let export_options = || options(&["export", "--receipt", receipt.to_str().unwrap()]);
+            let fetch_options = || {
+                options(&[
+                    "fetch", "--receipt", receipt.to_str().unwrap(), "--doc-id", "retry.rs",
+                    "--doc-id", "garden.md", "--doc-id", "missing", "--offset-bytes", "6",
+                    "--max-bytes", "7", "--include-metadata", "--filter",
+                    r#"{"metadata":{"language":"rust"}}"#,
+                ])
+            };
             let (models, _, _) = fixture_models(true);
             let (selection, vector) = if partitioned {
                 let (index, selection) =
@@ -301,6 +312,19 @@ fn receipt_export_round_trips_original_documents_and_rejects_incomplete_sources(
                 serde_json::to_value(original).unwrap()
             );
 
+            output.clear();
+            execute(&cx, fetch_options(), &mut output, None).await.unwrap();
+            let frame: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(frame["generation"], serde_json::to_value(selection.generation).unwrap());
+            assert_eq!(frame["documents"][0]["content"], "network");
+            assert_eq!(frame["documents"][0]["metadata"]["language"], "rust");
+            for (i, id) in [(1, "garden.md"), (2, "missing")] {
+                assert_eq!(
+                    frame["documents"][i],
+                    serde_json::json!({"status": "unavailable", "doc_id": id})
+                );
+            }
+
             // A complete first partition cannot be exposed if a later source fails admission.
             let source_path = directory.join(if partitioned {
                 "shard-000001/native.source.jsonl"
@@ -316,6 +340,7 @@ fn receipt_export_round_trips_original_documents_and_rejects_incomplete_sources(
                     .await
                     .is_err()
             );
+            assert!(execute(&cx, fetch_options(), &mut output, None).await.is_err());
             assert!(output.is_empty());
         }
     });

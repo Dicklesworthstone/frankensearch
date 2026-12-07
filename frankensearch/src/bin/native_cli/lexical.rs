@@ -145,14 +145,14 @@ impl Opened {
                     "keyword exclusion query exceeds the lexical parser's query length bound",
                 ));
             }
-            let hits = self
-                .reader
-                .search_doc_ids(cx, &query, self.documents.len())?;
-            for hit in hits.iter() {
+            let session = self.reader.pin_search(cx)?;
+            for ordinal in session.collect_docids(cx, &query)? {
                 checkpoint(cx)?;
-                if self.document(&hit.document_id).is_none()
-                    || !excluded.insert(hit.document_id.clone())
-                {
+                let id = session.materialize_document_id(ordinal).ok_or_else(|| {
+                    bad("keyword exclusion returned an unresolved document ordinal")
+                })?;
+                let id = id.to_string();
+                if self.document(&id).is_none() || !excluded.insert(id) {
                     return Err(bad(
                         "keyword exclusion membership is not a unique retained source set",
                     ));
@@ -180,16 +180,6 @@ impl Opened {
         let target = limit.min(eligible);
         let mut results = Vec::new();
         if target != 0 {
-            // An immutable reader makes one complete candidate request safe.
-            // Selective scopes collect the entire matching population BEFORE
-            // cutoff/hydration, rather than underfilling an unfiltered top-k.
-            // This deliberately trades candidate memory for a simple exact
-            // scope contract; the already-admitted source ceiling bounds it.
-            let width = if eligible == self.documents.len() && excluded.is_empty() {
-                target
-            } else {
-                self.documents.len()
-            };
             let normalized = normalize_query_negations(text);
             let query_text = self.reader.query_text(&normalized);
             if query_text.chars().count() > frankensearch_quill::query::MAX_QUERY_LENGTH {
@@ -197,41 +187,42 @@ impl Opened {
                     "normalized keyword query exceeds the lexical parser's query length bound",
                 ));
             }
-            let batch = self
-                .reader
-                .search_candidates(cx, &query_text, width)
-                .await?;
-            checkpoint(cx)?;
-            if batch.results().len() > width {
-                return Err(bad(
-                    "keyword candidate response exceeds its declared window",
-                ));
-            }
-            let mut seen = BTreeSet::new();
-            for candidate in batch.results() {
+            // The reader belongs to this immutable receipt. Grow the ranked prefix only
+            // when exclusions or filters leave it underfilled. Reuse the winning batch's
+            // hydration context so the selected document IDs and scores stay paired.
+            let mut width = target;
+            let context = loop {
+                let batch = self.reader.search_candidates(cx, &query_text, width).await?;
                 checkpoint(cx)?;
-                if !candidate.score.is_finite()
-                    || self.document(&candidate.doc_id).is_none()
-                    || !seen.insert(candidate.doc_id.as_str())
-                {
-                    return Err(bad(
-                        "keyword candidates must be finite unique members of the selected source",
-                    ));
+                let (candidates, context) = batch.into_parts();
+                let returned = candidates.len();
+                if returned > width {
+                    return Err(bad("keyword candidate response exceeds its declared window"));
                 }
-            }
-            drop(seen);
-            let (candidates, context) = batch.into_parts();
-            for candidate in candidates {
-                checkpoint(cx)?;
-                if results.len() < target
-                    && !excluded.contains(candidate.doc_id.as_str())
-                    && allowed
-                        .as_ref()
-                        .is_none_or(|ids| ids.contains(candidate.doc_id.as_str()))
-                {
-                    results.push(candidate);
+                results.clear();
+                let mut seen = BTreeSet::new();
+                for candidate in candidates {
+                    checkpoint(cx)?;
+                    let document = self.document(&candidate.doc_id).ok_or_else(|| {
+                        bad("keyword candidate does not belong to the selected source")
+                    })?;
+                    if !candidate.score.is_finite() || !seen.insert(document.id.as_str()) {
+                        return Err(bad(
+                            "keyword candidates must be finite unique members of the selected source",
+                        ));
+                    }
+                    if results.len() < target
+                        && !excluded.contains(document.id.as_str())
+                        && allowed.as_ref().is_none_or(|ids| ids.contains(document.id.as_str()))
+                    {
+                        results.push(candidate);
+                    }
                 }
-            }
+                if results.len() == target || returned < width || width == self.documents.len() {
+                    break context;
+                }
+                width = width.saturating_mul(2).min(self.documents.len());
+            };
             let identities = results
                 .iter()
                 .map(|hit| (hit.doc_id.clone(), hit.score.to_bits()))

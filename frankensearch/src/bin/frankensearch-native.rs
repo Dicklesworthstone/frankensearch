@@ -84,6 +84,8 @@ const HELP: &str = "frankensearch-native: native HNSW + FSVI v2 + Quill\n\n\
          (use authority-index --help for the complete command contract)\n\n\
   index  --index-dir NEW_DIR --receipt NEW_JSON [--input JSONL]\n\
          [--model-dir DIR] [--fast-only] [--exact] [--batch-size N] [--shard-size N]\n\
+  fetch  --receipt JSON --doc-id ID [--doc-id ID ...] [--offset-bytes N] [--max-bytes N]\n\
+         [--include-metadata] [--filter JSON] (up to 32 documents, no model required)\n\
   export --receipt JSON\n\
          Write the complete selected source as index JSONL without models.\n\
   search --receipt JSON --query TEXT [--model-dir DIR]\n\
@@ -143,6 +145,7 @@ Stdout is JSON. This command does not change fsfs stores or CURRENT pointers.\n"
 enum Command {
     Index,
     Search,
+    Fetch,
     Export,
     Serve,
     Update,
@@ -173,6 +176,7 @@ impl Mode {
 #[allow(clippy::struct_excessive_bools)]
 struct Options {
     command: Command,
+    fetch_windows: Vec<serve::source::DocumentRequest>,
     receipt: PathBuf,
     new_receipt: Option<PathBuf>,
     directory: Option<PathBuf>,
@@ -212,6 +216,7 @@ impl Options {
         let command = match command.as_str() {
             "index" => Command::Index,
             "search" => Command::Search,
+            "fetch" => Command::Fetch,
             "export" => Command::Export,
             "serve" => Command::Serve,
             "update" => Command::Update,
@@ -219,12 +224,13 @@ impl Options {
             "complete-quality" => Command::CompleteQuality,
             _ => {
                 return Err(bad(
-                    "expected index, search, export, serve, update, rebuild, or complete-quality; use --help",
+                    "expected index, search, fetch, export, serve, update, rebuild, or complete-quality; use --help",
                 ));
             }
         };
         let mut options = Self {
             command,
+            fetch_windows: Vec::new(),
             receipt: PathBuf::new(),
             new_receipt: None,
             directory: None,
@@ -251,18 +257,37 @@ impl Options {
             full_query: None,
             query_cache: query_cache::Config::default(),
         };
+        let mut fetch_ids = Vec::new();
+        let mut offset_bytes = 0;
+        let mut max_bytes = serve::source::DocumentRequest::default_bytes();
+        let mut include_metadata = false;
         let mut seen = BTreeSet::new();
         while let Some(flag) = args.next() {
             if flag == "--help" || flag == "-h" {
                 return Ok(None);
             }
-            if !seen.insert(flag.clone()) {
+            if !seen.insert(flag.clone()) && !(command == Command::Fetch && flag == "--doc-id") {
                 return Err(bad("an option may only be supplied once"));
             }
             if command == Command::Export && flag != "--receipt" {
                 return Err(bad("export accepts only --receipt"));
             }
             match flag.as_str() {
+                "--doc-id" if command == Command::Fetch => {
+                    if fetch_ids.len() == serve::source::MAX_DOCUMENTS {
+                        return Err(bad("fetch accepts at most 32 document IDs"));
+                    }
+                    fetch_ids.push(args.next().ok_or_else(|| bad("fetch requires a document ID"))?);
+                }
+                "--offset-bytes" if command == Command::Fetch => {
+                    offset_bytes = value(&mut args)?
+                        .parse()
+                        .map_err(|_| bad("fetch offset must be an unsigned byte count"))?;
+                }
+                "--max-bytes" if command == Command::Fetch => {
+                    max_bytes = positive(&value(&mut args)?, serve::source::MAX_CONTENT_BYTES)?;
+                }
+                "--include-metadata" if command == Command::Fetch => include_metadata = true,
                 "--fast-only" if matches!(command, Command::Index | Command::Rebuild) => {
                     options.fast_only = true;
                 }
@@ -292,12 +317,12 @@ impl Options {
                 {
                     options.new_receipt = Some(PathBuf::from(value(&mut args)?));
                 }
-                "--model-dir" => options.models = Some(PathBuf::from(value(&mut args)?)),
-                "--quality-backend" => {
+                "--model-dir" if command != Command::Fetch => options.models = Some(PathBuf::from(value(&mut args)?)),
+                "--quality-backend" if command != Command::Fetch => {
                     options.quality.backend =
                         Some(models::QualityBackend::parse(&value(&mut args)?)?);
                 }
-                "--quality-model-dir" => {
+                "--quality-model-dir" if command != Command::Fetch => {
                     options.quality.directory = Some(PathBuf::from(value(&mut args)?));
                 }
                 "--index-dir"
@@ -357,7 +382,7 @@ impl Options {
                 "--rerank-window" if matches!(command, Command::Search | Command::Serve) => {
                     options.rerank_window = positive(&value(&mut args)?, 1_000)?;
                 }
-                "--filter" if matches!(command, Command::Search | Command::Serve) => {
+                "--filter" if matches!(command, Command::Search | Command::Serve | Command::Fetch) => {
                     options.filter = Some(filter::Filter::parse(&value(&mut args)?)?);
                 }
                 "--full-query" if matches!(command, Command::Search | Command::Serve) => {
@@ -371,6 +396,14 @@ impl Options {
         }
         if options.receipt.as_os_str().is_empty() {
             return Err(bad("--receipt is required"));
+        }
+        if command == Command::Fetch {
+            for id in fetch_ids {
+                options.fetch_windows.push(serve::source::DocumentRequest::new(
+                    id, offset_bytes, max_bytes, include_metadata,
+                )?);
+            }
+            serve::source::DocumentRequest::validate_many(&options.fetch_windows)?;
         }
         if options.lexical_only
             && [
@@ -846,7 +879,7 @@ async fn execute(
     // Native builders inherit the same caller-owned lane used for model and
     // query work, including warm updates and replacement-model builds. Refuse
     // a stopped lane before opening input, creating paths or loading models.
-    let context = if options.lexical_only || options.command == Command::Export {
+    let context = if options.lexical_only || matches!(options.command, Command::Export | Command::Fetch) {
         cx.clone()
     } else {
         execution_context(cx, pool)?
@@ -854,6 +887,7 @@ async fn execute(
     let cx = &context;
     let pool = cx.blocking_pool_handle();
     match options.command {
+        Command::Fetch => serve::source::fetch_selected(cx, &options, output),
         Command::Export => {
             let selection = Selection::read(&options.receipt)?;
             let documents = update::selected_source(cx, &selection)?;

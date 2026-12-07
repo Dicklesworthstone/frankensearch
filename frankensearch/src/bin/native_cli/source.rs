@@ -130,6 +130,44 @@ fn render<'a>(
     )
 }
 
+/// Fetch from the authenticated source in a single or sharded immutable receipt.
+pub fn fetch_selected(cx: &Cx, options: &crate::Options, output: &mut impl Write) -> Result<()> {
+    checkpoint(cx)?;
+    DocumentRequest::validate_many(&options.fetch_windows)?;
+    let selection = crate::Selection::read(&options.receipt)?;
+    let documents = crate::update::selected_source(cx, &selection)?;
+    let envelope = Response {
+        schema: SCHEMA,
+        event: "terminal",
+        operation: "fetch",
+        status: "complete",
+        ok: true,
+        partial_results: false,
+        request: 1,
+        id: None,
+        seq: 0,
+        generation: selection.generation,
+        source: "retained_snapshot",
+    };
+    let bytes = render_documents(
+        cx,
+        &options.fetch_windows,
+        options.filter.as_ref(),
+        None,
+        |id| {
+            documents
+                .binary_search_by(|doc| doc.id.as_str().cmp(id))
+                .ok()
+                .map(|ordinal| &documents[ordinal])
+        },
+        &envelope,
+    )?;
+    checkpoint(cx)?;
+    output.write_all(&bytes)?;
+    output.flush()?;
+    Ok(())
+}
+
 /// Render borrowed source windows and their selection envelope in one bounded
 /// buffer. Both serving protocols validate their own generation/authority fence
 /// before calling this helper; no source body is cloned into a JSON value.

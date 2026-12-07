@@ -251,6 +251,77 @@ fn retained_reader_survives_new_publication_and_source_directory_relocation() {
 }
 
 #[test]
+fn retained_cass_session_reads_filtered_messages_after_dropping_the_source() {
+    use crate::{CASS_SEMANTIC_SCHEMA, CassQueryFilters, SchemaDocument};
+
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let schema = CASS_SEMANTIC_SCHEMA;
+        let root = tempfile::tempdir().expect("CASS source directory");
+        let writer = QuillIndex::create_with_schema(&cx, root.path(), schema, config())
+            .await
+            .expect("CASS writer");
+        let documents = [("one", "first"), ("two", "second")].map(|(id, agent)| SchemaDocument {
+            id: id.to_owned(),
+            indexed: vec![(0, agent.to_owned()), (7, "message body".to_owned())],
+            stored: vec![(3, format!("{id}.jsonl").into_bytes())],
+            ..SchemaDocument::default()
+        });
+        writer
+            .index_schema_documents(&cx, &documents)
+            .await
+            .unwrap();
+        writer.commit(&cx).await.unwrap();
+        let image = writer
+            .snapshot()
+            .unwrap()
+            .export_exact_image(&cx, source_checkpoint(), IMAGE_BUDGET)
+            .unwrap();
+        drop(writer);
+        drop(root);
+        let admitted = KeeperSnapshot::from_exact_image(
+            &cx,
+            image.bytes(),
+            schema,
+            source_checkpoint(),
+            image.receipt(),
+            IMAGE_BUDGET,
+        )
+        .unwrap();
+        let reader = QuillSnapshotIndex::new(&cx, admitted, config()).unwrap();
+        let cass = reader.native_session(&cx).unwrap().into_cass().unwrap();
+        drop(reader);
+        drop(image);
+        let filters = CassQueryFilters {
+            agents: vec!["second".to_owned()],
+            ..Default::default()
+        };
+        let page = cass
+            .search_paginated(&cx, "message", &filters, 1, 0, true)
+            .unwrap();
+        assert_eq!(page.total_count, Some(1));
+        let hit = &page.hits[0];
+        assert_eq!(hit.document_id, "two");
+        let ids = cass.collect_docids(&cx, "", &filters).unwrap();
+        assert_eq!(ids, [hit.global_docid]);
+        assert_eq!(
+            cass.publication()
+                .stored_field_value_bounded(3, ids[0], 16)
+                .unwrap()
+                .as_deref(),
+            Some(b"two.jsonl".as_slice())
+        );
+        assert_eq!(
+            cass.explain_document(&cx, "message", &filters, "two")
+                .unwrap()
+                .unwrap()
+                .score
+                .to_bits(),
+            hit.score.to_bits()
+        );
+    });
+}
+
+#[test]
 fn retained_image_rejects_independent_identity_drift_and_enforces_byte_budgets() {
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         let writer = fixture(&cx).await;

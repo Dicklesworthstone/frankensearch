@@ -284,6 +284,20 @@ fn keyword_scope_collects_before_cutoff_and_preserves_raw_scores_and_metadata() 
             );
             assert_eq!(hits[0].score.to_bits(), target.score.to_bits());
             assert_eq!(payload["scope"]["eligible_documents"], 1);
+
+            // The first requested window contains the head but misses the tail.
+            // Refilling must return both exactly once, in the original score order,
+            // with fields hydrated from the batch that supplied the final ranking.
+            let first = &f.expected[0];
+            let ends = filter::Filter::parse(
+                &serde_json::json!({"ids": [first.doc_id, target.doc_id]}).to_string(),
+            )
+            .unwrap();
+            let page = index.search(&cx, "common", 2, [Some(&ends), None]).await.unwrap();
+            assert_eq!(
+                results(&page["results"]),
+                serde_json::to_value([first, target]).unwrap()
+            );
             let deny = filter::Filter::parse(r#"{"ids":[]}"#).unwrap();
             let empty = index
                 .search(&cx, "common", 10, [None, Some(&deny)])

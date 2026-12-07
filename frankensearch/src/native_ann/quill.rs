@@ -420,6 +420,10 @@ impl FencedQuillRead {
 }
 
 impl LexicalRead for FencedQuillRead {
+    fn match_all_query(&self) -> &str {
+        self.index.match_all_query()
+    }
+
     fn query_text<'q>(&self, query: &'q str) -> std::borrow::Cow<'q, str> {
         self.index.query_text(query)
     }

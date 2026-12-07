@@ -32,13 +32,14 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use frankensearch_core::config::ZeroSignalReason;
-use frankensearch_core::filter::{ExcludeDocIdsFilter, SearchFilter};
+use frankensearch_core::filter::SearchFilter;
 use frankensearch_core::{SearchError, SearchResult, VectorHit};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::search::{
-    PARALLEL_CHUNK_SIZE, PARALLEL_THRESHOLD, classified_candidates, query_zero_signal,
+    ScanCancellation, SearchParams, UncancelledScan, classified_candidates_controlled,
+    deduplicate_ranked_hits, query_zero_signal,
 };
 use crate::wal::{from_wal_index, is_wal_index, to_wal_index};
 use crate::{
@@ -218,15 +219,17 @@ fn insert_mrl_candidate(
 fn merge_mrl_partials(
     partials: Vec<BinaryHeap<MrlHeapEntry>>,
     limit: usize,
-) -> BinaryHeap<MrlHeapEntry> {
+    cancel: impl ScanCancellation,
+) -> SearchResult<BinaryHeap<MrlHeapEntry>> {
     let total: usize = partials.iter().map(BinaryHeap::len).sum();
     let mut merged = BinaryHeap::with_capacity(limit.min(total).saturating_add(1));
     for heap in partials {
-        for entry in heap {
+        for (offset, entry) in heap.into_iter().enumerate() {
+            cancel.checkpoint_at(offset)?;
             insert_mrl_candidate(&mut merged, entry, limit);
         }
     }
-    merged
+    Ok(merged)
 }
 
 // ---------------------------------------------------------------------------
@@ -269,6 +272,26 @@ impl VectorIndex {
         config: &MrlConfig,
         filter: Option<&dyn SearchFilter>,
     ) -> SearchResult<(Vec<VectorHit>, MrlSearchStats)> {
+        self.mrl_search_controlled(
+            query,
+            limit,
+            config,
+            filter,
+            SearchParams::default(),
+            UncancelledScan,
+        )
+    }
+
+    pub(super) fn mrl_search_controlled(
+        &self,
+        query: &[f32],
+        limit: usize,
+        config: &MrlConfig,
+        filter: Option<&dyn SearchFilter>,
+        params: SearchParams,
+        cancel: impl ScanCancellation,
+    ) -> SearchResult<(Vec<VectorHit>, MrlSearchStats)> {
+        cancel.checkpoint()?;
         // Validate query dimension.
         if query.len() != self.dimension() {
             return Err(SearchError::DimensionMismatch {
@@ -305,7 +328,8 @@ impl VectorIndex {
         };
 
         if search_dims >= dim {
-            let classified = self.search_top_k_classified(query, limit, filter)?;
+            let classified =
+                self.search_top_k_classified_cancellable(cancel, query, limit, filter, params)?;
             let stats = MrlSearchStats {
                 scan_dims: dim,
                 rescore_dims: dim,
@@ -325,7 +349,14 @@ impl VectorIndex {
         }
 
         let row_count = self.record_count().saturating_add(self.wal_entries.len());
+        // Validate the complete supplied embedding, even values outside the
+        // projection. If its entire scoring projection vanishes, every dot
+        // product is zero and the physical ordering has no semantic meaning.
         if let Some(reason) = query_zero_signal(query, limit)?
+            .or_else(|| {
+                (rescore_dims < dim && query[..rescore_dims].iter().all(|&v| v == 0.0))
+                    .then_some(ZeroSignalReason::ZeroNormQuery)
+            })
             .or_else(|| (row_count == 0).then_some(ZeroSignalReason::NewlyCreatedEmpty))
         {
             let stats = MrlSearchStats {
@@ -341,7 +372,17 @@ impl VectorIndex {
             rescore_dims,
             ..MrlSearchStats::default()
         };
-        let classified = classified_candidates(
+        // Filter superseded main rows before pruning. A durable WAL replacement
+        // can precede the main-row tombstone. Widening reuses this same view.
+        let visible_main = if self.wal_entries.is_empty() {
+            None
+        } else {
+            Some(self.wal_exclusion_filter(filter, cancel)?)
+        };
+        let main_filter = visible_main
+            .as_ref()
+            .map_or(filter, |visible| Some(visible as &dyn SearchFilter));
+        let classified = classified_candidates_controlled(
             limit,
             row_count,
             |candidate_limit| {
@@ -351,19 +392,26 @@ impl VectorIndex {
                     rescore_top_k.max(candidate_limit),
                     search_dims,
                     rescore_dims,
+                    main_filter,
                     filter,
+                    params,
+                    cancel,
                 )?;
                 stats.records_scanned = stats.records_scanned.saturating_add(row_count);
                 stats.candidates_rescored = stats.candidates_rescored.saturating_add(rescored);
                 Ok(hits)
             },
             |hit| self.classified_hit_is_usable(hit),
-            || self.classified_search_census(filter.is_some()),
+            || self.classified_search_census_cancellable(cancel, filter.is_some()),
+            cancel,
         )?;
         stats.zero_signal = classified.zero_signal;
-        Ok((classified.hits, stats))
+        let hits = deduplicate_ranked_hits(classified.hits);
+        cancel.checkpoint()?;
+        Ok((hits, stats))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mrl_ranked_candidates(
         &self,
         query: &[f32],
@@ -371,25 +419,20 @@ impl VectorIndex {
         rescore_top_k: usize,
         search_dims: usize,
         rescore_dims: usize,
+        main_filter: Option<&dyn SearchFilter>,
         filter: Option<&dyn SearchFilter>,
+        params: SearchParams,
+        cancel: impl ScanCancellation,
     ) -> SearchResult<(Vec<VectorHit>, usize)> {
-        // A durable WAL replacement can outlive the main row's tombstone.
-        // Exclude every superseded main identity BEFORE either the truncated
-        // heap or the rescore limit is applied. Dropping stale winners at final
-        // resolution is too late, and overfetching by WAL count is insufficient
-        // when multiple main rows share the replaced identity.
-        let visible_main = (!self.wal_entries.is_empty()).then(|| {
-            ExcludeDocIdsFilter::new(
-                filter,
-                self.wal_entries.iter().map(|entry| entry.doc_id.as_str()),
-            )
-        });
-        let main_filter = visible_main
-            .as_ref()
-            .map_or(filter, |visible| Some(visible as &dyn SearchFilter));
         let query_truncated = &query[..search_dims];
-        let mut heap =
-            self.mrl_truncated_scan(query_truncated, rescore_top_k, search_dims, main_filter)?;
+        let mut heap = self.mrl_truncated_scan(
+            query_truncated,
+            rescore_top_k,
+            search_dims,
+            main_filter,
+            params,
+            cancel,
+        )?;
 
         // Apply the caller's filter, not the main-only exclusion, to the WAL:
         // these are the replacements that must remain searchable.
@@ -399,6 +442,7 @@ impl VectorIndex {
             rescore_top_k,
             search_dims,
             filter,
+            cancel,
         )?;
 
         let candidates: Vec<MrlHeapEntry> = heap.into_vec();
@@ -408,7 +452,8 @@ impl VectorIndex {
         let query_rescore = &query[..rescore_dims];
         let mut rescored = Vec::with_capacity(candidates.len());
 
-        for candidate in &candidates {
+        for (offset, candidate) in candidates.iter().enumerate() {
+            cancel.checkpoint_at(offset)?;
             let full_score = self.mrl_rescore(candidate.index, query_rescore, rescore_dims)?;
             rescored.push(MrlHeapEntry {
                 index: candidate.index,
@@ -437,11 +482,12 @@ impl VectorIndex {
             rescored.select_nth_unstable_by(limit, by_score_index);
             rescored.truncate(limit);
         }
+        cancel.checkpoint()?;
         rescored.sort_unstable_by(by_score_index);
         rescored.truncate(limit);
 
         // Resolve doc_ids.
-        Ok((self.resolve_mrl_hits(&rescored)?, candidates_rescored))
+        Ok((self.resolve_mrl_hits(&rescored, cancel)?, candidates_rescored))
     }
 
     // ── Internal: truncated scan ─────────────────────────────────────
@@ -452,6 +498,8 @@ impl VectorIndex {
         limit: usize,
         search_dims: usize,
         filter: Option<&dyn SearchFilter>,
+        params: SearchParams,
+        cancel: impl ScanCancellation,
     ) -> SearchResult<BinaryHeap<MrlHeapEntry>> {
         let count = self.record_count();
         let stride = match self.quantization() {
@@ -469,7 +517,7 @@ impl VectorIndex {
         // MRL truncated scan was previously single-threaded. The merge of the
         // per-chunk bounded heaps is order-independent (the score+index tie-break
         // is a total order), so the parallel top-k is identical to the sequential.
-        if count < PARALLEL_THRESHOLD {
+        if !params.parallel_enabled || count < params.parallel_threshold {
             return self.mrl_scan_chunk(
                 0,
                 count,
@@ -479,14 +527,16 @@ impl VectorIndex {
                 dot,
                 limit,
                 filter,
+                cancel,
             );
         }
-        let chunk_count = count.div_ceil(PARALLEL_CHUNK_SIZE);
+        let chunk_size = params.parallel_chunk_size.max(1);
+        let chunk_count = count.div_ceil(chunk_size);
         let partials: SearchResult<Vec<BinaryHeap<MrlHeapEntry>>> = (0..chunk_count)
             .into_par_iter()
             .map(|chunk_index| {
-                let start = chunk_index * PARALLEL_CHUNK_SIZE;
-                let end = (start + PARALLEL_CHUNK_SIZE).min(count);
+                let start = chunk_index * chunk_size;
+                let end = start.saturating_add(chunk_size).min(count);
                 self.mrl_scan_chunk(
                     start,
                     end,
@@ -496,10 +546,11 @@ impl VectorIndex {
                     dot,
                     limit,
                     filter,
+                    cancel,
                 )
             })
             .collect();
-        Ok(merge_mrl_partials(partials?, limit))
+        merge_mrl_partials(partials?, limit, cancel)
     }
 
     /// Scan a single record range `[start, end)` for the MRL truncated phase,
@@ -517,6 +568,7 @@ impl VectorIndex {
         dot: fn(&[u8], &[f32]) -> SearchResult<f32>,
         limit: usize,
         filter: Option<&dyn SearchFilter>,
+        cancel: impl ScanCancellation,
     ) -> SearchResult<BinaryHeap<MrlHeapEntry>> {
         let mut heap =
             BinaryHeap::with_capacity(limit.min(end.saturating_sub(start)).saturating_add(1));
@@ -525,6 +577,7 @@ impl VectorIndex {
         let mut vector_offset = self.vectors_offset + start * stride;
 
         for index in start..end {
+            cancel.checkpoint_at(index - start)?;
             let flags_bytes = &self.data[record_offset + 14..record_offset + 16];
             let flags = u16::from_le_bytes([flags_bytes[0], flags_bytes[1]]);
 
@@ -586,8 +639,10 @@ impl VectorIndex {
         limit: usize,
         search_dims: usize,
         filter: Option<&dyn SearchFilter>,
+        cancel: impl ScanCancellation,
     ) -> SearchResult<()> {
         for (idx, entry) in self.wal_entries.iter().enumerate() {
+            cancel.checkpoint_at(idx)?;
             if let Some(f) = filter {
                 if let Some(matches) = f.matches_doc_id_hash(entry.doc_id_hash, None) {
                     if !matches {
@@ -671,9 +726,14 @@ impl VectorIndex {
         Ok(&self.data[start..end])
     }
 
-    fn resolve_mrl_hits(&self, entries: &[MrlHeapEntry]) -> SearchResult<Vec<VectorHit>> {
+    fn resolve_mrl_hits(
+        &self,
+        entries: &[MrlHeapEntry],
+        cancel: impl ScanCancellation,
+    ) -> SearchResult<Vec<VectorHit>> {
         let mut hits = Vec::with_capacity(entries.len());
-        for entry in entries {
+        for (offset, entry) in entries.iter().enumerate() {
+            cancel.checkpoint_at(offset)?;
             if is_wal_index(entry.index) {
                 let wal_idx = from_wal_index(entry.index);
                 let wal_entry = &self.wal_entries[wal_idx];
@@ -1370,6 +1430,41 @@ mod tests {
             assert_eq!(stats.fell_back_to_full, scan_dims == query.len());
             assert_eq!(stats.zero_signal, None);
         }
+    }
+
+    #[test]
+    fn query_signal_outside_the_scoring_projection_returns_no_ranks() {
+        let path = temp_index_path("empty-query-projection");
+        write_index(&path, &[("main", vec![1.0, 0.0, 0.0])]).unwrap();
+        let mut writer = VectorIndex::open_writer(&path).unwrap();
+        writer.append("wal", &[0.0, 1.0, 0.0]).unwrap();
+        drop(writer);
+        let index = VectorIndex::open_read_only(&path).unwrap();
+        let config = MrlConfig {
+            search_dims: 1,
+            rescore_dims: 2,
+            rescore_top_k: 1,
+        };
+        let filter = PredicateFilter::new("unused", |_| {
+            panic!("a zero projected query must not inspect candidates")
+        });
+        let query = [-0.0, 0.0, 1.0];
+        let (hits, stats) = index.mrl_search_with_stats(&query, 1, &config, Some(&filter)).unwrap();
+        assert!(hits.is_empty());
+        assert_eq!(stats.zero_signal, Some(ZeroSignalReason::ZeroNormQuery));
+        assert_eq!((stats.records_scanned, stats.candidates_rescored), (0, 0));
+        assert!(matches!(
+            index.mrl_search(&[0.0, 0.0, f32::NAN], 1, &config, None),
+            Err(SearchError::InvalidConfig { .. })
+        ));
+        // A usable projection can still produce a real zero score (orthogonal
+        // documents); a zero score alone must not be a refusal condition.
+        let (hits, stats) = index.mrl_search_with_stats(&[0., 1., 0.], 2, &config, None).unwrap();
+        assert_eq!(stats.zero_signal, None);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].doc_id, "wal");
+        assert_eq!(hits[1].doc_id, "main");
+        assert_eq!(hits[1].score, 0.0);
     }
 
     // ── Verify truncated scan uses only search_dims ──────────────────

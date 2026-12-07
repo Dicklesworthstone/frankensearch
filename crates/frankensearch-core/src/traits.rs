@@ -1903,6 +1903,14 @@ pub trait LexicalRead: Send + Sync {
         Cow::Borrowed(query)
     }
 
+    /// Backend query syntax that enumerates the complete lexical corpus.
+    ///
+    /// Exclusion-only searches issue this directly and reuse it for each
+    /// candidate refill. Adapters that wrap another reader should forward it.
+    fn match_all_query(&self) -> &str {
+        "*"
+    }
+
     /// Retain one lexical publication for a complete filtered search.
     ///
     /// Candidate refills, winner hydration and selected-document metadata

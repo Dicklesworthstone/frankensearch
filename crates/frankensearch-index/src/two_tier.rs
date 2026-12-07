@@ -216,20 +216,24 @@ fn paths_alias(left: &Path, right: &Path) -> SearchResult<bool> {
     }
 }
 
-fn reject_final_symlink(role: &str, path: &Path) -> SearchResult<()> {
+fn artifact_present(role: &str, path: &Path) -> SearchResult<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(SearchError::InvalidConfig {
             field: "index_paths".to_owned(),
             value: format!("{role}={}", path.display()),
             reason: "configured artifact roles must not be final-component symlinks".to_owned(),
         }),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(SearchError::Io(error)),
     }
 }
 
-fn validate_index_paths(paths: &TwoTierIndexPaths) -> SearchResult<()> {
+fn reject_final_symlink(role: &str, path: &Path) -> SearchResult<()> {
+    artifact_present(role, path).map(|_| ())
+}
+
+pub(super) fn validate_index_paths(paths: &TwoTierIndexPaths) -> SearchResult<()> {
     let mut roles = vec![("fast_index", paths.fast_index())];
     if let Some(path) = paths.quality_index() {
         roles.push(("quality_index", path));
@@ -609,16 +613,9 @@ impl TwoTierIndex {
     /// `VectorIndex::open`. A discovered quality-tier file is optional: an
     /// unavailable or corrupt one degrades this constructor to fast-only.
     pub fn open(dir: &Path, config: TwoTierConfig) -> SearchResult<Self> {
-        let fast_path = resolve_fast_path(dir)?;
-        let quality_path = dir.join(VECTOR_INDEX_QUALITY_FILENAME);
-        let mut paths = TwoTierIndexPaths::new(fast_path);
-        if quality_path.exists() {
-            paths = paths.with_quality_index(quality_path);
-        }
+        let paths = discover_vector_paths(dir)?;
         #[cfg(feature = "ann")]
-        {
-            paths = paths.with_fast_ann(dir.join(VECTOR_ANN_FAST_FILENAME));
-        }
+        let paths = paths.with_fast_ann(dir.join(VECTOR_ANN_FAST_FILENAME));
         Self::open_with_paths_inner(&paths, config, true)
     }
 
@@ -1788,11 +1785,17 @@ impl TwoTierIndex {
         };
 
         if mrl_config.search_dims > 0 && mrl_config.search_dims < self.fast_tier().dimension() {
-            let hits = self
+            return self
                 .fast_tier()
-                .mrl_search(query_vec, k, &mrl_config, None)?;
-            cancel.checkpoint()?;
-            return Ok(hits);
+                .mrl_search_controlled(
+                    query_vec,
+                    k,
+                    &mrl_config,
+                    None,
+                    params.unwrap_or_default(),
+                    cancel,
+                )
+                .map(|(hits, _)| hits);
         }
 
         // The default legacy fast tier rescores up to three candidates per
@@ -3317,7 +3320,7 @@ impl TwoTierIndexBuilder {
             Err(error) => return Err(error),
         };
         let quality_path = self.dir.join(VECTOR_INDEX_QUALITY_FILENAME);
-        let incumbent_quality_nonce = if quality_path.exists() {
+        let incumbent_quality_nonce = if artifact_present("quality_index", &quality_path)? {
             Some(VectorIndex::peek_publication_nonce(&quality_path)?)
         } else {
             None
@@ -4316,14 +4319,24 @@ fn warn_if_wal_rows_replayed(tier: &str, path: &Path, index: &VectorIndex) {
     }
 }
 
+pub(super) fn discover_vector_paths(dir: &Path) -> SearchResult<TwoTierIndexPaths> {
+    let paths = TwoTierIndexPaths::new(resolve_fast_path(dir)?);
+    let quality_path = dir.join(VECTOR_INDEX_QUALITY_FILENAME);
+    if artifact_present("quality_index", &quality_path)? {
+        Ok(paths.with_quality_index(quality_path))
+    } else {
+        Ok(paths)
+    }
+}
+
 fn resolve_fast_path(dir: &Path) -> SearchResult<PathBuf> {
     let fast_path = dir.join(VECTOR_INDEX_FAST_FILENAME);
-    if fast_path.exists() {
+    if artifact_present("fast_index", &fast_path)? {
         return Ok(fast_path);
     }
 
     let fallback_path = dir.join(VECTOR_INDEX_FALLBACK_FILENAME);
-    if fallback_path.exists() {
+    if artifact_present("fast_index", &fallback_path)? {
         return Ok(fallback_path);
     }
 
@@ -4725,6 +4738,75 @@ mod tests {
             writer.write_record(doc_id, vector)?;
         }
         writer.finish()
+    }
+
+    #[test]
+    fn mrl_fast_search_honors_request_chunking_and_cancellation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Copy)]
+        struct ObserveScan<'a> {
+            max_offset: &'a AtomicUsize,
+            stop_at: Option<usize>,
+        }
+
+        impl ScanCancellation for ObserveScan<'_> {
+            fn checkpoint(self) -> SearchResult<()> {
+                Ok(())
+            }
+
+            fn checkpoint_at(self, offset: usize) -> SearchResult<()> {
+                self.max_offset.fetch_max(offset, Ordering::Relaxed);
+                if self.stop_at == Some(offset) {
+                    return Err(SearchError::Cancelled {
+                        phase: "mrl-test".to_owned(),
+                        reason: "cancelled inside scan".to_owned(),
+                    });
+                }
+                Ok(())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(VECTOR_INDEX_FAST_FILENAME);
+        let mut writer = VectorIndex::create(&path, "test", 2).unwrap();
+        for i in 0..32_u16 {
+            writer.write_record(&format!("row-{i}"), &[f32::from(i), 1.0]).unwrap();
+        }
+        writer.finish().unwrap();
+        let config = TwoTierConfig {
+            mrl_search_dims: 1,
+            mrl_rescore_top_k: 1,
+            ..TwoTierConfig::default()
+        };
+        let index = TwoTierIndex::open_with_paths(&TwoTierIndexPaths::new(path), config).unwrap();
+        let observed = AtomicUsize::new(0);
+        let scan = ObserveScan { max_offset: &observed, stop_at: None };
+        let params = SearchParams {
+            parallel_enabled: false,
+            parallel_threshold: 0,
+            parallel_chunk_size: 4,
+        };
+        let query = [1.0, 0.0];
+        let serial = index.search_fast_classified_controlled(&query, 1, Some(params), scan).unwrap();
+        assert_eq!(observed.swap(0, Ordering::Relaxed), 31);
+
+        let parallel = index.search_fast_classified_controlled(
+            &query, 1, Some(SearchParams { parallel_enabled: true, ..params }), scan,
+        ).unwrap();
+        assert_eq!(observed.swap(0, Ordering::Relaxed), 3);
+        assert_eq!(parallel.hits[0].doc_id, "row-31");
+        assert_eq!(parallel.hits[0].doc_id, serial.hits[0].doc_id);
+        assert_eq!(parallel.hits[0].score.to_bits(), serial.hits[0].score.to_bits());
+
+        // The full-width fallback for a zero shortlist prefix must also cancel
+        // while scanning, even though the classified output has just one hit.
+        for query in [[1.0, 0.0], [0.0, 1.0]] {
+            let result = index.search_fast_classified_controlled(
+                &query, 1, Some(params), ObserveScan { stop_at: Some(6), ..scan },
+            );
+            assert!(matches!(result, Err(SearchError::Cancelled { .. })));
+        }
     }
 
     #[cfg(feature = "ann")]

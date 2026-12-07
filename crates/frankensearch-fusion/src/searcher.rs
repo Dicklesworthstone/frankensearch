@@ -1919,26 +1919,45 @@ impl TwoTierSearcher {
                 ),
             }
         }
-        // Admit the semantic identity before opening metadata or invoking a
-        // predicate. Retain one lexical publication across both semantic
-        // phases and every refill; unfiltered requests keep their old path.
-        let pinned_lexical = if request_filter.is_active() {
-            if let Some(lexical) = self.lexical.as_deref() {
-                let pinned = frankensearch_core::with_cancellation(
-                    cx,
-                    "filter_lexical_pin",
-                    lexical.pin_search(cx),
-                )
-                .await?;
-                cancellation_checkpoint(cx, "filter_lexical_pin_to_search")?;
-                pinned
-            } else {
-                None
+        // Refills must score and hydrate from one publication even when the
+        // only eligibility constraint is negative query syntax.
+        let mut lexical_source = self.lexical.as_deref();
+        let pinned_lexical;
+        if let Some(lexical) = lexical_source
+            && (request_filter.is_active() || normalized_exclusions.is_some())
+        {
+            let pin = frankensearch_core::with_cancellation(
+                cx,
+                "filter_lexical_pin",
+                lexical.pin_search(cx),
+            )
+            .await;
+            cancellation_checkpoint(cx, "filter_lexical_pin_to_search")?;
+            match pin {
+                Ok(Some(reader)) => {
+                    pinned_lexical = reader;
+                    lexical_source = Some(pinned_lexical.as_ref());
+                }
+                Ok(None) => {}
+                Err(error)
+                    if request_filter.is_active()
+                        || lexical_complement
+                        || terminal_lexical_candidate_error(&error) =>
+                {
+                    return Err(error);
+                }
+                Err(error) => {
+                    // A mixed query can still check semantic candidates with
+                    // its text provider when the optional lexical arm fails.
+                    self.export_error(&error);
+                    tracing::warn!(
+                        error_code = error.diagnostic_code(),
+                        "lexical snapshot unavailable, continuing with semantic retrieval"
+                    );
+                    lexical_source = None;
+                }
             }
-        } else {
-            None
-        };
-        let lexical_source = pinned_lexical.as_deref().or(self.lexical.as_deref());
+        }
         let telemetry_root_request_id = self
             .host_adapter
             .as_ref()
@@ -2967,15 +2986,14 @@ impl TwoTierSearcher {
             detail: "queries containing only exclusions require a lexical backend with match-all support".to_owned(),
         })?;
         let started = Instant::now();
-        // `*` is intentional backend query syntax, not user free text. Do not
-        // rewrite it through query_text or search the excluded words instead.
+        let browse_query = lexical.match_all_query();
         let batch = frankensearch_core::with_cancellation(
             cx,
             "lexical_complement",
-            lexical.search_candidates(cx, "*", k),
+            lexical.search_candidates(cx, browse_query, k),
         )
         .await?;
-        let batch = request_filter.refill_lexical(cx, lexical, "*", k, batch, |doc_id| {
+        let batch = request_filter.refill_lexical(cx, lexical, browse_query, k, batch, |doc_id| {
             let text = text_fn(doc_id).ok_or_else(|| SearchError::QueryParseError {
                 query: query.to_owned(),
                 detail: "queries containing only exclusions require document text for every examined lexical candidate".to_owned(),
@@ -7284,6 +7302,10 @@ mod tests {
     }
 
     impl LexicalRead for RetainedMetadataLexical {
+        fn match_all_query(&self) -> &str {
+            ""
+        }
+
         fn search<'a>(
             &'a self,
             _cx: &'a Cx,
@@ -18226,6 +18248,114 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "quill")]
+    #[test]
+    fn exclusions_pin_every_refill_across_lexical_replacement() {
+        use std::sync::atomic::AtomicBool;
+
+        use frankensearch_core::IndexableDocument;
+        use frankensearch_core::traits::LexicalWrite;
+        use frankensearch_quill::{QuillConfig, QuillIndex};
+
+        struct PublishedReader {
+            readers: [Arc<QuillIndex>; 2],
+            replaced: AtomicBool,
+        }
+
+        impl PublishedReader {
+            fn current(&self) -> &QuillIndex {
+                &self.readers[usize::from(self.replaced.load(Ordering::SeqCst))]
+            }
+        }
+
+        impl LexicalRead for PublishedReader {
+            fn pin_search<'a>(
+                &'a self,
+                cx: &'a Cx,
+            ) -> SearchFuture<'a, Option<Arc<dyn LexicalRead>>> {
+                LexicalRead::pin_search(self.current(), cx)
+            }
+
+            fn search<'a>(
+                &'a self,
+                cx: &'a Cx,
+                query: &'a str,
+                limit: usize,
+            ) -> SearchFuture<'a, Vec<ScoredResult>> {
+                LexicalRead::search(self.current(), cx, query, limit)
+            }
+
+            fn doc_count(&self) -> SearchResult<usize> {
+                LexicalRead::doc_count(self.current())
+            }
+        }
+
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let original = tempfile::tempdir().unwrap();
+            let successor = tempfile::tempdir().unwrap();
+            let first = QuillIndex::create(&cx, original.path(), QuillConfig::default())
+                .await
+                .unwrap();
+            let next = QuillIndex::create(&cx, successor.path(), QuillConfig::default())
+                .await
+                .unwrap();
+            let mut docs: Vec<_> = (0..64)
+                .map(|rank| IndexableDocument::new(format!("blocked-{rank:02}"), "common"))
+                .collect();
+            docs.push(IndexableDocument::new("tail", "common").with_metadata("origin", "original"));
+            LexicalWrite::index_documents(&first, &cx, &docs)
+                .await
+                .unwrap();
+            LexicalWrite::commit(&first, &cx).await.unwrap();
+            LexicalWrite::index_document(
+                &next,
+                &cx,
+                &IndexableDocument::new("successor", "common"),
+            )
+            .await
+            .unwrap();
+            LexicalWrite::commit(&next, &cx).await.unwrap();
+
+            let published = Arc::new(PublishedReader {
+                readers: [Arc::new(first), Arc::new(next)],
+                replaced: AtomicBool::new(false),
+            });
+            let (_directory, index) = query_admission_index("exact-v2");
+            let searcher = TwoTierSearcher::new(
+                index,
+                Arc::new(query_admission_embedder("fast").with_bound_response_values(vec![0.0; 4])),
+                TwoTierConfig {
+                    fast_only: true,
+                    ..TwoTierConfig::default()
+                },
+            )
+            .with_lexical(published.clone());
+            for query in ["-blocked", "common -blocked"] {
+                published.replaced.store(false, Ordering::SeqCst);
+                let (old, _) = searcher
+                    .search_collect_with_text(&cx, query, 1, |id| {
+                        if id.starts_with("blocked-") {
+                            published.replaced.store(true, Ordering::SeqCst);
+                            Some("blocked".to_owned())
+                        } else {
+                            Some("eligible".to_owned())
+                        }
+                    })
+                    .await
+                    .unwrap();
+                assert!(published.replaced.load(Ordering::SeqCst));
+                assert_eq!(old.len(), 1);
+                assert_eq!(old[0].doc_id, "tail");
+                assert_eq!(old[0].metadata.as_ref().unwrap()["origin"], "original");
+                let (new, _) = searcher
+                    .search_collect_with_text(&cx, query, 1, |_| Some("eligible".to_owned()))
+                    .await
+                    .unwrap();
+                assert_eq!(new[0].doc_id, "successor");
+            }
+        });
+    }
+
     #[test]
     fn pure_negative_complement_retains_winners_without_admitting_any_model() {
         for (query, excluded_text) in [
@@ -18307,7 +18437,7 @@ mod tests {
                         .lock()
                         .unwrap()
                         .iter()
-                        .all(|query| query == "*")
+                        .all(String::is_empty)
                 );
                 assert_eq!(
                     lexical.hydrated.lock().unwrap().as_slice(),
