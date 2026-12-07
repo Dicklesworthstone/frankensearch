@@ -7367,7 +7367,10 @@ mod tests {
             ] {
                 let wrong = EmbedderStack::from_parts(
                     Arc::new(StubEmbedder { id: fast, dim: 4 }),
-                    Some(Arc::new(StubEmbedder { id: quality, dim: 4 })),
+                    Some(Arc::new(StubEmbedder {
+                        id: quality,
+                        dim: 4,
+                    })),
                 );
                 assert!(matches!(
                     parts.clone().into_searcher(&cx, &wrong),
