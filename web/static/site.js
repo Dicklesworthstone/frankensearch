@@ -31,7 +31,11 @@ function settle() {
 }
 if (tied) settle();
 else progress();
-addEventListener("scroll", tied ? settle : () => (queued ||= requestAnimationFrame(progress)), { passive: true });
+// Where the browser also says when a scroll has ended, the moment of stillness is timed from then, and no script runs
+// while the page scrolls: a listener called for every scroll event, setting a timer each time, was most of the script
+// a phone ran as the page scrolled.
+if (tied && "onscrollend" in window) addEventListener("scrollend", settle, { passive: true });
+else addEventListener("scroll", tied ? settle : () => (queued ||= requestAnimationFrame(progress)), { passive: true });
 // The header turns solid once the page is scrolled more than 24 px. A pixel placed just above that line tells, as it
 // leaves the view or comes back, so nothing reads the scroll position while the page scrolls: read in each frame,
 // it made the browser restyle and lay out the page early whenever an animation or a figure had just changed it.
@@ -317,35 +321,48 @@ if (rail) {
     now = i;
     if (to !== undefined) rail.scrollTop = to;
   };
-  // The section being read is the last whose heading has reached 150 px from the top of the view.
-  const upto = (passed) => {
-    let i = -1;
-    for (let j = 0; j < marks.length; j++) {
-      if (!marks[j] || !passed(marks[j])) break;
-      i = j;
-    }
+  // The section being read is the last whose heading has reached 150 px from the top of the view. Headings stand in
+  // page order, so it is found by walking from the section marked: a step as the page scrolls, more for a jump.
+  const read = () => {
+    let i = now;
+    while (i >= 0 && marks[i].getBoundingClientRect().top > 150) i--;
+    while (marks[i + 1] && marks[i + 1].getBoundingClientRect().top <= 150) i++;
     return i;
   };
   // Once as the page starts, then as headings cross that line: an observer whose root runs from far above the view
   // down to the line sees each heading as it passes it either way, so no script reads a position while the page
   // scrolls (read in each frame, the headings' boxes made the browser restyle the page early).
-  show(upto((h) => h.getBoundingClientRect().top <= 150));
-  const above = new Set();
+  // It watches two headings, the marked section's and the next: the section being read changes only as one of those
+  // two crosses the line. Watching every heading cost the browser a check of each in every frame of a scroll (on a
+  // phone, for a rail it hides). A jump can cross many at once, so at a crossing the line is read from the boxes and
+  // the two to watch are picked again.
+  show(read());
   let crossing;
+  const watched = new Set();
+  const follow = () => {
+    const pair = [marks[now], marks[now + 1]].filter(Boolean);
+    for (const h of watched)
+      if (!pair.includes(h)) {
+        crossing.unobserve(h);
+        watched.delete(h);
+      }
+    for (const h of pair)
+      if (!watched.has(h)) {
+        crossing.observe(h);
+        watched.add(h);
+      }
+  };
   const watch = () => {
     crossing?.disconnect();
-    above.clear();
+    watched.clear();
     crossing = new IntersectionObserver(
-      (entries) => {
-        for (const e of entries) {
-          if (e.isIntersecting) above.add(e.target);
-          else above.delete(e.target);
-        }
-        show(upto((h) => above.has(h)));
+      () => {
+        show(read());
+        follow();
       },
       { rootMargin: `1000000px 0px ${150 - innerHeight}px 0px` },
     );
-    for (const h of marks) if (h) crossing.observe(h);
+    follow();
   };
   watch();
   addEventListener("resize", watch);

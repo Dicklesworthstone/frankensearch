@@ -59,7 +59,8 @@ const highlight = (s: string) =>
 const plural = (n: number, one: string, many = `${one}s`) => `${fmt(n)} ${n === 1 ? one : many}`;
 
 // What the demo draws for an answer. The build draws its first answer with these too (chapters/live.ts),
-// so that the page holds the same rows, at the same size, before the engine has started.
+// so that the page holds the same rows, at the same size, before the engine has started. The HTML is written as the
+// browser writes it back (hidden=""), so draw() can see that the engine's first answer is the build's.
 const row = (h: Hit, i: number, key: Column, meaning: boolean) => {
   const sources =
     key === "fused"
@@ -69,7 +70,7 @@ const row = (h: Hit, i: number, key: Column, meaning: boolean) => {
   const body = `<span class="rk num">${i + 1}</span><span class="lt-main"><span class="lt-title">${h.kind ? `<span class="kind">${escape(h.kind)}</span>` : ""}<b>${escape(h.name)}</b>${h.tag ? `<span class="crate">${escape(h.tag)}</span>` : ""}</span><span class="lt-snip">${text}</span>${sources}</span>`;
   // A hybrid result opens its breakdown; the others link to the item itself, when it has a home on the web.
   if (key === "fused")
-    return `<li data-id="${h.id}"><button type="button" class="lhit" aria-expanded="false" aria-controls="why-${h.id}" data-why="${h.id}">${body}</button><div class="lwhy" id="why-${h.id}" role="region" aria-label="Why ${escape(h.name)} ranks here" hidden></div></li>`;
+    return `<li data-id="${h.id}"><button type="button" class="lhit" aria-expanded="false" aria-controls="why-${h.id}" data-why="${h.id}">${body}</button><div class="lwhy" id="why-${h.id}" role="region" aria-label="Why ${escape(h.name)} ranks here" hidden=""></div></li>`;
   return h.href
     ? `<li data-id="${h.id}"><a class="lhit" href="${escape(h.href)}" target="_blank" rel="noopener">${body}</a></li>`
     : `<li data-id="${h.id}"><div class="lhit">${body}</div></li>`;
@@ -267,7 +268,12 @@ export default function mount(root: HTMLElement) {
     const again = !!cols.querySelector('li.lit, [aria-expanded="true"]');
     for (const key of ["lexical", "semantic", "fused"] as const) {
       const html = list(r, key, meaning);
-      if (again || html !== written[key]) $(`[data-col="${key}"]`, box).innerHTML = written[key] = html;
+      const ol = $(`[data-col="${key}"]`, box);
+      // The engine's first answer is the one the build drew under it, unseen (data-pending), as the page opens on the
+      // build's question: a list that reads the same is the one already there. (It came as the reader scrolled to the
+      // demo, and was parsed, restyled and laid out again for nothing.)
+      if (written[key] === undefined && !again && ol.innerHTML === html) written[key] = html;
+      if (again || html !== written[key]) ol.innerHTML = written[key] = html;
       setText($(`[data-t="${key}"]`, box), times[key]);
     }
     const line = summaryLine(r, meaning);
