@@ -349,7 +349,14 @@ impl VectorIndex {
         }
 
         let row_count = self.record_count().saturating_add(self.wal_entries.len());
+        // Validate the complete supplied embedding, even values outside the
+        // projection. If its entire scoring projection vanishes, every dot
+        // product is zero and the physical ordering has no semantic meaning.
         if let Some(reason) = query_zero_signal(query, limit)?
+            .or_else(|| {
+                (rescore_dims < dim && query[..rescore_dims].iter().all(|&v| v == 0.0))
+                    .then_some(ZeroSignalReason::ZeroNormQuery)
+            })
             .or_else(|| (row_count == 0).then_some(ZeroSignalReason::NewlyCreatedEmpty))
         {
             let stats = MrlSearchStats {
@@ -1423,6 +1430,41 @@ mod tests {
             assert_eq!(stats.fell_back_to_full, scan_dims == query.len());
             assert_eq!(stats.zero_signal, None);
         }
+    }
+
+    #[test]
+    fn query_signal_outside_the_scoring_projection_returns_no_ranks() {
+        let path = temp_index_path("empty-query-projection");
+        write_index(&path, &[("main", vec![1.0, 0.0, 0.0])]).unwrap();
+        let mut writer = VectorIndex::open_writer(&path).unwrap();
+        writer.append("wal", &[0.0, 1.0, 0.0]).unwrap();
+        drop(writer);
+        let index = VectorIndex::open_read_only(&path).unwrap();
+        let config = MrlConfig {
+            search_dims: 1,
+            rescore_dims: 2,
+            rescore_top_k: 1,
+        };
+        let filter = PredicateFilter::new("unused", |_| {
+            panic!("a zero projected query must not inspect candidates")
+        });
+        let query = [-0.0, 0.0, 1.0];
+        let (hits, stats) = index.mrl_search_with_stats(&query, 1, &config, Some(&filter)).unwrap();
+        assert!(hits.is_empty());
+        assert_eq!(stats.zero_signal, Some(ZeroSignalReason::ZeroNormQuery));
+        assert_eq!((stats.records_scanned, stats.candidates_rescored), (0, 0));
+        assert!(matches!(
+            index.mrl_search(&[0.0, 0.0, f32::NAN], 1, &config, None),
+            Err(SearchError::InvalidConfig { .. })
+        ));
+        // A usable projection can still produce a real zero score (orthogonal
+        // documents); a zero score alone must not be a refusal condition.
+        let (hits, stats) = index.mrl_search_with_stats(&[0., 1., 0.], 2, &config, None).unwrap();
+        assert_eq!(stats.zero_signal, None);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].doc_id, "wal");
+        assert_eq!(hits[1].doc_id, "main");
+        assert_eq!(hits[1].score, 0.0);
     }
 
     // ── Verify truncated scan uses only search_dims ──────────────────
