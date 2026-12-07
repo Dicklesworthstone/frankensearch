@@ -601,8 +601,9 @@ impl<'a> QuillLexicalBackend<'a> {
 
     /// Flush every planned action in order through Quill.
     ///
-    /// Contiguous upserts share one `upsert_documents_observed` call. Deletes
-    /// form ordering barriers so repeated document ids retain planner order.
+    /// Contiguous upserts share one `upsert_documents_observed` call. Each
+    /// contiguous run of deletes publishes one atomic Quill generation after
+    /// all preceding upserts, preserving planner order across runs.
     ///
     /// Errors, cancellation, and dropping the future retain unacknowledged
     /// actions in planner order. A failed backend call may have partially
@@ -639,11 +640,14 @@ impl<'a> QuillLexicalBackend<'a> {
         let mut stats = QuillResumeStats::default();
         let mut mutated_ids = HashSet::new();
 
-        for offset in 0..progress.actions().len() {
+        let mut cursor = 0;
+        while cursor < progress.actions().len() {
             lexical_flush_checkpoint(cx)?;
+            let offset = cursor;
+            cursor += 1;
             // Keep the original action until its write is acknowledged. In
             // particular, dropping this future at an await must not lose work.
-            match progress.actions()[offset].clone() {
+            match &progress.actions()[offset] {
                 LexicalAction::Upsert {
                     doc_id,
                     title,
@@ -651,10 +655,10 @@ impl<'a> QuillLexicalBackend<'a> {
                     chunks,
                     ..
                 } => {
-                    let content = chunks_into_index_content(chunks);
-                    let mut document = IndexableDocument::new(doc_id, content);
-                    document.title = title;
-                    document.metadata = metadata;
+                    let content = chunks_into_index_content(chunks.clone());
+                    let mut document = IndexableDocument::new(doc_id.clone(), content);
+                    document.title.clone_from(title);
+                    document.metadata.clone_from(metadata);
                     if resumable {
                         let candidate_hash = indexable_document_content_hash(&document)?;
                         // A published witness cannot describe a preceding
@@ -678,7 +682,7 @@ impl<'a> QuillLexicalBackend<'a> {
                     }
                     documents.push(document);
                 }
-                LexicalAction::Delete { doc_id, .. } => {
+                LexicalAction::Delete { .. } => {
                     if !documents.is_empty() {
                         let observed = self.index.upsert_documents_observed(cx, &documents).await;
                         record_observed_upsert(&mut self.scaleout_witnesses, observed)?;
@@ -688,15 +692,24 @@ impl<'a> QuillLexicalBackend<'a> {
                         LexicalWrite::commit(self.index, cx).await?;
                     }
                     // The upsert prefix has crossed its publication barrier.
-                    // A failed delete must retain itself, not replay that prefix.
+                    // An interrupted deletion run must retain every ID in the
+                    // run, including when publication has an unknown outcome.
                     progress.acknowledge_through(offset);
-                    if self.index.delete_document(cx, &doc_id).await? {
-                        stats.deleted = stats.deleted.saturating_add(1);
+                    let mut ids = Vec::new();
+                    for action in &progress.actions()[offset..] {
+                        let LexicalAction::Delete { doc_id, .. } = action else {
+                            break;
+                        };
+                        lexical_flush_checkpoint(cx)?;
+                        ids.push(doc_id.as_str());
                     }
+                    cursor = offset + ids.len();
+                    let deleted = self.index.delete_documents(cx, &ids).await?;
+                    stats.deleted = stats.deleted.saturating_add(deleted as u64);
                     if resumable {
-                        mutated_ids.insert(doc_id);
+                        mutated_ids.extend(ids.into_iter().map(str::to_owned));
                     }
-                    progress.acknowledge_through(offset + 1);
+                    progress.acknowledge_through(cursor);
                 }
                 LexicalAction::Skip { .. } => {}
             }
@@ -1271,7 +1284,9 @@ mod tests {
                 pipeline
                     .apply_initial(&[
                         LexicalMutation::upsert("published", 1, class, "alpha", "initial"),
+                        LexicalMutation::upsert("sibling", 1, class, "alpha", "initial"),
                         LexicalMutation::delete("published", 2, class, "removed"),
+                        LexicalMutation::delete("sibling", 2, class, "removed"),
                     ])
                     .expect("plan mixed batch");
                 // Exercise the public backend boundary directly: the planner
@@ -1292,7 +1307,7 @@ mod tests {
                         "later", 1, class, "beta", "initial",
                     )])
                     .expect("queue later valid action");
-                let rejected_suffix = pipeline.backend().pending[2..].to_vec();
+                let rejected_suffix = pipeline.backend().pending[4..].to_vec();
 
                 for _ in 0..2 {
                     let result = if resumable {
@@ -1331,6 +1346,64 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn quill_deletion_run_publishes_once_and_reopens_with_only_survivors() {
+        run_test_with_cx(|cx| async move {
+            let root = tempfile::tempdir().expect("create delete fixture");
+            let path = root.path().join("lexical");
+            let config = QuillConfig {
+                max_ingest_shards: 1,
+                deterministic_ingest: true,
+                ..QuillConfig::default()
+            };
+            let index = QuillIndex::create(&cx, &path, config.clone())
+                .await
+                .expect("create durable index");
+            let class = IngestionClass::LexicalOnly;
+            let mut pipeline = LexicalPipeline::new(QuillLexicalBackend::new(&index));
+            let initial = ["keep", "first", "second"].map(|id| {
+                LexicalMutation::upsert(id, 1, class, "common searchable text", "initial")
+            });
+            pipeline.apply_initial(&initial).unwrap();
+            pipeline.backend_mut().flush(&cx).await.unwrap();
+            index.commit(&cx).await.unwrap();
+            let before = index.segment_stats().unwrap().published_generation;
+            let pinned = index.pin_search(&cx).unwrap();
+
+            let deletions = ["first", "missing", "first", "second"]
+                .map(|id| LexicalMutation::delete(id, 2, class, "removed"));
+            pipeline.apply_incremental(&deletions).unwrap();
+            let stats = pipeline.backend_mut().flush_resumable(&cx).await.unwrap();
+            assert_eq!(stats.deleted, 2);
+            assert_eq!(
+                index.segment_stats().unwrap().published_generation,
+                before + 1
+            );
+            assert_eq!(
+                pinned
+                    .search_paginated(&cx, "common", 10, 0, true)
+                    .unwrap()
+                    .hits
+                    .len(),
+                3
+            );
+
+            pipeline.apply_incremental(&deletions).unwrap();
+            pipeline.backend_mut().flush(&cx).await.unwrap();
+            assert_eq!(
+                index.segment_stats().unwrap().published_generation,
+                before + 1
+            );
+            drop(pipeline);
+            drop(pinned);
+            drop(index);
+            let reopened = QuillIndex::open(&cx, &path, config).await.unwrap();
+            let hits = reopened.search_doc_ids(&cx, "common", 10).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].document_id, "keep");
+        });
     }
 
     #[test]
