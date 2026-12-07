@@ -385,6 +385,57 @@ pub(crate) fn model_directory_variants(model_name: &str) -> Vec<String> {
     variants
 }
 
+/// Enumerate every local candidate so verification of an early, stale install
+/// cannot hide another copy of the registered model. Discovery is read-only.
+#[cfg(any(feature = "model2vec", feature = "fastembed"))]
+pub(crate) fn embedder_candidate_directories(
+    explicit_root: Option<&Path>,
+    model_name: &str,
+    hf_id: &str,
+) -> Vec<PathBuf> {
+    let root = explicit_root.map_or_else(model_storage_root, Path::to_path_buf);
+    let mut paths = vec![root.join(model_name)];
+    if explicit_root.is_some() || std::env::var_os(FRANKENSEARCH_MODEL_DIR_ENV).is_some() {
+        paths.push(root.clone());
+    }
+    for variant in model_directory_variants(model_name) {
+        if variant != model_name {
+            let alias = root.join(variant);
+            if alias.is_dir() {
+                paths.push(alias);
+            }
+        }
+    }
+    // Preserve precedence of existing flat installs. The cache layout also
+    // supports individual self-contained version directories below each base.
+    let versioned: Vec<_> = paths
+        .iter()
+        .flat_map(|base| crate::model_cache::versioned_install_dirs(base))
+        .filter(|path| path.is_dir())
+        .collect();
+    paths.extend(versioned);
+
+    let mut snapshot_roots = vec![root];
+    if explicit_root.is_none()
+        && let Some(cache) = frankensearch_core::platform_dirs::cache_dir()
+        && !snapshot_roots.contains(&cache)
+    {
+        snapshot_roots.push(cache);
+    }
+    for base in snapshot_roots {
+        let snapshots = base
+            .join("huggingface/hub")
+            .join(format!("models--{}", hf_id.replace('/', "--")))
+            .join("snapshots");
+        if let Ok(entries) = fs::read_dir(snapshots) {
+            let mut revisions: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+            revisions.sort_unstable();
+            paths.extend(revisions);
+        }
+    }
+    paths
+}
+
 fn embedder_preference_rank(id: &str) -> u8 {
     match id {
         "minilm-384" => 100,
@@ -526,12 +577,18 @@ fn any_model_candidate_matches(
     huggingface_id: &str,
     mut matches: impl FnMut(&Path) -> bool,
 ) -> bool {
-    if matches(data_dir) {
+    let mut installed = |base: &Path| {
+        matches(base)
+            || crate::model_cache::versioned_install_dirs(base)
+                .into_iter()
+                .any(|path| path.is_dir() && matches(&path))
+    };
+    if installed(data_dir) {
         return true;
     }
 
     for variant in model_directory_variants(model_dir) {
-        if matches(&data_dir.join(&variant)) {
+        if installed(&data_dir.join(&variant)) {
             return true;
         }
     }
@@ -595,6 +652,24 @@ mod tests {
         let registry = EmbedderRegistry::new(temp.path());
         let available_ids: Vec<_> = registry.available().iter().map(|entry| entry.id).collect();
         assert_eq!(available_ids, vec!["fnv1a-384"]);
+    }
+
+    #[test]
+    fn versioned_model_availability_requires_a_complete_single_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let model = "potion-base-128M";
+        let registry = EmbedderRegistry::new(temp.path());
+        let available = || {
+            registry
+                .available()
+                .iter()
+                .any(|entry| entry.id == "potion-multilingual-128m-256")
+        };
+        touch_model_files(temp.path(), &format!("{model}/v1"), &[TOKENIZER_JSON]);
+        touch_model_files(temp.path(), &format!("{model}/v2"), &[MODEL_SAFETENSORS]);
+        assert!(!available());
+        touch_model_files(temp.path(), &format!("{model}/v2"), &[TOKENIZER_JSON]);
+        assert!(available());
     }
 
     #[test]

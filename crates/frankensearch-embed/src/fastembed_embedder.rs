@@ -31,7 +31,7 @@ use crate::model_manifest::{
     FASTEMBED_OUTPUT_NORMALIZATION_V1, ModelArtifactManifestV1, ModelManifest,
     RegisteredQualityModel, fastembed_max_length,
 };
-use crate::model_registry::{ensure_model_storage_layout, model_directory_variants};
+use crate::model_registry::embedder_candidate_directories;
 use frankensearch_core::error::{SearchError, SearchResult};
 use frankensearch_core::generation::{EmbeddingIdentityBundleV1, QuantizationFormat};
 use frankensearch_core::traits::{Embedder, ModelCategory, SearchFuture};
@@ -589,34 +589,9 @@ pub fn find_model_dir(model_name: &str) -> Option<PathBuf> {
 /// Search for a `FastEmbed` model directory with a specific `HuggingFace` ID.
 #[must_use]
 pub fn find_model_dir_with_hf_id(model_name: &str, hf_id: &str) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-
-    if let Ok(dir) = std::env::var("FRANKENSEARCH_MODEL_DIR") {
-        let base = PathBuf::from(dir);
-        for variant in model_directory_variants(model_name) {
-            candidates.push(base.join(variant));
-        }
-        candidates.push(base);
-    }
-
-    let model_root = ensure_model_storage_layout();
-    for variant in model_directory_variants(model_name) {
-        candidates.push(model_root.join(variant));
-    }
-
-    if let Some(cache_dir) = frankensearch_core::platform_dirs::cache_dir() {
-        let hf_dir = cache_dir
-            .join("huggingface/hub")
-            .join(format!("models--{}", hf_id.replace('/', "--")))
-            .join("snapshots");
-        if let Ok(entries) = fs::read_dir(hf_dir) {
-            for entry in entries.flatten() {
-                candidates.push(entry.path());
-            }
-        }
-    }
-
-    candidates.into_iter().find(|dir| has_required_files(dir))
+    embedder_candidate_directories(None, model_name, hf_id)
+        .into_iter()
+        .find(|dir| has_required_files(dir))
 }
 
 fn map_lock_error(model: &str, phase: &str, error: LockError) -> SearchError {
