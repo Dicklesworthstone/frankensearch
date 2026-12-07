@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { ConsoleStdout, File, OpenFile, PreopenDirectory, WASI } from "@bjorn3/browser_wasi_shim";
 import { caller, embed, explain, FORMATS, fuse, identity, index, precision, ranks, search, SCAN, type Exports } from "./client/bridge";
 import { asText, fromFile, fromSource, fromStd, leftOut, windowsOf } from "./client/collections";
-import { BOARD, boardRows, EXAMPLES, OWN_SET, PRECISION_SET } from "./client/examples";
+import { BOARD, boardRows, EXAMPLES, HERO_ONE, OWN_SET, PRECISION_SET } from "./client/examples";
 import { fuseDocs } from "./chapters/passes";
 import { lists, merged, order, readout, type Doc } from "./figures/fuse";
 import { CANDIDATES, FIELDS, INDEX_MODEL } from "./figures/identity";
@@ -148,6 +148,7 @@ const beforeModel = search(call, "source", source, "rrf_fuse", LIMIT, RRF_K);
 // The hero's console asks the same way, before the reader adds meaning and after.
 const HERO_Q = "stop work when the caller cancels";
 const heroKeyword = search(call, "source", source, HERO_Q, ASK.limit, ASK.k);
+const heroOne = search(call, "source", source, HERO_ONE, ASK.limit, ASK.k);
 for (const { file, bytes } of (await fetchModel(model)).files) files.set(file.name, new File(bytes, { readonly: true }));
 const loaded = call("fs_load_model", "/model");
 embed(call, "source");
@@ -283,6 +284,11 @@ describe("the hero's own question", () => {
     expect([...files.values()].every((f) => f.src === "keyword")).toBe(true);
     expect(new Set([...files.keys()]).size).toBe(files.size);
     expect(Math.min(...[...files.values()].map((f) => f.rank))).toBe(0);
+  });
+
+  test("before the model, the question smoke.ts types to see \"1 result\" has exactly one", () => {
+    expect(liveTally(heroOne)).toEqual({ results: 1, keyword: 1, meaning: 0, both: 0 });
+    expect(lit(asRecorded(heroOne)).size).toBe(1);
   });
 
   test("with the model, meaning joins in: the files light by keyword, meaning or both, and the answer changes", () => {

@@ -74,14 +74,21 @@ let booted: (ask: Ask) => void;
 export const ready = new Promise<Ask>((resolve) => (booted = resolve));
 /** Whether anything has started the engine yet. */
 export const started = () => booting !== undefined;
+/** Why the engine did not start, once its start has failed. */
+let failure: Error | undefined;
 
 /** Starts the worker and the engine in it, once: every later call returns the first one's promise. */
 export function start() {
   return (booting ??= (async () => {
     const ask = (channel = connect(config().worker));
-    const r = await ask<{ loadMs: number }>({ op: "boot", wasm: config().wasm });
-    booted(ask);
-    return r;
+    try {
+      const r = await ask<{ loadMs: number }>({ op: "boot", wasm: config().wasm });
+      booted(ask);
+      return r;
+    } catch (error) {
+      failure = error as Error;
+      throw error;
+    }
   })());
 }
 
@@ -128,6 +135,9 @@ export function loadModel() {
       // and admits it once the engine is up (an engine that fails to start fails this too).
       const engine = start();
       engine.catch(() => {});
+      // An engine that has already failed to start has nothing to admit the model into: the load fails now, rather
+      // than after the worker has fetched the whole model.
+      if (failure) throw failure;
       const result = await channel!<ModelLoaded>({ op: "model", files: config().model.files }, ({ loaded, total }) => emit({ type: "progress", loaded, total }));
       await engine;
       emit({ type: "done", result });

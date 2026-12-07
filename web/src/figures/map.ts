@@ -418,14 +418,25 @@ export default function mount(root: HTMLElement) {
     }
     setLabels(late);
   }
-  function finish(q: Recorded) {
+  /** The count of results, and the word after it: "1 result", "8 results". `null`: no answer yet. */
+  const count = (n: number | null) => {
+    out.results!.textContent = n === null ? "…" : String(n);
+    out.noun!.textContent = n === 1 ? "result" : "results";
+  };
+  /** The recorded search whose tally the console shows: the last to finish (the build drew the first one's). */
+  let tallied = queries[0]!;
+  function showTally(q: Recorded) {
+    tallied = q;
     const t = tally(q);
-    out.results!.textContent = String(t.results);
+    count(t.results);
     out.moved!.textContent = [t.promoted && `${t.promoted} promoted`, t.added && `${t.added} new`].filter(Boolean).join(" · ") || "order held";
     for (const s of ["keyword", "meaning", "both"] as const) {
       bars[s]!.style.flexGrow = String(t[s]);
       out[s]!.textContent = String(t[s]);
     }
+  }
+  function finish(q: Recorded) {
+    showTally(q);
     status.textContent = `Refined at ${fmt(q.ms.refined)} ms: ${out.moved!.textContent}`;
   }
   async function play(i: number) {
@@ -590,6 +601,9 @@ export default function mount(root: HTMLElement) {
     answer = null;
     label.initial.textContent = "Initial";
     again.setAttribute("aria-label", "Replay this search");
+    // The console shows the last replay's tally again, as before the reader typed, until the next replay lands its
+    // own: a recorded search never sits under the reader's answer, or under a line about the engine or the model.
+    showTally(tallied);
   }
   /**
    * Escape, the clear button, or leaving an empty box: the replays come back as they were, the last one playing again
@@ -618,7 +632,7 @@ export default function mount(root: HTMLElement) {
     if (!shown.size) since = now;
     setLabels(0, true);
     const t = answer ? liveTally(answer.r) : null;
-    out.results!.textContent = t ? String(t.results) : "…";
+    count(t ? t.results : null);
     for (const s of ["keyword", "meaning", "both"] as const) {
       bars[s]!.style.flexGrow = String(t?.[s] ?? 0);
       out[s]!.textContent = t ? String(t[s]) : "–";
@@ -688,7 +702,7 @@ export default function mount(root: HTMLElement) {
     const ms = time(r.ms.lexical + r.ms.embed + r.ms.vector + r.ms.fuse);
     announce(
       t.results
-        ? `${t.results} results, ${answer.meaning ? "keyword and meaning" : "by keyword"}, in your browser in ${ms}. First: ${first!.kind} ${first!.name}, in ${short(first!.path ?? "")}.`
+        ? `${t.results} ${t.results === 1 ? "result" : "results"}, ${answer.meaning ? "keyword and meaning" : "by keyword"}, in your browser in ${ms}. First: ${first!.kind} ${first!.name}, in ${short(first!.path ?? "")}.`
         : "Nothing matches these words in your browser.",
     );
   }

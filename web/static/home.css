@@ -424,8 +424,9 @@ html:not(.js) .qline {
   line-height: 1;
   color: var(--lime);
 }
-/* One line, whatever it says: what moved in a replay, or where the reader's answer came from. */
-.tally span {
+/* One line, whatever it says: what moved in a replay, or where the reader's answer came from. (The word after the
+   count, "result" or "results", stays beside it.) */
+.tally [data-tally="moved"] {
   display: block;
   margin-top: 4px;
   overflow: hidden;
@@ -3337,12 +3338,16 @@ html:not(.js) .live[data-pending] .lcol .lt {
 }
 
 /* ---------- Precision: the same answers from smaller vectors ---------- */
+/* The box keeps room for a question: where the button beside it would squeeze the box to a few letters (a phone
+   narrower than about 385 px), the button takes the next line until the model is loaded and it goes. */
 .prec-q {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
 }
 .prec .qbox {
+  flex: 1 1 11rem;
   height: 56px;
   border-color: color-mix(in srgb, var(--chapter) 40%, transparent);
   box-shadow: 0 0 0 4px color-mix(in srgb, var(--chapter) 7%, transparent);

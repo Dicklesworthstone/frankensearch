@@ -191,8 +191,9 @@ export default function mount(root: HTMLElement) {
     $(`[data-msg="${step}"]`, box).textContent = text;
     $(`[data-stage="${step}"]`, box).className = `lstep ${state}`;
   };
-  // Requests wait for the engine, which this demo starts below.
-  const ask: Ask = (request, progress) => ready.then((a) => a(request, progress));
+  // Requests wait for the engine, which this demo starts below. They wait on its start, not on `ready`: an engine
+  // that could not start never makes `ready`, and a file picked then would say it was being read forever.
+  const ask: Ask = (request, progress) => start().then(() => ready.then((a) => a(request, progress)));
   const model = config().model;
   /** Each collection's two status lines: the engine's and the model's. */
   const status: Record<CollectionId, { engine: [string, "on" | "done" | "bad" | ""]; model: string }> = {
@@ -462,19 +463,25 @@ export default function mount(root: HTMLElement) {
   const board = examples(document.getElementById("fig-board"), ask, ensure);
   // The page loads the model once, for every figure: whichever the reader asks first, this demo follows along.
   load.addEventListener("click", () => void loadModel().catch(() => {}));
+  // The status lines are a live region. While the model downloads it is busy, so a screen reader hears how the load
+  // ended, not every tenth of a megabyte (which it would also hear while the reader is in the hero's console).
+  const region = $("[data-state]", box);
   onModel((e) => {
     if (e.type === "start") {
       load.disabled = true;
       gate.classList.add("busy");
+      region.setAttribute("aria-busy", "true");
       msg("model", `Fetching ${model.id}…`, "on");
     } else if (e.type === "progress") {
       bar.style.transform = `scaleX(${e.loaded / e.total})`;
       $('[data-msg="model"]', box).textContent = `Fetching ${model.id}: ${fmt(e.loaded / 1e6, 1)} of ${fmt(e.total / 1e6, 1)} MB`;
     } else if (e.type === "error") {
+      region.removeAttribute("aria-busy");
       msg("model", `The model did not load: ${e.error.message}`, "bad");
       load.disabled = false;
       gate.classList.remove("busy");
     } else {
+      region.removeAttribute("aria-busy");
       const r = e.result;
       meaning = true;
       modelId = r.id;

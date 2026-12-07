@@ -32,6 +32,10 @@ export const EXAMPLES: Record<CollectionId, Example[]> = {
   files: [],
 };
 
+/** A question the hero's console answers with exactly one result before the model is loaded: src/smoke.ts types it
+ * to see "1 result", and src/live.test.ts holds the count. */
+export const HERO_ONE = "idf";
+
 /** A board row: the ranks are the engine's, at the board's limit (null: not in that list). */
 export interface Row extends Example {
   keyword: number | null;

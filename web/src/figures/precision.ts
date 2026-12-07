@@ -68,11 +68,17 @@ export default function mount(root: HTMLElement) {
   const built = JSON.parse($("[data-answers]", root).textContent!) as Precision[];
   const input = $<HTMLInputElement>("input[data-q]", root);
   const list = $("[data-rows]", root);
-  const state = $("[data-state] .now", root);
+  // The status line is a live region. While the model downloads, and until this figure's first ranking with it is
+  // up, it is busy: a screen reader hears where that ended, not every tenth of a megabyte on the way.
+  const region = $("[data-state]", root);
+  const busy = (on: boolean) => (on ? region.setAttribute("aria-busy", "true") : region.removeAttribute("aria-busy"));
+  const state = $(".now", region);
   const load = $<HTMLButtonElement>("[data-load]", root);
   const name = $("[data-asked]", root);
   let ask: Ask | null = null;
   let asked = 0;
+  /** The model is loaded and the standard library is being indexed for it: the latest question is ranked after. */
+  let indexing = false;
   const draw = (p: Precision) => {
     list.innerHTML = rows(p);
     name.textContent = p.q;
@@ -82,10 +88,8 @@ export default function mount(root: HTMLElement) {
     const mine = ++asked;
     if (!ask) {
       const b = built.find((x) => x.q === q);
-      if (b) {
-        draw(b);
-        state.textContent = STATE.built;
-      } else state.textContent = STATE.ask;
+      if (b) draw(b);
+      state.textContent = indexing ? STATE.index : b ? STATE.built : STATE.ask;
       return;
     }
     if (!q) return;
@@ -112,24 +116,32 @@ export default function mount(root: HTMLElement) {
   // The model is the page's: loaded here or in the live demo, it serves both.
   load.addEventListener("click", () => void loadModel().catch(() => {}));
   onModel((e) => {
-    if (e.type === "start") load.disabled = true;
-    else if (e.type === "progress") state.textContent = STATE.fetch(e.loaded, e.total);
+    if (e.type === "start") {
+      load.disabled = true;
+      busy(true);
+    } else if (e.type === "progress") state.textContent = STATE.fetch(e.loaded, e.total);
     else if (e.type === "error") {
       load.disabled = false;
       state.textContent = STATE.failed(e.error);
+      busy(false);
     }
   });
   void model.then(async () => {
     load.hidden = true;
+    indexing = true;
+    busy(true);
     state.textContent = STATE.index;
     try {
       const a = await ready;
       await collection(PRECISION_COLLECTION);
       ask = a;
     } catch (error) {
+      indexing = false;
       state.textContent = STATE.failed(error as Error);
-      return;
+      return busy(false);
     }
+    indexing = false;
     await run();
+    busy(false);
   });
 }

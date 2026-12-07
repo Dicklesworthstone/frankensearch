@@ -79,6 +79,8 @@ export default function mount(root: HTMLElement) {
   const { lexical, semantic } = lists(docs);
   const list = $("[data-merged]", root);
   const said = $("[data-readout]", root);
+  /** What the readout says: the build's, at first. */
+  let reading = said.innerHTML;
   const by = $("[data-by] .now", root);
   const rows = new Map($$("li", list).map((li) => [li.dataset.key!, li]));
   let shown = [...rows.keys()];
@@ -107,7 +109,10 @@ export default function mount(root: HTMLElement) {
         });
       shown = next;
     }
-    said.innerHTML = readout(ranked, k);
+    // The readout is a live region: it is written only when it says something new. The engine's first merge, made as
+    // the figure mounts (well before it is in view), says what the build's did, and a screen reader would hear it.
+    const text = readout(ranked, k);
+    if (text !== reading) said.innerHTML = reading = text;
     by.innerHTML = merger(ms);
   };
 

@@ -6,6 +6,7 @@
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { chromium, type Page } from "playwright-core";
+import { HERO_ONE } from "./client/examples";
 
 const root = resolve(import.meta.dir, "..");
 const out = join(root, "out");
@@ -39,6 +40,20 @@ for (const size of sizes) {
   });
   for (const path of ["/", "/docs/", "/nope/"]) {
     const page = await context.newPage();
+    // What the page's live regions say, region by region, unless the region is busy (a screen reader waits then).
+    // Counted from the start, so a figure that speaks as it mounts, unasked, is caught too.
+    await page.addInitScript(() => {
+      const said: Record<string, number> = ((window as unknown as { said: Record<string, number> }).said = {});
+      addEventListener("DOMContentLoaded", () => {
+        for (const el of document.querySelectorAll("[aria-live]:not([aria-live=off]), [role=status]")) {
+          const name = el.closest("[data-fig]")?.getAttribute("data-fig") + " " + (el.getAttribute("class") ?? "");
+          new MutationObserver(() => {
+            if (!el.closest("[aria-busy=true]")) said[name] = (said[name] ?? 0) + 1;
+          }).observe(el, { childList: true, characterData: true, subtree: true });
+        }
+      });
+    });
+    const spoken = () => page.evaluate(() => ({ ...(window as unknown as { said: Record<string, number> }).said }));
     page.on("console", (m) => {
       if (m.type() === "error" && !(path === "/nope/" && /404/.test(m.text()))) problems.push(`${size.name} ${path}: ${m.text()}`);
     });
@@ -59,6 +74,8 @@ for (const size of sizes) {
         .filter((f) => f.dataset.fig && !("ready" in f.dataset) && !f.querySelector(".noscript"))
         .map((f) => f.dataset.fig),
       broken: [...document.querySelectorAll(".noscript")].length,
+      // The precision figure's question box, beside its load button: room for a question, not a few letters.
+      precisionBox: document.querySelector("#fig-precision input[data-q]")?.getBoundingClientRect().width ?? null,
       wide: [...document.querySelectorAll<HTMLElement>("body *")]
         .filter((el) => {
           const r = el.getBoundingClientRect();
@@ -77,30 +94,41 @@ for (const size of sizes) {
         .catch(() => -1);
       if (engine <= 0) problems.push(`${size.name} /: the live engine did not start or returned nothing`);
       if (size.name === "desktop" && engine > 0) {
+        // The engine has merged the fusion figure's lists again as it mounted, unasked: its live readout said nothing.
+        const readout = (await spoken())["fuse readout"];
+        if (readout) problems.push(`desktop /: the fusion figure's readout spoke ${readout} time(s) before K moved`);
+        const before = await spoken();
         await page.locator("#fig-live [data-load]").click();
         const meaning = await page
           .waitForSelector("#fig-live .live-cols.meaning", { timeout: 60000 })
           .then(() => page.locator('#fig-live [data-col="semantic"] li[data-id]').count())
           .catch(() => -1);
         if (meaning <= 0) problems.push("desktop /: the meaning model did not load or returned nothing");
-        // The other figures share that engine and that model: each now answers from this browser.
-        for (const [fig, sel] of [
-          ["fuse", "#fig-fuse [data-by] .now"],
-          ["identity", "#fig-identity [data-by] .now"],
-          ["precision", "#fig-precision [data-state] .now"],
+        // The other figures share that engine and that model: each now answers from this browser. (The precision
+        // figure's "Indexing … in your browser" is not an answer.)
+        for (const [fig, sel, answer] of [
+          ["fuse", "#fig-fuse [data-by] .now", /in your browser/],
+          ["identity", "#fig-identity [data-by] .now", /in your browser/],
+          ["precision", "#fig-precision [data-state] .now", /^Ranked .* in your browser/],
         ] as const) {
           const answered = await page
-            .waitForFunction((s) => /in your browser/.test(document.querySelector(s)?.textContent ?? ""), sel, { timeout: 30000 })
+            .waitForFunction(([s, a]) => new RegExp(a).test(document.querySelector(s)?.textContent ?? ""), [sel, answer.source] as const, { timeout: 30000 })
             .then(() => true)
             .catch(() => false);
           if (!answered) problems.push(`desktop /: the ${fig} figure did not answer from the page's engine`);
         }
+        // The model's download (31 MB, in some hundreds of pieces) is told once in each live region, when it ends: not
+        // piece by piece.
+        const after = await spoken();
+        for (const [region, n] of Object.entries(after))
+          if (n - (before[region] ?? 0) > 6) problems.push(`desktop /: the "${region}" live region spoke ${n - (before[region] ?? 0)} times while the model loaded`);
       }
     }
     const notStarted = report.waiting.filter((f) => dynamic.includes(f!));
     if (report.overflow > 0) problems.push(`${size.name} ${path}: scrolls sideways by ${report.overflow}px (${report.wide.join(", ")})`);
     if (notStarted.length) problems.push(`${size.name} ${path}: figures not started: ${notStarted.join(", ")}`);
     if (report.broken) problems.push(`${size.name} ${path}: ${report.broken} figure(s) failed`);
+    if (report.precisionBox !== null && report.precisionBox < 100) problems.push(`${size.name} ${path}: the precision figure's question box is ${Math.round(report.precisionBox)} px wide`);
     if (shots) {
       const dir = join(shots, size.name);
       mkdirSync(dir, { recursive: true });
@@ -150,12 +178,25 @@ for (const size of [sizes[2]!, sizes[0]!]) {
   if (!lit) said(`a typed question lit no files ("${await hero.locator('[data-tally="moved"]').innerText()}")`);
   else if (!/in your browser/.test(await hero.locator('[data-tally="moved"]').innerText())) said("the answer does not say it ran in the browser");
   if (lit && !(await hero.locator("[data-add-meaning]").isVisible())) said("the console does not offer to add meaning");
+  // One result is "1 result" (src/live.test.ts holds that this question has exactly one before the model).
+  await box.fill(HERO_ONE);
+  const tally = () => hero.locator(".tally").evaluate((el) => el.textContent!.replace(/\s+/g, " ").trim());
+  const one = await page
+    .waitForFunction(() => document.querySelector('.hero [data-tally="results"]')?.textContent === "1", null, { timeout: 10000 })
+    .then(tally)
+    .catch(tally);
+  if (!/^1 result (?!s)/.test(one)) said(`a question with one answer reads "${one}"`);
   await box.press("Escape");
   const back = await page
     .waitForFunction(() => document.querySelector(".hero")?.getAttribute("data-phase") !== "live" && !!document.querySelector('.hero [data-seg="query"] [aria-pressed="true"]'), null, { timeout: 10000 })
     .then(() => true)
     .catch(() => false);
   if (!back) said("Escape did not go back to the replays");
+  // Back at the replays, the console says what a replay found, not what the reader's question did.
+  else {
+    const now = `${await tally()} | ${(await hero.locator(".tallykeys b").allInnerTexts()).join(" ")}`;
+    if (/browser|question|engine|meaning|Nothing|…|–/.test(now)) said(`back at the replays, the console still reads "${now}"`);
+  }
   await context.close();
 }
 
@@ -179,6 +220,27 @@ for (const size of [sizes[2]!, sizes[0]!]) {
     problems.push(`live demo: a worker that did not load left "${await said(page)}"`);
   await page.locator('#fig-live [data-seg="collection"] [data-v="std"]').click();
   if (!/did not start/.test(await said(page))) problems.push(`live demo: after a failed start, the standard library says "${await said(page)}"`);
+  // A file picked then is not read, and the demo says so instead of reading it forever.
+  await page.locator('#fig-live [data-seg="collection"] [data-v="files"]').click();
+  await page.setInputFiles('#fig-live [data-pick-input="files"]', [{ name: "notes.md", mimeType: "text/markdown", buffer: Buffer.from("The lighthouse keeper logs every ship.") }]);
+  if (!(await page.waitForFunction((sel) => /did not load/.test(document.querySelector(sel)!.textContent!), engineLine, { timeout: 10000 }).catch(() => null)))
+    problems.push(`live demo: a file picked after a failed start left "${await said(page)}"`);
+  await page.close();
+
+  // The engine's WebAssembly does not load: the model, asked for after that, fails at once instead of downloading
+  // in full first.
+  page = await open((p) => p.route(/\/assets\/engine-[^/]+\.wasm$/, (r) => r.fulfill({ status: 404, body: "" })));
+  const fetched: string[] = [];
+  page.on("request", (r) => /\/models\//.test(r.url()) && fetched.push(r.url()));
+  await page.waitForSelector('#fig-live [data-stage="engine"].bad', { timeout: 15000 }).catch(() => null);
+  await page.locator("#fig-precision").scrollIntoViewIfNeeded();
+  await page.waitForSelector("#fig-precision[data-ready]", { timeout: 15000 });
+  await page.locator("#fig-precision [data-load]").click();
+  const refused = await page
+    .waitForFunction(() => /did not run/.test(document.querySelector("#fig-precision [data-state] .now")!.textContent!), null, { timeout: 15000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!refused || fetched.length) problems.push(`live demo: with no engine, the model ${refused ? "failed" : "did not fail"} after fetching ${fetched.length} file(s)`);
   await page.close();
 
   // The model arrives before the engine has started (a cached model, a new engine): it waits for the engine.
@@ -207,6 +269,29 @@ for (const size of [sizes[2]!, sizes[0]!]) {
   await page.locator("#fig-live [data-input]").fill("lighthouse");
   if (!(await page.waitForSelector('#fig-live [data-col="fused"] li[data-id]', { timeout: 15000 }).catch(() => null)))
     problems.push("live demo: the files read first were no longer searchable");
+  await page.close();
+
+  // The precision figure, with the model in and the standard library still on its way: a question asked then waits
+  // for the library, and the figure does not ask for the model it has just loaded.
+  page = await open((p) =>
+    p.route(/\/assets\/std-[^/]+\.json$/, async (r) => {
+      await Bun.sleep(3000);
+      await r.continue();
+    }),
+  );
+  await page.locator("#fig-precision").scrollIntoViewIfNeeded();
+  await page.waitForSelector("#fig-precision[data-ready]", { timeout: 15000 });
+  await page.locator("#fig-precision [data-load]").click();
+  await page.waitForSelector("#fig-precision [data-load][hidden]", { state: "attached", timeout: 60000 });
+  await page.locator("#fig-precision input[data-q]").fill("sort a list by one field");
+  await page.waitForTimeout(300);
+  const precision = await page.locator("#fig-precision [data-state] .now").innerText();
+  if (!/^Indexing/.test(precision)) problems.push(`precision: a question asked while the library was indexed read "${precision}"`);
+  const ranked = await page
+    .waitForFunction(() => /^Ranked/.test(document.querySelector("#fig-precision [data-state] .now")!.textContent!) && document.querySelector("#fig-precision [data-asked]")!.textContent === "sort a list by one field", null, { timeout: 30000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!ranked) problems.push("precision: the question asked while the library was indexed was not ranked once it was");
   await context.close();
 }
 await browser.close();
