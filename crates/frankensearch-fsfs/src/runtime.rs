@@ -16493,12 +16493,8 @@ impl FsfsRuntime {
         let lexical_start = Instant::now();
         // One complete membership census constrains every retrieval lane
         // before candidate cutoffs, including a separate lexical OR branch.
-        let excluded_doc_ids = Self::query_exclusions(
-            cx,
-            resources.lexical_index.as_ref(),
-            &parsed_query,
-            lexical_doc_count.unwrap_or(0),
-        )?;
+        let excluded_doc_ids =
+            Self::query_exclusions(cx, resources.lexical_index.as_ref(), &parsed_query)?;
         let lexical_budget =
             if matches!(mode, SearchExecutionMode::LexicalOnly) && filter_expr.is_none() {
                 planning_limit.saturating_mul(2).max(planning_limit)
@@ -27664,12 +27660,8 @@ impl FsfsRuntime {
                         zero_signal: Some(ZeroSignalReason::CallerRequestedZeroK),
                     });
                 }
-                let excluded = Self::query_exclusions(
-                    cx,
-                    resources.lexical_index.as_ref(),
-                    &parsed,
-                    lexical_stats.map_or(0, |stats| stats.live_docs),
-                )?;
+                let excluded =
+                    Self::query_exclusions(cx, resources.lexical_index.as_ref(), &parsed)?;
                 self.quality_candidates(
                     cx,
                     resources,
@@ -28007,7 +27999,6 @@ impl FsfsRuntime {
         cx: &Cx,
         lexical: Option<&QuillSearchIndex>,
         parsed: &ParsedQuery,
-        live_docs: usize,
     ) -> SearchResult<Option<Arc<HashSet<String>>>> {
         Self::validate_query_exclusions(parsed, lexical.is_some())?;
         let Some(lexical) = lexical.filter(|_| parsed.has_negations()) else {
@@ -28038,10 +28029,29 @@ impl FsfsRuntime {
                         .to_owned(),
             });
         }
-        let hits = lexical.search_doc_ids(cx, &excluded, live_docs.max(1))?;
-        Ok(Some(Arc::new(
-            hits.iter().map(|hit| hit.document_id.clone()).collect(),
-        )))
+        // Exclusions need complete membership, independent of a ranked window or
+        // document count sampled before refresh. Resolve IDs on the same pin.
+        let session = lexical.pin_search(cx)?;
+        let matches = session.collect_docids(cx, &excluded)?;
+        let mut ids = HashSet::new();
+        ids.try_reserve(matches.len())
+            .map_err(|source| SearchError::SubsystemError {
+                subsystem: "fsfs.search.exclusions",
+                source: Box::new(source),
+            })?;
+        for chunk in matches.chunks(256) {
+            Self::exclusion_membership_checkpoint(cx)?;
+            for &global_docid in chunk {
+                let id = session.materialize_document_id(global_docid).ok_or_else(|| {
+                    QuillIndexError::from(frankensearch_quill::argus::ArgusError::MissingExternalDocId {
+                        global_docid,
+                    })
+                })?;
+                ids.insert(id.to_string());
+            }
+        }
+        Self::exclusion_membership_checkpoint(cx)?;
+        Ok(Some(Arc::new(ids)))
     }
 
     /// The mirror of the fast-candidate completion in [`Self::quality_candidates`]:
@@ -50864,6 +50874,44 @@ mod tests {
     }
 
     #[test]
+    fn exclusion_census_includes_every_match_after_reader_refresh() {
+        run_on_runtime_task(|cx| async move {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("lexical");
+            let writer = create_test_quill(&cx, &path).await;
+            writer
+                .index_document(&cx, &IndexableDocument::new("first", "sensitive"))
+                .await
+                .unwrap();
+            writer.commit(&cx).await.unwrap();
+            let reader = QuillSearchIndex::open(&cx, &path, QuillConfig::default())
+                .await
+                .unwrap();
+            let previous_count = usize::try_from(reader.doc_count().unwrap()).unwrap();
+            let parsed = super::ParsedQuery::parse("needle -sensitive");
+            for (id, text) in [("second", "sensitive"), ("third", "sensitive"), ("safe", "needle")] {
+                writer
+                    .index_document(&cx, &IndexableDocument::new(id, text))
+                    .await
+                    .unwrap();
+            }
+            writer.commit(&cx).await.unwrap();
+            assert!(reader.refresh(&cx).await.unwrap());
+            assert_eq!(
+                reader.search_doc_ids(&cx, "sensitive", previous_count).unwrap().len(),
+                1
+            );
+            let excluded = FsfsRuntime::query_exclusions(&cx, Some(&reader), &parsed)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                *excluded,
+                ["first", "second", "third"].into_iter().map(str::to_owned).collect()
+            );
+        });
+    }
+
+    #[test]
     fn escaped_phrase_exclusions_preserve_quill_matches_through_query_expansion() {
         run_on_runtime_task(|cx| async move {
             let temp = tempfile::tempdir().unwrap();
@@ -50895,7 +50943,7 @@ mod tests {
                 original.negative_phrases,
                 [r#"alpha "quoted" beta"#, r"gamma path\"],
             );
-            let excluded = FsfsRuntime::query_exclusions(&cx, Some(&lexical), &original, 7)
+            let excluded = FsfsRuntime::query_exclusions(&cx, Some(&lexical), &original)
                 .unwrap()
                 .expect("two explicit phrase exclusions");
             assert_eq!(excluded.len(), 2, "{excluded:?}");
@@ -50921,7 +50969,7 @@ mod tests {
             assert_eq!(reparsed.negative_terms, original.negative_terms);
             assert_eq!(reparsed.negative_phrases, original.negative_phrases);
             let expanded_excluded =
-                FsfsRuntime::query_exclusions(&cx, Some(&lexical), &reparsed, 7)
+                FsfsRuntime::query_exclusions(&cx, Some(&lexical), &reparsed)
                     .unwrap()
                     .expect("expanded query keeps its exclusions");
             assert_eq!(expanded_excluded, excluded);
@@ -50968,7 +51016,7 @@ mod tests {
                 ] {
                     let normalized = FsfsRuntime::normalize_search_query(&query);
                     let parsed = super::ParsedQuery::parse(&normalized);
-                    let excluded = FsfsRuntime::query_exclusions(&cx, Some(&lexical), &parsed, 4)
+                    let excluded = FsfsRuntime::query_exclusions(&cx, Some(&lexical), &parsed)
                         .unwrap()
                         .expect("explicit exclusion");
                     assert_eq!(
