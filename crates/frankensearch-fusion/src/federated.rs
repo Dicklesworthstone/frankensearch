@@ -611,9 +611,11 @@ impl FederatedSearcher {
         .await
     }
 
-    /// Search each participating shard with the same request-level semantic mode.
+    /// Search each participating shard with the same request-level retrieval mode.
     /// The filter and text providers receive the shard name. Fast-only and quality-only
     /// requests admit the selected producer on each shard even when no hits are requested.
+    /// Lexical-only requests use each shard's lexical reader and preserve its BM25 ordering
+    /// before federated fusion. A missing or failing required reader is a shard failure.
     /// The configured coverage policy governs shard failures.
     ///
     /// # Errors

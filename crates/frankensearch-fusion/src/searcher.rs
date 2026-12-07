@@ -89,12 +89,15 @@ struct NormalizedExclusions {
     phrases: Vec<String>,
 }
 
-/// Select the semantic tiers for a single request on a shared searcher.
+/// Select the retrieval backend or semantic tiers for a single request on a shared searcher.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SearchExecutionMode {
     /// Retrieve initial fast candidates and refine when the configured quality policy permits.
     #[default]
     Progressive,
+    /// Return the lexical backend's ranked matches, with its query syntax and scores.
+    /// Semantic producers, vector indexes and final rerankers are unused.
+    LexicalOnly,
     /// Retrieve fast candidates without admitting the quality producer or running refinement.
     FastOnly,
     /// Retrieve directly from the quality tier, including documents absent from the fast tier.
@@ -1760,10 +1763,12 @@ impl TwoTierSearcher {
         .await
     }
 
-    /// Run a request in the selected semantic tier(s) with an optional document filter.
+    /// Run a request in the selected retrieval mode with an optional document filter.
     /// Fast-only requests admit only the fast producer, including for empty queries
     /// and zero limits. The chosen mode leaves this searcher's configuration intact.
-    /// Lexical retrieval, exclusions and optional final ranking apply in all modes.
+    /// Lexical-only requests require a lexical reader, use its query parser, and publish
+    /// a single Initial phase with its original scores. Filters apply before the result
+    /// cutoff. Lexical-only requests never call the document text provider or a reranker.
     ///
     /// # Errors
     ///
@@ -1810,6 +1815,14 @@ impl TwoTierSearcher {
         request_filter: &mut RequestFilter<'_>,
     ) -> SearchResult<TwoTierMetrics> {
         cancellation_checkpoint(cx, "search_admission")?;
+        let lexical_only = mode == SearchExecutionMode::LexicalOnly;
+        if lexical_only && self.lexical.is_none() {
+            return Err(SearchError::InvalidConfig {
+                field: "search.lexical".to_owned(),
+                value: "missing".to_owned(),
+                reason: "lexical-only retrieval requires a lexical reader".to_owned(),
+            });
+        }
         let mut metrics = TwoTierMetrics::default();
         let prepare_query_shape = || -> SearchResult<_> {
             let canonical = self.canonicalizer.canonicalize_query(query);
@@ -1840,7 +1853,11 @@ impl TwoTierSearcher {
 
         // Empty fast and progressive requests keep the same producer admission as real
         // retrieval without canonicalization or inference.
-        if mode != SearchExecutionMode::QualityOnly && (k == 0 || query.is_empty()) {
+        if matches!(
+            mode,
+            SearchExecutionMode::FastOnly | SearchExecutionMode::Progressive
+        ) && (k == 0 || query.is_empty())
+        {
             let admission = self.admit_semantic_query(cx, mode);
             cancellation_checkpoint(cx, "query_identity_admission")?;
             admission?;
@@ -1854,7 +1871,7 @@ impl TwoTierSearcher {
             return Ok(metrics);
         }
 
-        if self.mmr_config.enabled && self.mmr_config.candidate_pool > 1_000 {
+        if !lexical_only && self.mmr_config.enabled && self.mmr_config.candidate_pool > 1_000 {
             return Err(SearchError::InvalidConfig {
                 field: "mmr.candidate_pool".to_owned(),
                 value: self.mmr_config.candidate_pool.to_string(),
@@ -1863,14 +1880,27 @@ impl TwoTierSearcher {
         }
 
         // Reuse quality-only preflight without running text transforms twice.
-        let (canon_query, parsed_query) =
-            preparsed_quality_query.map_or_else(prepare_query_shape, Ok)?;
-        let lexical_complement = parsed_query.is_positive_empty() && parsed_query.has_negations();
+        let shape = if lexical_only {
+            None
+        } else {
+            Some(preparsed_quality_query.map_or_else(prepare_query_shape, Ok)?)
+        };
+        let canon_query = shape.as_ref().map_or(query, |(text, _)| text.as_str());
+        let parsed = shape.as_ref().map(|(_, parsed)| parsed);
+        let lexical_complement = parsed.is_some_and(|p| p.is_positive_empty() && p.has_negations());
+        let lexical_retrieval = lexical_only || lexical_complement;
         // Admit before the canonicalized-empty exit, inference, embedding
         // caches or vector/ANN reads. A lexical complement has no semantic
         // query and does not consult either producer.
-        let admitted = if lexical_complement {
-            cancellation_checkpoint(cx, "lexical_complement_admission")?;
+        let admitted = if lexical_retrieval {
+            cancellation_checkpoint(
+                cx,
+                if lexical_only {
+                    "lexical_only_admission"
+                } else {
+                    "lexical_complement_admission"
+                },
+            )?;
             None
         } else if mode == SearchExecutionMode::QualityOnly {
             quality_admission
@@ -1885,40 +1915,39 @@ impl TwoTierSearcher {
         let quality_enabled = admitted
             .as_ref()
             .is_some_and(|(_, identities)| identities.quality_enabled);
-        let normalized_exclusions = if parsed_query.has_negations() {
-            Some(NormalizedExclusions {
-                terms: parsed_query
-                    .negative_terms
-                    .iter()
-                    .map(|t| normalize_for_negation_match(t))
-                    .collect(),
-                phrases: parsed_query
-                    .negative_phrases
-                    .iter()
-                    .map(|p| normalize_for_negation_match(p))
-                    .collect(),
-            })
-        } else {
-            None
-        };
-        let semantic_query = if parsed_query.is_positive_empty() {
-            canon_query.as_str()
-        } else {
-            parsed_query.positive.as_str()
-        };
+        let normalized_exclusions =
+            parsed
+                .filter(|p| p.has_negations())
+                .map(|p| NormalizedExclusions {
+                    terms: p
+                        .negative_terms
+                        .iter()
+                        .map(|t| normalize_for_negation_match(t))
+                        .collect(),
+                    phrases: p
+                        .negative_phrases
+                        .iter()
+                        .map(|p| normalize_for_negation_match(p))
+                        .collect(),
+                });
+        let semantic_query = parsed
+            .filter(|p| !p.is_positive_empty())
+            .map_or(canon_query, |p| p.positive.as_str());
 
-        tracing::debug!(
-            included_terms = parsed_query.positive.split_whitespace().count(),
-            excluded_terms = parsed_query.negation_count(),
-            has_negations = parsed_query.has_negations(),
-            "query_parsed"
-        );
+        if let Some(parsed) = parsed {
+            tracing::debug!(
+                included_terms = parsed.positive.split_whitespace().count(),
+                excluded_terms = parsed.negation_count(),
+                has_negations = parsed.has_negations(),
+                "query_parsed"
+            );
+        }
 
         let query_class = QueryClass::classify(semantic_query);
         metrics.query_class = Some(query_class);
-        if !lexical_complement && mode != SearchExecutionMode::QualityOnly {
+        if !lexical_retrieval && mode != SearchExecutionMode::QualityOnly {
             metrics.fast_embedder_id = Some(self.fast_embedder.id().to_owned());
-        } else if !lexical_complement {
+        } else if !lexical_retrieval {
             metrics.quality_embedder_id = self.quality_embedder.as_ref().map(|e| e.id().to_owned());
         }
 
@@ -1939,7 +1968,7 @@ impl TwoTierSearcher {
         let mut lexical_source = self.lexical.as_deref();
         let pinned_lexical;
         if let Some(lexical) = lexical_source
-            && (request_filter.is_active() || normalized_exclusions.is_some())
+            && (lexical_only || request_filter.is_active() || normalized_exclusions.is_some())
         {
             let pin = frankensearch_core::with_cancellation(
                 cx,
@@ -1956,7 +1985,7 @@ impl TwoTierSearcher {
                 Ok(None) => {}
                 Err(error)
                     if request_filter.is_active()
-                        || lexical_complement
+                        || lexical_retrieval
                         || terminal_lexical_candidate_error(&error) =>
                 {
                     return Err(error);
@@ -2002,14 +2031,18 @@ impl TwoTierSearcher {
         // An explicitly requested final ranker needs its window even when
         // quality is unavailable, disabled, or later fails. Exclusion-only
         // lexical browsing retains its single-phase contract.
-        let final_ranking_enabled = !lexical_complement && self.final_ranking_enabled();
+        let final_ranking_enabled = !lexical_retrieval && self.final_ranking_enabled();
         let candidate_target = if quality_enabled || final_ranking_enabled {
             self.final_candidate_target(k)
         } else {
             k
         };
         let phase1_start = Instant::now();
-        let initial = if lexical_complement {
+        let initial = if lexical_only {
+            let lexical = lexical_source.expect("lexical-only request admitted its reader");
+            self.run_lexical_only(cx, query, k, lexical, &mut metrics, request_filter)
+                .await
+        } else if lexical_complement {
             self.run_lexical_complement(
                 cx,
                 query,
@@ -2084,7 +2117,9 @@ impl TwoTierSearcher {
             Err(error @ SearchError::Cancelled { .. }) => Err(error),
             outcome => cancellation_checkpoint(
                 cx,
-                if mode == SearchExecutionMode::QualityOnly {
+                if lexical_only {
+                    "lexical_result_to_publish"
+                } else if mode == SearchExecutionMode::QualityOnly {
                     "quality_initial_to_publish"
                 } else {
                     "fast_result_to_publish"
@@ -2167,7 +2202,7 @@ impl TwoTierSearcher {
             },
         });
         self.export_search_metrics(
-            if lexical_complement {
+            if lexical_retrieval {
                 SearchMode::Lexical
             } else if mode == SearchExecutionMode::QualityOnly {
                 if self.lexical.is_some() {
@@ -2187,7 +2222,9 @@ impl TwoTierSearcher {
         // Initial has been delivered. Either callback may cancel the
         // remaining work without discarding the published retrieval metrics.
         if let Err(error) = cx.checkpoint() {
-            let phase = if mode == SearchExecutionMode::QualityOnly {
+            let phase = if lexical_only {
+                "lexical_initial_to_completion"
+            } else if mode == SearchExecutionMode::QualityOnly {
                 "initial_to_rerank"
             } else {
                 "initial_to_quality"
@@ -2948,7 +2985,7 @@ impl TwoTierSearcher {
         .await
     }
 
-    /// Collect the last successful phase of a request in the selected semantic tier(s).
+    /// Collect the last successful phase of a request in the selected retrieval mode.
     ///
     /// # Errors
     ///
@@ -2977,6 +3014,48 @@ impl TwoTierSearcher {
             })
             .await?;
         Ok((best_results, metrics))
+    }
+
+    /// Execute the backend's query language without embedding, vector fusion or reranking.
+    async fn run_lexical_only(
+        &self,
+        cx: &Cx,
+        query: &str,
+        k: usize,
+        lexical: &dyn LexicalRead,
+        metrics: &mut TwoTierMetrics,
+        request_filter: &mut RequestFilter<'_>,
+    ) -> SearchResult<Phase1Outcome> {
+        let started = Instant::now();
+        let normalized = frankensearch_core::parsed_query::normalize_query_negations(query);
+        let query = lexical.query_text(&normalized);
+        let batch = frankensearch_core::with_cancellation(
+            cx,
+            "lexical_only_search",
+            lexical.search_candidates(cx, &query, k),
+        )
+        .await?;
+        let batch = if request_filter.is_active() {
+            request_filter
+                .refill_lexical(cx, lexical, &query, k, batch, |_| Ok(true))
+                .await?
+        } else {
+            batch
+        };
+        metrics.lexical_search_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let (results, context) = batch.into_parts();
+        let results = self
+            .lexical_results_for_direct_return(
+                cx,
+                &results,
+                context.as_ref(),
+                metrics,
+                Some(lexical),
+                request_filter.is_active(),
+            )
+            .await?;
+        metrics.skip_reason = Some("lexical_only".to_owned());
+        Ok(Phase1Outcome::without_pools(results))
     }
 
     /// Browse only the lexical corpus, keeping the scoring pin through winner
@@ -18739,6 +18818,164 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn lexical_only_admits_the_reader_and_preserves_deferred_scores_and_metadata() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let (_dir, index) = build_test_index_with_quality(4);
+            let searcher = quality_only_test_searcher(
+                index,
+                Arc::new(UnrequestedFastEmbedder),
+                TwoTierConfig::default(),
+            )
+            .with_mmr_config(MmrConfig {
+                enabled: true,
+                candidate_pool: 1_001,
+                ..MmrConfig::default()
+            });
+            let mode = SearchExecutionMode::LexicalOnly;
+            for (query, k) in [("example", 1), ("", 3), ("example", 0)] {
+                let error = searcher
+                    .search_collect_with_mode(&cx, query, k, mode, None, |_| {
+                        panic!("unexpected text lookup")
+                    })
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(error, SearchError::InvalidConfig { field, .. } if field == "search.lexical")
+                );
+            }
+            let reader = Arc::new(RetainedMetadataLexical::default());
+            let searcher = searcher.with_lexical(reader.clone());
+            for (query, k) in [("", 3), ("example", 0)] {
+                let (hits, metrics) = searcher
+                    .search_collect_with_mode(&cx, query, k, mode, None, |_| {
+                        panic!("unexpected text lookup")
+                    })
+                    .await
+                    .unwrap();
+                assert!(hits.is_empty());
+                assert!(metrics.fast_embedder_id.is_none());
+            }
+            assert_eq!(reader.searches.load(Ordering::Relaxed), 0);
+            let query = r#"id:"a  b" OR title:"second title" not "red flag""#;
+            let mut phases = 0;
+            let metrics = searcher
+                .search_with_mode(
+                    &cx,
+                    query,
+                    2,
+                    mode,
+                    None,
+                    |_| panic!("unexpected text lookup"),
+                    |phase| {
+                        phases += 1;
+                        let SearchPhase::Initial {
+                            results, metrics, ..
+                        } = phase
+                        else {
+                            panic!("keyword retrieval published an unexpected phase")
+                        };
+                        assert_eq!(results.len(), 2);
+                        assert_eq!(results[0].doc_id, "lex-00");
+                        assert_eq!(results[0].score.to_bits(), 18.0_f32.to_bits());
+                        assert_eq!(results[0].lexical_score, Some(18.0));
+                        assert_eq!(results[0].source, ScoreSource::Lexical);
+                        assert!(results.iter().all(|hit| hit.metadata.is_some()
+                            && hit.fast_score.is_none()
+                            && hit.quality_score.is_none()
+                            && hit.rerank_score.is_none()));
+                        assert!(metrics.embedder_id.is_empty());
+                        assert_eq!(metrics.vectors_searched, 0);
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(phases, 1);
+            assert_eq!(
+                &*reader.queries.lock().unwrap(),
+                &[r#"id:"a  b" OR title:"second title" NOT "red flag""#]
+            );
+            assert_eq!(metrics.skip_reason.as_deref(), Some("lexical_only"));
+            assert_eq!(metrics.lexical_candidates, 2);
+            assert_eq!(metrics.semantic_candidates, 0);
+            assert_eq!(metrics.hash_control_candidates, 0);
+            assert!(metrics.fast_embedder_id.is_none() && metrics.quality_embedder_id.is_none());
+            assert!(metrics.coverage.is_none());
+        });
+    }
+
+    #[cfg(feature = "quill")]
+    #[test]
+    fn lexical_only_quill_preserves_field_syntax_raw_scores_and_filtered_tail() {
+        use frankensearch_core::traits::LexicalWrite;
+        use frankensearch_quill::{QuillConfig, QuillIndex};
+
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let directory = tempfile::tempdir().unwrap();
+            let reader = Arc::new(
+                QuillIndex::create(&cx, directory.path(), QuillConfig::default())
+                    .await
+                    .unwrap(),
+            );
+            let docs = complement_fixture_documents();
+            LexicalWrite::index_documents(reader.as_ref(), &cx, &docs)
+                .await
+                .unwrap();
+            LexicalWrite::commit(reader.as_ref(), &cx).await.unwrap();
+            let (_dir, index) = build_test_index_with_quality(4);
+            let searcher = quality_only_test_searcher(
+                index,
+                Arc::new(UnrequestedFastEmbedder),
+                TwoTierConfig::default(),
+            )
+            .with_lexical(reader.clone());
+            let query = r#"id:"tail-a" OR id:"tail-b""#;
+            let direct = LexicalRead::search(reader.as_ref(), &cx, query, docs.len())
+                .await
+                .unwrap();
+            let (hits, _) = searcher
+                .search_collect_with_mode(
+                    &cx,
+                    query,
+                    5,
+                    SearchExecutionMode::LexicalOnly,
+                    None,
+                    |_| panic!("unexpected text lookup"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits.len(), direct.len());
+            for (hit, expected) in hits.iter().zip(direct) {
+                assert_eq!(hit.doc_id, expected.doc_id);
+                assert_eq!(hit.score.to_bits(), expected.score.to_bits());
+                assert_eq!(hit.metadata, expected.metadata);
+            }
+            let ordered = LexicalRead::search(reader.as_ref(), &cx, "common", docs.len())
+                .await
+                .unwrap();
+            let expected = ordered.last().unwrap();
+            let filter = AsyncTestFilter(|id: &str, metadata: Option<&serde_json::Value>| {
+                id == expected.doc_id.as_str() && metadata == expected.metadata.as_deref()
+            });
+            let (hits, _) = searcher
+                .search_collect_with_mode(
+                    &cx,
+                    "common",
+                    1,
+                    SearchExecutionMode::LexicalOnly,
+                    Some(&filter),
+                    |_| panic!("unexpected text lookup"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].doc_id, expected.doc_id);
+            assert_eq!(hits[0].score.to_bits(), expected.score.to_bits());
+            assert_eq!(hits[0].metadata, expected.metadata);
+        });
     }
 
     #[cfg(any(feature = "quill", feature = "tantivy-bench"))]
