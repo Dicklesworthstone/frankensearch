@@ -303,6 +303,17 @@ fn authority_diagnostics_use_exact_history_and_total_image_budget() {
                     "the history anchor is charged to the aggregate budget"
                 );
             }
+            let mut export = diagnostic_runtime(&fixture, CliCommand::Export);
+            export.cli_input.overrides.limit = Some(1);
+            export.cli_input.authority_export_after_id = Some("quality-leadeq".into());
+            let mut page = Vec::new();
+            assert!(export.run_authority_export_with_writer(&cx, &mut page).await.is_err());
+            assert!(page.is_empty());
+            export.cli_input.authority_current_receipt = Some(head_path.clone());
+            export.run_authority_export_with_writer(&cx, &mut page).await.unwrap();
+            let original: serde_json::Value = serde_json::from_slice(&page).unwrap();
+            assert_eq!(original["id"], "quality-leader");
+            assert_eq!(original["metadata"]["version"], "original");
             let mut fetch = diagnostic_runtime(&fixture, CliCommand::Fetch);
             fetch.cli_input.authority_fetch =
                 Some(NativeSourceWindow::new("quality-leader".to_owned(), 0, 64, true).unwrap());
@@ -508,6 +519,25 @@ fn authority_diagnostics_refuse_invalid_inputs_corruption_and_cancellation_witho
             serde_json::json!(expected_documents)
         );
         assert_eq!(file_bytes(&fixture.root_path), corrupt);
+
+        // Recover the same originals in resumable ID order with the derived
+        // vector damaged. Each request can afford only its own encoded row.
+        let mut ordered = expected_documents.iter().collect::<Vec<_>>();
+        ordered.sort_by(|left, right| left.id.cmp(&right.id));
+        let mut paged = export.clone();
+        paged.cli_input.overrides.limit = Some(1);
+        for document in ordered {
+            let row = serde_json::to_vec(document).unwrap();
+            paged.cli_input.authority_max_source_bytes = Some(row.len() + 1);
+            output.clear();
+            paged.run_authority_export_with_writer(&cx, &mut output).await.unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&output).unwrap(),
+                       serde_json::json!(document));
+            paged.cli_input.authority_export_after_id = Some(document.id.clone());
+        }
+        output.clear();
+        paged.run_authority_export_with_writer(&cx, &mut output).await.unwrap();
+        assert!(output.is_empty());
 
         let expected = expected_documents
             .iter()

@@ -407,10 +407,16 @@ impl FsfsRuntime {
             .authority_max_source_bytes
             .unwrap_or(DEFAULT_SOURCE_BYTES)
             .min(NATIVE_INVENTORY_MAX_BYTES);
+        let after = self.cli_input.authority_export_after_id.clone();
+        let page_limit = self.cli_input.overrides.limit.or_else(|| {
+            after
+                .as_ref()
+                .map(|_| crate::adapters::cli::MAX_EXPORT_PAGE_DOCUMENTS)
+        });
         let context = cx.clone();
         let export = move || {
             let receipt = NativeGenerationReceipt::read(&path)?;
-            if receipt.documents > NATIVE_INVENTORY_MAX_DOCUMENTS {
+            if page_limit.is_none() && receipt.documents > NATIVE_INVENTORY_MAX_DOCUMENTS {
                 return Err(inventory_export_error(
                     "source exceeds the inventory document limit",
                 ));
@@ -418,7 +424,13 @@ impl FsfsRuntime {
             let documents = if current.is_some() {
                 let (_root, snapshot) =
                     receipt.open_read_selection(&context, current.as_deref(), max_image_bytes)?;
-                snapshot.source_documents(&context, max_source_bytes)?
+                if let Some(limit) = page_limit {
+                    snapshot.source_document_page(&context, after.as_deref(), limit, max_source_bytes)?
+                } else {
+                    snapshot.source_documents(&context, max_source_bytes)?
+                }
+            } else if let Some(limit) = page_limit {
+                receipt.export_current_source_page(&context, after.as_deref(), limit, max_image_bytes, max_source_bytes)?
             } else {
                 receipt.export_current_source_documents(
                     &context,

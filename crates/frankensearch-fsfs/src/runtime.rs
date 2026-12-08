@@ -30944,7 +30944,7 @@ Commands:
   download-models [model]   Download/verify embedding models
                             --verify-loader checks files and opens the exact model offline
   doctor                    Run local health checks
-  export --authority-receipt PATH  Write the complete retained source as JSONL
+  export --authority-receipt PATH  Write retained source documents as JSONL
   fetch --authority-receipt PATH --doc-id ID  Read a retained document window
   tui [--quality-only]      Search interactively; quality-only uses its independent tier
   recover [options]         Inspect, prepare, restore or repair a receipted generation (see recover --help)
@@ -30980,6 +30980,9 @@ Search flags: --limit/-l <n|all> --filter \"lang:rust glob:src/** -path:generate
               --recover-source DIR --index-dir STORE always rebuilds locally, verifies the original query, then publishes and searches once.
               Recovery uses installed models by default. Add --acquire-models to download missing required models first; --offline still forbids acquisition.
               After provisioning, recovery captures the current selection; changes during rebuilding or preview prevent publication. It never retries automatically.
+Export flags: --limit N (1..100000) --after-id ID
+              Each page starts after the supplied ID in document ID order. Resume with the last emitted ID and the same receipt.
+              Omit both flags to export the complete inventory.
 Fetch flags:  --offset-bytes N (default 0) --max-bytes N (default 8192, range 4..65536)
               --include-metadata --format json|jsonl
 Doctor flags: --quality-only or --fast-only checks readiness for the selected semantic tier.

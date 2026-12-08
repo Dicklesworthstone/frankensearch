@@ -6,6 +6,9 @@ use frankensearch_core::{SearchError, SearchResult};
 
 use crate::config::{CliOverrides, PressureProfile, TuiTheme, UpgradeReusePolicy};
 
+/// Shared document bound for retained source export pages and input batches.
+pub(crate) const MAX_EXPORT_PAGE_DOCUMENTS: usize = 100_000;
+
 // ─── Exit Codes ──────────────────────────────────────────────────────────────
 
 /// Standardized exit codes for the fsfs CLI.
@@ -222,6 +225,8 @@ pub struct CliInput {
     pub authority_receipt: Option<PathBuf>,
     /// Independently trusted current receipt when searching an authenticated ancestor.
     pub authority_current_receipt: Option<PathBuf>,
+    /// Exclusive document ID cursor for a retained source export page.
+    pub authority_export_after_id: Option<String>,
     /// One exact retained source window for `fetch`.
     pub authority_fetch: Option<NativeSourceWindow>,
     /// Trusted retained target receipt for a native authority rollback.
@@ -363,6 +368,7 @@ impl CliInput {
             CliCommand::Recover | CliCommand::Rollback | CliCommand::Export | CliCommand::Fetch
         ) || self.authority_receipt.is_some()
             || self.authority_current_receipt.is_some()
+            || self.authority_export_after_id.is_some()
             || self.authority_fetch.is_some()
             || self.authority_target_receipt.is_some()
             || self.authority_mode.is_some()
@@ -390,7 +396,7 @@ impl CliInput {
             || self.result_id.is_some()
             || self.filter.is_some()
             || self.stream
-            || self.overrides.limit.is_some()
+            || (self.command != CliCommand::Export && self.overrides.limit.is_some())
             || self.overrides.explain.is_some()
             || self.overrides.rerank.is_some()
             || self.overrides.ranking_priors.is_some()
@@ -450,9 +456,22 @@ impl CliInput {
             && !matches!(self.format, OutputFormat::Json | OutputFormat::Jsonl)
         {
             Some("authority fetch supports --format json or --format jsonl")
+        } else if self.command != CliCommand::Export && self.authority_export_after_id.is_some() {
+            Some("--after-id requires authority export")
+        } else if self.authority_export_after_id.as_ref().is_some_and(|id| {
+            id.trim().is_empty() || id.contains('\0') || id.len() > usize::from(u16::MAX)
+        }) {
+            Some("--after-id expects a nonblank document ID of at most 65535 bytes without NUL")
+        } else if self.command == CliCommand::Export
+            && self
+                .overrides
+                .limit
+                .is_some_and(|limit| !(1..=MAX_EXPORT_PAGE_DOCUMENTS).contains(&limit))
+        {
+            Some("authority export --limit must be between 1 and 100000")
         } else if self.command == CliCommand::Export && search_options_requested {
             Some(
-                "authority export writes the complete inventory; query, ranking, filtering and streaming options are not applicable",
+                "authority export reads retained source; query, ranking, filtering and streaming options are not applicable",
             )
         } else if self.command == CliCommand::Export
             && self.format_explicit
@@ -1047,7 +1066,22 @@ where
             }
             "--limit" | "-l" => {
                 let value = expect_value(&tokens, idx, "--limit")?;
-                input.overrides.limit = Some(parse_search_limit(value)?);
+                if command == CliCommand::Export && input.overrides.limit.is_some() {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.export.limit".into(),
+                        value: flag.into(),
+                        reason: "supply --limit only once".into(),
+                    });
+                }
+                input.overrides.limit = Some(if command == CliCommand::Export {
+                    parse_flag_usize(
+                        value,
+                        "cli.export.limit",
+                        "--limit expects a positive whole number",
+                    )?
+                } else {
+                    parse_search_limit(value)?
+                });
                 idx += 2;
             }
             "--format" | "-f" => {
@@ -1403,6 +1437,21 @@ where
                 input.filter = Some(value.to_string());
                 idx += 2;
             }
+            "--after-id" if command == CliCommand::Export => {
+                let value = expect_value(&tokens, idx, flag)?;
+                if input
+                    .authority_export_after_id
+                    .replace(value.to_owned())
+                    .is_some()
+                {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.export.after_id".into(),
+                        value: flag.into(),
+                        reason: "supply --after-id only once".into(),
+                    });
+                }
+                idx += 2;
+            }
             "--doc-id" if command == CliCommand::Fetch => {
                 let value = expect_value(&tokens, idx, flag)?;
                 if fetch_id.replace(value.to_owned()).is_some() {
@@ -1481,6 +1530,10 @@ where
                     || matches!(flag, "--authority-output-receipt" | "--authority-work-dir"))
                     && (value.is_empty()
                         || is_known_cli_flag(value)
+                        || (strict_path_value
+                            && value
+                                .split_once('=')
+                                .is_some_and(|(key, _)| is_known_cli_flag(key)))
                         || (strict_path_value && value.starts_with("--authority-")))
                 {
                     return Err(SearchError::InvalidConfig {
@@ -1981,8 +2034,9 @@ fn is_help_flag(token: &str) -> bool {
 /// Split `--flag=value` into `--flag value` for known long flags: the GNU
 /// form scripts and agents write, which was rejected as an unknown flag. The
 /// token after a bare `--` stays literal, so a search query may still be the
-/// text --limit=5. Fetch option values are literal tokens as well.
+/// text --limit=5. Preserve flag-shaped source IDs in fetch and export.
 fn split_long_flag_values(tokens: Vec<String>) -> Vec<String> {
+    let export = tokens.first().is_some_and(|token| token == "export");
     let fetch = tokens.first().is_some_and(|token| token == "fetch");
     let mut split = Vec::with_capacity(tokens.len());
     let mut literal_next = false;
@@ -1991,7 +2045,12 @@ fn split_long_flag_values(tokens: Vec<String>) -> Vec<String> {
             split.push(token);
             continue;
         }
-        if token == "--" || (fetch && fetch_option_takes_value(&token)) {
+        if token == "--"
+            || (fetch && fetch_option_takes_value(&token))
+            || (export
+                && (fetch_option_takes_value(&token)
+                    || matches!(token.as_str(), "--after-id" | "--limit" | "-l")))
+        {
             literal_next = true;
         } else if let Some((flag, value)) = token.split_once('=')
             && flag.starts_with("--")
@@ -2123,6 +2182,7 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--authority-work-dir"
                 | "--authority-source-high"
                 | "--authority-replace-source"
+                | "--after-id"
                 | "--doc-id"
                 | "--offset-bytes"
                 | "--max-bytes"
@@ -2804,6 +2864,41 @@ mod tests {
                 "{extra:?}"
             );
         }
+    }
+
+    #[test]
+    fn authority_export_parses_exclusive_id_and_bounded_limit() {
+        let base = ["export", "--authority-receipt=current.json"];
+        let complete = parse_cli_args(base).unwrap();
+        assert!(complete.authority_export_after_id.is_none());
+        assert!(complete.overrides.limit.is_none());
+        for flags in [
+            vec!["--after-id", "--format=jsonl", "--limit=100000"],
+            vec!["--after-id=--format=jsonl", "-l", "100000"],
+        ] {
+            let input = parse_cli_args(base.into_iter().chain(flags)).unwrap();
+            assert_eq!(
+                input.authority_export_after_id.as_deref(),
+                Some("--format=jsonl")
+            );
+            assert_eq!(input.overrides.limit, Some(MAX_EXPORT_PAGE_DOCUMENTS));
+            assert!(!input.format_explicit);
+        }
+        for flags in [
+            vec!["--after-id"],
+            vec!["--after-id= "],
+            vec!["--after-id", "a", "--after-id=b"],
+            vec!["--limit=0"],
+            vec!["--limit=100001"],
+            vec!["--limit=all"],
+            vec!["--limit=2", "-l", "2"],
+        ] {
+            assert!(
+                parse_cli_args(base.into_iter().chain(flags.clone())).is_err(),
+                "{flags:?}"
+            );
+        }
+        assert!(parse_cli_args(["search", "q", "--after-id=doc"]).is_err());
     }
 
     #[test]

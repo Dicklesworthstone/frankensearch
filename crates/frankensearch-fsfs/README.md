@@ -275,6 +275,14 @@ also need healthy retained vectors. Export loads no models. Make a copy at
 `/data/inventory.jsonl`, remove the rows you want to prune, and review the copy
 before submitting it.
 
+For a large inventory, request a page with `--limit N` (1 through 100000).
+Read the last row's `id` and pass it as `--after-id ID` with the same limit
+and receipt to retrieve the next page. IDs are ordered lexicographically.
+An empty page marks the end. The source and JSONL byte budgets apply to each
+page. If a page exceeds its byte budget, retry with a smaller limit or a
+larger byte budget. Assemble every page before using the export as a
+replacement inventory.
+
 ```bash
 fsfs append-batch --authority-replace-source --file /data/inventory.jsonl \
   --authority-receipt /data/receipts/current.json \

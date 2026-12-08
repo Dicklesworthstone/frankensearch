@@ -34,7 +34,7 @@ const INPUT_LIMITS: InputLimits = InputLimits {
     wire_bytes: 256 * 1024 * 1024,
     record_bytes: 16 * 1024 * 1024,
     retained_bytes: 64 * 1024 * 1024,
-    documents: 100_000,
+    documents: crate::adapters::cli::MAX_EXPORT_PAGE_DOCUMENTS,
 };
 pub(in crate::runtime) const NATIVE_INVENTORY_MAX_BYTES: usize = INPUT_LIMITS.retained_bytes;
 pub(in crate::runtime) const NATIVE_INVENTORY_MAX_DOCUMENTS: u64 = INPUT_LIMITS.documents as u64;
