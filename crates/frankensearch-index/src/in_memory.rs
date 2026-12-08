@@ -5880,6 +5880,7 @@ mod tests {
         use crate::two_tier::{
             VECTOR_INDEX_FALLBACK_FILENAME, VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_QUALITY_FILENAME,
         };
+        use frankensearch_core::TwoTierConfig;
 
         for broken in [VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_QUALITY_FILENAME] {
             let dir = owned_temp_dir("dangling-tier-discovery");
@@ -5890,7 +5891,8 @@ mod tests {
             assert!(InMemoryTwoTierIndex::from_dir(dir.path()).is_ok());
             std::os::unix::fs::symlink("missing-target", dir.path().join(broken)).unwrap();
             let resident = InMemoryTwoTierIndex::from_dir(dir.path()).unwrap_err();
-            let mapped = crate::TwoTierIndex::open(dir.path(), Default::default()).unwrap_err();
+            let mapped =
+                crate::TwoTierIndex::open(dir.path(), TwoTierConfig::default()).unwrap_err();
             for error in [resident, mapped] {
                 assert!(matches!(error, SearchError::InvalidConfig { field, .. } if field == "index_paths"));
             }
