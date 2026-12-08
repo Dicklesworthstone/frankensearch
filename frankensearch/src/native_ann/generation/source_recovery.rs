@@ -2026,16 +2026,26 @@ mod tests {
                     .iter()
                     .find(|document| document.id == "beta")
                     .unwrap();
+                // NativeGenerationSource::source_document_page is this call on
+                // its admitted components' lexical image.
+                let lexical = &admitted.lexical;
                 let beta_bytes = beta.id.len() + beta.content.len() + 2; // empty metadata object
-                let page = admitted.source_document_page(&cx, Some("az"), 1, beta_bytes).unwrap();
+                let page = read_source_page(&cx, lexical, Some("az"), 1, beta_bytes).unwrap();
                 assert_eq!(page.len(), 1);
                 assert_eq!(page[0].id, beta.id);
                 assert_eq!(page[0].content, beta.content);
-                assert!(admitted.source_document_page(&cx, Some("alpha"), 1, beta_bytes - 1).is_err());
-                assert!(admitted.source_document_page(&cx, Some("beta"), 1, 0).unwrap().is_empty());
-                let both = admitted.source_document_page(&cx, None, 3, BUDGET).unwrap();
-                assert_eq!(both.iter().map(|doc| doc.id.as_str()).collect::<Vec<_>>(), ["alpha", "beta"]);
-                assert!(admitted.source_document_page(&cx, None, 0, BUDGET).is_err());
+                assert!(read_source_page(&cx, lexical, Some("alpha"), 1, beta_bytes - 1).is_err());
+                assert!(
+                    read_source_page(&cx, lexical, Some("beta"), 1, 0)
+                        .unwrap()
+                        .is_empty()
+                );
+                let both = read_source_page(&cx, lexical, None, 3, BUDGET).unwrap();
+                assert_eq!(
+                    both.iter().map(|doc| doc.id.as_str()).collect::<Vec<_>>(),
+                    ["alpha", "beta"]
+                );
+                assert!(read_source_page(&cx, lexical, None, 0, BUDGET).is_err());
                 assert_eq!(alpha.content, "recover α unchanged");
                 assert_eq!(alpha.title.as_deref(), Some("Retained title"));
                 assert_eq!(alpha.metadata["a"], "first");
