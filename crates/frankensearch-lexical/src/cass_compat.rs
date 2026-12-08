@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use frankensearch_core::error::{SearchError, SearchResult};
 use tantivy::SegmentMeta;
+use tantivy::directory::{Directory, MmapDirectory};
 use tantivy::indexer::{LogMergePolicy, MergeCandidate, MergePolicy, NoMergePolicy, UserOperation};
 use tantivy::query::{
     AllQuery, BooleanQuery, EnableScoring, Explanation, Occur, PhrasePrefixQuery, PhraseQuery,
@@ -55,6 +56,7 @@ impl MergePolicy for ArcMergePolicy {
 pub const CASS_SCHEMA_VERSION: &str = "v9-unicode";
 /// Content hash used to detect schema/tokenizer changes that require rebuild.
 pub const CASS_SCHEMA_HASH: &str = "tantivy-schema-v9-unicode-alphanumeric-lowercase-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external";
+const CASS_SCHEMA_MARKER: &str = "schema_hash.json";
 
 /// Specialized tokenizer for cass lexical fields.
 ///
@@ -964,6 +966,53 @@ pub struct CassTantivyIndex {
     fields: CassFields,
 }
 
+fn cass_index_admission_error(path: &Path, reason: &str) -> SearchError {
+    SearchError::InvalidConfig {
+        field: "cass.index_directory".to_owned(),
+        value: path.display().to_string(),
+        reason: format!("{reason}; to rebuild, use a new empty index directory"),
+    }
+}
+
+fn open_cass_writer_index(path: &Path) -> SearchResult<(Index, bool)> {
+    std::fs::create_dir_all(path)?;
+    let marker = path.join(CASS_SCHEMA_MARKER);
+    match std::fs::read(&marker) {
+        Ok(bytes) => {
+            let meta: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+                cass_index_admission_error(path, "invalid or incomplete CASS schema marker")
+            })?;
+            if meta.get("schema_hash").and_then(serde_json::Value::as_str) != Some(CASS_SCHEMA_HASH)
+            {
+                return Err(cass_index_admission_error(
+                    path,
+                    "incompatible CASS schema marker",
+                ));
+            }
+            // Even a missing meta.json is an open failure once a marker exists.
+            Ok((Index::open_in_dir(path).map_err(tantivy_err)?, false))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::read_dir(path)?.next().transpose()?.is_some() {
+                return Err(cass_index_admission_error(
+                    path,
+                    "nonempty directory has no CASS schema marker",
+                ));
+            }
+            // Tantivy checks meta.json before creating it, and only locks the
+            // writer later. Reserve creation for one caller before that check.
+            // Other openers refuse the empty marker until the writer publishes
+            // the complete one. An interrupted creation stays available for inspection.
+            std::fs::File::create_new(marker)?;
+            Ok((
+                Index::create_in_dir(path, cass_build_schema()).map_err(tantivy_err)?,
+                true,
+            ))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl CassTantivyIndex {
     /// Create a fresh in-memory CASS oracle with one deterministic writer.
     ///
@@ -993,7 +1042,8 @@ impl CassTantivyIndex {
         })
     }
 
-    /// Open existing index or create/rebuild as needed.
+    /// Open a compatible CASS index or initialize a new or empty directory.
+    /// A populated directory with missing, incompatible or damaged metadata is preserved.
     ///
     /// # Errors
     ///
@@ -1006,7 +1056,7 @@ impl CassTantivyIndex {
         Self::open_or_create_with_writer_parallelism(path, available_parallelism)
     }
 
-    /// Open existing index or create/rebuild as needed, using an explicit
+    /// Open a compatible index or initialize an empty directory, using an explicit
     /// Tantivy writer parallelism budget instead of the host-wide default.
     ///
     /// This is used by cass staged shard builds so multiple isolated shard
@@ -1021,57 +1071,25 @@ impl CassTantivyIndex {
         path: &Path,
         available_parallelism: usize,
     ) -> SearchResult<Self> {
-        std::fs::create_dir_all(path).map_err(tantivy_err)?;
-
-        let meta_path = path.join("schema_hash.json");
-        let needs_rebuild = if meta_path.exists()
-            && let Ok(meta) = std::fs::read_to_string(&meta_path)
-            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&meta)
-            && json.get("schema_hash").and_then(|v| v.as_str()) == Some(CASS_SCHEMA_HASH)
-        {
-            false
-        } else {
-            true
-        };
-
-        if needs_rebuild {
-            if let Err(e) = std::fs::remove_dir_all(path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    return Err(SearchError::from(e));
-                }
-            }
-            std::fs::create_dir_all(path).map_err(tantivy_err)?;
-        }
-
-        let mut index = if path.join("meta.json").exists() && !needs_rebuild {
-            match Index::open_in_dir(path) {
-                Ok(idx) => idx,
-                Err(e) => {
-                    warn!(
-                        error = %e,
-                        "failed to open existing cass-compatible index; rebuilding"
-                    );
-                    if let Err(e) = std::fs::remove_dir_all(path) {
-                        if e.kind() != std::io::ErrorKind::NotFound {
-                            return Err(SearchError::from(e));
-                        }
-                    }
-                    std::fs::create_dir_all(path).map_err(tantivy_err)?;
-                    Index::create_in_dir(path, cass_build_schema()).map_err(tantivy_err)?
-                }
-            }
-        } else {
-            Index::create_in_dir(path, cass_build_schema()).map_err(tantivy_err)?
-        };
-
+        let (mut index, created) = open_cass_writer_index(path)?;
         cass_ensure_tokenizer(&mut index);
-        std::fs::write(
-            &meta_path,
-            format!("{{\"schema_hash\":\"{CASS_SCHEMA_HASH}\"}}"),
-        )
-        .map_err(tantivy_err)?;
-
         let actual_schema = index.schema();
+        let fields = cass_fields_from_schema(&actual_schema)?;
+        for (_, expected) in cass_build_schema().fields() {
+            // Older compatible layouts can omit conversation_id. Field handles
+            // are resolved by name, so extra fields and reordered columns work.
+            if let Ok(field) = actual_schema.get_field(expected.name())
+                && actual_schema.get_field_entry(field).field_type() != expected.field_type()
+            {
+                return Err(cass_index_admission_error(
+                    path,
+                    &format!(
+                        "incompatible Tantivy options for CASS field '{}'",
+                        expected.name()
+                    ),
+                ));
+            }
+        }
         let writer_config = cass_writer_config_for_parallelism(available_parallelism.max(1));
         debug!(
             tantivy_writer_threads = writer_config.num_threads,
@@ -1081,7 +1099,16 @@ impl CassTantivyIndex {
         let writer = index
             .writer_with_num_threads(writer_config.num_threads, writer_config.heap_size_bytes)
             .map_err(tantivy_err)?;
-        let fields = cass_fields_from_schema(&actual_schema)?;
+        if created {
+            // Publish the marker under the writer lease. Keep it outside the
+            // set of files that Tantivy's managed-directory GC can reclaim.
+            let directory = MmapDirectory::open(path).map_err(tantivy_err)?;
+            directory.atomic_write(
+                Path::new(CASS_SCHEMA_MARKER),
+                format!("{{\"schema_hash\":\"{CASS_SCHEMA_HASH}\"}}").as_bytes(),
+            )?;
+            directory.sync_directory()?;
+        }
         Ok(Self {
             index,
             writer,
@@ -3876,6 +3903,113 @@ mod cass_query_tests {
             .expect("index CASS result documents");
         index.commit().expect("commit CASS result documents");
         (directory, index)
+    }
+
+    #[test]
+    fn cass_writer_open_preserves_foreign_and_damaged_directories() {
+        let foreign = tempfile::tempdir().unwrap();
+        std::fs::write(foreign.path().join("notes"), b"original bytes").unwrap();
+        assert!(CassTantivyIndex::open_or_create(foreign.path()).is_err());
+        assert_eq!(
+            std::fs::read(foreign.path().join("notes")).unwrap(),
+            b"original bytes"
+        );
+        assert_eq!(std::fs::read_dir(foreign.path()).unwrap().count(), 1);
+
+        let (directory, writer) = cass_result_fixture();
+        drop(writer);
+        let path = directory.path();
+        let marker = path.join(CASS_SCHEMA_MARKER);
+        let saved_marker = path.join("saved-marker");
+        let meta = path.join("meta.json");
+        let saved_meta = std::fs::read(&meta).unwrap();
+        std::fs::rename(&marker, &saved_marker).unwrap();
+        // An existing populated index without its marker cannot become empty.
+        assert!(CassTantivyIndex::open_or_create(path).is_err());
+        assert!(!marker.exists());
+        for invalid in ["{", r#"{"schema_hash":"older"}"#] {
+            std::fs::write(&marker, invalid).unwrap();
+            assert!(CassTantivyIndex::open_or_create(path).is_err());
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), invalid);
+            assert_eq!(std::fs::read(&meta).unwrap(), saved_meta);
+        }
+        let valid = std::fs::read(&saved_marker).unwrap();
+        std::fs::write(&marker, &valid).unwrap();
+        std::fs::write(&meta, b"damaged Tantivy metadata").unwrap();
+        assert!(CassTantivyIndex::open_or_create(path).is_err());
+        assert_eq!(std::fs::read(&meta).unwrap(), b"damaged Tantivy metadata");
+        assert_eq!(std::fs::read(&marker).unwrap(), valid);
+        std::fs::write(&meta, saved_meta).unwrap();
+        let reopened = CassTantivyIndex::open_or_create_with_writer_parallelism(path, 1).unwrap();
+        let reader = reopened.reader().unwrap();
+        assert_eq!(reader.searcher().num_docs(), 6);
+        assert_eq!(
+            cass_result_ids(
+                &reader.searcher(),
+                &reopened.fields(),
+                "alpha",
+                &CassQueryFilters::default()
+            ),
+            vec![0, 1, 5]
+        );
+    }
+
+    #[test]
+    fn cass_writer_checks_field_options_and_keeps_compatible_marker_bytes() {
+        let marker_bytes =
+            format!(r#"{{ "source": "CASS", "schema_hash": "{CASS_SCHEMA_HASH}" }}"#);
+        for compatible in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut schema = Schema::builder();
+            schema.add_text_field("extra", STORED);
+            for (_, field) in cass_build_schema().fields() {
+                if field.name() == "conversation_id" {
+                    continue;
+                }
+                if !compatible && field.name() == "msg_idx" {
+                    schema.add_text_field("msg_idx", STORED);
+                } else {
+                    schema.add_field(field.clone());
+                }
+            }
+            Index::create_in_dir(directory.path(), schema.build()).unwrap();
+            let marker = directory.path().join(CASS_SCHEMA_MARKER);
+            std::fs::write(&marker, &marker_bytes).unwrap();
+            let result =
+                CassTantivyIndex::open_or_create_with_writer_parallelism(directory.path(), 1);
+            if compatible {
+                let writer = result.unwrap();
+                assert!(writer.fields().conversation_id.is_none());
+                assert!(CassTantivyIndex::open_or_create(directory.path()).is_err());
+            } else {
+                assert!(
+                    matches!(result, Err(SearchError::InvalidConfig { field, .. }) if field == "cass.index_directory")
+                );
+            }
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), marker_bytes);
+        }
+    }
+
+    #[test]
+    fn cass_writer_concurrent_creation_admits_only_one_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let open = || {
+            barrier.wait();
+            let result =
+                CassTantivyIndex::open_or_create_with_writer_parallelism(directory.path(), 1);
+            // Retain a successful writer until both callers have attempted to open.
+            barrier.wait();
+            result.is_ok()
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(open);
+            let this = open();
+            assert_ne!(other.join().unwrap(), this);
+        });
+        let index =
+            CassTantivyIndex::open_or_create_with_writer_parallelism(directory.path(), 1).unwrap();
+        assert_eq!(index.reader().unwrap().searcher().num_docs(), 0);
     }
 
     /// The CASS oracle observation producer must expose exactly the evidence the
