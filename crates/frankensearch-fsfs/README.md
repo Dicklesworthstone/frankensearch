@@ -249,6 +249,37 @@ rules described below apply. Retain the new receipt for subsequent search,
 status, deletion, recovery, or rollback; already-open readers retain their
 original generation.
 
+### Apply a mixed batch of changes
+
+Use `--authority-mutations` to apply deletions and upserts in one generation.
+For example, a rename can remove the old ID and add the new ID in the same
+publication. Put one JSON object per line in the input file:
+
+```jsonl
+{"op":"delete","id":"old/guide.md"}
+{"op":"upsert","id":"docs/guide.md","content":"Guide to indexing","title":"Indexing guide"}
+```
+
+```bash
+fsfs append-batch --authority-mutations --file /data/changes.jsonl \
+  --authority-receipt /data/receipts/current.json \
+  --authority-output-receipt /data/receipts/after-rename.json \
+  --authority-work-dir /data/rename-work --authority-source-high "$SOURCE_HIGH"
+```
+
+Omit `--file` to read stdin. Every operation must validate, including those
+superseded later in the input. The last operation for each ID wins. A delete
+accepts only `op` and `id`. An upsert supplies the complete source record,
+using the same fields and limits as ordinary authority append. IDs without an
+operation retain their source and vectors. An empty stream or a batch deleting
+only absent IDs still publishes the supplied checkpoint.
+
+New or changed content requires the matching installed producer. Deletions and
+source-field edits with identical retained content can reuse stored vectors
+without loading a model. On a partial-quality generation, add
+`--authority-allow-coverage-transition` to permit the batch to remove the last
+covered or uncovered ID. Use a separate complete inventory for replacement.
+
 ### Replace the complete source inventory
 
 Add `--authority-replace-source` to make the JSONL input the complete inventory

@@ -1,4 +1,4 @@
-//! Source-aware upserts against one explicitly selected native authority.
+//! Source-aware upserts and deletions against one explicitly selected native authority.
 //!
 //! The source is already prepared for the retained producers. Admission never
 //! truncates it, discovers a catalog, or substitutes a different embedding
@@ -77,6 +77,29 @@ struct AppendBase {
     authority_sequence: u64,
     replace_source: bool,
     allow_coverage_transition: bool,
+}
+
+impl AppendBase {
+    fn surviving_quality_ids(
+        &self,
+        cx: &Cx,
+        removed: &BTreeSet<String>,
+        total: u64,
+    ) -> SearchResult<Option<Vec<String>>> {
+        if self.receipt.quality_documents.is_none() {
+            return Ok(None);
+        }
+        let mut covered = self.snapshot.partial_quality_document_ids(cx)?;
+        covered.retain(|id| !removed.contains(id));
+        let count = u64::try_from(covered.len()).map_err(authority_error)?;
+        if !self.allow_coverage_transition && (count == 0 || count >= total) {
+            return Err(refused(
+                "coverage",
+                "the source update would change partial-quality topology; explicitly allow it with --authority-allow-coverage-transition",
+            ));
+        }
+        Ok(Some(covered))
+    }
 }
 
 struct PreparedAppend {
@@ -205,9 +228,9 @@ impl FsfsRuntime {
         };
         // Read and validate the entire batch and merged source before loading
         // any producer or creating an inactive work directory.
-        let documents = retained_reuse::read_native_append_documents(cx, self).await?;
+        let edits = retained_reuse::read_native_append_edits(cx, self).await?;
         let context = cx.clone();
-        let prepare = move || prepare_documents(&context, base, documents, max_source_bytes);
+        let prepare = move || prepare_documents(&context, base, edits, max_source_bytes);
         let prepared = if cx.blocking_pool_handle().is_some() {
             Self::search_blocking(cx, prepare).await??
         } else {
@@ -216,9 +239,11 @@ impl FsfsRuntime {
         if quality_models_deferred && prepared.requires_models {
             return Err(quality_policy_error());
         }
-        // A replacement is an explicit complete inventory. Even an empty one
-        // publishes its source checkpoint and clears every omitted document.
-        let changed = prepared.base.replace_source || !prepared.documents.is_empty();
+        // A mutation feed can advance a source checkpoint without changing any
+        // documents. An empty replacement also publishes, clearing its cohort.
+        let changed = self.cli_input.authority_mutations
+            || prepared.base.replace_source
+            || !prepared.documents.is_empty();
         let receipt_path = if changed {
             prepared.base.output_receipt.clone()
         } else {
@@ -477,7 +502,7 @@ fn prepare_base(cx: &Cx, input: &CliInput) -> SearchResult<AppendBase> {
 fn prepare_documents(
     cx: &Cx,
     base: AppendBase,
-    documents: BTreeMap<String, IndexableDocument>,
+    edits: BTreeMap<String, Option<IndexableDocument>>,
     max_source_bytes: usize,
 ) -> SearchResult<PreparedAppend> {
     let previous = base.snapshot.source_documents(cx, max_source_bytes)?;
@@ -485,13 +510,21 @@ fn prepare_documents(
         .iter()
         .map(|document| (document.id.as_str(), document))
         .collect();
+    let mut removed_ids = BTreeSet::new();
+    let mut documents = BTreeMap::new();
     let mut appended = 0;
     let mut updated = 0;
     let mut requires_models = false;
     // An inventory lists unchanged survivors alongside edits. Ordinary upserts
     // count every submitted existing ID as an update.
-    for (id, document) in &documents {
+    for (id, document) in edits {
         retained_search_checkpoint(cx)?;
+        let Some(document) = document else {
+            if previous_by_id.contains_key(id.as_str()) {
+                removed_ids.insert(id);
+            }
+            continue;
+        };
         if let Some(retained) = previous_by_id.get(id.as_str()) {
             let changed_body = retained.content != document.content;
             if !base.replace_source
@@ -506,24 +539,24 @@ fn prepare_documents(
             appended += 1;
             requires_models = true;
         }
+        documents.insert(id, document);
     }
-    let removed_ids: BTreeSet<_> = if base.replace_source {
-        previous_by_id
-            .keys()
-            .copied()
-            .filter(|id| !documents.contains_key(*id))
-            .map(str::to_owned)
-            .collect()
-    } else {
-        BTreeSet::new()
-    };
+    if base.replace_source {
+        removed_ids.extend(
+            previous_by_id
+                .keys()
+                .copied()
+                .filter(|id| !documents.contains_key(*id))
+                .map(str::to_owned),
+        );
+    }
     let mut ids = Vec::new();
     let mut remaining = max_source_bytes;
     // This limit is applied to the complete successor on every append. Small
     // batches cannot gradually exceed the source budget across publications.
     for document in previous
         .iter()
-        .filter(|old| !base.replace_source && !documents.contains_key(&old.id))
+        .filter(|old| !documents.contains_key(&old.id) && !removed_ids.contains(&old.id))
         .chain(documents.values())
     {
         retained_search_checkpoint(cx)?;
@@ -556,24 +589,7 @@ fn prepare_documents(
         CanonicalDocsetV1::from_ordered_live_documents(ids.into_iter().map(|(_, id)| id))
             .map_err(authority_error)?
             .digest();
-    let quality_ids = base
-        .receipt
-        .quality_documents
-        .map(|_| {
-            let covered = base.snapshot.partial_quality_document_ids(cx)?;
-            let surviving: Vec<_> = covered.into_iter()
-                .filter(|id| !removed_ids.contains(id)).collect();
-            if !base.allow_coverage_transition
-                && (surviving.is_empty() || u64::try_from(surviving.len()).unwrap_or(u64::MAX) >= total)
-            {
-                return Err(refused(
-                    "coverage",
-                    "source replacement would change partial-quality topology; explicitly allow it with --authority-allow-coverage-transition",
-                ));
-            }
-            Ok(surviving)
-        })
-        .transpose()?;
+    let quality_ids = base.surviving_quality_ids(cx, &removed_ids, total)?;
     retained_search_checkpoint(cx)?;
     Ok(PreparedAppend {
         base,
@@ -648,7 +664,12 @@ fn prepare_build(
         let update = if base.replace_source {
             update.replace_documents(cx, documents)?
         } else {
-            update.upsert_documents(documents)
+            let mut update = update.upsert_documents(documents);
+            for id in &prepared.removed_ids {
+                retained_search_checkpoint(cx)?;
+                update = update.delete_document(id.clone());
+            }
+            update
         };
         AppendBuild::Partial(update)
     } else {
@@ -672,7 +693,12 @@ fn prepare_build(
         AppendBuild::Complete(if base.replace_source {
             update.replace_documents(cx, documents)?
         } else {
-            update.upsert_documents(documents)
+            let mut update = update.upsert_documents(documents);
+            for id in &prepared.removed_ids {
+                retained_search_checkpoint(cx)?;
+                update = update.delete_document(id.clone());
+            }
+            update
         })
     };
     Ok((prepared, build))

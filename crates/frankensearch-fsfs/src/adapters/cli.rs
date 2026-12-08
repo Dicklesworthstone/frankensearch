@@ -245,7 +245,9 @@ pub struct CliInput {
     pub authority_source_high: Option<u64>,
     /// Treat authority append input as the complete source inventory, deleting omitted IDs.
     pub authority_replace_source: bool,
-    /// Explicitly permit deletion or source replacement to change partial-quality tier topology.
+    /// Interpret each authority append record as an explicit upsert or deletion.
+    pub authority_mutations: bool,
+    /// Explicitly permit a source mutation to change partial-quality tier topology.
     pub authority_allow_coverage_transition: bool,
     /// Explicitly permit rollback from intact current controls with damaged component images.
     pub authority_allow_damaged_current: bool,
@@ -378,6 +380,7 @@ impl CliInput {
             || self.authority_work_dir.is_some()
             || self.authority_source_high.is_some()
             || self.authority_replace_source
+            || self.authority_mutations
             || self.authority_allow_coverage_transition
             || self.authority_allow_damaged_current
     }
@@ -480,6 +483,10 @@ impl CliInput {
             Some("authority export writes JSONL; use --format jsonl or omit --format")
         } else if self.command != CliCommand::AppendBatch && self.authority_replace_source {
             Some("--authority-replace-source requires authority append-batch")
+        } else if self.command != CliCommand::AppendBatch && self.authority_mutations {
+            Some("--authority-mutations requires authority append-batch")
+        } else if self.authority_mutations && self.authority_replace_source {
+            Some("select either --authority-mutations or --authority-replace-source")
         } else if self.command != CliCommand::Rollback && rollback_options_requested {
             Some("authority target receipt and damaged-current consent require rollback")
         } else if self.command == CliCommand::Rollback
@@ -531,10 +538,11 @@ impl CliInput {
             )
         } else if self.authority_allow_coverage_transition
             && !(self.command == CliCommand::Delete
-                || (self.command == CliCommand::AppendBatch && self.authority_replace_source))
+                || (self.command == CliCommand::AppendBatch
+                    && (self.authority_replace_source || self.authority_mutations)))
         {
             Some(
-                "--authority-allow-coverage-transition requires delete or append-batch with --authority-replace-source",
+                "--authority-allow-coverage-transition requires delete or append-batch with --authority-replace-source or --authority-mutations",
             )
         } else if self.command == CliCommand::AppendBatch
             && (self.authority_output_receipt.is_none()
@@ -1587,6 +1595,23 @@ where
                 }
                 idx += 1;
             }
+            "--authority-mutations" => {
+                if std::mem::replace(&mut input.authority_mutations, true) {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.authority_mutations".into(),
+                        value: flag.into(),
+                        reason: "supply --authority-mutations only once".into(),
+                    });
+                }
+                idx += 1;
+            }
+            value if value.starts_with("--authority-mutations=") => {
+                return Err(SearchError::InvalidConfig {
+                    field: "cli.authority_mutations".into(),
+                    value: value.into(),
+                    reason: "--authority-mutations takes no value".into(),
+                });
+            }
             value if value.starts_with("--authority-replace-source=") => {
                 return Err(SearchError::InvalidConfig {
                     field: "cli.authority_replace_source".into(),
@@ -2059,6 +2084,7 @@ fn split_long_flag_values(tokens: Vec<String>) -> Vec<String> {
                 "--acquire-models"
                     | "--previous"
                     | "--authority-replace-source"
+                    | "--authority-mutations"
                     | "--include-metadata"
                     | "--authority-allow-coverage-transition"
                     | "--authority-allow-damaged-current"
@@ -2120,6 +2146,7 @@ fn is_known_cli_flag(token: &str) -> bool {
     token.starts_with("--acquire-models=")
         || token.starts_with("--previous=")
         || token.starts_with("--authority-replace-source=")
+        || token.starts_with("--authority-mutations=")
         || token.starts_with("--authority-allow-coverage-transition=")
         || token.starts_with("--authority-allow-damaged-current=")
         || matches!(
@@ -2182,6 +2209,7 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--authority-work-dir"
                 | "--authority-source-high"
                 | "--authority-replace-source"
+                | "--authority-mutations"
                 | "--after-id"
                 | "--doc-id"
                 | "--offset-bytes"
@@ -3147,6 +3175,35 @@ mod tests {
         let mut online = valid;
         online.overrides.offline = Some(false);
         assert!(online.validate_authority_selection().is_err());
+    }
+
+    #[test]
+    fn mixed_authority_updates_require_explicit_mutation_mode() {
+        let mut args = authority_append_arguments();
+        args.extend([
+            "--authority-mutations",
+            "--authority-allow-coverage-transition",
+        ]);
+        let parsed = parse_cli_args(args.clone()).unwrap();
+        assert!(parsed.authority_mutations && parsed.authority_allow_coverage_transition);
+        for conflict in ["--authority-mutations", "--authority-replace-source"] {
+            let mut invalid = args.clone();
+            invalid.push(conflict);
+            assert!(parse_cli_args(invalid).is_err());
+        }
+        assert!(parse_cli_args(["append-batch", "--authority-mutations"]).is_err());
+        for invalid in [
+            "--authority-mutations=false",
+            "--authority-mutations=true",
+            "--authority-mutations=",
+        ] {
+            let mut args = authority_append_arguments();
+            args.push(invalid);
+            assert!(parse_cli_args(args).is_err());
+        }
+        let mut args = authority_delete_arguments();
+        args.push("--authority-mutations");
+        assert!(parse_cli_args(args).is_err());
     }
 
     #[test]

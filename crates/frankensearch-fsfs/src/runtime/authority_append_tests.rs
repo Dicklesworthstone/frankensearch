@@ -390,6 +390,184 @@ fn authority_append_preserves_all_topologies_retrieval_and_exact_source_with_per
 }
 
 #[test]
+fn mixed_authority_mutations_publish_one_successor_from_the_final_operation_per_id() {
+    run_test_with_cx(|cx| async move {
+        for topology in [Topology::Full, Topology::Partial] {
+            let fixture = append_fixture(&cx, topology, true).await;
+            let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+            let input = fixture.parent.path().join("changes.jsonl");
+            write_rows(
+                &input,
+                &[
+                    serde_json::json!({"op":"upsert","id":"garden","content":"superseded"}),
+                    serde_json::json!({"op":"delete","id":"garden"}),
+                    serde_json::json!({"op":"delete","id":"absent"}),
+                    serde_json::json!({"op":"delete","id":"quality-leader"}),
+                    serde_json::json!({"op":"upsert","id":"quality-leader","content":"quality-anchor retry resilience","title":"Moved"}),
+                    serde_json::json!({"op":"upsert","id":"garden-renamed","text":"renamed flower cultivation"}),
+                ],
+            );
+            let mut runtime = append_runtime(&fixture, "mixed", &input);
+            runtime.cli_input.authority_mutations = true;
+            let mut output = Vec::new();
+            let (result, _) = run_append(&cx, &runtime, &fixture, &mut output).await;
+            result.unwrap();
+            let data = payload(&output);
+            assert_eq!(data["appended"], 1);
+            assert_eq!(data["updated"], 1);
+            assert_eq!(data["deleted"], 1);
+            assert_eq!(data["edited_ids"], 3);
+            let next = NativeGenerationReceipt::read(
+                runtime.cli_input.authority_output_receipt.as_ref().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                next.authority().unwrap().sequence,
+                retained.authority().sequence + 1
+            );
+            assert_eq!(
+                next.recovery_attempt().unwrap().expected,
+                retained.retained_snapshot().authority_pair()
+            );
+            let active = next.open(&cx, IMAGE_BUDGET).unwrap();
+            assert_eq!(active.metadata().total_documents, 4);
+            assert_eq!(
+                active.retrieval_configuration(),
+                retained.retrieval_configuration()
+            );
+            assert!(
+                active
+                    .source_document(&cx, "garden", IMAGE_BUDGET)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                active
+                    .search_lexical_text(&cx, "cultivation", 10)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|hit| hit.doc_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["garden-renamed"]
+            );
+            assert_eq!(
+                active
+                    .source_document(&cx, "quality-leader", IMAGE_BUDGET)
+                    .unwrap()
+                    .unwrap()
+                    .title
+                    .as_deref(),
+                Some("Moved")
+            );
+            if matches!(topology, Topology::Partial) {
+                assert_eq!(
+                    active.partial_quality_document_ids(&cx).unwrap(),
+                    ["quality-leader"]
+                );
+            }
+            assert!(
+                retained
+                    .source_document(&cx, "garden-renamed", IMAGE_BUDGET)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                retained
+                    .source_document(&cx, "garden", IMAGE_BUDGET)
+                    .unwrap()
+                    .is_some()
+            );
+            assert_no_legacy_files(&fixture);
+        }
+    });
+}
+
+#[test]
+fn mixed_authority_mutations_apply_metadata_and_explicit_coverage_transitions_without_models() {
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Partial).await;
+        let input = fixture.parent.path().join("prune.jsonl");
+        write_rows(
+            &input,
+            &[
+                serde_json::json!({"op":"upsert","id":"quality-leader","content":"discarded changed body"}),
+                serde_json::json!({"op":"delete","id":"quality-leader"}),
+                serde_json::json!({"op":"upsert","id":"garden","content":"garden flower cultivation","metadata":{"editable":"yes"}}),
+            ],
+        );
+        let mut runtime = append_runtime(&fixture, "pruned", &input);
+        runtime.cli_input.authority_mutations = true;
+        let before = root_files(&fixture.root_path);
+        let mut output = Vec::new();
+        let (denied, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+        assert!(
+            matches!(denied, Err(SearchError::InvalidConfig { field, .. }) if field == "append_batch.authority_coverage")
+        );
+        assert!(loads.is_empty());
+        assert!(output.is_empty());
+        assert_no_new_outputs(&runtime);
+        assert_eq!(before, root_files(&fixture.root_path));
+
+        runtime.cli_input.authority_allow_coverage_transition = true;
+        let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+        result.unwrap();
+        assert!(loads.is_empty());
+        let data = payload(&output);
+        assert_eq!(data["deleted"], 1);
+        assert_eq!(data["updated"], 1);
+        let next = NativeGenerationReceipt::read(
+            runtime.cli_input.authority_output_receipt.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            next.topology(),
+            frankensearch::native_ann::NativeGenerationTopology::FastOnly
+        );
+        let active = next.open(&cx, IMAGE_BUDGET).unwrap();
+        assert_eq!(active.metadata().total_documents, 3);
+        let garden = active
+            .source_document(&cx, "garden", IMAGE_BUDGET)
+            .unwrap()
+            .unwrap();
+        assert_eq!(garden.metadata["editable"], "yes");
+        assert!(
+            active
+                .source_document(&cx, "quality-leader", IMAGE_BUDGET)
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn authority_mutation_feeds_publish_the_checkpoint_for_empty_and_absent_only_batches() {
+    run_test_with_cx(|cx| async move {
+        for input_bytes in ["", "{\"op\":\"delete\",\"id\":\"absent\"}\n"] {
+            let fixture = Fixture::new(&cx, Topology::Fast).await;
+            let input = fixture.parent.path().join("watermark.jsonl");
+            fs::write(&input, input_bytes).unwrap();
+            let mut runtime = append_runtime(&fixture, "watermark", &input);
+            runtime.cli_input.authority_mutations = true;
+            let mut output = Vec::new();
+            let (result, loads) = run_append(&cx, &runtime, &fixture, &mut output).await;
+            result.unwrap();
+            assert!(loads.is_empty());
+            let data = payload(&output);
+            assert_eq!(data["publication"], "committed");
+            assert_eq!(data["edited_ids"], 0);
+            let next = NativeGenerationReceipt::read(
+                runtime.cli_input.authority_output_receipt.as_ref().unwrap(),
+            )
+            .unwrap();
+            let active = next.open(&cx, IMAGE_BUDGET).unwrap();
+            assert_eq!(active.metadata().commit_range.high, 20);
+            assert_eq!(active.metadata().total_documents, 4);
+        }
+    });
+}
+
+#[test]
 fn authority_append_empty_input_preserves_the_original_receipt_without_loading_or_staging() {
     run_test_with_cx(|cx| async move {
         let fixture = Fixture::new(&cx, Topology::Full).await;
