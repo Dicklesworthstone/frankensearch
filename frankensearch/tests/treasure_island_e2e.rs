@@ -1498,7 +1498,18 @@ mod lexical {
     /// is the focused `ExactRepair` replay: every family shape must match
     /// Tantivy in document order and exact f32 score bits on the full
     /// 339-passage Treasure Island corpus, and no shape may be vacuous.
-    #[cfg(feature = "lexical-tantivy")]
+    ///
+    /// Parity is checked on matched physical layouts: one Quill ingest shard
+    /// against Tantivy's width-one writer, one segment each. Tantivy's default
+    /// writer runs several indexing threads that race for documents, so its
+    /// segment layout changes from run to run, and that layout decides three
+    /// things this test pins: the order of equal-score hits (`DocAddress`
+    /// order), which document survives an equal-score cut at the limit, and
+    /// the order in which a document's per-term scores are summed, which can
+    /// move the f32 total by one ULP. Against the default writers the test
+    /// failed differently from run to run. With the layouts matched, every
+    /// position and score bit is reproducible, and the assertion is the same.
+    #[cfg(feature = "pruning-conformance")]
     #[test]
     fn public_long_john_silver_family_matches_tantivy_score_bits_and_order() {
         asupersync::test_utils::run_test_with_cx(|cx| async move {
@@ -1514,8 +1525,44 @@ mod lexical {
 
             let documents = indexable_documents(&corpus());
             let tmp = tempfile::tempdir().expect("tempdir");
-            let quill = build_quill_index(&cx, &tmp.path().join("quill"), &documents).await;
-            let tantivy = build_tantivy_index(&cx, &tmp.path().join("tantivy"), &documents).await;
+            let quill = QuillIndex::create(
+                &cx,
+                &tmp.path().join("quill"),
+                QuillConfig {
+                    deterministic_ingest: true,
+                    ..QuillConfig::default()
+                },
+            )
+            .await
+            .expect("single-shard Quill");
+            LexicalWrite::index_documents(&quill, &cx, &documents)
+                .await
+                .expect("index Quill");
+            LexicalWrite::commit(&quill, &cx)
+                .await
+                .expect("commit Quill");
+            let tantivy =
+                TantivyIndex::in_memory_single_threaded_oracle().expect("width-one Tantivy oracle");
+            LexicalWrite::index_documents(&tantivy, &cx, &documents)
+                .await
+                .expect("index Tantivy");
+            LexicalWrite::commit(&tantivy, &cx)
+                .await
+                .expect("commit Tantivy");
+
+            // The comparison is only meaningful while both layouts really are
+            // one segment; fail loudly if either constructor stops pinning it.
+            let quill_segments = quill.snapshot().expect("Quill snapshot").segments().len();
+            let tantivy_segments = {
+                let reader = tantivy.index_handle().reader().expect("Tantivy reader");
+                reader.reload().expect("Tantivy reader reload");
+                reader.searcher().segment_readers().len()
+            };
+            assert_eq!(
+                (quill_segments, tantivy_segments),
+                (1, 1),
+                "matched-layout parity needs exactly one segment on each side"
+            );
 
             let mut mismatches = Vec::new();
             for query in FAMILY {
