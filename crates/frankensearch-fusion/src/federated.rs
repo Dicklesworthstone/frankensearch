@@ -4219,6 +4219,7 @@ mod tests {
 
     #[test]
     fn federated_quality_only_uses_independent_candidates_without_fast_inference() {
+        use crate::searcher::SearchExecutionMode;
         use frankensearch_core::filter::IncludeDocIdsFilter;
 
         asupersync::test_utils::run_test_with_cx(|cx| async move {

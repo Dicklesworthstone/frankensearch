@@ -25278,6 +25278,12 @@ mod tests {
                                 &cx,
                                 "find relevant documents",
                                 1,
+                                if mode == "quality" {
+                                    SearchExecutionMode::QualityOnly
+                                } else {
+                                    SearchExecutionMode::Progressive
+                                },
+                                Some(&filter),
                                 |_| {
                                     text_calls.fetch_add(1, Ordering::SeqCst);
                                     Some("document text".to_owned())
@@ -25302,12 +25308,6 @@ mod tests {
                                         panic!("revoked candidates cannot be ranked: {other:?}");
                                     }
                                 },
-                                if mode == "quality" {
-                                    SearchExecutionMode::QualityOnly
-                                } else {
-                                    SearchExecutionMode::Progressive
-                                },
-                                Some(&filter),
                             )
                             .await
                             .unwrap_err();
