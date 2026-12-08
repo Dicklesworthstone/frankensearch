@@ -263,8 +263,15 @@ fn retained_cass_session_reads_filtered_messages_after_dropping_the_source() {
         let documents = [("one", "first"), ("two", "second")].map(|(id, agent)| SchemaDocument {
             id: id.to_owned(),
             indexed: vec![(0, agent.to_owned()), (7, "message body".to_owned())],
-            stored: vec![(3, format!("{id}.jsonl").into_bytes())],
-            ..SchemaDocument::default()
+            numeric: vec![
+                (4, crate::quiver::NumericValue::U64(u64::MAX)),
+                (5, crate::quiver::NumericValue::I64(-17)),
+            ],
+            stored: vec![
+                (3, format!("{id}.jsonl").into_bytes()),
+                (10, "Résumé".as_bytes().to_vec()),
+                (14, (-5_i64).to_le_bytes().to_vec()),
+            ],
         });
         writer
             .index_schema_documents(&cx, &documents)
@@ -291,6 +298,37 @@ fn retained_cass_session_reads_filtered_messages_after_dropping_the_source() {
         let cass = reader.native_session(&cx).unwrap().into_cass().unwrap();
         drop(reader);
         drop(image);
+        let message = cass.stored_message(&cx, "two", 128).unwrap().unwrap();
+        assert_eq!(message.source_path, Some("two.jsonl"));
+        assert_eq!(message.preview, Some("Résumé"));
+        assert_eq!(message.msg_idx, Some(u64::MAX));
+        assert_eq!(message.created_at, Some(-17));
+        assert_eq!(message.conversation_id, Some(-5));
+        assert!(cass.stored_message(&cx, "missing", 0).unwrap().is_none());
+        assert!(cass.stored_message(&cx, "two", 10).is_err());
+
+        let expected = serde_json::json!({
+            "agent": "second", "source_path": "two.jsonl",
+            "msg_idx": u64::MAX, "created_at": -17, "conversation_id": -5,
+        });
+        let eager = LexicalRead::search(&cass, &cx, "message", 2).await.unwrap();
+        assert_eq!(eager.iter().find(|hit| hit.doc_id == "two").unwrap().metadata.as_deref(), Some(&expected));
+        let pin = LexicalRead::pin_search(&cass, &cx).await.unwrap().unwrap();
+        let batch = pin.search_candidates(&cx, "message", 2).await.unwrap();
+        let (mut winners, context) = batch.into_parts();
+        assert!(winners.iter().all(|hit| hit.metadata.is_none()));
+        pin.hydrate_candidates(&cx, context.as_ref(), &mut winners).await.unwrap();
+        assert_eq!(eager.len(), winners.len());
+        for (direct, hydrated) in eager.iter().zip(&winners) {
+            assert_eq!(direct.doc_id, hydrated.doc_id);
+            assert_eq!(direct.score.to_bits(), hydrated.score.to_bits());
+            assert_eq!(direct.metadata, hydrated.metadata);
+        }
+        let selected = pin.metadata_for_documents(&cx, &["two", "missing", "two"]).await.unwrap();
+        assert_eq!(selected[0].as_deref(), Some(&expected));
+        assert_eq!(selected[1], None);
+        assert_eq!(selected[0], selected[2]);
+
         let filters = CassQueryFilters {
             agents: vec!["second".to_owned()],
             ..Default::default()

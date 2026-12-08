@@ -2,6 +2,9 @@
 
 use std::sync::Arc;
 
+mod stored;
+pub use stored::CassStoredMessage;
+
 use asupersync::Cx;
 use frankensearch_core::{
     LexicalCandidateBatch, LexicalHydrationContext, LexicalRead, ScoredResult, SearchError,
@@ -9,7 +12,8 @@ use frankensearch_core::{
 };
 
 use super::{
-    QuillIndexError, QuillScoreExplanation, QuillSearchResult, QuillSearchSession, check_cancel,
+    MetadataProjection, QuillIndexError, QuillScoreExplanation, QuillSearchResult,
+    QuillSearchSession, check_cancel, quill_hydrate_candidates,
 };
 use crate::query::{CassQueryFilters, CassQueryParser, CassQueryParserConfigError};
 
@@ -17,7 +21,9 @@ use crate::query::{CassQueryFilters, CassQueryParser, CassQueryParserConfigError
 ///
 /// Native pages accept agent, workspace, source and timestamp filters. As a
 /// [`LexicalRead`] this runs CASS free-text search for a hybrid searcher's
-/// lexical arm. Structured filters are supplied per native request.
+/// lexical arm. Hydrated results carry stored agent, workspace, source and
+/// message locator metadata. Fetch the display preview with [`Self::stored_message`].
+/// Structured filters are supplied per native request.
 #[derive(Clone)]
 pub struct CassSearchSession {
     session: QuillSearchSession,
@@ -43,6 +49,30 @@ impl CassSearchSession {
     #[must_use]
     pub fn publication(&self) -> &QuillSearchSession {
         &self.session
+    }
+
+    /// Read the stored message fields for one live external identity.
+    ///
+    /// Text borrows this session's pinned publication. The byte limit covers
+    /// all returned columns together, including eight bytes per numeric value.
+    /// A missing or deleted identity returns `None`.
+    ///
+    /// # Errors
+    /// Propagates cancellation, malformed columns and insufficient byte budget.
+    pub fn stored_message(
+        &self,
+        cx: &Cx,
+        document_id: &str,
+        max_bytes: usize,
+    ) -> Result<Option<CassStoredMessage<'_>>, QuillIndexError> {
+        check_cancel(cx, "CASS stored message")?;
+        let snapshot = &self.session.snapshot;
+        let result = snapshot
+            .resolve_document_id(document_id)?
+            .map(|docid| CassStoredMessage::read(snapshot, docid, max_bytes, true))
+            .transpose()?;
+        check_cancel(cx, "CASS stored message")?;
+        Ok(result)
     }
 
     /// Rank a CASS query with structured filters and optional exact count.
@@ -130,7 +160,7 @@ impl CassSearchSession {
         self.session.reader.materialize_scored_page(
             cx,
             &page,
-            hydrate_metadata,
+            hydrate_metadata.then_some(MetadataProjection::CassMessage),
             &self.session.snapshot,
         )
     }
@@ -181,7 +211,13 @@ impl LexicalRead for CassSearchSession {
         context: Option<&'a LexicalHydrationContext>,
         results: &'a mut [ScoredResult],
     ) -> SearchFuture<'a, ()> {
-        LexicalRead::hydrate_candidates(&self.session, cx, context, results)
+        quill_hydrate_candidates(
+            cx,
+            context,
+            results,
+            Some(&self.session.snapshot),
+            MetadataProjection::CassMessage,
+        )
     }
 
     fn metadata_for_documents<'a>(
@@ -189,7 +225,11 @@ impl LexicalRead for CassSearchSession {
         cx: &'a Cx,
         document_ids: &'a [&str],
     ) -> SearchFuture<'a, Vec<Option<Arc<serde_json::Value>>>> {
-        LexicalRead::metadata_for_documents(&self.session, cx, document_ids)
+        Box::pin(async move {
+            self.session
+                .metadata_for_documents_with(cx, document_ids, MetadataProjection::CassMessage)
+                .map_err(SearchError::from)
+        })
     }
 
     fn doc_count(&self) -> SearchResult<usize> {

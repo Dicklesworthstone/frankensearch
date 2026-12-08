@@ -38,7 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod cass_session;
 
-pub use cass_session::CassSearchSession;
+pub use cass_session::{CassSearchSession, CassStoredMessage};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use asupersync::Cx;
@@ -982,6 +982,30 @@ pub struct QuillSearchSnapshot {
     field_stats: Box<[SnapshotFieldStats]>,
     bm25_doc_count: u64,
     live_doc_count: u64,
+}
+
+#[derive(Clone, Copy)]
+enum MetadataProjection {
+    Document,
+    CassMessage,
+}
+
+impl MetadataProjection {
+    fn read(
+        self,
+        snapshot: &QuillSearchSnapshot,
+        global_docid: u32,
+    ) -> Result<Option<Arc<serde_json::Value>>, QuillIndexError> {
+        match self {
+            Self::Document => snapshot.materialize_metadata(global_docid),
+            Self::CassMessage => {
+                let fields = CassStoredMessage::read(snapshot, global_docid, usize::MAX, false)?;
+                let value = serde_json::to_value(fields)?;
+                Ok((!value.as_object().is_some_and(serde_json::Map::is_empty))
+                    .then(|| Arc::new(value)))
+            }
+        }
+    }
 }
 
 impl QuillSearchSnapshot {
@@ -6213,6 +6237,15 @@ impl QuillSearchSession {
         cx: &Cx,
         document_ids: &[&str],
     ) -> Result<Vec<Option<Arc<serde_json::Value>>>, QuillIndexError> {
+        self.metadata_for_documents_with(cx, document_ids, MetadataProjection::Document)
+    }
+
+    fn metadata_for_documents_with(
+        &self,
+        cx: &Cx,
+        document_ids: &[&str],
+        projection: MetadataProjection,
+    ) -> Result<Vec<Option<Arc<serde_json::Value>>>, QuillIndexError> {
         check_cancel(cx, "selected metadata hydration")?;
         let mut metadata = Vec::new();
         metadata
@@ -6223,7 +6256,7 @@ impl QuillSearchSession {
             metadata.push(
                 self.snapshot
                     .resolve_document_id(document_id)?
-                    .map(|global_docid| self.snapshot.materialize_metadata(global_docid))
+                    .map(|global_docid| projection.read(&self.snapshot, global_docid))
                     .transpose()?
                     .flatten(),
             );
@@ -12724,7 +12757,7 @@ impl QuillReader {
             return Ok(Vec::new());
         }
         let search = self.search_paginated_on(cx, query, limit, 0, false, snapshot)?;
-        self.materialize_scored_page(cx, &search, hydrate_metadata, snapshot)
+        self.materialize_scored_page(cx, &search, hydrate_metadata.then_some(MetadataProjection::Document), snapshot)
     }
 
     fn pin_session(&self, cx: &Cx) -> Result<QuillSearchSession, QuillIndexError> {
@@ -12741,7 +12774,7 @@ impl QuillReader {
         &self,
         cx: &Cx,
         search: &QuillSearchResult,
-        hydrate_metadata: bool,
+        projection: Option<MetadataProjection>,
         snapshot: &QuillSearchSnapshot,
     ) -> Result<Vec<ScoredResult>, QuillIndexError> {
         check_cancel(cx, "search")?;
@@ -12754,8 +12787,8 @@ impl QuillReader {
             self.conformance_controller
                 .checkpoint(ConformanceCancellationStage::ResultMaterialization, cx);
             check_cancel(cx, "search")?;
-            let metadata = hydrate_metadata
-                .then(|| snapshot.materialize_metadata(hit.global_docid))
+            let metadata = projection
+                .map(|selected| selected.read(snapshot, hit.global_docid))
                 .transpose()?
                 .flatten();
             results.push(ScoredResult {
@@ -17035,6 +17068,7 @@ fn quill_hydrate_candidates<'a>(
     context: Option<&'a LexicalHydrationContext>,
     results: &'a mut [ScoredResult],
     expected: Option<&'a Arc<QuillSearchSnapshot>>,
+    projection: MetadataProjection,
 ) -> SearchFuture<'a, ()> {
     Box::pin(async move {
         check_cancel(cx, "fusion metadata hydration").map_err(SearchError::from)?;
@@ -17094,8 +17128,8 @@ fn quill_hydrate_candidates<'a>(
                 result.metadata = None;
                 continue;
             };
-            result.metadata = snapshot
-                .materialize_metadata(global_docid)
+            result.metadata = projection
+                .read(snapshot, global_docid)
                 .map_err(SearchError::from)?;
         }
         #[cfg(feature = "conformance-internals")]
@@ -17180,7 +17214,7 @@ impl LexicalRead for QuillIndex {
         context: Option<&'a LexicalHydrationContext>,
         results: &'a mut [ScoredResult],
     ) -> SearchFuture<'a, ()> {
-        quill_hydrate_candidates(cx, context, results, None)
+        quill_hydrate_candidates(cx, context, results, None, MetadataProjection::Document)
     }
 
     fn doc_count(&self) -> SearchResult<usize> {
@@ -17281,7 +17315,7 @@ impl LexicalRead for QuillSearchIndex {
         context: Option<&'a LexicalHydrationContext>,
         results: &'a mut [ScoredResult],
     ) -> SearchFuture<'a, ()> {
-        quill_hydrate_candidates(cx, context, results, None)
+        quill_hydrate_candidates(cx, context, results, None, MetadataProjection::Document)
     }
 
     fn doc_count(&self) -> SearchResult<usize> {
@@ -17352,7 +17386,7 @@ impl LexicalRead for QuillSnapshotIndex {
         context: Option<&'a LexicalHydrationContext>,
         results: &'a mut [ScoredResult],
     ) -> SearchFuture<'a, ()> {
-        quill_hydrate_candidates(cx, context, results, None)
+        quill_hydrate_candidates(cx, context, results, None, MetadataProjection::Document)
     }
 
     fn doc_count(&self) -> SearchResult<usize> {
@@ -17483,7 +17517,7 @@ impl LexicalRead for QuillSearchSession {
         context: Option<&'a LexicalHydrationContext>,
         results: &'a mut [ScoredResult],
     ) -> SearchFuture<'a, ()> {
-        quill_hydrate_candidates(cx, context, results, Some(&self.snapshot))
+        quill_hydrate_candidates(cx, context, results, Some(&self.snapshot), MetadataProjection::Document)
     }
 
     fn doc_count(&self) -> SearchResult<usize> {
