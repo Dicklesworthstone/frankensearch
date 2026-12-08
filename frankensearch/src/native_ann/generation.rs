@@ -1196,6 +1196,29 @@ impl NativeGenerationSnapshot {
         self.readers.source_documents(cx, max_source_bytes)
     }
 
+    /// Read up to `limit` live originals in ascending document ID order,
+    /// strictly after the optional cursor. The cursor need not exist. Only the
+    /// selected documents' stored fields consume the cumulative source budget.
+    ///
+    /// # Errors
+    /// Refuses a zero limit, unsupported source schema, invalid stored fields,
+    /// exhausted source budget, or cancellation.
+    pub fn source_document_page(
+        &self,
+        cx: &Cx,
+        after_id: Option<&str>,
+        limit: usize,
+        max_source_bytes: usize,
+    ) -> SearchResult<Vec<IndexableDocument>> {
+        source_recovery::read_source_page(
+            cx,
+            &self.readers.lexical,
+            after_id,
+            limit,
+            max_source_bytes,
+        )
+    }
+
     /// Recover one exact live source document from the retained generation.
     ///
     /// Only the requested document's stored fields are copied. The full

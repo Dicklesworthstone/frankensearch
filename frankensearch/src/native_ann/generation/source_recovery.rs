@@ -5,7 +5,7 @@
 //! keyword queries over this selected source. Publishing a replacement requires
 //! building and admitting a new complete generation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::Arc;
 
 use frankensearch_core::generation::{
@@ -31,6 +31,69 @@ use super::{
 use crate::{Cx, IndexableDocument, LexicalRead, ScoredResult, SearchResult};
 
 mod keyword_display;
+
+/// IDHASH iteration is unordered. Keep only the smallest qualifying IDs as
+/// borrowed slices into the pinned image, then hydrate the selected rows.
+pub(super) fn read_source_page(
+    cx: &Cx,
+    lexical: &QuillSnapshotIndex,
+    after_id: Option<&str>,
+    limit: usize,
+    mut remaining: usize,
+) -> SearchResult<Vec<IndexableDocument>> {
+    checkpoint(cx, "native_ann.generation.source_page")?;
+    if limit == 0 {
+        return Err(refused("source", "empty-page-limit"));
+    }
+    let snapshot = lexical
+        .snapshot()
+        .map_err(|_| refused("source", "lexical-snapshot"))?;
+    if snapshot.schema() != DEFAULT_SCHEMA {
+        return Err(refused("source", "unsupported-schema"));
+    }
+    let mut page = BinaryHeap::new();
+    for segment in snapshot.segments() {
+        let ids = segment
+            .live_document_ids()
+            .map_err(|_| refused("source", "invalid-lexical-identity"))?;
+        for id in ids {
+            checkpoint(cx, "native_ann.generation.source_page_id")?;
+            if after_id.is_some_and(|cursor| id <= cursor) {
+                continue;
+            }
+            if page.len() < limit {
+                page.try_reserve(1)
+                    .map_err(|_| refused("source", "allocation-failed"))?;
+                page.push(id);
+            } else if let Some(mut last) = page.peek_mut()
+                && id < *last
+            {
+                *last = id;
+            }
+        }
+    }
+    if page.len() > remaining {
+        return Err(refused("source", "stored-payload-limit"));
+    }
+    let fields = SourceComponents::source_fields()?;
+    let mut documents = Vec::new();
+    documents
+        .try_reserve_exact(page.len())
+        .map_err(|_| refused("source", "allocation-failed"))?;
+    for id in page.into_sorted_vec() {
+        documents.push(super::CompositeReaders::read_source_fields(
+            lexical,
+            cx,
+            &snapshot,
+            fields,
+            id,
+            &mut remaining,
+            super::SourceContent::Complete,
+        )?);
+    }
+    checkpoint(cx, "native_ann.generation.source_page_complete")?;
+    Ok(documents)
+}
 
 /// Authenticated source from an explicitly selected, possibly damaged generation.
 ///
@@ -666,6 +729,22 @@ impl NativeGenerationSource {
         max_source_bytes: usize,
     ) -> SearchResult<Vec<IndexableDocument>> {
         self.components.source_documents(cx, max_source_bytes)
+    }
+
+    pub(in crate::native_ann) fn source_document_page(
+        &self,
+        cx: &Cx,
+        after_id: Option<&str>,
+        limit: usize,
+        max_source_bytes: usize,
+    ) -> SearchResult<Vec<IndexableDocument>> {
+        read_source_page(
+            cx,
+            &self.components.lexical,
+            after_id,
+            limit,
+            max_source_bytes,
+        )
     }
 
     /// Recover one exact live ID from the authenticated lexical source.
@@ -1947,6 +2026,16 @@ mod tests {
                     .iter()
                     .find(|document| document.id == "beta")
                     .unwrap();
+                let beta_bytes = beta.id.len() + beta.content.len() + 2; // empty metadata object
+                let page = admitted.source_document_page(&cx, Some("az"), 1, beta_bytes).unwrap();
+                assert_eq!(page.len(), 1);
+                assert_eq!(page[0].id, beta.id);
+                assert_eq!(page[0].content, beta.content);
+                assert!(admitted.source_document_page(&cx, Some("alpha"), 1, beta_bytes - 1).is_err());
+                assert!(admitted.source_document_page(&cx, Some("beta"), 1, 0).unwrap().is_empty());
+                let both = admitted.source_document_page(&cx, None, 3, BUDGET).unwrap();
+                assert_eq!(both.iter().map(|doc| doc.id.as_str()).collect::<Vec<_>>(), ["alpha", "beta"]);
+                assert!(admitted.source_document_page(&cx, None, 0, BUDGET).is_err());
                 assert_eq!(alpha.content, "recover α unchanged");
                 assert_eq!(alpha.title.as_deref(), Some("Retained title"));
                 assert_eq!(alpha.metadata["a"], "first");

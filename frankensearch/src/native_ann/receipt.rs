@@ -773,6 +773,25 @@ impl NativeGenerationReceipt {
             .source_documents(cx, max_source_bytes)
     }
 
+    /// Export one ID-ordered page from the authenticated current source.
+    /// The optional cursor is exclusive and need not be present. Only selected
+    /// originals count toward the stored-field byte limit.
+    ///
+    /// # Errors
+    /// Enforces the same current authority and membership checks as a full
+    /// export. Refuses a zero page limit, insufficient budgets and cancellation.
+    pub fn export_current_source_page(
+        &self,
+        cx: &Cx,
+        after_id: Option<&str>,
+        limit: usize,
+        max_image_bytes: usize,
+        max_source_bytes: usize,
+    ) -> SearchResult<Vec<IndexableDocument>> {
+        self.open_current_source(cx, max_image_bytes)?
+            .source_document_page(cx, after_id, limit, max_source_bytes)
+    }
+
     /// Read one exact document from the authenticated current source.
     ///
     /// The same image and membership admission as current source export
