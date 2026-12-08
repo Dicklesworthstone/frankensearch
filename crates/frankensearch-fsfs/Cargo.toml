@@ -127,6 +127,7 @@ signal-hook = "0.4"
 libc = "0.2"
 sysinfo = { workspace = true }
 notify = "8.2.2"
+globset = "0.4.21"
 ignore = "0.4"
 sha2 = { workspace = true }
 pdf-extract = { workspace = true }

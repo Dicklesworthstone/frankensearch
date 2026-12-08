@@ -1860,6 +1860,7 @@ dependencies = [
  "ftui-text",
  "ftui-tty",
  "ftui-widgets",
+ "globset",
  "ignore",
  "jsonschema",
  "libc",

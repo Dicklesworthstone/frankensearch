@@ -307,13 +307,6 @@ struct QualityCandidateBatch {
 
 type SearchPhaseSink<'a> = &'a mut (dyn FnMut(&SearchPayload) -> SearchResult<()> + Send);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SearchFilterClause {
-    PathContains(String),
-    /// Lowercase extensions, any of which satisfies the clause.
-    Extension(Vec<String>),
-}
-
 /// Language names a `type:` or `lang:` filter accepts, with the extensions each
 /// selects. Without them `lang:rust` compared file extensions against "rust"
 /// and silently matched nothing. `ext:` stays a literal extension.
@@ -376,136 +369,9 @@ fn filter_language_extensions(value: &str) -> Vec<String> {
     extensions
 }
 
-/// The shared fsfs path and file-type predicate used by ordinary and live search.
-///
-/// Path clauses intersect; extension, type and language selections form one
-/// union. Matching uses document identities, which fsfs stores as file paths.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchFilterExpr {
-    clauses: Vec<SearchFilterClause>,
-    /// True iff any clause is `PathContains` — precomputed so `matches_doc_id`
-    /// only pays the per-candidate `to_ascii_lowercase` alloc when a path clause
-    /// actually reads it (extension-only filters skip it entirely).
-    has_path_contains: bool,
-}
-
-impl SearchFilterExpr {
-    /// Parse the ordinary fsfs `--filter` grammar without performing any I/O.
-    /// Blank input has no predicate. Bare terms behave as `path:` clauses;
-    /// `type:` and `lang:` expand the same language aliases as ordinary search.
-    ///
-    /// # Errors
-    /// Rejects unsupported keys and empty path, extension or language values.
-    pub fn parse(raw: &str) -> SearchResult<Option<Self>> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-
-        let mut clauses = Vec::new();
-        // A file has one extension, so extension clauses widen one another:
-        // `ext:rs ext:md` selects either kind. Path clauses still all apply.
-        let mut extensions: Vec<String> = Vec::new();
-        for token in trimmed.split_whitespace() {
-            if let Some((key, value)) = token.split_once(':') {
-                let key = key.trim().to_ascii_lowercase();
-                let value = value.trim();
-                if value.is_empty() {
-                    return Err(SearchError::InvalidConfig {
-                        field: "cli.search.filter".to_owned(),
-                        value: token.to_owned(),
-                        reason: "filter segment has empty value".to_owned(),
-                    });
-                }
-                match key.as_str() {
-                    "path" => {
-                        clauses.push(SearchFilterClause::PathContains(value.to_ascii_lowercase()));
-                    }
-                    "type" | "ext" | "extension" | "lang" => {
-                        let normalized = value.trim_start_matches('.').to_ascii_lowercase();
-                        if normalized.is_empty() {
-                            return Err(SearchError::InvalidConfig {
-                                field: "cli.search.filter".to_owned(),
-                                value: token.to_owned(),
-                                reason: "extension filter must include a non-empty extension"
-                                    .to_owned(),
-                            });
-                        }
-                        let selected = if matches!(key.as_str(), "type" | "lang") {
-                            filter_language_extensions(&normalized)
-                        } else {
-                            vec![normalized]
-                        };
-                        for extension in selected {
-                            if !extensions.contains(&extension) {
-                                extensions.push(extension);
-                            }
-                        }
-                    }
-                    _ => {
-                        return Err(SearchError::InvalidConfig {
-                            field: "cli.search.filter".to_owned(),
-                            value: token.to_owned(),
-                            reason: format!(
-                                "unsupported filter key `{key}`; supported keys: path,type,ext,extension,lang"
-                            ),
-                        });
-                    }
-                }
-            } else {
-                clauses.push(SearchFilterClause::PathContains(token.to_ascii_lowercase()));
-            }
-        }
-        if !extensions.is_empty() {
-            clauses.push(SearchFilterClause::Extension(extensions));
-        }
-
-        if clauses.is_empty() {
-            return Ok(None);
-        }
-
-        let has_path_contains = clauses
-            .iter()
-            .any(|c| matches!(c, SearchFilterClause::PathContains(_)));
-        Ok(Some(Self {
-            clauses,
-            has_path_contains,
-        }))
-    }
-
-    /// Test a document path with the ordinary case-insensitive filter semantics.
-    #[must_use]
-    pub fn matches_doc_id(&self, doc_id: &str) -> bool {
-        // Only pay the lowercase allocation when a PathContains clause reads it;
-        // extension-only filters test `doc_id` directly and allocate nothing
-        // (~1.7× on ext-only filters, `filter_match_ab` bench). PathContains keeps
-        // the SIMD `str::contains` (a naive alloc-free scan measured slower).
-        let lowered = self.has_path_contains.then(|| doc_id.to_ascii_lowercase());
-        self.clauses.iter().all(|clause| match clause {
-            SearchFilterClause::PathContains(needle) => {
-                lowered.as_deref().is_some_and(|l| l.contains(needle))
-            }
-            SearchFilterClause::Extension(expected) => Path::new(doc_id)
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    expected
-                        .iter()
-                        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
-                }),
-        })
-    }
-}
-
-impl SearchFilter for SearchFilterExpr {
-    fn matches(&self, doc_id: &str, _metadata: Option<&serde_json::Value>) -> bool {
-        self.matches_doc_id(doc_id)
-    }
-
-    fn name(&self) -> &'static str {
-        "fsfs.path_and_extension"
-    }
-}
+#[path = "runtime/search_filter.rs"]
+mod search_filter;
+pub use search_filter::SearchFilterExpr;
 
 const DISK_BUDGET_RATIO_DIVISOR: u64 = 10;
 const DISK_BUDGET_CAP_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -704,7 +570,8 @@ const FSFS_TUI_INTERACTIVE_RESULT_LIMIT: usize = 500;
 // v45: exclusion-only queries browse the lexical complement without embedding.
 // v46: quality-only evidence retains the raw similarity supplied to RRF.
 // v47: retain raw vector scores and per-hit code-navigation priors.
-const FSFS_SEARCH_CACHE_SCHEMA_VERSION: &str = "fsfs.search.cache.v47";
+// v48: quoted path operands and glob/exclusion filters.
+const FSFS_SEARCH_CACHE_SCHEMA_VERSION: &str = "fsfs.search.cache.v48";
 const FSFS_SEARCH_CACHE_DIR_NAME: &str = "query_cache";
 // A retained older daemon must not attest results from the previous ranking
 // policy even when its generation and configured search options still match.
@@ -748,8 +615,9 @@ const FSFS_SEARCH_CACHE_DIR_NAME: &str = "query_cache";
 // v42 / stream v40: exclusion-only requests admit only the lexical complement.
 // v43 / stream v41: quality-only evidence retains the actual similarity.
 // v44 / stream v42: retain raw vector scores and per-hit code-navigation priors.
-const FSFS_SEARCH_SERVE_SCHEMA_VERSION: &str = "fsfs.search.serve.v44";
-const FSFS_SEARCH_SERVE_STREAM_VERSION: &str = "fsfs.search.serve.stream.v42";
+// v45 / stream v43: apply the complete path filter before ranking.
+const FSFS_SEARCH_SERVE_SCHEMA_VERSION: &str = "fsfs.search.serve.v45";
+const FSFS_SEARCH_SERVE_STREAM_VERSION: &str = "fsfs.search.serve.stream.v43";
 const FSFS_SEARCH_SERVE_ERROR_MESSAGE_MAX_CHARS: usize = 512;
 #[cfg(unix)]
 const FSFS_DAEMON_SOCKET_HASH_PREFIX_LEN: usize = 16;
@@ -31095,7 +30963,7 @@ Index Management:
   daemon --stop                            Stop the index's compaction daemon and query daemons
 
 Global flags: --verbose/-v --quiet/-q --no-color --format --config --offline --online
-Search flags: --limit/-l <n|all> --filter \"lang:rust path:src\" --fast-only --quality-only --ranking-priors --no-ranking-priors --rerank --expand
+Search flags: --limit/-l <n|all> --filter \"lang:rust glob:src/** -path:generated/\" --fast-only --quality-only --ranking-priors --no-ranking-priors --rerank --expand
               --explain/-e --stream --compact --index-dir <dir> --daemon --no-daemon --daemon-socket <path>
               --generation ID --manifest-sha256 HASH --index-dir STORE searches an exact retained generation locally.
               Copy both values from one trusted publication receipt. The same selectors support the follow-up explain command.
@@ -60002,7 +59870,7 @@ mod tests {
 
             let runtime = FsfsRuntime::new(FsfsConfig::default()).with_cli_input(CliInput {
                 index_dir: Some(temp.path().to_path_buf()),
-                filter: Some("path:src/ ext:rs".to_owned()),
+                filter: Some("glob:**/*.rs -glob:docs/**".to_owned()),
                 ..CliInput::default()
             });
             let mut resources = runtime
