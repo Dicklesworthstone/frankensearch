@@ -23,7 +23,8 @@ use tantivy::query::{
 };
 use tantivy::schema::IndexRecordOption;
 use tantivy::schema::{
-    FAST, Field, INDEXED, STORED, STRING, Schema, TextFieldIndexing, TextOptions,
+    FAST, Field, FieldEntry, FieldType, INDEXED, STORED, STRING, Schema, TextFieldIndexing,
+    TextOptions,
 };
 #[cfg(test)]
 use tantivy::tokenizer::RegexTokenizer;
@@ -1073,23 +1074,9 @@ impl CassTantivyIndex {
     ) -> SearchResult<Self> {
         let (mut index, created) = open_cass_writer_index(path)?;
         cass_ensure_tokenizer(&mut index);
-        let actual_schema = index.schema();
-        let fields = cass_fields_from_schema(&actual_schema)?;
-        for (_, expected) in cass_build_schema().fields() {
-            // Older compatible layouts can omit conversation_id. Field handles
-            // are resolved by name, so extra fields and reordered columns work.
-            if let Ok(field) = actual_schema.get_field(expected.name())
-                && actual_schema.get_field_entry(field).field_type() != expected.field_type()
-            {
-                return Err(cass_index_admission_error(
-                    path,
-                    &format!(
-                        "incompatible Tantivy options for CASS field '{}'",
-                        expected.name()
-                    ),
-                ));
-            }
-        }
+        let fields = cass_check_schema(path, &index.schema(), |expected, actual| {
+            expected.field_type() == actual.field_type()
+        })?;
         let writer_config = cass_writer_config_for_parallelism(available_parallelism.max(1));
         debug!(
             tantivy_writer_threads = writer_config.num_threads,
@@ -1870,6 +1857,64 @@ pub fn cass_fields_from_schema(schema: &Schema) -> SearchResult<CassFields> {
     })
 }
 
+fn cass_check_schema(
+    path: &Path,
+    schema: &Schema,
+    accepts: impl Fn(&FieldEntry, &FieldEntry) -> bool,
+) -> SearchResult<CassFields> {
+    // Lookup enforces the required names and allows older layouts to omit
+    // conversation_id. Compare options by name so column order is immaterial.
+    let fields = cass_fields_from_schema(schema)?;
+    for (_, expected) in cass_build_schema().fields() {
+        if let Ok(field) = schema.get_field(expected.name())
+            && !accepts(expected, schema.get_field_entry(field))
+        {
+            return Err(cass_index_admission_error(
+                path,
+                &format!(
+                    "incompatible Tantivy options for CASS field '{}'",
+                    expected.name()
+                ),
+            ));
+        }
+    }
+    Ok(fields)
+}
+
+fn cass_reader_accepts_field(expected: &FieldEntry, actual: &FieldEntry) -> bool {
+    if actual.field_type().value_type() != expected.field_type().value_type()
+        || (expected.is_stored() && !actual.is_stored())
+    {
+        return false;
+    }
+    match expected.name() {
+        // RangeQuery can read either the fast timestamp column or its postings.
+        "created_at" => actual.is_fast() || actual.is_indexed(),
+        // CASS displays these stored values without querying their postings.
+        "msg_idx" | "origin_host" => true,
+        _ => {
+            let (FieldType::Str(expected_text), FieldType::Str(actual_text)) =
+                (expected.field_type(), actual.field_type())
+            else {
+                return true;
+            };
+            let Some(required) = expected_text.get_indexing_options() else {
+                return true;
+            };
+            actual_text.get_indexing_options().is_some_and(|available| {
+                // Older prefix fields ran the full analyzer. Generated edges
+                // never contain hyphens, so their indexed tokens are identical.
+                let same_tokens = available.tokenizer() == required.tokenizer()
+                    || (required.tokenizer() == "prefix_normalize"
+                        && available.tokenizer() == "hyphen_normalize");
+                same_tokens
+                    && available.index_option() >= required.index_option()
+                    && available.fieldnorms() == required.fieldnorms()
+            })
+        }
+    }
+}
+
 /// Open a cass-compatible search reader (no writer) with caller-specified reload policy.
 ///
 /// This centralizes tokenizer registration + field extraction, mirroring the expectations of
@@ -1877,24 +1922,23 @@ pub fn cass_fields_from_schema(schema: &Schema) -> SearchResult<CassFields> {
 ///
 /// # Errors
 ///
-/// Returns [`SearchError::SubsystemError`] if Tantivy open/build operations fail, or
-/// [`SearchError::InvalidConfig`] if schema fields are incomplete.
+/// Returns [`SearchError::SubsystemError`] if opening or reloading the reader fails, or
+/// [`SearchError::InvalidConfig`] if the schema cannot support CASS queries and stored results.
 pub fn cass_open_search_reader(
     index_path: &Path,
     reload_policy: ReloadPolicy,
 ) -> SearchResult<(IndexReader, CassFields)> {
     let mut index = Index::open_in_dir(index_path).map_err(tantivy_err)?;
     cass_ensure_tokenizer(&mut index);
-    let schema = index.schema();
-    let fields = cass_fields_from_schema(&schema)?;
+    let fields = cass_check_schema(index_path, &index.schema(), cass_reader_accepts_field)?;
     let reader = index
         .reader_builder()
         .reload_policy(reload_policy)
         .try_into()
         .map_err(tantivy_err)?;
-    if let Err(e) = reader.reload() {
-        warn!(error = %e, "index reader reload failed — searches may serve stale results");
-    }
+    // The builder opens a searcher before installing any commit watcher.
+    // Capture commits made during that interval before handing out the reader.
+    reader.reload().map_err(tantivy_err)?;
     Ok((reader, fields))
 }
 
@@ -4010,6 +4054,125 @@ mod cass_query_tests {
         let index =
             CassTantivyIndex::open_or_create_with_writer_parallelism(directory.path(), 1).unwrap();
         assert_eq!(index.reader().unwrap().searcher().num_docs(), 0);
+    }
+
+    #[test]
+    fn cass_reader_rejects_unsearchable_or_unreadable_fields_on_open() {
+        let no_positions = TextFieldIndexing::default()
+            .set_tokenizer("hyphen_normalize")
+            .set_index_option(IndexRecordOption::WithFreqs);
+        for replacement in [
+            FieldEntry::new_text("msg_idx".into(), STORED.into()),
+            FieldEntry::new_text(
+                "title".into(),
+                TextOptions::from(STORED).set_indexing_options(no_positions),
+            ),
+            FieldEntry::new_text("content".into(), STORED.into()),
+            FieldEntry::new_text("content_prefix".into(), STRING),
+            FieldEntry::new_text("source_id".into(), tantivy::schema::TEXT | STORED),
+            FieldEntry::new_i64("created_at".into(), STORED.into()),
+            FieldEntry::new_text("preview".into(), STRING),
+            FieldEntry::new_u64("conversation_id".into(), STORED.into()),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut schema = Schema::builder();
+            for (_, field) in cass_build_schema().fields() {
+                schema.add_field(if field.name() == replacement.name() {
+                    replacement.clone()
+                } else {
+                    field.clone()
+                });
+            }
+            Index::create_in_dir(directory.path(), schema.build()).unwrap();
+            let result = cass_open_search_reader(directory.path(), ReloadPolicy::Manual);
+            assert!(
+                matches!(result, Err(SearchError::InvalidConfig { reason, .. })
+                    if reason.contains(&format!("'{}'", replacement.name()))),
+                "reader must reject incompatible {} at open",
+                replacement.name()
+            );
+        }
+    }
+
+    #[test]
+    fn cass_reader_searches_unmarked_compatible_layouts_with_an_active_writer() {
+        for fast_timestamp in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut schema = Schema::builder();
+            schema.add_text_field("unrelated", STORED);
+            for (_, field) in cass_build_schema().fields() {
+                match field.name() {
+                    "conversation_id" => continue,
+                    "content" => {
+                        let FieldType::Str(text) = field.field_type() else {
+                            unreachable!()
+                        };
+                        schema.add_text_field(field.name(), text.clone().set_stored());
+                    }
+                    "title_prefix" | "content_prefix" => {
+                        let legacy_prefix = TextFieldIndexing::default()
+                            .set_tokenizer("hyphen_normalize")
+                            .set_index_option(IndexRecordOption::WithFreqs);
+                        schema.add_text_field(
+                            field.name(),
+                            TextOptions::default().set_indexing_options(legacy_prefix),
+                        );
+                    }
+                    "msg_idx" => {
+                        schema.add_u64_field(field.name(), STORED);
+                    }
+                    "origin_host" => {
+                        schema.add_text_field(field.name(), STORED);
+                    }
+                    "created_at" if fast_timestamp => {
+                        schema.add_i64_field(field.name(), STORED | FAST);
+                    }
+                    "created_at" => {
+                        schema.add_i64_field(field.name(), STORED | INDEXED);
+                    }
+                    _ => {
+                        schema.add_field(field.clone());
+                    }
+                }
+            }
+            let mut index = Index::create_in_dir(directory.path(), schema.build()).unwrap();
+            cass_ensure_tokenizer(&mut index);
+            let fields = cass_fields_from_schema(&index.schema()).unwrap();
+            let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+            writer
+                .add_document(doc!(
+                    fields.msg_idx => 42_u64,
+                    fields.created_at => 10_i64,
+                    fields.agent => "Mixed-Case",
+                    fields.content => "Alpha-Beta gamma",
+                    fields.content_prefix => cass_generate_edge_ngrams("Alpha-Beta gamma"),
+                ))
+                .unwrap();
+            writer.commit().unwrap();
+
+            let (reader, fields) =
+                cass_open_search_reader(directory.path(), ReloadPolicy::Manual).unwrap();
+            assert!(fields.conversation_id.is_none());
+            let filters = CassQueryFilters {
+                agents: vec!["Mixed-Case".into()],
+                created_from: Some(10),
+                created_to: Some(10),
+                ..Default::default()
+            };
+            for query in ["alph", "\"alpha-beta gamma\""] {
+                assert_eq!(
+                    cass_result_ids(&reader.searcher(), &fields, query, &filters),
+                    vec![42]
+                );
+            }
+            let later = CassQueryFilters {
+                created_from: Some(11),
+                created_to: None,
+                ..filters
+            };
+            assert!(cass_result_ids(&reader.searcher(), &fields, "alph", &later).is_empty());
+            assert!(!directory.path().join(CASS_SCHEMA_MARKER).exists());
+        }
     }
 
     /// The CASS oracle observation producer must expose exactly the evidence the
