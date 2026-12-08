@@ -362,6 +362,51 @@ impl FederatedSearcher {
         self.indices.is_empty()
     }
 
+    /// Select named indexes for a request or a series of requests. The returned
+    /// searcher shares readers with this one and keeps their registration order,
+    /// weights, document-ID scope, and quorum. Names can select any registered
+    /// index, including one beyond the default dispatch prefix.
+    ///
+    /// # Errors
+    ///
+    /// Refuses empty, duplicate, unknown or ambiguous selections, selections
+    /// above the fan-out limit, and selections too small to reach quorum.
+    pub fn select_indices(&self, names: &[&str]) -> SearchResult<Self> {
+        let invalid = |reason: &str| SearchError::InvalidConfig {
+            field: "federated.selection".to_owned(),
+            value: names.len().to_string(),
+            reason: reason.to_owned(),
+        };
+        if names.is_empty()
+            || names.len() > self.config.max_indices
+            || names.len() < self.config.min_indices
+        {
+            return Err(invalid("selection must be nonempty and fit the configured response floor and fan-out limit"));
+        }
+        let requested: AHashSet<&str> = names.iter().copied().collect();
+        if requested.len() != names.len() {
+            return Err(invalid("each requested index name must be unique"));
+        }
+        let mut found = AHashSet::with_capacity(names.len());
+        let mut indices = Vec::with_capacity(names.len());
+        for index in &self.indices {
+            if requested.contains(index.name.as_str()) {
+                if !found.insert(index.name.as_str()) {
+                    return Err(invalid("a requested name matches multiple registered indexes"));
+                }
+                indices.push(index.clone());
+            }
+        }
+        if indices.len() != names.len() {
+            return Err(invalid("a requested index is not registered"));
+        }
+        Ok(Self {
+            indices,
+            config: self.config.clone(),
+            document_id_scope: self.document_id_scope,
+        })
+    }
+
     fn validate_shard_names(&self) -> SearchResult<()> {
         let mut names = AHashSet::with_capacity(self.indices.len().min(self.config.max_indices));
         for index in self.indices.iter().take(self.config.max_indices) {
@@ -3190,6 +3235,41 @@ mod tests {
             assert_eq!(response.hits.len(), 1);
             assert_eq!(response.coverage.queried, vec!["selected".to_owned()]);
             assert!(response.coverage.is_complete());
+        });
+    }
+
+    #[test]
+    fn explicit_index_selection_routes_only_to_named_shards_and_preserves_local_ids() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let (_dir, index) = build_searcher(&[("doc", &[1.0, 0.0])]);
+            let all = FederatedSearcher::new()
+                .with_index_local_ids()
+                .with_config(FederatedConfig {
+                    max_indices: 2,
+                    min_indices: 2,
+                    ..FederatedConfig::default()
+                })
+                .add_index("ambiguous", Arc::clone(&index), 1.0)
+                .add_index("ambiguous", Arc::clone(&index), 1.0)
+                .add_index("west", Arc::clone(&index), 1.0)
+                .add_index("east", index, 1.0);
+            for invalid in [
+                &[][..],
+                &["east"],
+                &["east", "east"],
+                &["east", "missing"],
+                &["east", "ambiguous"],
+                &["east", "west", "ambiguous"],
+            ] {
+                assert!(all.select_indices(invalid).is_err());
+            }
+            let selected = all.select_indices(&["east", "west"]).unwrap();
+            let response = selected.search(&cx, "query", 2, |_| None).await.unwrap();
+            assert_eq!(response.coverage.queried, ["west", "east"]);
+            assert!(response.coverage.is_complete());
+            assert_eq!(response.hits.len(), 2);
+            assert!(response.hits.iter().all(|hit| hit.result.doc_id == "doc"));
+            assert_ne!(response.hits[0].source_index, response.hits[1].source_index);
         });
     }
 
