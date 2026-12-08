@@ -36,11 +36,7 @@ impl NativeGenerationKeywordReader {
             }
         }
         let count = allowed.len();
-        let scoped = crate::native_ann::builder::scope::keyword_scope(self, allowed);
-        let results = super::super::keywords::search(cx, &scoped, query, k.min(count), |id| {
-            self.has_live_document(id)
-        })
-        .await?;
+        let results = self.search_ids(cx, query, k, Arc::new(allowed)).await?;
         Ok((results, count))
     }
 

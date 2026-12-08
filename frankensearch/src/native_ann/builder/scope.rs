@@ -1686,11 +1686,11 @@ struct ScopedLexical<'a> {
 
 pub(in crate::native_ann) fn keyword_scope(
     reader: &crate::native_ann::NativeGenerationKeywordReader,
-    allowed: BTreeSet<String>,
+    allowed: Arc<BTreeSet<String>>,
 ) -> impl LexicalRead + '_ {
     ScopedLexical {
         index: ScopeSource::Keywords(reader),
-        allowed: Arc::new(allowed),
+        allowed,
     }
 }
 

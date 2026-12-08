@@ -124,8 +124,27 @@ impl NativeGenerationKeywordReader {
         ids: Option<&BTreeSet<String>>,
         prefix: Option<&str>,
         max_source_bytes: usize,
-        mut matches: impl FnMut(&IndexableDocument) -> bool,
+        matches: impl FnMut(&IndexableDocument) -> bool,
     ) -> SearchResult<(Vec<ScoredResult>, usize)> {
+        let allowed = self.select_ids(cx, ids, prefix, max_source_bytes, matches)?;
+        let eligible = allowed.len();
+        let hits = self.search_ids(cx, query, k, allowed).await?;
+        Ok((hits, eligible))
+    }
+
+    /// Capture the live IDs matching an original-document predicate. The supplied
+    /// ID and prefix constraints apply before reading any stored fields.
+    ///
+    /// # Errors
+    /// Refuses invalid stored fields, exhausted cumulative budgets and cancellation.
+    pub fn select_ids(
+        &self,
+        cx: &Cx,
+        ids: Option<&BTreeSet<String>>,
+        prefix: Option<&str>,
+        max_source_bytes: usize,
+        mut matches: impl FnMut(&IndexableDocument) -> bool,
+    ) -> SearchResult<Arc<BTreeSet<String>>> {
         let mut allowed = BTreeSet::new();
         self.source
             .components
@@ -135,13 +154,45 @@ impl NativeGenerationKeywordReader {
                 }
                 Ok(())
             })?;
-        let eligible = allowed.len();
+        Ok(Arc::new(allowed))
+    }
+
+    /// Rank the live documents in an ID set, preserving corpus-wide BM25 scores.
+    /// A warm caller may share the same admitted membership across requests.
+    ///
+    /// # Errors
+    /// Returns lexical search, hydration and cancellation errors.
+    pub async fn search_ids(
+        &self,
+        cx: &Cx,
+        query: &str,
+        k: usize,
+        allowed: Arc<BTreeSet<String>>,
+    ) -> SearchResult<Vec<ScoredResult>> {
+        let k = k.min(allowed.len());
         let scoped = crate::native_ann::builder::scope::keyword_scope(self, allowed);
-        let hits = super::keywords::search(cx, &scoped, query, k.min(eligible), |id| {
-            self.has_live_document(id)
-        })
-        .await?;
-        Ok((hits, eligible))
+        super::keywords::search(cx, &scoped, query, k, |id| self.has_live_document(id)).await
+    }
+
+    /// Read the originals of requested live IDs on this pinned reader. Missing
+    /// IDs are omitted and all selected stored fields share one byte budget.
+    ///
+    /// # Errors
+    /// Returns field decoding, budget and cancellation errors before exposing rows.
+    pub fn source_documents_for_ids(
+        &self,
+        cx: &Cx,
+        ids: &BTreeSet<String>,
+        max_source_bytes: usize,
+    ) -> SearchResult<BTreeMap<String, IndexableDocument>> {
+        let mut documents = BTreeMap::new();
+        self.source
+            .components
+            .visit_documents(cx, Some(ids), None, max_source_bytes, |doc| {
+                documents.insert(doc.id.clone(), doc);
+                Ok(())
+            })?;
+        Ok(documents)
     }
 }
 
