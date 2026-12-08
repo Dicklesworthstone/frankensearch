@@ -3046,7 +3046,17 @@ fn cass_build_compound_term_query(
     for part in parts {
         let pattern = CassWildcardPattern::parse(part);
         let core = part.trim_matches('*');
-        if cass_ascii_operand_admitted(core) {
+        // Analyzed word boundaries must agree with the CASS index. Keep a
+        // literal terminal hyphen for compound-prefix and regex searches.
+        let analyze_hyphens = core.is_ascii()
+            && match &pattern {
+                CassWildcardPattern::Exact(_) => {
+                    core.starts_with('-') || core.ends_with('-') || core.contains("--")
+                }
+                CassWildcardPattern::Prefix(_) => core.starts_with('-') || core.contains("--"),
+                _ => false,
+            };
+        if !analyze_hyphens && cass_ascii_operand_admitted(core) {
             let term_shoulds =
                 cass_build_term_query_clauses(&pattern, fields, regex_query_factory)?;
             subqueries.push(Box::new(BooleanQuery::new(term_shoulds)));
@@ -3056,7 +3066,7 @@ fn cass_build_compound_term_query(
         if fragments.terms.is_empty() {
             return Err(cass_normalization_error("operand has no searchable terms"));
         }
-        if cass_needs_indexed_fragments(part) || cass_has_mixed_ascii_cjk(part) {
+        if analyze_hyphens || cass_needs_indexed_fragments(part) || cass_has_mixed_ascii_cjk(part) {
             let prefix = match pattern {
                 CassWildcardPattern::Exact(_) => (2..=20).contains(&core.chars().take(21).count()),
                 CassWildcardPattern::Prefix(_) => true,
@@ -6063,6 +6073,15 @@ mod cass_query_tests {
                     (0..82).collect(),
                 ),
                 (format!("{PREFIX}-*"), &defaults, vec![80]),
+                ("authentication--mid*".to_owned(), &defaults, vec![83]),
+                ("authentication--middleware".to_owned(), &defaults, vec![83]),
+                ("middleware-".to_owned(), &defaults, vec![83]),
+                ("middleware--authentication".to_owned(), &defaults, vec![]),
+                (
+                    "middleware- NOT authentication--mid*".to_owned(),
+                    &defaults,
+                    vec![],
+                ),
                 (
                     format!("{PREFIX}*"),
                     &scoped,

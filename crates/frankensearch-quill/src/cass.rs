@@ -1304,6 +1304,8 @@ mod tests {
             let excluded: BTreeSet<_> = documents[82..].iter().map(|doc| doc.id.clone()).collect();
             let exact = BTreeSet::from([documents[80].id.clone(), documents[81].id.clone()]);
             let compound = BTreeSet::from([documents[80].id.clone()]);
+            let two_words = BTreeSet::from([documents[83].id.clone()]);
+            let empty = BTreeSet::new();
             let single_character: BTreeSet<_> = selected
                 .iter()
                 .cloned()
@@ -1325,6 +1327,19 @@ mod tests {
                     ("a*".to_owned(), &defaults, &single_character),
                     (format!("{}*", PREFIX.to_uppercase()), &defaults, &selected),
                     (format!("{PREFIX}-*"), &defaults, &compound),
+                    ("authentication--mid*".to_owned(), &defaults, &two_words),
+                    (
+                        "authentication--middleware".to_owned(),
+                        &defaults,
+                        &two_words,
+                    ),
+                    ("middleware-".to_owned(), &defaults, &two_words),
+                    ("middleware--authentication".to_owned(), &defaults, &empty),
+                    (
+                        "middleware- NOT authentication--mid*".to_owned(),
+                        &defaults,
+                        &empty,
+                    ),
                     (format!("{PREFIX}*"), &scoped, &filtered),
                     ("auth*".to_owned(), &scoped, &filtered),
                     ("a*".to_owned(), &scoped, &filtered),

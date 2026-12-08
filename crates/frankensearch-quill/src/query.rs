@@ -5517,7 +5517,14 @@ impl CassQueryParser {
                 if term.is_empty() {
                     return Err(QueryDiagnosticKind::DroppedFragment);
                 }
-                if cass_short_ascii_operand_is_admitted(raw.trim_matches('*')) {
+                let core = raw.trim_matches('*');
+                // These separators cannot occur in an indexed word. A single
+                // terminal hyphen before '*' is a valid compound prefix, though.
+                let analyze_hyphens = core.is_ascii()
+                    && (core.contains("--")
+                        || core.starts_with('-')
+                        || (!prefix && core.ends_with('-')));
+                if !analyze_hyphens && cass_short_ascii_operand_is_admitted(core) {
                     if prefix {
                         // Edge-ngram columns cover only the first 4 KiB of a
                         // body and prefixes through 20 characters. They are
@@ -5540,11 +5547,14 @@ impl CassQueryParser {
                 // Analyze the original spelling before case mapping. A mapping
                 // can expand a scalar (dotted I), and the resulting token must
                 // not be split again after the indexer's normalization.
-                let fragments = cass_analyzed_fragments(raw.trim_matches('*'))?;
+                let fragments = cass_analyzed_fragments(core)?;
                 if fragments.terms.is_empty() {
                     return Err(QueryDiagnosticKind::DroppedFragment);
                 }
-                if cass_needs_indexed_fragments(raw) || cass_has_mixed_ascii_cjk(raw) {
+                if analyze_hyphens
+                    || cass_needs_indexed_fragments(raw)
+                    || cass_has_mixed_ascii_cjk(raw)
+                {
                     let word_tail = fragments
                         .terms
                         .last()
