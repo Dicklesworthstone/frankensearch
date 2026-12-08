@@ -270,7 +270,9 @@ fn validate_query_producer(
                 && usize::try_from(expected.space.dimension).ok() == Some(embedder.dimension())
         }
         (_, Err(error @ SearchError::Cancelled { .. })) => return Err(error),
-        (None, Err(error)) => missing_query_identity(&error),
+        (None, Err(error)) => {
+            missing_query_identity(&error) && (tier != "quality" || embedder.is_semantic())
+        }
         _ => false,
     };
     if unchanged {
@@ -429,9 +431,19 @@ fn admit_legacy_tier_embedder(
         Some(identity) => identity,
         None if revision.is_empty() => {
             // Legacy semantic producers still have to fit the stored vectors.
-            // Explicit nonsemantic controls may serve a lexical-only query.
+            // An unidentified control may serve the fast lane, but cannot
+            // supply the semantic evidence used to rerank a quality phase.
+            let semantic = embedder.is_semantic();
+            if tier == "quality" && !semantic {
+                return Err(SearchError::InvalidConfig {
+                    field: "search.quality_kind".to_owned(),
+                    value: "non_semantic".to_owned(),
+                    reason: "progressive refinement requires a semantic quality producer"
+                        .to_owned(),
+                });
+            }
             let found = embedder.dimension();
-            if embedder.is_semantic() && found != stored_dimension {
+            if semantic && found != stored_dimension {
                 return Err(SearchError::DimensionMismatch {
                     expected: stored_dimension,
                     found,
@@ -9040,6 +9052,51 @@ mod tests {
     }
 
     #[test]
+    fn legacy_quality_refuses_nonsemantic_producers_before_refinement() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let (_dir, index) = build_test_index_with_quality(4);
+            let fast_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let fast = Arc::new(CountingEmbedder::new("stub-fast", 4, fast_calls.clone()));
+            let quality = Arc::new(NonSemanticEmbedder::new("stub-quality", 4));
+            let searcher = TwoTierSearcher::new(index, fast, TwoTierConfig::default())
+                .with_quality_embedder(quality.clone());
+            for k in [0, 1] {
+                let error = searcher
+                    .search(
+                        &cx,
+                        "find documents",
+                        k,
+                        |_| None,
+                        |_| panic!("refused request"),
+                    )
+                    .await
+                    .expect_err("legacy control cannot supply quality evidence");
+                assert!(matches!(error, SearchError::InvalidConfig { field, .. }
+                    if field == "search.quality_kind"));
+                assert_eq!(fast_calls.load(Ordering::Relaxed), 0);
+            }
+            // Even if the provider advertised semantic capability at admission,
+            // the inference boundary must reject its current control capability.
+            assert!(matches!(
+                validate_query_producer(quality.as_ref(), None, "quality"),
+                Err(SearchError::UnverifiableRemoteSpace { .. })
+            ));
+            let (hits, _) = searcher
+                .search_collect_with_mode(
+                    &cx,
+                    "find documents",
+                    1,
+                    SearchExecutionMode::FastOnly,
+                    None,
+                    |_| None,
+                )
+                .await
+                .expect("fast-only search does not use the quality producer");
+            assert_eq!(hits.len(), 1);
+        });
+    }
+
+    #[test]
     fn async_producer_kind_hash_skips_unused_quality_admission() {
         asupersync::test_utils::run_test_with_cx(|cx| async move {
             for owner_backed in [false, true] {
@@ -11774,7 +11831,7 @@ mod tests {
             Arc::new(StubEmbedder::new("fast", 4)),
             TwoTierConfig::default(),
         )
-        .with_quality_embedder(Arc::new(FailingEmbedder))
+        .with_quality_embedder(Arc::new(UntrustedErrorEmbedder { cancel: false }))
         .with_circuit_breaker(breaker.clone());
         let failing = &failing;
 
@@ -13030,7 +13087,8 @@ mod tests {
                     candidate_pool: 3,
                 });
                 if quality_mode == "failed" {
-                    searcher = searcher.with_quality_embedder(Arc::new(FailingEmbedder));
+                    searcher = searcher
+                        .with_quality_embedder(Arc::new(UntrustedErrorEmbedder { cancel: false }));
                 } else if quality_mode == "disabled" {
                     searcher = searcher.with_quality_embedder(Arc::new(CountingEmbedder::new(
                         "quality",
