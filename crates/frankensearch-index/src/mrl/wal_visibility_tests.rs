@@ -7,6 +7,7 @@ use frankensearch_core::filter::{BitsetFilter, PredicateFilter, SearchFilter};
 
 use super::*;
 use crate::Quantization;
+use crate::search::PARALLEL_THRESHOLD;
 use crate::test_fixtures::TempFixturePath;
 use crate::wal::wal_path_for;
 
