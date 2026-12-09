@@ -776,6 +776,9 @@ Historical adapter identities remain rejected by strict admission, and the
 
 ## fsfs 1.13.0 / frankensearch 0.8.0 — release preparation
 
+**Index compatibility correction (#78).** The initial fsfs 1.13.0 binary rejected semantic indexes written by 1.12.3 because the embedded adapter package version changed from 0.4.0 to 0.5.0, despite identical registered embedding behavior. The corrected reader admits the exact historical 0.4.0 producer fingerprints for the four built-in adapters after validating the active registered identity; existing vectors need not be re-embedded for this package-only upgrade. Unknown producers and changes to protocol, numeric profile, model artifacts or golden vectors remain rejected. Indexes produced with genuinely different embedding behavior still require `fsfs index --full` or a complete replay of the original documents. This is a specific compatibility exception, not a general bypass of producer verification.
+
+
 These changes ship as frankensearch-fsfs 1.13.0, frankensearch 0.8.0 and frankensearch-rerank 0.6.0, with the other ten published library crates at 0.5.0. The narrative entries headed `fsfs 1.13.0` at the top of this file also ship in this release.
 
 Library users: `bootstrap_catalog_schema`, `current_catalog_schema_version` and `cleanup_tombstones` take `fsqlite::AsyncConnection`, so callers must move to fsqlite 0.5 along with frankensearch-core 0.5.
