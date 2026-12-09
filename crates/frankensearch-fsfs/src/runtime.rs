@@ -76745,3 +76745,57 @@ mod tests {
         assert!(second.path().exists());
     }
 }
+
+#[cfg(test)]
+mod adapter_index_upgrade_regression_tests {
+    use super::FsfsRuntime;
+    use frankensearch_core::generation::QuantizationFormat;
+    use frankensearch_embed::ModelArtifactManifestV1;
+
+    #[test]
+    fn release_112_adapter_indexes_remain_admissible_but_other_producers_do_not() {
+        for manifest in [
+            ModelArtifactManifestV1::potion_128m_native().unwrap(),
+            ModelArtifactManifestV1::minilm_fastembed().unwrap(),
+            ModelArtifactManifestV1::snowflake_fastembed().unwrap(),
+            ModelArtifactManifestV1::nomic_fastembed().unwrap(),
+        ] {
+            let current = manifest
+                .declared_identity_bundle(QuantizationFormat::F32, "in-memory-f32-v1")
+                .unwrap();
+            let mut prior = manifest.clone();
+            let suffix = prior.execution.implementation_revision
+                .strip_prefix("frankensearch-embed-0.5.0+")
+                .expect("these built-in adapters use the 0.5.0 identity");
+            prior.execution.implementation_revision =
+                format!("frankensearch-embed-0.4.0+{suffix}");
+            let old = prior
+                .declared_identity_bundle(QuantizationFormat::F32, "in-memory-f32-v1")
+                .unwrap();
+            assert_ne!(old.fingerprint(), current.fingerprint());
+            assert!(FsfsRuntime::is_certified_previous_adapter_generation(
+                &old.fingerprint(), &current
+            ));
+            // Neither a random fingerprint nor an unreviewed earlier release
+            // can borrow the exemption.
+            assert!(!FsfsRuntime::is_certified_previous_adapter_generation(
+                &"0".repeat(64), &current
+            ));
+            prior.execution.implementation_revision =
+                prior.execution.implementation_revision.replace("0.4.0+", "0.3.1+");
+            let older = prior
+                .declared_identity_bundle(QuantizationFormat::F32, "in-memory-f32-v1")
+                .unwrap();
+            assert!(!FsfsRuntime::is_certified_previous_adapter_generation(
+                &older.fingerprint(), &current
+            ));
+            // Same space alone is insufficient: a changed runtime protocol
+            // must not make a different producer admissible.
+            let mut drifted = current.clone();
+            drifted.producer.protocol_revision.push_str("-drift");
+            assert!(!FsfsRuntime::is_certified_previous_adapter_generation(
+                &old.fingerprint(), &drifted
+            ));
+        }
+    }
+}
