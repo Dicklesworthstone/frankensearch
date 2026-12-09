@@ -25028,14 +25028,71 @@ impl FsfsRuntime {
         identity: &frankensearch_core::EmbeddingIdentityBundleV1,
     ) -> SearchResult<()> {
         identity.validate()?;
-        if index.embedder_revision() != identity.fingerprint() {
+        if index.embedder_revision() != identity.fingerprint()
+            && !Self::is_certified_previous_adapter_generation(index.embedder_revision(), identity)
+        {
             return Err(SearchError::UnverifiableRemoteSpace {
                 producer: "fsfs.vector_generation".to_owned(),
-                reason: "the stored vector producer revision does not match the active embedder; re-run `fsfs index` with the verified model before search or watch"
+                reason: "the stored vector producer revision does not match the active embedder or a verified compatible historical adapter; re-run `fsfs index --full` with the verified model to rebuild this index"
                     .to_owned(),
             });
         }
         Ok(())
+    }
+
+    /// Release 1.13 changed only the adapter crate's package version (0.4.0
+    /// to 0.5.0). Admit that *specific* historical producer, not an arbitrary
+    /// producer with the same space, by reconstructing the registered manifest
+    /// and comparing the complete persisted identity fingerprint. The live
+    /// embedder must already have passed its normal execution verification.
+    ///
+    /// In particular, protocol, numeric profile, artifacts, platform-specific
+    /// golden vectors, input contract and storage encoding must all match.
+    /// Unknown revisions and all other model implementations fail closed.
+    fn is_certified_previous_adapter_generation(
+        stored_revision: &str,
+        current: &frankensearch_core::EmbeddingIdentityBundleV1,
+    ) -> bool {
+        use frankensearch_core::generation::QuantizationFormat;
+
+        // This is a narrowly scoped, release-reviewed compatibility bridge.
+        // A future adapter revision must add an independently reviewed entry.
+        const OLD_PACKAGE: &str = "0.4.0";
+        const CURRENT_PACKAGE: &str = "0.5.0";
+        let manifests = [
+            frankensearch_embed::ModelArtifactManifestV1::potion_128m_native(),
+            frankensearch_embed::ModelArtifactManifestV1::minilm_fastembed(),
+            frankensearch_embed::ModelArtifactManifestV1::snowflake_fastembed(),
+            frankensearch_embed::ModelArtifactManifestV1::nomic_fastembed(),
+        ];
+        for result in manifests {
+            let Ok(mut manifest) = result else { continue };
+            let Ok(registered) = manifest.declared_identity_bundle(
+                QuantizationFormat::F32,
+                "in-memory-f32-v1",
+            ) else { continue };
+            if &registered != current {
+                continue;
+            }
+            let Some(adapter_suffix) = manifest.execution.implementation_revision
+                .strip_prefix(&format!("frankensearch-embed-{CURRENT_PACKAGE}+"))
+            else { continue };
+            manifest.execution.implementation_revision =
+                format!("frankensearch-embed-{OLD_PACKAGE}+{adapter_suffix}");
+            let Ok(historical) = manifest.declared_identity_bundle(
+                QuantizationFormat::F32,
+                "in-memory-f32-v1",
+            ) else { continue };
+            if historical.space.fingerprint() == current.space.fingerprint()
+                && historical.producer.golden_vectors == current.producer.golden_vectors
+                && historical.producer.protocol_revision == current.producer.protocol_revision
+                && historical.producer.numeric_profile == current.producer.numeric_profile
+                && historical.fingerprint() == stored_revision
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Admit an already-open vector generation before any WAL mutation.
