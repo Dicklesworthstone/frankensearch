@@ -275,8 +275,8 @@ pub enum SemanticReadiness {
     },
     /// A verified, loadable model exists but no vector index does.
     IndexAbsent,
-    /// The index exists but its embedding-space identity does not match the
-    /// configured model (legacy generation or intentional identity change).
+    /// The index exists but its embedding-space or producer identity does not
+    /// match the configured model, with no verified compatibility admission.
     IdentityMismatch,
     /// A daemon serves a different embedding space than the local
     /// configuration expects.
@@ -2597,10 +2597,12 @@ fn action_for(
         SemanticReadiness::IdentityMismatch => Ok(Some(block_unbound_semantic_index_action(
             simple_action(
                 "recovery.action.reindex_full",
-                "The index was built in a different embedding space than the configured model. \
-                 Rebuild only if the identity change is intentional, through an executor bound \
-                 to the attested semantic space and requested topology; the existing index is \
-                 replaced.",
+                "The stored index's embedding space or producer revision does not match the \
+                 configured model, and no verified compatibility admission is available. A \
+                 producer revision can change without changing the embedding space. Select \
+                 the original verified producer or rebuild through an executor bound to the \
+                 attested semantic space and requested topology; rebuilding replaces the \
+                 existing index.",
                 &[],
                 false,
                 true,
@@ -3733,6 +3735,33 @@ mod tests {
             ["recovery.capability.restart_daemon"]
         );
         assert_eq!(daemon.retryability, Retryability::BlockedByCapability);
+    }
+
+    #[test]
+    fn identity_recovery_does_not_claim_every_producer_change_changes_space() {
+        let recovery = planned(
+            SemanticReadiness::IdentityMismatch,
+            explicit(RetrievalTopology::FullProgressive),
+            permissive(),
+        );
+        let action = recovery.action.expect("identity mismatch recovery");
+        assert_eq!(action.code, "recovery.action.reindex_full");
+        assert!(
+            action
+                .explanation
+                .contains("embedding space or producer revision")
+        );
+        assert!(
+            action
+                .explanation
+                .contains("producer revision can change without changing the embedding space")
+        );
+        assert!(action.consent_required);
+        assert!(action.potentially_destructive);
+        assert!(
+            action.argv.is_empty(),
+            "diagnosis does not authorize a rebuild"
+        );
     }
 
     #[test]

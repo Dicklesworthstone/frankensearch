@@ -961,6 +961,24 @@ pub const ENVELOPE_FIELDS: &[FieldDescriptor] = &[
 
 // ─── SearchError → OutputError ──────────────────────────────────────────────
 
+/// Fixed local admission cause shared with the bounded public projection.
+///
+/// Arbitrary provider reasons remain private. Only this exact cause, paired
+/// with a local vector-generation producer, proves a stored revision mismatch.
+pub(crate) const VECTOR_PRODUCER_REVISION_MISMATCH_REASON: &str = "the stored vector producer revision does not match the active embedder or a verified compatible historical adapter; re-run `fsfs index --full` with the verified model to rebuild this index";
+
+#[must_use]
+pub(crate) fn is_vector_producer_revision_mismatch(error: &SearchError) -> bool {
+    matches!(
+        error,
+        SearchError::UnverifiableRemoteSpace { producer, reason }
+            if matches!(
+                producer.as_str(),
+                "fsfs.vector_generation" | "fsfs.quality_vector_generation"
+            ) && reason == VECTOR_PRODUCER_REVISION_MISMATCH_REASON
+    )
+}
+
 /// Map a [`SearchError`] to its stable output
 /// error code string.
 #[must_use]
@@ -1095,11 +1113,12 @@ pub fn output_error_from(err: &frankensearch_core::SearchError) -> OutputError {
             crate::runtime::storage_admission::storage_admission_message(err)
                 .unwrap_or_else(|| "A search subsystem failed.".to_owned())
         }
-        SearchError::UnverifiableRemoteSpace { producer, reason }
-            if producer == "fsfs.vector_generation" || producer == "fsfs.quality_vector_generation" =>
+        SearchError::UnverifiableRemoteSpace { .. }
+            if is_vector_producer_revision_mismatch(err) =>
         {
-            let _ = reason; // Never disclose arbitrary source-provided diagnostic text.
-            "Stored semantic vector producer differs from the active verified embedder and is not a supported release-compatible adapter. Run fsfs doctor --format json to inspect the mismatch; rebuild with fsfs index --full if the embedding behavior actually changed. Lexical-only search remains available.".to_owned()
+            "The stored vector producer revision does not match the active embedder or a \
+             verified compatible historical adapter."
+                .to_owned()
         }
         SearchError::UnverifiableRemoteSpace { producer, .. } => format!(
             "Embedding space from {} is unverifiable. Refuse semantic comparison; require a \
@@ -1202,6 +1221,19 @@ fn suggestion_for_error(err: &frankensearch_core::SearchError) -> Option<String>
              Run fsfs doctor --format json before retrying semantic search.",
             bounded_public_model_path(path)
         )),
+        SearchError::UnverifiableRemoteSpace { .. }
+            if is_vector_producer_revision_mismatch(err) =>
+        {
+            Some(
+                "Use the original verified producer or a release that certifies this stored revision.\n\
+                 To keep the current producer, rebuild from the original source: \
+                 fsfs index <source-directory> --full --index-dir <index-dir>.\n\
+                 For append-batch indexes without source files, replay the retained documents \
+                 into a fresh index.\n\
+                 Installing model files alone does not update stored vector identities."
+                    .to_owned(),
+            )
+        }
         SearchError::UnverifiableRemoteSpace { producer, .. } => Some(format!(
             "The embedding producer {:?} did not prove its canonical model identity.\n\
              Configure a producer-authenticated immutable identity, or select a verified local embedder or lexical-only mode.\n\
@@ -1393,6 +1425,17 @@ fn context_for_error(err: &frankensearch_core::SearchError) -> Option<String> {
              requires a successful load and a compatible index."
                 .to_owned(),
         ),
+        SearchError::UnverifiableRemoteSpace { .. }
+            if is_vector_producer_revision_mismatch(err) =>
+        {
+            Some(
+                "Producer revisions include adapter implementation details and can change across \
+                 upgrades even when the canonical embedding space is unchanged. This stored \
+                 revision has no verified compatibility admission for the active embedder, so \
+                 semantic reads and appends are refused."
+                    .to_owned(),
+            )
+        }
         SearchError::UnverifiableRemoteSpace { .. } => Some(
             "Vectors from an unidentified embedding space cannot be compared safely. \
              Lexical results remain usable, but semantic search must stay unavailable until \
@@ -2296,6 +2339,62 @@ mod tests {
                 .as_deref()
                 .is_some_and(|context| context.contains("cannot be compared safely"))
         );
+    }
+
+    #[test]
+    fn stored_vector_revision_mismatch_names_producer_and_rebuild_recovery() {
+        for producer in ["fsfs.vector_generation", "fsfs.quality_vector_generation"] {
+            let error = SearchError::UnverifiableRemoteSpace {
+                producer: producer.to_owned(),
+                reason: VECTOR_PRODUCER_REVISION_MISMATCH_REASON.to_owned(),
+            };
+            assert!(is_vector_producer_revision_mismatch(&error));
+            let output = output_error_from(&error);
+            assert_eq!(output.code, OutputErrorCode::UNVERIFIABLE_REMOTE_SPACE);
+            assert_eq!(
+                output.exit_code,
+                crate::adapters::cli::exit_code::MODEL_UNAVAILABLE
+            );
+            assert!(output.message.contains("stored vector producer revision"));
+            assert!(!output.message.contains("Embedding space from"));
+            let suggestion = output.suggestion.as_deref().expect("revision recovery");
+            assert!(suggestion.contains("fsfs index <source-directory> --full"));
+            assert!(suggestion.contains("replay the retained documents"));
+            assert!(!suggestion.contains("only when intentionally changing"));
+            let context = output.context.as_deref().expect("revision context");
+            assert!(context.contains("even when the canonical embedding space is unchanged"));
+            assert!(!context.contains("different embedding space"));
+        }
+    }
+
+    #[test]
+    fn vector_revision_diagnostics_require_the_exact_local_cause() {
+        let sensitive_marker = ["private", "provider", "credential"].join("-");
+        for (producer, reason) in [
+            (
+                "remote-indexer",
+                VECTOR_PRODUCER_REVISION_MISMATCH_REASON.to_owned(),
+            ),
+            (
+                "fsfs.vector_generation",
+                format!("{VECTOR_PRODUCER_REVISION_MISMATCH_REASON}; {sensitive_marker}"),
+            ),
+            (
+                "fsfs.quality_vector_generation",
+                format!("opaque provider failure: {sensitive_marker}"),
+            ),
+        ] {
+            let error = SearchError::UnverifiableRemoteSpace {
+                producer: producer.to_owned(),
+                reason,
+            };
+            assert!(!is_vector_producer_revision_mismatch(&error));
+            let output = output_error_from(&error);
+            assert!(output.message.starts_with("Embedding space from"));
+            let serialized = serde_json::to_string(&output).expect("public error");
+            assert!(!serialized.contains(&sensitive_marker));
+            assert!(serialized.len() < 4_096);
+        }
     }
 
     #[test]

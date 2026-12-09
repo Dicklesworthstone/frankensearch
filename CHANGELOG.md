@@ -36,6 +36,20 @@
 
 ### Fixed
 
+- **Semantic indexes survive the certified 1.12-to-1.13 adapter upgrade
+  ([#78](https://github.com/Dicklesworthstone/frankensearch/issues/78)).**
+  Search, watch and both legacy and complete-generation appends admit the
+  registered 0.4.0 embedding producer only when its complete historical
+  identity matches the active 0.5.0 adapter's unchanged space, protocol,
+  numeric profile and golden certificate. This covers Potion 128M, base 8M
+  and base 32M, plus the registered MiniLM, Snowflake and Nomic FastEmbed
+  adapters. Existing vector bytes and producer revisions are preserved;
+  compatible appends do not require replaying the corpus. Unknown revisions
+  and changed models or execution contracts remain rejected, and producer or
+  generation changes during a batch still prevent publication.
+  An incompatible stored producer now reports a producer-revision mismatch
+  with a direct full-reindex recovery action, without exposing provider-owned
+  error details or claiming that the embedding space necessarily changed.
 - The legacy WAL compactor now releases publication exclusion while idle,
   allowing ordinary writers to append without stopping it. A distinct
   lifetime lock retains single-compactor ownership and correct stop/uninstall
@@ -108,6 +122,18 @@ workspace crate family (`frankensearch-core` / `durability` / `embed` / `index`
 / `lexical` / `quill` / `fusion` / `storage` / `tui` / `ops` `0.5.0`,
 `frankensearch-rerank` `0.6.0`, `frankensearch` `0.8.0`, `frankensearch-fsfs`
 `1.13.0`).
+
+**Upgrade notice, corrected after release ([#78](https://github.com/Dicklesworthstone/frankensearch/issues/78)).**
+The published 1.13.0 binary rejects semantic indexes built by 1.12.x because
+the embedding adapter package changed from 0.4.0 to 0.5.0, even where the
+model, embedding space and golden vectors are unchanged. With that binary,
+rebuild from the original source using
+`fsfs index <source-dir> --index-dir <index-dir> --full`; consumers that supply
+documents only through `append-batch` must replay their documents into a
+rebuilt index. Installing the same model again does not change the stored
+producer revision. The compatibility admission described under **Unreleased**
+removes this rebuild requirement for the specifically certified predecessor
+adapters; it is not included in the original 1.13.0 release archives.
 
 ### Highlights
 
@@ -776,7 +802,7 @@ Historical adapter identities remain rejected by strict admission, and the
 
 ## fsfs 1.13.0 / frankensearch 0.8.0 — release preparation
 
-**Index compatibility correction (#78).** The initial fsfs 1.13.0 binary rejected semantic indexes written by 1.12.3 because the embedded adapter package version changed from 0.4.0 to 0.5.0, despite identical registered embedding behavior. The corrected reader admits the exact historical 0.4.0 producer fingerprints for the four built-in adapters after validating the active registered identity; existing vectors need not be re-embedded for this package-only upgrade. Unknown producers and changes to protocol, numeric profile, model artifacts or golden vectors remain rejected. Indexes produced with genuinely different embedding behavior still require `fsfs index --full` or a complete replay of the original documents. This is a specific compatibility exception, not a general bypass of producer verification.
+**Index compatibility correction (#78).** The initial fsfs 1.13.0 binary rejected semantic indexes written by 1.12.3 because the embedded adapter package version changed from 0.4.0 to 0.5.0, despite identical registered embedding behavior. The corrected runtime admits the exact historical 0.4.0 producer fingerprints for the registered adapters listed under Unreleased after validating the active registered identity; existing vectors need not be re-embedded for this package-only upgrade. This fix is not included in the original 1.13.0 release archives. Unknown producers and changes to protocol, numeric profile, model artifacts or golden vectors remain rejected. Indexes produced with genuinely different embedding behavior still require `fsfs index --full` or a complete replay of the original documents. This is a specific compatibility exception, not a general bypass of producer verification.
 
 
 These changes ship as frankensearch-fsfs 1.13.0, frankensearch 0.8.0 and frankensearch-rerank 0.6.0, with the other ten published library crates at 0.5.0. The narrative entries headed `fsfs 1.13.0` at the top of this file also ship in this release.

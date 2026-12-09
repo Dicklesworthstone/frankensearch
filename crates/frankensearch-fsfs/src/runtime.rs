@@ -18240,20 +18240,20 @@ impl FsfsRuntime {
 
         control.admit_work(cx, "append.fast_model_load").await?;
         let embedder = self.resolve_fast_embedder()?;
-        let fast_identity = {
+        let (fast_identity, fast_stored_revision) = {
             // Admit against a shared reader so we do not hold a write mapping
             // across stdin/file read and embedding (those can block forever).
             let index = VectorIndex::open_read_only(&vector_path)?;
-            Self::admit_vector_generation_for_embedder(&index, embedder.as_ref())?;
             let identity = embedder.identity()?.clone();
-            identity.validate()?;
-            if index.embedder_revision() != identity.fingerprint() {
+            Self::admit_vector_generation_for_embedder(&index, embedder.as_ref())?;
+            if embedder.identity()? != &identity {
                 return Err(SearchError::UnverifiableRemoteSpace {
                     producer: "fsfs.append_batch.fast".to_owned(),
                     reason: "the fast producer identity changed during admission".to_owned(),
                 });
             }
-            identity
+            Self::validate_vector_producer_identity(&index, &identity)?;
+            (identity, index.embedder_revision().to_owned())
         };
         // A generation that carries a quality tier must keep it in step: an
         // appended document that the fast tier can find but the quality tier
@@ -18273,16 +18273,20 @@ impl FsfsRuntime {
                 }
             })?;
             let index = VectorIndex::open_read_only(&quality_vector_path)?;
-            Self::admit_quality_generation_for_embedder(&index, quality_embedder.as_ref())?;
             let identity = quality_embedder.identity()?.clone();
-            identity.validate()?;
-            if index.embedder_revision() != identity.fingerprint() {
+            Self::admit_quality_generation_for_embedder(&index, quality_embedder.as_ref())?;
+            if quality_embedder.identity()? != &identity {
                 return Err(SearchError::UnverifiableRemoteSpace {
                     producer: "fsfs.append_batch.quality".to_owned(),
                     reason: "the quality producer identity changed during admission".to_owned(),
                 });
             }
-            Some((quality_embedder, identity))
+            Self::validate_vector_producer_identity(&index, &identity)?;
+            Some((
+                quality_embedder,
+                identity,
+                index.embedder_revision().to_owned(),
+            ))
         } else {
             None
         };
@@ -18319,7 +18323,7 @@ impl FsfsRuntime {
                 }
                 entries.push((semantic_windows::row_id(id, ordinal), embedding.values));
             }
-            if let Some((quality_embedder, identity)) = quality.as_ref() {
+            if let Some((quality_embedder, identity, _)) = quality.as_ref() {
                 control.admit_work(cx, "append.quality_embedding").await?;
                 let workload = self
                     .workload_scheduler
@@ -18349,24 +18353,30 @@ impl FsfsRuntime {
         retained_search_checkpoint(cx)?;
         // A provider may change its advertised identity during inference.
         // Re-admit both tiers before publishing even the lexical arm, and bind
-        // that admission to the identities that produced this batch.
-        for (path, producer, identity, rows, is_quality) in [
+        // that admission to the identities that produced this batch. A
+        // certified predecessor revision may differ from the active producer,
+        // but the stored revision must still be the one admitted before inference.
+        for (path, producer, identity, stored_revision, rows, is_quality) in [
             (
                 &vector_path,
                 Some(&embedder),
                 Some(&fast_identity),
+                Some(fast_stored_revision.as_str()),
                 &entries,
                 false,
             ),
             (
                 &quality_vector_path,
-                quality.as_ref().map(|(producer, _)| producer),
-                quality.as_ref().map(|(_, identity)| identity),
+                quality.as_ref().map(|(producer, _, _)| producer),
+                quality.as_ref().map(|(_, identity, _)| identity),
+                quality.as_ref().map(|(_, _, revision)| revision.as_str()),
                 &quality_entries,
                 true,
             ),
         ] {
-            let (Some(producer), Some(identity)) = (producer, identity) else {
+            let (Some(producer), Some(identity), Some(stored_revision)) =
+                (producer, identity, stored_revision)
+            else {
                 continue;
             };
             let index = VectorIndex::open_read_only(path)?;
@@ -18375,9 +18385,7 @@ impl FsfsRuntime {
             } else {
                 Self::admit_vector_generation_for_embedder(&index, producer.as_ref())?;
             }
-            if producer.identity()? != identity
-                || index.embedder_revision() != identity.fingerprint()
-            {
+            if producer.identity()? != identity || index.embedder_revision() != stored_revision {
                 return Err(SearchError::UnverifiableRemoteSpace {
                     producer: "fsfs.append_batch".to_owned(),
                     reason: "the producer or generation changed after batch embedding".to_owned(),
@@ -18424,13 +18432,30 @@ impl FsfsRuntime {
         publication_lease.fence("append-batch WAL publication")?;
         #[cfg(unix)]
         self.quiesce_query_daemon("append-batch")?;
-        if let Some((quality_embedder, _)) = quality.as_ref() {
+        if let Some((quality_embedder, identity, stored_revision)) = quality.as_ref() {
             let mut quality_index = Self::open_vector_index_for_mutation(&quality_vector_path)?;
             Self::admit_quality_generation_for_embedder(&quality_index, quality_embedder.as_ref())?;
+            if quality_embedder.identity()? != identity
+                || quality_index.embedder_revision() != stored_revision
+            {
+                return Err(SearchError::UnverifiableRemoteSpace {
+                    producer: "fsfs.append_batch.quality".to_owned(),
+                    reason: "the quality producer or generation changed before WAL publication"
+                        .to_owned(),
+                });
+            }
             quality_index.append_batch(&quality_entries)?;
         }
         let mut index = Self::open_vector_index_for_mutation(&vector_path)?;
         Self::admit_vector_generation_for_embedder(&index, embedder.as_ref())?;
+        if embedder.identity()? != &fast_identity
+            || index.embedder_revision() != fast_stored_revision
+        {
+            return Err(SearchError::UnverifiableRemoteSpace {
+                producer: "fsfs.append_batch.fast".to_owned(),
+                reason: "the fast producer or generation changed before WAL publication".to_owned(),
+            });
+        }
         index.append_batch(&entries)?;
 
         if let Some((mut manifests, sentinel)) = window_membership {
@@ -20328,11 +20353,16 @@ impl FsfsRuntime {
                         },
                         Err(error) => {
                             *problem = Some(Self::doctor_model_error_readiness(&error, tier));
+                            let detail = if crate::output_schema::is_vector_producer_revision_mismatch(&error) {
+                                crate::output_schema::output_error_from(&error).message
+                            } else {
+                                error.to_string()
+                            };
                             DoctorCheck {
                             name,
                             verdict: DoctorVerdict::Fail,
                             detail: format!(
-                                "{} passed manifest verification at {}, but model or vector-generation admission failed: {error}",
+                                "{} passed manifest verification at {}, but model or vector-generation admission failed: {detail}",
                                 status.name, status.cache_path
                             ),
                             suggestion: Some(match error {
@@ -22371,7 +22401,7 @@ impl FsfsRuntime {
             if !others.is_empty()
                 && let Some(verified) = complete
                     .iter()
-                .find(|dir| verify_dir_cached(manifest, dir).is_ok())
+                    .find(|dir| verify_dir_cached(manifest, dir).is_ok())
             {
                 return Ok(verified.clone());
             }
@@ -22400,10 +22430,14 @@ impl FsfsRuntime {
         // requested bytes, and their complete file sizes fit this directory.
         let owned_elsewhere = catalog().into_iter().any(|owner| {
             owner.id != manifest.id
-                && direct_files.iter().all(|name| owner.files.iter().any(|file| file.name == *name))
+                && direct_files
+                    .iter()
+                    .all(|name| owner.files.iter().any(|file| file.name == *name))
                 && !manifest.files.iter().all(|wanted| {
                     owner.files.iter().any(|file| {
-                        file.name == wanted.name && file.size == wanted.size && file.sha256 == wanted.sha256
+                        file.name == wanted.name
+                            && file.size == wanted.size
+                            && file.sha256 == wanted.sha256
                     })
                 })
                 && owner.files.iter().all(|file| {
@@ -22413,7 +22447,10 @@ impl FsfsRuntime {
                 && verify_dir_cached(&owner, model_root).is_ok()
         });
         if owned_elsewhere {
-            return Ok(complete.into_iter().find(|dir| dir != model_root).unwrap_or(canonical_path));
+            return Ok(complete
+                .into_iter()
+                .find(|dir| dir != model_root)
+                .unwrap_or(canonical_path));
         }
         Ok(model_root.to_path_buf())
     }
@@ -25033,8 +25070,7 @@ impl FsfsRuntime {
         {
             return Err(SearchError::UnverifiableRemoteSpace {
                 producer: "fsfs.vector_generation".to_owned(),
-                reason: "the stored vector producer revision does not match the active embedder or a verified compatible historical adapter; re-run `fsfs index --full` with the verified model to rebuild this index"
-                    .to_owned(),
+                reason: crate::output_schema::VECTOR_PRODUCER_REVISION_MISMATCH_REASON.to_owned(),
             });
         }
         Ok(())
@@ -25061,28 +25097,36 @@ impl FsfsRuntime {
         const CURRENT_PACKAGE: &str = "0.5.0";
         let manifests = [
             frankensearch_embed::ModelArtifactManifestV1::potion_128m_native(),
+            frankensearch_embed::ModelArtifactManifestV1::potion_base_8m_native(),
+            frankensearch_embed::ModelArtifactManifestV1::potion_base_32m_native(),
             frankensearch_embed::ModelArtifactManifestV1::minilm_fastembed(),
             frankensearch_embed::ModelArtifactManifestV1::snowflake_fastembed(),
             frankensearch_embed::ModelArtifactManifestV1::nomic_fastembed(),
         ];
         for result in manifests {
             let Ok(mut manifest) = result else { continue };
-            let Ok(registered) = manifest.declared_identity_bundle(
-                QuantizationFormat::F32,
-                "in-memory-f32-v1",
-            ) else { continue };
+            let Ok(registered) =
+                manifest.declared_identity_bundle(QuantizationFormat::F32, "in-memory-f32-v1")
+            else {
+                continue;
+            };
             if &registered != current {
                 continue;
             }
-            let Some(adapter_suffix) = manifest.execution.implementation_revision
+            let Some(adapter_suffix) = manifest
+                .execution
+                .implementation_revision
                 .strip_prefix(&format!("frankensearch-embed-{CURRENT_PACKAGE}+"))
-            else { continue };
+            else {
+                continue;
+            };
             manifest.execution.implementation_revision =
                 format!("frankensearch-embed-{OLD_PACKAGE}+{adapter_suffix}");
-            let Ok(historical) = manifest.declared_identity_bundle(
-                QuantizationFormat::F32,
-                "in-memory-f32-v1",
-            ) else { continue };
+            let Ok(historical) =
+                manifest.declared_identity_bundle(QuantizationFormat::F32, "in-memory-f32-v1")
+            else {
+                continue;
+            };
             if historical.space.fingerprint() == current.space.fingerprint()
                 && historical.producer.golden_vectors == current.producer.golden_vectors
                 && historical.producer.protocol_revision == current.producer.protocol_revision
@@ -25509,6 +25553,11 @@ impl FsfsRuntime {
             }
             SearchError::RerankerUnavailable { .. } => "semantic reranking is unavailable",
             SearchError::RerankFailed { .. } => "semantic reranking failed safely",
+            SearchError::UnverifiableRemoteSpace { .. }
+                if crate::output_schema::is_vector_producer_revision_mismatch(error) =>
+            {
+                "stored vector producer revision is incompatible with the active embedder"
+            }
             SearchError::UnverifiableRemoteSpace { .. } => {
                 "semantic embedder identity could not be verified"
             }
@@ -28026,11 +28075,15 @@ impl FsfsRuntime {
         for chunk in matches.chunks(256) {
             Self::exclusion_membership_checkpoint(cx)?;
             for &global_docid in chunk {
-                let id = session.materialize_document_id(global_docid).ok_or_else(|| {
-                    QuillIndexError::from(frankensearch_quill::argus::ArgusError::MissingExternalDocId {
-                        global_docid,
-                    })
-                })?;
+                let id = session
+                    .materialize_document_id(global_docid)
+                    .ok_or_else(|| {
+                        QuillIndexError::from(
+                            frankensearch_quill::argus::ArgusError::MissingExternalDocId {
+                                global_docid,
+                            },
+                        )
+                    })?;
                 ids.insert(id.to_string());
             }
         }
@@ -42401,7 +42454,8 @@ mod tests {
                 let temp = tempfile::tempdir().unwrap();
                 let path = temp.path().join("source.md");
                 fs::write(&path, b"original payload\n").unwrap();
-                let candidate = discovered_source_candidate(&cx, temp.path(), "source.md", false).await;
+                let candidate =
+                    discovered_source_candidate(&cx, temp.path(), "source.md", false).await;
                 assert!(!candidate.follow_symlinks);
                 assert_eq!(
                     candidate.observed_stamp,
@@ -42448,7 +42502,8 @@ mod tests {
                         if source.is::<super::IndexSourceChanged>()));
 
                 if !symlink_replacement {
-                    let fresh = discovered_source_candidate(&cx, temp.path(), "source.md", false).await;
+                    let fresh =
+                        discovered_source_candidate(&cx, temp.path(), "source.md", false).await;
                     let prepared = super::prepare_index_source(&cx, &fresh).unwrap();
                     assert_eq!(
                         prepared.content_hash_hex,
@@ -50898,7 +50953,11 @@ mod tests {
                 .unwrap();
             let previous_count = usize::try_from(reader.doc_count().unwrap()).unwrap();
             let parsed = super::ParsedQuery::parse("needle -sensitive");
-            for (id, text) in [("second", "sensitive"), ("third", "sensitive"), ("safe", "needle")] {
+            for (id, text) in [
+                ("second", "sensitive"),
+                ("third", "sensitive"),
+                ("safe", "needle"),
+            ] {
                 writer
                     .index_document(&cx, &IndexableDocument::new(id, text))
                     .await
@@ -50907,7 +50966,10 @@ mod tests {
             writer.commit(&cx).await.unwrap();
             assert!(reader.refresh(&cx).await.unwrap());
             assert_eq!(
-                reader.search_doc_ids(&cx, "sensitive", previous_count).unwrap().len(),
+                reader
+                    .search_doc_ids(&cx, "sensitive", previous_count)
+                    .unwrap()
+                    .len(),
                 1
             );
             let excluded = FsfsRuntime::query_exclusions(&cx, Some(&reader), &parsed)
@@ -50915,7 +50977,10 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 *excluded,
-                ["first", "second", "third"].into_iter().map(str::to_owned).collect()
+                ["first", "second", "third"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
             );
         });
     }
@@ -50977,10 +51042,9 @@ mod tests {
             assert_eq!(reparsed.positive, positive);
             assert_eq!(reparsed.negative_terms, original.negative_terms);
             assert_eq!(reparsed.negative_phrases, original.negative_phrases);
-            let expanded_excluded =
-                FsfsRuntime::query_exclusions(&cx, Some(&lexical), &reparsed)
-                    .unwrap()
-                    .expect("expanded query keeps its exclusions");
+            let expanded_excluded = FsfsRuntime::query_exclusions(&cx, Some(&lexical), &reparsed)
+                .unwrap()
+                .expect("expanded query keeps its exclusions");
             assert_eq!(expanded_excluded, excluded);
         });
     }
@@ -56817,12 +56881,15 @@ mod tests {
                     temp.path(),
                     &index,
                     super::IndexSourcePolicy::RequireReadable,
-                    |_| { seen.fetch_add(1, Ordering::Relaxed); },
+                    |_| {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    },
                 ));
                 poll_fn(|task| {
                     assert!(scan.as_mut().poll(task).is_pending());
                     Poll::Ready(())
-                }).await;
+                })
+                .await;
                 let admitted = seen.load(Ordering::Relaxed);
                 if paused {
                     assert_eq!(admitted, 0, "the walk waits before reading source entries");
@@ -63135,6 +63202,163 @@ mod tests {
         }
     }
 
+    // These fixtures exercise identity admission and publication with real
+    // registered contracts, not model execution or golden-vector conformance.
+    fn adapter_upgrade_identities(
+        mut manifest: frankensearch_embed::ModelArtifactManifestV1,
+    ) -> (
+        frankensearch_core::EmbeddingIdentityBundleV1,
+        frankensearch_core::EmbeddingIdentityBundleV1,
+    ) {
+        use frankensearch_core::generation::QuantizationFormat;
+
+        let current = manifest
+            .declared_identity_bundle(QuantizationFormat::F32, "in-memory-f32-v1")
+            .unwrap();
+        let suffix = manifest
+            .execution
+            .implementation_revision
+            .strip_prefix("frankensearch-embed-0.5.0+")
+            .unwrap()
+            .to_owned();
+        manifest.execution.implementation_revision = format!("frankensearch-embed-0.4.0+{suffix}");
+        let previous = manifest
+            .declared_identity_bundle(QuantizationFormat::F32, "in-memory-f32-v1")
+            .unwrap();
+        (previous, current)
+    }
+
+    struct AdapterUpgradeEmbedder {
+        identity: frankensearch_core::EmbeddingIdentityBundleV1,
+        calls: AtomicUsize,
+    }
+
+    impl AdapterUpgradeEmbedder {
+        fn new(identity: frankensearch_core::EmbeddingIdentityBundleV1) -> Self {
+            Self {
+                identity,
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Embedder for AdapterUpgradeEmbedder {
+        fn identity(
+            &self,
+        ) -> frankensearch_core::SearchResult<&frankensearch_core::EmbeddingIdentityBundleV1>
+        {
+            Ok(&self.identity)
+        }
+
+        fn embed<'a>(&'a self, _: &'a Cx, text: &'a str) -> SearchFuture<'a, Vec<f32>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut values = vec![0.0; self.dimension()];
+            values[text.len() % self.dimension()] = 1.0;
+            Box::pin(async move { Ok(values) })
+        }
+
+        fn dimension(&self) -> usize {
+            usize::try_from(self.identity.space.dimension).unwrap()
+        }
+
+        fn id(&self) -> &str {
+            &self.identity.space.logical_model_id
+        }
+
+        fn model_name(&self) -> &'static str {
+            "Adapter upgrade admission fixture"
+        }
+
+        fn is_semantic(&self) -> bool {
+            true
+        }
+
+        fn category(&self) -> ModelCategory {
+            ModelCategory::TransformerEmbedder
+        }
+    }
+
+    #[test]
+    fn certified_adapter_upgrade_admits_registered_predecessors_and_rejects_contract_drift() {
+        use frankensearch_embed::ModelArtifactManifestV1 as Manifest;
+
+        let temp = tempfile::tempdir().unwrap();
+        for (manifest, frozen_previous) in [
+            (
+                Manifest::potion_128m_native(),
+                Some("69f4c48789157301fb97e8c52051b1add46bc8a654aba524d97b508ccb9f28b0"),
+            ),
+            (
+                Manifest::potion_base_8m_native(),
+                Some("b5e430af21dc0402e07ffd55237042362feef7a5494ce6e4d747b5feec28ed49"),
+            ),
+            (
+                Manifest::potion_base_32m_native(),
+                Some("4628356fb51ea9dbdfd4a26342c2979b3e65dca49d1f99f9655944b0dde21d23"),
+            ),
+            (Manifest::minilm_fastembed(), None),
+            (Manifest::snowflake_fastembed(), None),
+            (Manifest::nomic_fastembed(), None),
+        ] {
+            let (previous, current) = adapter_upgrade_identities(manifest.unwrap());
+            if let Some(fingerprint) = frozen_previous {
+                assert_eq!(previous.fingerprint(), fingerprint);
+            }
+            if current.space.logical_model_id == "all-minilm-l6-v2" {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                assert_eq!(
+                    previous.fingerprint(),
+                    "2b8d834164f3aa3ef6297dccf01a490e3916abca50815049f52b30f2e79f3338"
+                );
+                #[cfg(target_os = "linux")]
+                assert_eq!(
+                    previous.fingerprint(),
+                    "f602c6ee078b4d7f0fcd66f0f8845bde638fdf3cd12e270642639df3a8447a2d"
+                );
+            }
+            let embedder = AdapterUpgradeEmbedder::new(current.clone());
+            let path = temp.path().join(format!("{}.fsvi", embedder.id()));
+            let mut writer = VectorIndex::create_with_revision(
+                &path,
+                embedder.id(),
+                &previous.fingerprint(),
+                embedder.dimension(),
+                frankensearch_index::Quantization::F16,
+            )
+            .unwrap();
+            let mut values = vec![0.0; embedder.dimension()];
+            values[0] = 1.0;
+            writer.write_record("unchanged.md", &values).unwrap();
+            writer.finish().unwrap();
+            let before = fs::read(&path).unwrap();
+            let index = VectorIndex::open_read_only(&path).unwrap();
+            FsfsRuntime::validate_fast_embedder_for_vector_index(&index, &embedder, false).unwrap();
+            FsfsRuntime::admit_quality_generation_for_embedder(&index, &embedder).unwrap();
+
+            let mut protocol = current.clone();
+            protocol.producer.protocol_revision.push_str("-changed");
+            let mut numeric = current.clone();
+            numeric.producer.numeric_profile.push_str("-changed");
+            let mut golden = current.clone();
+            golden.producer.golden_vectors.vectors_sha256 = "ab".repeat(32);
+            let mut storage = current.clone();
+            storage.storage.format.push_str("-changed");
+            let mut input = current;
+            input.input.content_selection.push_str("-changed");
+            input.space.input_contract_fingerprint = input.input.fingerprint();
+            input.producer.space_fingerprint = input.space.fingerprint();
+            for changed in [protocol, numeric, golden, storage, input] {
+                changed.validate().unwrap();
+                assert!(matches!(
+                    FsfsRuntime::validate_vector_producer_identity(&index, &changed),
+                    Err(SearchError::UnverifiableRemoteSpace { .. })
+                ));
+            }
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(embedder.calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
     #[test]
     fn vector_admission_requires_complete_matching_producer_revision() {
         let temp = tempfile::tempdir().unwrap();
@@ -63380,6 +63604,16 @@ mod tests {
     }
 
     async fn append_batch_fixture(cx: &Cx, parent: &Path) -> FsfsRuntime {
+        append_batch_fixture_for_producers(cx, parent, &SemanticFastEmbedder, &SemanticQualityStub)
+            .await
+    }
+
+    async fn append_batch_fixture_for_producers(
+        cx: &Cx,
+        parent: &Path,
+        fast: &dyn Embedder,
+        quality: &dyn Embedder,
+    ) -> FsfsRuntime {
         let root = parent.join("index");
         fs::create_dir_all(root.join("vector")).unwrap();
         let lexical = create_test_quill(cx, &root.join("lexical")).await;
@@ -63393,14 +63627,8 @@ mod tests {
         lexical.commit(cx).await.unwrap();
         drop(lexical);
         for (relative, embedder) in [
-            (
-                super::FSFS_VECTOR_INDEX_FILE,
-                &SemanticFastEmbedder as &dyn Embedder,
-            ),
-            (
-                super::FSFS_VECTOR_QUALITY_INDEX_FILE,
-                &SemanticQualityStub as &dyn Embedder,
-            ),
+            (super::FSFS_VECTOR_INDEX_FILE, fast),
+            (super::FSFS_VECTOR_QUALITY_INDEX_FILE, quality),
         ] {
             let mut writer = VectorIndex::create_with_revision(
                 &root.join(relative),
@@ -63588,6 +63816,249 @@ mod tests {
         fn category(&self) -> ModelCategory {
             self.inner.category()
         }
+    }
+
+    #[test]
+    fn certified_adapter_upgrade_extends_legacy_tiers_and_still_refuses_provider_drift() {
+        run_test_with_cx(|cx| async move {
+            let _restore = AppendEmbedderOverrides::install();
+            let (previous_fast, current_fast) = adapter_upgrade_identities(
+                frankensearch_embed::ModelArtifactManifestV1::potion_128m_native().unwrap(),
+            );
+            let (previous_quality, current_quality) = adapter_upgrade_identities(
+                frankensearch_embed::ModelArtifactManifestV1::minilm_fastembed().unwrap(),
+            );
+            for (fault_quality, fault) in [
+                (false, None),
+                (false, Some(AppendProviderFault::ForeignBoundIdentity)),
+                (true, Some(AppendProviderFault::ForeignBoundIdentity)),
+                (false, Some(AppendProviderFault::ChangedAdvertisedIdentity)),
+                (true, Some(AppendProviderFault::ChangedAdvertisedIdentity)),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let runtime = append_batch_fixture_for_producers(
+                    &cx,
+                    temp.path(),
+                    &AdapterUpgradeEmbedder::new(previous_fast.clone()),
+                    &AdapterUpgradeEmbedder::new(previous_quality.clone()),
+                )
+                .await;
+                let root = runtime.cli_input.index_dir.as_ref().unwrap();
+                let fast = Arc::new(AdapterUpgradeEmbedder::new(current_fast.clone()));
+                let quality = Arc::new(AdapterUpgradeEmbedder::new(current_quality.clone()));
+                let fast_provider: Arc<dyn Embedder> = match fault {
+                    Some(fault) if !fault_quality => {
+                        Arc::new(FaultingAppendEmbedder::new(fast.clone(), fault))
+                    }
+                    _ => fast.clone(),
+                };
+                let quality_provider: Arc<dyn Embedder> = match fault {
+                    Some(fault) if fault_quality => {
+                        Arc::new(FaultingAppendEmbedder::new(quality.clone(), fault))
+                    }
+                    _ => quality.clone(),
+                };
+                super::set_test_fast_embedder(Some(fast_provider));
+                super::set_test_quality_embedder(Some(quality_provider));
+                let before = [
+                    super::FSFS_VECTOR_INDEX_FILE,
+                    super::FSFS_VECTOR_QUALITY_INDEX_FILE,
+                ]
+                .map(|relative| fs::read(root.join(relative)).unwrap());
+                fs::write(
+                    runtime.cli_input.input_file.as_ref().unwrap(),
+                    "{\"id\":\"new.md\",\"text\":\"upgradeappend new document\"}\n",
+                )
+                .unwrap();
+                let mut output = Vec::new();
+                let result = runtime
+                    .run_append_batch_command_with_writer(&cx, &mut output)
+                    .await;
+                if fault.is_some() {
+                    assert!(matches!(
+                        result,
+                        Err(SearchError::UnverifiableRemoteSpace { .. })
+                    ));
+                    assert!(output.is_empty());
+                } else {
+                    result.unwrap();
+                    let receipt: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                    assert_eq!(receipt["data"]["appended"], 1);
+                    assert_eq!(fast.calls.load(Ordering::SeqCst), 1);
+                    assert_eq!(quality.calls.load(Ordering::SeqCst), 1);
+                }
+                for ((relative, identity), bytes) in [
+                    (super::FSFS_VECTOR_INDEX_FILE, &previous_fast),
+                    (super::FSFS_VECTOR_QUALITY_INDEX_FILE, &previous_quality),
+                ]
+                .into_iter()
+                .zip(&before)
+                {
+                    assert_eq!(fs::read(root.join(relative)).unwrap(), *bytes);
+                    let index = VectorIndex::open_read_only(&root.join(relative)).unwrap();
+                    assert_eq!(index.embedder_revision(), identity.fingerprint());
+                    assert_eq!(index.wal_record_count(), usize::from(fault.is_none()));
+                    let ids = index.live_doc_ids().unwrap();
+                    assert!(ids.iter().any(|id| id == "existing.md"));
+                    assert_eq!(ids.iter().any(|id| id == "new.md"), fault.is_none());
+                }
+                let lexical =
+                    QuillSearchIndex::open(&cx, &root.join("lexical"), QuillConfig::default())
+                        .await
+                        .unwrap();
+                assert_eq!(
+                    lexical
+                        .search_doc_ids(&cx, "upgradeappend", 10)
+                        .unwrap()
+                        .len(),
+                    usize::from(fault.is_none())
+                );
+                assert_eq!(
+                    lexical
+                        .search_doc_ids(&cx, "preservedlexical", 10)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+        });
+    }
+
+    #[cfg(all(unix, feature = "semantic-support", not(feature = "embedded-models")))]
+    #[test]
+    fn certified_adapter_upgrade_publishes_retained_successor_without_reembedding_old_documents() {
+        use crate::generation_store::{CompleteGenerationStore, GenerationPublication};
+
+        run_test_with_cx(|cx| async move {
+            let _restore = AppendEmbedderOverrides::install();
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join("source");
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join("existing.md"), "preservedlexical original body").unwrap();
+            let (previous_fast, current_fast) = adapter_upgrade_identities(
+                frankensearch_embed::ModelArtifactManifestV1::potion_128m_native().unwrap(),
+            );
+            let (previous_quality, current_quality) = adapter_upgrade_identities(
+                frankensearch_embed::ModelArtifactManifestV1::minilm_fastembed().unwrap(),
+            );
+            super::set_test_fast_embedder(Some(Arc::new(AdapterUpgradeEmbedder::new(
+                previous_fast.clone(),
+            ))));
+            super::set_test_quality_embedder(Some(Arc::new(AdapterUpgradeEmbedder::new(
+                previous_quality.clone(),
+            ))));
+            let root = temp.path().join("store");
+            let mut config = FsfsConfig::default();
+            config.indexing.offline = true;
+            config.search.fast_only = false;
+            config.search.rerank = false;
+            "all-minilm-l6-v2".clone_into(&mut config.indexing.quality_model);
+            "{index_dir}/catalog.sqlite".clone_into(&mut config.storage.db_path);
+            let runtime = FsfsRuntime::new(config).with_cli_input(CliInput {
+                command: CliCommand::Index,
+                target_path: Some(source.clone()),
+                index_dir: Some(root.clone()),
+                quiet: true,
+                ..CliInput::default()
+            });
+            let store = CompleteGenerationStore::create(&cx, &root).unwrap();
+            let build = store.begin(&cx).unwrap();
+            let mut input = runtime.cli_input.clone();
+            input.index_dir = Some(build.path().to_path_buf());
+            runtime
+                .clone()
+                .with_cli_input(input)
+                .run_retained_index_with_reuse(&cx, &store, build.path())
+                .await
+                .unwrap();
+            let GenerationPublication::Durable(first) = build
+                .publish(&cx, |_, path| {
+                    FsfsRuntime::validate_search_generation_at_root(path, SearchExecutionMode::Full)
+                })
+                .unwrap()
+            else {
+                panic!("fixture publication must be durable"); // ubs:ignore -- test assertion.
+            };
+            let before = [
+                super::FSFS_VECTOR_INDEX_FILE,
+                super::FSFS_VECTOR_QUALITY_INDEX_FILE,
+            ]
+            .map(|relative| fs::read(first.path().join(relative)).unwrap());
+            fs::rename(&source, temp.path().join("moved-source")).unwrap();
+            let operations = [super::retained_batch::RetainedMutation::Upsert {
+                id: "new.md".to_owned(),
+                text: "upgradesuccessor new document".to_owned(),
+            }];
+            for (fault_quality, fault) in [
+                (false, Some(AppendProviderFault::ForeignBoundIdentity)),
+                (true, Some(AppendProviderFault::ForeignBoundIdentity)),
+                (false, Some(AppendProviderFault::ChangedAdvertisedIdentity)),
+                (true, Some(AppendProviderFault::ChangedAdvertisedIdentity)),
+                (false, None),
+            ] {
+                let fast = Arc::new(AdapterUpgradeEmbedder::new(current_fast.clone()));
+                let quality = Arc::new(AdapterUpgradeEmbedder::new(current_quality.clone()));
+                let fast_provider: Arc<dyn Embedder> = match fault {
+                    Some(fault) if !fault_quality => {
+                        Arc::new(FaultingAppendEmbedder::new(fast.clone(), fault))
+                    }
+                    _ => fast.clone(),
+                };
+                let quality_provider: Arc<dyn Embedder> = match fault {
+                    Some(fault) if fault_quality => {
+                        Arc::new(FaultingAppendEmbedder::new(quality.clone(), fault))
+                    }
+                    _ => quality.clone(),
+                };
+                super::set_test_fast_embedder(Some(fast_provider));
+                super::set_test_quality_embedder(Some(quality_provider));
+                let result = runtime
+                    .apply_retained_batch(&cx, &root, &first, &operations)
+                    .await;
+                for (relative, bytes) in [
+                    super::FSFS_VECTOR_INDEX_FILE,
+                    super::FSFS_VECTOR_QUALITY_INDEX_FILE,
+                ]
+                .into_iter()
+                .zip(&before)
+                {
+                    assert_eq!(fs::read(first.path().join(relative)).unwrap(), *bytes);
+                }
+                if fault.is_some() {
+                    assert!(matches!(
+                        result,
+                        Err(SearchError::UnverifiableRemoteSpace { .. })
+                    ));
+                    assert_eq!(store.active(&cx).unwrap(), Some(first.clone()));
+                    continue;
+                }
+                let result = result.unwrap();
+                assert_eq!(result.upserted, 1);
+                assert_eq!(fast.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(quality.calls.load(Ordering::SeqCst), 1);
+                let Some(GenerationPublication::Durable(next)) = result.publication else {
+                    panic!("append must publish a durable successor"); // ubs:ignore -- test assertion.
+                };
+                assert_ne!(next.id(), first.id());
+                assert_eq!(store.active(&cx).unwrap(), Some(next.clone()));
+                for (relative, previous) in [
+                    (super::FSFS_VECTOR_INDEX_FILE, &previous_fast),
+                    (super::FSFS_VECTOR_QUALITY_INDEX_FILE, &previous_quality),
+                ] {
+                    let index = VectorIndex::open_read_only(&next.path().join(relative)).unwrap();
+                    assert_eq!(index.embedder_revision(), previous.fingerprint());
+                    let ids = index.live_doc_ids().unwrap();
+                    assert_eq!(ids.len(), 2);
+                    assert!(ids.iter().any(|id| id == "existing.md"));
+                    assert!(ids.iter().any(|id| id == "new.md"));
+                }
+                let search = runtime.open_retained_search(&cx, &root).await.unwrap();
+                let lexical = search.resources.lexical_index.as_ref().unwrap();
+                for query in ["upgradesuccessor", "preservedlexical"] {
+                    assert_eq!(lexical.search_doc_ids(&cx, query, 10).unwrap().len(), 1);
+                }
+            }
+        });
     }
 
     #[test]
@@ -76764,37 +77235,44 @@ mod adapter_index_upgrade_regression_tests {
                 .declared_identity_bundle(QuantizationFormat::F32, "in-memory-f32-v1")
                 .unwrap();
             let mut prior = manifest.clone();
-            let suffix = prior.execution.implementation_revision
+            let suffix = prior
+                .execution
+                .implementation_revision
                 .strip_prefix("frankensearch-embed-0.5.0+")
                 .expect("these built-in adapters use the 0.5.0 identity");
-            prior.execution.implementation_revision =
-                format!("frankensearch-embed-0.4.0+{suffix}");
+            prior.execution.implementation_revision = format!("frankensearch-embed-0.4.0+{suffix}");
             let old = prior
                 .declared_identity_bundle(QuantizationFormat::F32, "in-memory-f32-v1")
                 .unwrap();
             assert_ne!(old.fingerprint(), current.fingerprint());
             assert!(FsfsRuntime::is_certified_previous_adapter_generation(
-                &old.fingerprint(), &current
+                &old.fingerprint(),
+                &current
             ));
             // Neither a random fingerprint nor an unreviewed earlier release
             // can borrow the exemption.
             assert!(!FsfsRuntime::is_certified_previous_adapter_generation(
-                &"0".repeat(64), &current
+                &"0".repeat(64),
+                &current
             ));
-            prior.execution.implementation_revision =
-                prior.execution.implementation_revision.replace("0.4.0+", "0.3.1+");
+            prior.execution.implementation_revision = prior
+                .execution
+                .implementation_revision
+                .replace("0.4.0+", "0.3.1+");
             let older = prior
                 .declared_identity_bundle(QuantizationFormat::F32, "in-memory-f32-v1")
                 .unwrap();
             assert!(!FsfsRuntime::is_certified_previous_adapter_generation(
-                &older.fingerprint(), &current
+                &older.fingerprint(),
+                &current
             ));
             // Same space alone is insufficient: a changed runtime protocol
             // must not make a different producer admissible.
             let mut drifted = current.clone();
             drifted.producer.protocol_revision.push_str("-drift");
             assert!(!FsfsRuntime::is_certified_previous_adapter_generation(
-                &old.fingerprint(), &drifted
+                &old.fingerprint(),
+                &drifted
             ));
         }
     }

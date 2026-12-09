@@ -95,6 +95,8 @@ pub enum DegradationFailureKind {
     /// The quality lane independently observed an absent quality producer.
     MissingQualityModel,
     UnverifiableEmbeddingSpace,
+    /// Local admission observed an incompatible stored producer revision.
+    VectorProducerMismatch,
     Timeout,
     CorruptIndex,
     CacheMiss,
@@ -115,6 +117,7 @@ impl DegradationFailureKind {
             Self::ArtifactIntegrityFailure => "degrade.advice.artifact_integrity_failure",
             Self::MissingQualityModel => "degrade.advice.quality_model_missing",
             Self::UnverifiableEmbeddingSpace => "degrade.advice.embedding_space_unverifiable",
+            Self::VectorProducerMismatch => "degrade.advice.vector_producer_mismatch",
             Self::Timeout => "degrade.advice.timeout",
             Self::CorruptIndex => "degrade.advice.index_corrupt",
             Self::CacheMiss => "degrade.advice.cache_miss",
@@ -136,6 +139,9 @@ impl DegradationFailureKind {
             Self::MissingQualityModel => "quality model unavailable; refinement skipped",
             Self::UnverifiableEmbeddingSpace => {
                 "semantic index and query embedding identities cannot be proven compatible"
+            }
+            Self::VectorProducerMismatch => {
+                "stored vector producer revision is incompatible with the active embedder"
             }
             Self::Timeout => "quality stage exceeded its latency budget",
             Self::CorruptIndex => "index artifact could not be read safely",
@@ -160,6 +166,7 @@ impl DegradationFailureKind {
             | Self::ModelUnavailable
             | Self::MissingQualityModel
             | Self::UnverifiableEmbeddingSpace
+            | Self::VectorProducerMismatch
             | Self::Timeout
             | Self::CacheMiss
             | Self::SemanticZeroSignal
@@ -362,6 +369,11 @@ pub fn classify_search_error(error: &SearchError) -> DegradationFailureKind {
         | SearchError::ModelNotFound { .. }
         | SearchError::ModelLoadFailed { .. } => DegradationFailureKind::ModelUnavailable,
         SearchError::HashMismatch { .. } => DegradationFailureKind::ArtifactIntegrityFailure,
+        SearchError::UnverifiableRemoteSpace { .. }
+            if crate::output_schema::is_vector_producer_revision_mismatch(error) =>
+        {
+            DegradationFailureKind::VectorProducerMismatch
+        }
         SearchError::UnverifiableRemoteSpace { .. } => {
             DegradationFailureKind::UnverifiableEmbeddingSpace
         }
@@ -425,7 +437,8 @@ pub const fn semantic_readiness_for_failure(
         DegradationFailureKind::AnnZeroSignal => {
             SemanticReadiness::IndexEmpty(ZeroSignalReason::AnnReturnedEmptyDespiteUsableVectors)
         }
-        DegradationFailureKind::HashControlGeneration => SemanticReadiness::IdentityMismatch,
+        DegradationFailureKind::HashControlGeneration
+        | DegradationFailureKind::VectorProducerMismatch => SemanticReadiness::IdentityMismatch,
     }
 }
 
@@ -437,7 +450,9 @@ pub const fn semantic_readiness_for_failure(
 /// single-tier request can admit a retained bundle containing both tiers.
 /// A missing index does not establish that a compatible model is installed,
 /// and an unverifiable space can come from local generation admission as well
-/// as a remote producer. Those failures require independent readiness evidence.
+/// as a remote producer. Only the fixed local vector-revision mismatch cause
+/// independently establishes an identity mismatch; other failures require
+/// independent readiness evidence.
 /// Use [`recovery_plan_for_readiness`] with independently observed typed model
 /// and index readiness when choosing a tier-specific recovery action.
 #[must_use]
@@ -450,6 +465,11 @@ pub fn semantic_readiness_for_search_error(
         return SemanticReadiness::HashControl;
     }
     match error {
+        SearchError::UnverifiableRemoteSpace { .. }
+            if crate::output_schema::is_vector_producer_revision_mismatch(error) =>
+        {
+            SemanticReadiness::IdentityMismatch
+        }
         SearchError::ModelNotFound { .. }
         | SearchError::EmbedderUnavailable { .. }
         | SearchError::ModelLoadFailed { .. }
@@ -557,6 +577,7 @@ pub fn synthetic_degradation_advice_fixture() -> Vec<DegradationAdvice> {
         DegradationFailureKind::ArtifactIntegrityFailure,
         DegradationFailureKind::MissingQualityModel,
         DegradationFailureKind::UnverifiableEmbeddingSpace,
+        DegradationFailureKind::VectorProducerMismatch,
         DegradationFailureKind::Timeout,
         DegradationFailureKind::CorruptIndex,
         DegradationFailureKind::CacheMiss,
@@ -584,6 +605,7 @@ const fn severity_for(failure: DegradationFailureKind) -> DegradationAdviceSever
         | DegradationFailureKind::ModelUnavailable
         | DegradationFailureKind::MissingQualityModel
         | DegradationFailureKind::UnverifiableEmbeddingSpace
+        | DegradationFailureKind::VectorProducerMismatch
         | DegradationFailureKind::Timeout
         | DegradationFailureKind::CacheMiss
         | DegradationFailureKind::SemanticZeroSignal
@@ -674,6 +696,20 @@ fn next_actions_for(
                 "degrade.action.reindex_after_identity_change",
                 "Rebuild in place only if you intentionally change the canonical embedding identity.",
                 with_index("fsfs index . --full", ""),
+            ),
+        ],
+        DegradationFailureKind::VectorProducerMismatch => vec![
+            action(
+                1,
+                "degrade.action.select_compatible_producer",
+                "Use the original verified producer or a release that certifies this stored revision. A producer revision can change while the embedding space stays the same.",
+                None,
+            ),
+            action(
+                2,
+                "degrade.action.reindex_full",
+                "To use the current producer, rebuild from the original source directory with fsfs index --full and the affected --index-dir. For append-batch indexes without source files, replay the retained documents into a fresh index.",
+                None,
             ),
         ],
         DegradationFailureKind::Timeout => vec![
@@ -839,6 +875,128 @@ mod tests {
         DegradationFailureKind, advice_for_search_error, advice_for_zero_signal,
         synthetic_degradation_advice_fixture,
     };
+
+    #[test]
+    fn stored_vector_producer_mismatch_gets_direct_reindex_recovery() {
+        use frankensearch_core::recovery_plan::{
+            InteractionPolicy, NetworkPolicy, RecoveryPolicy, RecoveryRequest, RequestMode,
+            SemanticReadiness, TrustedRecoveryContext, UntrustedRecoveryPlan,
+        };
+        use frankensearch_core::types::RetrievalTopology;
+
+        let policy = RecoveryPolicy {
+            interaction: InteractionPolicy::NonInteractive,
+            network: NetworkPolicy::Offline,
+            acquisition_authorization: None,
+        };
+        for producer in ["fsfs.vector_generation", "fsfs.quality_vector_generation"] {
+            let error = SearchError::UnverifiableRemoteSpace {
+                producer: producer.to_owned(),
+                reason: crate::output_schema::VECTOR_PRODUCER_REVISION_MISMATCH_REASON.to_owned(),
+            };
+            let advice = advice_for_search_error("query", Some(Path::new("/index")), &error);
+            assert_eq!(
+                advice.failure,
+                DegradationFailureKind::VectorProducerMismatch
+            );
+            assert_eq!(
+                advice.reason_code,
+                "degrade.advice.vector_producer_mismatch"
+            );
+            let decoded: super::DegradationAdvice =
+                serde_json::from_str(&serde_json::to_string(&advice).unwrap()).unwrap();
+            assert_eq!(decoded, advice);
+            for requested_topology in [
+                RetrievalTopology::FastOnly,
+                RetrievalTopology::QualityOnly,
+                RetrievalTopology::FullProgressive,
+            ] {
+                let request = RecoveryRequest {
+                    mode: RequestMode::ExplicitSemantic,
+                    requested_topology,
+                };
+                let context = super::SearchRecoveryContext::new(request, policy.clone());
+                let output = context.output_error(&error);
+                assert!(output.message.contains("stored vector producer revision"));
+                let state = SemanticReadiness::IdentityMismatch;
+                let untrusted: UntrustedRecoveryPlan =
+                    serde_json::from_value(output.recovery_plan.expect("first response plan"))
+                        .unwrap();
+                let plan = untrusted
+                    .validate_against(TrustedRecoveryContext::new(
+                        &state, request, &policy, None, 0,
+                    ))
+                    .expect("local mismatch has independently observed readiness");
+                assert_eq!(plan.state(), &state);
+                let action = plan.action().expect("producer mismatch recovery");
+                assert_eq!(action.code(), "recovery.action.reindex_full");
+                assert!(action.explanation().contains("producer revision"));
+                assert!(!action.explanation().contains("different embedding space"));
+                assert!(
+                    action.argv().is_empty(),
+                    "diagnosis does not authorize mutation"
+                );
+                assert_eq!(
+                    super::recovery_plan_for_search_error(&error, request, &policy, None, 0)
+                        .unwrap(),
+                    plan
+                );
+                assert_eq!(
+                    decoded.recovery_plan(request, &policy, None, 0).unwrap(),
+                    plan
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_unverifiable_errors_cannot_select_reindex_recovery() {
+        use frankensearch_core::recovery_plan::{
+            InteractionPolicy, NetworkPolicy, RecoveryPolicy, RecoveryRequest, RequestMode,
+        };
+        use frankensearch_core::types::RetrievalTopology;
+
+        let context = super::SearchRecoveryContext::new(
+            RecoveryRequest {
+                mode: RequestMode::ExplicitSemantic,
+                requested_topology: RetrievalTopology::FullProgressive,
+            },
+            RecoveryPolicy {
+                interaction: InteractionPolicy::NonInteractive,
+                network: NetworkPolicy::Offline,
+                acquisition_authorization: None,
+            },
+        );
+        let local_reason = crate::output_schema::VECTOR_PRODUCER_REVISION_MISMATCH_REASON;
+        for (producer, reason) in [
+            ("remote-indexer", local_reason.to_owned()),
+            ("fsfs.vector_generation", "private-provider-body".to_owned()),
+            (
+                "fsfs.quality_vector_generation",
+                format!("{local_reason}: private-provider-body"),
+            ),
+        ] {
+            let error = SearchError::UnverifiableRemoteSpace {
+                producer: producer.to_owned(),
+                reason,
+            };
+            assert_eq!(
+                super::classify_search_error(&error),
+                DegradationFailureKind::UnverifiableEmbeddingSpace
+            );
+            let output = context.output_error(&error);
+            let wire = serde_json::to_value(&output).unwrap();
+            assert_eq!(
+                wire["recovery_plan"]["state"]["state"],
+                "readiness_unproven"
+            );
+            assert_eq!(
+                wire["recovery_plan"]["action"]["code"],
+                "recovery.action.inspect_readiness"
+            );
+            assert!(!wire.to_string().contains("private-provider-body"));
+        }
+    }
 
     #[test]
     fn terminal_recovery_preserves_unknown_tier_and_requires_independent_index_readiness() {
@@ -1196,6 +1354,7 @@ mod tests {
                 "degrade.advice.artifact_integrity_failure",
                 "degrade.advice.quality_model_missing",
                 "degrade.advice.embedding_space_unverifiable",
+                "degrade.advice.vector_producer_mismatch",
                 "degrade.advice.timeout",
                 "degrade.advice.index_corrupt",
                 "degrade.advice.cache_miss",

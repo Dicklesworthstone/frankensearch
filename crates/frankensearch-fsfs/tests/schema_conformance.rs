@@ -1141,7 +1141,7 @@ fn test_degradation_advice_fixture_conformance() -> serde_json::Result<()> {
         .map(|advice| advice.reason_code.as_str())
         .collect::<Vec<_>>();
 
-    assert_eq!(fixture.len(), 12);
+    assert_eq!(fixture.len(), 13);
     assert_eq!(
         reasons,
         vec![
@@ -1151,6 +1151,7 @@ fn test_degradation_advice_fixture_conformance() -> serde_json::Result<()> {
             "degrade.advice.artifact_integrity_failure",
             "degrade.advice.quality_model_missing",
             "degrade.advice.embedding_space_unverifiable",
+            "degrade.advice.vector_producer_mismatch",
             "degrade.advice.timeout",
             "degrade.advice.index_corrupt",
             "degrade.advice.cache_miss",

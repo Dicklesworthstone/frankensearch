@@ -410,20 +410,20 @@ impl Producer {
             )
         };
         let index = VectorIndex::open_read_only(&root.join(relative))?;
+        let identity = embedder.identity()?.clone();
         if quality {
             FsfsRuntime::admit_quality_generation_for_embedder(&index, embedder.as_ref())?;
         } else {
             semantic_windows::load_mapping(root, &index)?;
             FsfsRuntime::admit_vector_generation_for_embedder(&index, embedder.as_ref())?;
         }
-        let identity = embedder.identity()?.clone();
-        identity.validate()?;
-        if index.embedder_revision() != identity.fingerprint() {
+        if embedder.identity()? != &identity {
             return Err(SearchError::UnverifiableRemoteSpace {
                 producer: role.to_owned(),
                 reason: "producer changed during retained-batch admission".to_owned(),
             });
         }
+        FsfsRuntime::validate_vector_producer_identity(&index, &identity)?;
         Ok(Self {
             embedder,
             identity,

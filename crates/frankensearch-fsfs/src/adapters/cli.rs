@@ -5692,6 +5692,7 @@ mod tests {
             DegradationFailureKind::ArtifactIntegrityFailure,
             DegradationFailureKind::MissingQualityModel,
             DegradationFailureKind::UnverifiableEmbeddingSpace,
+            DegradationFailureKind::VectorProducerMismatch,
             DegradationFailureKind::Timeout,
             DegradationFailureKind::CorruptIndex,
             DegradationFailureKind::CacheMiss,
