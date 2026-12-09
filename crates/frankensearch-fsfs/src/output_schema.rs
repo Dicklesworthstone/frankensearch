@@ -1095,6 +1095,12 @@ pub fn output_error_from(err: &frankensearch_core::SearchError) -> OutputError {
             crate::runtime::storage_admission::storage_admission_message(err)
                 .unwrap_or_else(|| "A search subsystem failed.".to_owned())
         }
+        SearchError::UnverifiableRemoteSpace { producer, reason }
+            if producer == "fsfs.vector_generation" || producer == "fsfs.quality_vector_generation" =>
+        {
+            let _ = reason; // Never disclose arbitrary source-provided diagnostic text.
+            "Stored semantic vector producer differs from the active verified embedder and is not a supported release-compatible adapter. Run fsfs doctor --format json to inspect the mismatch; rebuild with fsfs index --full if the embedding behavior actually changed. Lexical-only search remains available.".to_owned()
+        }
         SearchError::UnverifiableRemoteSpace { producer, .. } => format!(
             "Embedding space from {} is unverifiable. Refuse semantic comparison; require a \
              producer-authenticated immutable identity, or use a verified local embedder or \
