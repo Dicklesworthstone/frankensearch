@@ -3,6 +3,9 @@
 //! A single query fans out to multiple indices, then gathered results are fused
 //! into one ranked list. Fusion accumulates contributions in index-name order,
 //! not response order, so scheduling cannot change scores for the same replies.
+//! Ordinary scores retain f32 arithmetic. Overflowing products and sums use a
+//! wider accumulator, preserving their ranking before the public f32 score is
+//! bounded to its finite range.
 
 use std::future::Future;
 use std::future::poll_fn;
@@ -160,9 +163,9 @@ struct AggregateDoc {
     template: ScoredResult,
     primary_index: String,
     primary_rank: usize,
-    primary_contribution: f32,
+    primary_contribution: f64,
     all_lexical: bool,
-    fused_score: f32,
+    fused_score: FusionScore,
     /// Interned shard ids (rank in the sorted distinct-shard-name list) this doc
     /// appeared in. Was a `BTreeSet<String>` cloning a shard-name `String` on every
     /// `accumulate_doc` call (thousands per fuse); interning to integer ids and
@@ -172,10 +175,80 @@ struct AggregateDoc {
     appeared_in: Vec<u32>,
 }
 
+/// Keep ordinary f32 rounding (including ties) until an operation overflows.
+/// Once widened, compensation preserves small signed contributions between
+/// large opposing contributions instead of losing them during cancellation.
+/// Terms already rounded away by the narrow path retain that rounding.
+/// Finite f32 products, even summed and scaled by a usize-sized candidate set,
+/// stay well inside f64's exponent range.
+#[derive(Debug, Clone)]
+enum FusionScore {
+    Narrow(f32),
+    Wide { sum: f64, correction: f64 },
+}
+
+impl FusionScore {
+    #[allow(clippy::cast_possible_truncation)] // Narrow only when the f32 operation stays finite.
+    fn add(&mut self, contribution: f64) {
+        if let Self::Narrow(value) = self {
+            let narrow = contribution as f32;
+            let sum = *value + narrow;
+            if sum.is_finite() {
+                *value = sum;
+                return;
+            }
+            *self = Self::Wide {
+                sum: f64::from(*value),
+                correction: 0.0,
+            };
+        }
+        let Self::Wide { sum, correction } = self else {
+            unreachable!("overflow promotes the accumulator");
+        };
+        let next = *sum + contribution;
+        *correction += if sum.abs() >= contribution.abs() {
+            (*sum - next) + contribution
+        } else {
+            (contribution - next) + *sum
+        };
+        *sum = next;
+    }
+
+    #[allow(clippy::cast_precision_loss)] // Preserve existing f32 count arithmetic until overflow.
+    fn scale(&mut self, count: usize) {
+        match self {
+            Self::Narrow(value) => {
+                let scaled = *value * count as f32;
+                if scaled.is_finite() {
+                    *value = scaled;
+                } else {
+                    *self = Self::Wide {
+                        sum: f64::from(*value) * count as f64,
+                        correction: 0.0,
+                    };
+                }
+            }
+            Self::Wide { sum, correction } => {
+                *sum *= count as f64;
+                *correction *= count as f64;
+            }
+        }
+    }
+
+    fn value(&self) -> f64 {
+        match *self {
+            Self::Narrow(value) => f64::from(value),
+            Self::Wide { sum, correction } => sum + correction,
+        }
+    }
+}
+
 /// A fused hit returned by federated search.
 #[derive(Debug, Clone)]
 pub struct FederatedHit {
-    /// The fused result payload.
+    /// The fused result payload. Scores beyond the f32 range are bounded to
+    /// `±f32::MAX`; returned ordering and source selection use the wider score
+    /// before bounding, so equal bounded scores need not be ranking ties.
     pub result: ScoredResult,
     /// Index where the strongest contribution came from.
     pub source_index: String,
@@ -381,7 +454,9 @@ impl FederatedSearcher {
             || names.len() > self.config.max_indices
             || names.len() < self.config.min_indices
         {
-            return Err(invalid("selection must be nonempty and fit the configured response floor and fan-out limit"));
+            return Err(invalid(
+                "selection must be nonempty and fit the configured response floor and fan-out limit",
+            ));
         }
         let requested: AHashSet<&str> = names.iter().copied().collect();
         if requested.len() != names.len() {
@@ -392,7 +467,9 @@ impl FederatedSearcher {
         for index in &self.indices {
             if requested.contains(index.name.as_str()) {
                 if !found.insert(index.name.as_str()) {
-                    return Err(invalid("a requested name matches multiple registered indexes"));
+                    return Err(invalid(
+                        "a requested name matches multiple registered indexes",
+                    ));
                 }
                 indices.push(index.clone());
             }
@@ -1157,7 +1234,7 @@ fn fuse_rrf(shards: &[ShardResult], k: f64, scope: DocumentIdScope) -> Vec<Feder
         let shard_id = name_to_id[shard.name.as_str()];
 
         for (rank, hit) in shard.hits.iter().enumerate() {
-            let contribution = weight * rank_contribution(k, rank);
+            let contribution = weighted_contribution(weight, rank_contribution(k, rank));
             accumulate_doc(
                 docs.entry((scope.namespace(shard_id), hit.doc_id.as_str())),
                 hit,
@@ -1197,7 +1274,7 @@ fn fuse_weighted(
             if !normalized_score.is_finite() {
                 continue;
             }
-            let contribution = weight * normalized_score;
+            let contribution = weighted_contribution(weight, normalized_score);
             accumulate_doc(
                 docs.entry((scope.namespace(shard_id), hit.doc_id.as_str())),
                 hit,
@@ -1227,13 +1304,24 @@ fn rank_contribution(k: f64, rank: usize) -> f32 {
     (1.0 / (k + f64::from(rank_u32) + 1.0)) as f32
 }
 
+/// Preserve the ordinary multiplication's rounded f32 value. Both inputs are
+/// finite at the call sites, so their exact wider product cannot overflow f64.
+fn weighted_contribution(weight: f32, score: f32) -> f64 {
+    let contribution = weight * score;
+    if contribution.is_finite() {
+        f64::from(contribution)
+    } else {
+        f64::from(weight) * f64::from(score)
+    }
+}
+
 fn accumulate_doc(
     entry: std::collections::hash_map::Entry<'_, (Option<u32>, &str), AggregateDoc>,
     hit: &ScoredResult,
     shard_name: &str,
     shard_id: u32,
     rank: usize,
-    contribution: f32,
+    contribution: f64,
 ) {
     let entry = entry.or_insert_with(|| {
         let mut template = hit.clone();
@@ -1244,12 +1332,12 @@ fn accumulate_doc(
             primary_rank: rank,
             primary_contribution: contribution,
             all_lexical: true,
-            fused_score: 0.0,
+            fused_score: FusionScore::Narrow(0.0),
             appeared_in: Vec::new(),
         }
     });
 
-    entry.fused_score += contribution;
+    entry.fused_score.add(contribution);
     entry.all_lexical &= hit.source == ScoreSource::Lexical;
     // Push the interned id (deduped once at output). A shard contributes a given
     // doc at most once, so duplicates only arise from a shard with a repeated
@@ -1272,13 +1360,13 @@ fn accumulate_doc(
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_possible_truncation)] // Clamp only the public payload; rank on the wider value.
 fn into_ranked_hits(
     docs: AHashMap<(Option<u32>, &str), AggregateDoc>,
     names: &[&str],
     apply_comb_mnz: bool,
 ) -> Vec<FederatedHit> {
-    let mut output: Vec<FederatedHit> = docs
+    let mut output: Vec<(f64, FederatedHit)> = docs
         .into_values()
         .map(|mut aggregate| {
             // Dedup the interned ids once here (the old `BTreeSet` deduped on
@@ -1288,9 +1376,11 @@ fn into_ranked_hits(
             aggregate.appeared_in.dedup();
             let appearance_count = aggregate.appeared_in.len();
             if apply_comb_mnz {
-                aggregate.fused_score *= appearance_count as f32;
+                aggregate.fused_score.scale(appearance_count);
             }
-            aggregate.template.score = aggregate.fused_score;
+            let score = aggregate.fused_score.value();
+            aggregate.template.score =
+                score.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32;
             if appearance_count > 1 && !aggregate.all_lexical {
                 aggregate.template.source = ScoreSource::Hybrid;
             }
@@ -1299,28 +1389,29 @@ fn into_ranked_hits(
                 .iter()
                 .map(|&id| names[id as usize].to_owned())
                 .collect();
-            FederatedHit {
-                result: aggregate.template,
-                source_index: aggregate.primary_index,
-                source_rank: aggregate.primary_rank,
-                appeared_in,
-            }
+            (
+                score,
+                FederatedHit {
+                    result: aggregate.template,
+                    source_index: aggregate.primary_index,
+                    source_rank: aggregate.primary_rank,
+                    appeared_in,
+                },
+            )
         })
         .collect();
 
     // The originating index breaks the remaining tie for equal local IDs.
-    output.sort_unstable_by(|left, right| {
-        right
-            .result
-            .score
-            .total_cmp(&left.result.score)
+    output.sort_unstable_by(|(left_score, left), (right_score, right)| {
+        right_score
+            .total_cmp(left_score)
             .then(right.appeared_in.len().cmp(&left.appeared_in.len()))
             .then(left.source_rank.cmp(&right.source_rank))
             .then_with(|| left.result.doc_id.cmp(&right.result.doc_id))
             .then_with(|| left.source_index.cmp(&right.source_index))
     });
 
-    output
+    output.into_iter().map(|(_, hit)| hit).collect()
 }
 
 #[cfg(test)]
@@ -3056,8 +3147,25 @@ mod tests {
         let canonical = rounding_sensitive_shards([0, 1, 2]);
         let expected_rrf = super::fuse_rrf(&canonical, 0.0, DocumentIdScope::Global);
         assert_eq!(expected_rrf[0].result.doc_id, "competitor");
-        let expected_weighted = super::fuse_weighted(&canonical, NormalizationMethod::None, false, DocumentIdScope::Global);
-        let expected_mnz = super::fuse_weighted(&canonical, NormalizationMethod::None, true, DocumentIdScope::Global);
+        let expected_weighted = super::fuse_weighted(
+            &canonical,
+            NormalizationMethod::None,
+            false,
+            DocumentIdScope::Global,
+        );
+        let expected_mnz = super::fuse_weighted(
+            &canonical,
+            NormalizationMethod::None,
+            true,
+            DocumentIdScope::Global,
+        );
+        assert_eq!(expected_weighted[0].result.doc_id, "competitor");
+        assert_eq!(
+            expected_weighted[1].result.score.to_bits(),
+            1.0_f32.to_bits()
+        );
+        assert_eq!(expected_mnz[0].result.doc_id, "shared");
+        assert_eq!(expected_mnz[0].result.score.to_bits(), 3.0_f32.to_bits());
         for order in [
             [0, 1, 2],
             [0, 2, 1],
@@ -3067,16 +3175,434 @@ mod tests {
             [2, 1, 0],
         ] {
             let shards = rounding_sensitive_shards(order);
-            assert_same_federated_hits(&super::fuse_rrf(&shards, 0.0, DocumentIdScope::Global), &expected_rrf);
             assert_same_federated_hits(
-                &super::fuse_weighted(&shards, NormalizationMethod::None, false, DocumentIdScope::Global),
+                &super::fuse_rrf(&shards, 0.0, DocumentIdScope::Global),
+                &expected_rrf,
+            );
+            assert_same_federated_hits(
+                &super::fuse_weighted(
+                    &shards,
+                    NormalizationMethod::None,
+                    false,
+                    DocumentIdScope::Global,
+                ),
                 &expected_weighted,
             );
             assert_same_federated_hits(
-                &super::fuse_weighted(&shards, NormalizationMethod::None, true, DocumentIdScope::Global),
+                &super::fuse_weighted(
+                    &shards,
+                    NormalizationMethod::None,
+                    true,
+                    DocumentIdScope::Global,
+                ),
                 &expected_mnz,
             );
         }
+    }
+
+    fn scored_shard(name: &str, weight: f32, rows: &[(&str, f32)]) -> super::ShardResult {
+        super::ShardResult {
+            name: name.to_owned(),
+            weight,
+            hits: rows
+                .iter()
+                .map(|&(doc_id, score)| frankensearch_core::ScoredResult {
+                    doc_id: doc_id.to_owned(),
+                    score,
+                    source: ScoreSource::SemanticFast,
+                    index: None,
+                    fast_score: None,
+                    quality_score: None,
+                    lexical_score: None,
+                    rerank_score: None,
+                    explanation: None,
+                    metadata: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn assert_finite_serialized_scores(hits: &[super::FederatedHit]) {
+        for hit in hits {
+            assert!(hit.result.score.is_finite(), "{}", hit.result.doc_id);
+            let json = serde_json::to_value(&hit.result).expect("serialize finite result");
+            assert!(json["score"].as_f64().is_some_and(f64::is_finite));
+            let decoded: frankensearch_core::ScoredResult =
+                serde_json::from_value(json).expect("numeric score must round-trip");
+            assert_eq!(decoded.score.to_bits(), hit.result.score.to_bits());
+        }
+    }
+
+    #[test]
+    fn weighted_product_overflow_preserves_order_sources_and_numeric_json() {
+        let shards = |order: [usize; 3]| {
+            order
+                .into_iter()
+                .map(|index| match index {
+                    0 => scored_shard(
+                        "alpha",
+                        f32::MAX,
+                        &[
+                            ("a-second", f32::MAX / 2.0),
+                            ("z-best", f32::MAX / 2.0),
+                            ("z-negative-near", -f32::MAX / 4.0),
+                            ("a-negative-far", -f32::MAX),
+                        ],
+                    ),
+                    1 => scored_shard(
+                        "beta",
+                        f32::MAX,
+                        &[
+                            ("z-best", f32::MAX),
+                            ("a-second", f32::MAX / 4.0),
+                            ("a-negative-far", -f32::MAX / 2.0),
+                            ("z-negative-near", -f32::MAX / 2.0),
+                        ],
+                    ),
+                    _ => scored_shard("gamma", 1.0, &[("ordinary", 1.0)]),
+                })
+                .collect::<Vec<_>>()
+        };
+        for apply_comb_mnz in [false, true] {
+            let expected = super::fuse_weighted(
+                &shards([0, 1, 2]),
+                NormalizationMethod::None,
+                apply_comb_mnz,
+                DocumentIdScope::Global,
+            );
+            assert_eq!(
+                expected
+                    .iter()
+                    .map(|hit| hit.result.doc_id.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "z-best",
+                    "a-second",
+                    "ordinary",
+                    "z-negative-near",
+                    "a-negative-far"
+                ]
+            );
+            // The public payload saturates, but ranking and source attribution
+            // must distinguish the overflowing contributions before saturation.
+            assert_eq!(expected[0].result.score.to_bits(), f32::MAX.to_bits());
+            assert_eq!(expected[1].result.score.to_bits(), f32::MAX.to_bits());
+            assert_eq!(expected[3].result.score.to_bits(), (-f32::MAX).to_bits());
+            assert_eq!(expected[4].result.score.to_bits(), (-f32::MAX).to_bits());
+            assert_eq!(expected[0].source_index, "beta");
+            assert_eq!(expected[1].source_index, "alpha");
+            assert_eq!(expected[3].source_index, "alpha");
+            assert_eq!(expected[4].source_index, "beta");
+            assert_eq!(expected[0].source_rank, expected[1].source_rank);
+            assert_eq!(expected[3].source_rank, expected[4].source_rank);
+            assert_finite_serialized_scores(&expected);
+            for order in [[0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+                assert_same_federated_hits(
+                    &super::fuse_weighted(
+                        &shards(order),
+                        NormalizationMethod::None,
+                        apply_comb_mnz,
+                        DocumentIdScope::Global,
+                    ),
+                    &expected,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overflowing_opposite_products_recover_small_signed_residuals() {
+        let shards = |order: [usize; 3]| {
+            order
+                .into_iter()
+                .map(|index| match index {
+                    0 => scored_shard(
+                        "a-positive",
+                        f32::MAX,
+                        &[
+                            ("z-positive", f32::MAX),
+                            ("zero", f32::MAX),
+                            ("a-negative", f32::MAX),
+                        ],
+                    ),
+                    1 => scored_shard(
+                        "b-small",
+                        1.0,
+                        &[("z-positive", 3.0), ("zero", 0.0), ("a-negative", -3.0)],
+                    ),
+                    _ => scored_shard(
+                        "c-negative",
+                        f32::MAX,
+                        &[
+                            ("z-positive", -f32::MAX),
+                            ("zero", -f32::MAX),
+                            ("a-negative", -f32::MAX),
+                        ],
+                    ),
+                })
+                .collect::<Vec<_>>()
+        };
+        for apply_comb_mnz in [false, true] {
+            let expected = super::fuse_weighted(
+                &shards([0, 1, 2]),
+                NormalizationMethod::None,
+                apply_comb_mnz,
+                DocumentIdScope::Global,
+            );
+            let residual = if apply_comb_mnz { 9.0_f32 } else { 3.0_f32 };
+            assert_eq!(
+                expected
+                    .iter()
+                    .map(|hit| hit.result.doc_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["z-positive", "zero", "a-negative"]
+            );
+            assert_eq!(expected[0].result.score.to_bits(), residual.to_bits());
+            assert_eq!(expected[1].result.score.to_bits(), 0.0_f32.to_bits());
+            assert_eq!(expected[2].result.score.to_bits(), (-residual).to_bits());
+            assert_finite_serialized_scores(&expected);
+            for order in [[0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+                assert_same_federated_hits(
+                    &super::fuse_weighted(
+                        &shards(order),
+                        NormalizationMethod::None,
+                        apply_comb_mnz,
+                        DocumentIdScope::Global,
+                    ),
+                    &expected,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overflowing_sums_recover_after_cancellation_of_large_contributions() {
+        let mut shards = vec![
+            scored_shard(
+                "a-positive",
+                f32::MAX,
+                &[("positive", 1.0), ("negative", 1.0)],
+            ),
+            scored_shard(
+                "b-positive",
+                f32::MAX,
+                &[("positive", 1.0), ("negative", 1.0)],
+            ),
+            scored_shard("c-small", 1.0, &[("positive", 7.0), ("negative", -7.0)]),
+            scored_shard(
+                "d-negative",
+                f32::MAX,
+                &[("positive", -1.0), ("negative", -1.0)],
+            ),
+            scored_shard(
+                "e-negative",
+                f32::MAX,
+                &[("positive", -1.0), ("negative", -1.0)],
+            ),
+        ];
+        for apply_comb_mnz in [false, true] {
+            let expected = super::fuse_weighted(
+                &shards,
+                NormalizationMethod::None,
+                apply_comb_mnz,
+                DocumentIdScope::Global,
+            );
+            let residual = if apply_comb_mnz { 35.0_f32 } else { 7.0_f32 };
+            assert_eq!(expected[0].result.doc_id, "positive");
+            assert_eq!(expected[0].result.score.to_bits(), residual.to_bits());
+            assert_eq!(expected[1].result.score.to_bits(), (-residual).to_bits());
+            assert_finite_serialized_scores(&expected);
+            shards.reverse();
+            assert_same_federated_hits(
+                &super::fuse_weighted(
+                    &shards,
+                    NormalizationMethod::None,
+                    apply_comb_mnz,
+                    DocumentIdScope::Global,
+                ),
+                &expected,
+            );
+        }
+    }
+
+    #[test]
+    fn comb_mnz_widens_only_after_finite_sum_and_counts_distinct_shards() {
+        let mut alpha = scored_shard(
+            "alpha",
+            1.0,
+            &[
+                ("z-first", f32::MAX / 2.0),
+                ("a-second", f32::MAX / 3.0),
+                ("repeated", f32::MAX / 8.0),
+                ("repeated", f32::MAX / 8.0),
+                ("z-negative-near", -f32::MAX / 3.0),
+                ("a-negative-far", -f32::MAX / 2.0),
+            ],
+        );
+        let beta = scored_shard(
+            "beta",
+            1.0,
+            &[
+                ("z-first", f32::MAX / 2.0),
+                ("a-second", f32::MAX / 3.0),
+                ("repeated", f32::MAX / 8.0),
+                ("z-negative-near", -f32::MAX / 3.0),
+                ("a-negative-far", -f32::MAX / 2.0),
+            ],
+        );
+        // Raw repeated IDs keep the existing contribution semantics, while
+        // CombMNZ counts the number of contributing shards, not duplicate rows.
+        alpha.hits[3].source = ScoreSource::Lexical;
+        let shards = [alpha, beta];
+        let raw = super::fuse_weighted(
+            &shards,
+            NormalizationMethod::None,
+            false,
+            DocumentIdScope::Global,
+        );
+        assert!(raw.iter().all(|hit| hit.result.score.is_finite()));
+        let hits = super::fuse_weighted(
+            &shards,
+            NormalizationMethod::None,
+            true,
+            DocumentIdScope::Global,
+        );
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit.result.doc_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "z-first",
+                "a-second",
+                "repeated",
+                "z-negative-near",
+                "a-negative-far"
+            ]
+        );
+        assert_eq!(hits[0].result.score.to_bits(), f32::MAX.to_bits());
+        assert_eq!(hits[1].result.score.to_bits(), f32::MAX.to_bits());
+        assert_eq!(hits[3].result.score.to_bits(), (-f32::MAX).to_bits());
+        assert_eq!(hits[4].result.score.to_bits(), (-f32::MAX).to_bits());
+        assert_eq!(hits[2].appeared_in, ["alpha", "beta"]);
+        let repeated_sum = (f32::MAX / 8.0 + f32::MAX / 8.0) + f32::MAX / 8.0;
+        assert_eq!(
+            hits[2].result.score.to_bits(),
+            (repeated_sum * 2.0).to_bits()
+        );
+        assert_eq!(hits[2].result.source, ScoreSource::Hybrid);
+        assert_finite_serialized_scores(&hits);
+
+        let local = super::fuse_weighted(
+            &shards,
+            NormalizationMethod::None,
+            true,
+            DocumentIdScope::IndexLocal,
+        );
+        assert_eq!(local.len(), 10);
+        assert!(local.iter().all(|hit| hit.appeared_in.len() == 1));
+        let repeated_alpha = local
+            .iter()
+            .find(|hit| hit.result.doc_id == "repeated" && hit.source_index == "alpha")
+            .unwrap();
+        assert_eq!(
+            repeated_alpha.result.score.to_bits(),
+            (f32::MAX / 4.0).to_bits()
+        );
+        assert_finite_serialized_scores(&local);
+    }
+
+    #[test]
+    fn rrf_overflow_ranks_before_bounding_public_scores() {
+        let shards = [
+            scored_shard("alpha", f32::MAX, &[("a-second", 1.0), ("z-first", 1.0)]),
+            scored_shard(
+                "beta",
+                f32::MAX,
+                &[("z-first", 1.0), ("spacer", 1.0), ("a-second", 1.0)],
+            ),
+        ];
+        let hits = super::fuse_rrf(&shards, 0.0, DocumentIdScope::Global);
+        assert_eq!(hits[0].result.doc_id, "z-first");
+        assert_eq!(hits[1].result.doc_id, "a-second");
+        assert_eq!(hits[0].result.score.to_bits(), f32::MAX.to_bits());
+        assert_eq!(hits[1].result.score.to_bits(), f32::MAX.to_bits());
+        assert_eq!(hits[0].source_rank, hits[1].source_rank);
+        assert_eq!(hits[0].appeared_in, hits[1].appeared_in);
+        assert_finite_serialized_scores(&hits);
+    }
+
+    #[test]
+    fn normalized_extreme_scores_and_weights_keep_global_rank_order() {
+        let shards = [
+            scored_shard(
+                "alpha",
+                f32::MAX,
+                &[
+                    ("a-second", f32::MAX),
+                    ("z-first", f32::MAX / 2.0),
+                    ("low", -f32::MAX),
+                ],
+            ),
+            scored_shard(
+                "beta",
+                f32::MAX,
+                &[
+                    ("z-first", f32::MAX),
+                    ("a-second", f32::MAX / 4.0),
+                    ("low", -f32::MAX),
+                ],
+            ),
+        ];
+        for normalization in [NormalizationMethod::MinMax, NormalizationMethod::ZScore] {
+            for apply_comb_mnz in [false, true] {
+                let hits = super::fuse_weighted(
+                    &shards,
+                    normalization,
+                    apply_comb_mnz,
+                    DocumentIdScope::Global,
+                );
+                assert_eq!(
+                    hits.iter()
+                        .map(|hit| hit.result.doc_id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["z-first", "a-second", "low"]
+                );
+                assert_eq!(hits[0].source_index, "beta");
+                assert_eq!(hits[1].source_index, "alpha");
+                assert_eq!(hits[0].source_rank, hits[1].source_rank);
+                assert_eq!(hits[0].result.score.to_bits(), f32::MAX.to_bits());
+                assert_eq!(hits[1].result.score.to_bits(), f32::MAX.to_bits());
+                assert_finite_serialized_scores(&hits);
+            }
+        }
+    }
+
+    #[test]
+    fn one_overflowing_document_keeps_other_documents_ordinary_rounding() {
+        let mut shards = rounding_sensitive_shards([0, 1, 2]);
+        shards.push(scored_shard(
+            "overflow",
+            f32::MAX,
+            &[("overflow", f32::MAX)],
+        ));
+        let hits = super::fuse_weighted(
+            &shards,
+            NormalizationMethod::None,
+            false,
+            DocumentIdScope::Global,
+        );
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit.result.doc_id.as_str())
+                .collect::<Vec<_>>(),
+            ["overflow", "competitor", "shared"]
+        );
+        assert_eq!(
+            hits[1].result.score.to_bits(),
+            (1.0 + f32::EPSILON).to_bits()
+        );
+        assert_eq!(hits[2].result.score.to_bits(), 1.0_f32.to_bits());
+        assert_finite_serialized_scores(&hits);
     }
 
     #[test]
@@ -3120,12 +3646,22 @@ mod tests {
         let ordinary = shards(1.0);
         let extreme = shards(f32::MAX);
         for apply_comb_mnz in [false, true] {
-            let raw = super::fuse_weighted(&ordinary, NormalizationMethod::None, apply_comb_mnz, DocumentIdScope::Global);
+            let raw = super::fuse_weighted(
+                &ordinary,
+                NormalizationMethod::None,
+                apply_comb_mnz,
+                DocumentIdScope::Global,
+            );
             assert!(raw.iter().all(|hit| hit.result.doc_id != "invalid"));
 
             let mut mixed = shards(1.0);
             mixed[1].hits.last_mut().unwrap().score = -0.25;
-            let raw = super::fuse_weighted(&mixed, NormalizationMethod::None, apply_comb_mnz, DocumentIdScope::Global);
+            let raw = super::fuse_weighted(
+                &mixed,
+                NormalizationMethod::None,
+                apply_comb_mnz,
+                DocumentIdScope::Global,
+            );
             let hit = raw
                 .iter()
                 .find(|hit| hit.result.doc_id == "invalid")
@@ -3138,8 +3674,18 @@ mod tests {
             for apply_comb_mnz in [false, true] {
                 // Positive rescaling of each shard cannot change normalized
                 // fusion, even when the finite raw scores span the f32 domain.
-                let expected = super::fuse_weighted(&ordinary, normalization, apply_comb_mnz, DocumentIdScope::Global);
-                let actual = super::fuse_weighted(&extreme, normalization, apply_comb_mnz, DocumentIdScope::Global);
+                let expected = super::fuse_weighted(
+                    &ordinary,
+                    normalization,
+                    apply_comb_mnz,
+                    DocumentIdScope::Global,
+                );
+                let actual = super::fuse_weighted(
+                    &extreme,
+                    normalization,
+                    apply_comb_mnz,
+                    DocumentIdScope::Global,
+                );
                 assert_eq!(
                     actual
                         .iter()
@@ -3386,7 +3932,10 @@ mod tests {
                         assert_eq!(hit.appeared_in, [name]);
                         assert_eq!(hit.source_rank, 0);
                         assert_eq!(hit.result.source, single.hits[0].result.source);
-                        assert_eq!(hit.result.score.to_bits(), single.hits[0].result.score.to_bits());
+                        assert_eq!(
+                            hit.result.score.to_bits(),
+                            single.hits[0].result.score.to_bits()
+                        );
                     }
                 }
                 let response = federated
