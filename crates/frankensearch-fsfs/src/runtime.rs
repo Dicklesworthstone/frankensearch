@@ -9747,9 +9747,25 @@ impl FsfsRuntime {
                         false,
                     )
                 } else {
+                    let acquisition = RegisteredQualityModel::from_name(
+                        &self.config.indexing.quality_model,
+                    )
+                    .map_or_else(
+                        || {
+                            "Select a registered quality producer using `fsfs download-models --list` and set indexing.quality_model before downloading that model by its explicit ID."
+                                .to_owned()
+                        },
+                        |model| {
+                            format!(
+                                "Install the configured quality model with `fsfs download-models {}`.",
+                                model.manifest_id()
+                            )
+                        },
+                    );
                     (
-                        "Search readiness: the required quality model cache did not pass its registered manifest. Install the configured quality model with `fsfs download-models`, then run `fsfs doctor --quality-only`; a fast model is not required."
-                            .to_owned(),
+                        format!(
+                            "Search readiness: the required quality model cache did not pass its registered manifest. {acquisition} Use the same --config and environment as this search; model acquisition respects --offline. Then run `fsfs doctor --quality-only`; a fast model is not required."
+                        ),
                         true,
                     )
                 }));
@@ -17595,8 +17611,8 @@ impl FsfsRuntime {
         Ok(())
     }
 
-    /// First-run consent covers the models this configuration can actually use.
-    /// The bare download command retains its separate bulk catalog semantics.
+    /// First-run consent and bare semantic downloads cover the models this
+    /// configuration can actually use, including an enabled cross-encoder.
     fn configured_model_manifests(&self) -> SearchResult<Vec<ModelManifest>> {
         self.validate_registered_local_model_intent()?;
         let quality_only = matches!(
@@ -21419,22 +21435,12 @@ impl FsfsRuntime {
                 })?;
             return Ok(vec![model]);
         }
-        #[cfg(all(feature = "semantic-native", not(feature = "semantic-loaders")))]
+        #[cfg(feature = "semantic-support")]
         if !self.cli_input.download_list && self.cli_input.model_name.is_none() {
-            let fast = select_fast_model(&self.config.indexing.fast_model)?;
-            let mut selected = vec![fast.download_manifest().clone()];
-            let quality = if self.config.search.fast_only {
-                None
-            } else {
-                select_quality_model(&self.config.indexing.quality_model)?
-            };
-            if !self.config.search.fast_only
-                && let Some(quality) = quality
-            {
-                Self::ensure_quality_backend(quality)?;
-                selected.push(quality.download_manifest());
-            }
-            return Ok(selected);
+            // Recovery guidance uses this command without a model argument.
+            // Acquire (or verify) the selected producers rather than unrelated
+            // catalog entries, which can omit configured opt-in models entirely.
+            return self.configured_model_manifests();
         }
         let mut manifests = ModelManifest::builtin_catalog().models;
         if self.cli_input.download_list || self.cli_input.model_name.is_some() {
@@ -31052,6 +31058,7 @@ Commands:
   flush                     Publish pending lexical writes durably
   config <action>           Manage configuration
   download-models [model]   Download/verify embedding models
+                            Semantic builds default to configured, enabled models; --list shows the catalog
                             --verify-loader checks files and opens the exact model offline
   doctor                    Run local health checks
   export --authority-receipt PATH  Write retained source documents as JSONL
@@ -66331,8 +66338,13 @@ mod tests {
         });
     }
 
+    #[cfg(any(
+        not(feature = "semantic-support"),
+        feature = "semantic-loaders",
+        feature = "semantic-native"
+    ))]
     #[test]
-    fn multilingual_model_requires_explicit_download_selection() {
+    fn multilingual_model_requires_configured_or_explicit_download_selection() {
         let default_download = FsfsRuntime::new(FsfsConfig::default()).with_cli_input(CliInput {
             command: CliCommand::Download,
             ..CliInput::default()
@@ -66374,7 +66386,7 @@ mod tests {
                 ModelManifest::multilingual_minilm_l12_v2(),
             ),
         ] {
-            #[cfg(not(all(feature = "semantic-native", not(feature = "semantic-loaders"))))]
+            #[cfg(any(not(feature = "semantic-support"), feature = "semantic-loaders"))]
             assert!(
                 onnx.resolve_download_manifests()
                     .unwrap()
@@ -66421,6 +66433,287 @@ mod tests {
             #[cfg(not(feature = "rerank"))]
             assert!(error.to_string().contains("no native backend"), "{error}");
         }
+    }
+
+    #[cfg(feature = "semantic-support")]
+    #[test]
+    fn quality_only_readiness_selects_exact_quality_download_without_fast_dependency() {
+        use frankensearch_embed::RegisteredQualityModel as Quality;
+
+        let directory = tempfile::tempdir().unwrap();
+        let model_root = directory.path().join("missing-models");
+        for quality in [
+            Quality::MiniLmOnnx,
+            Quality::SnowflakeOnnx,
+            Quality::NomicOnnx,
+            Quality::MiniLmNative,
+            Quality::MultilingualNative,
+        ] {
+            let mut config = FsfsConfig::default();
+            config.indexing.fast_model = "unused-invalid-fast-producer".to_owned();
+            config.indexing.quality_model = quality.manifest_id().to_ascii_uppercase();
+            config.indexing.model_dir = model_root.display().to_string();
+            config.indexing.offline = true;
+            config.storage.index_dir = directory.path().join("missing-index").display().to_string();
+            let runtime = FsfsRuntime::new(config.clone()).with_cli_input(CliInput {
+                command: CliCommand::Search,
+                quality_only: true,
+                ..CliInput::default()
+            });
+            let (hint, actionable) = runtime
+                .search_readiness()
+                .expect("quality-only readiness ignores the unused fast producer")
+                .expect("missing quality cache requires recovery guidance");
+            assert!(actionable);
+            let command = hint
+                .split('`')
+                .find(|part| part.starts_with("fsfs download-models"))
+                .expect("quality recovery must name an acquisition command");
+            assert_eq!(
+                command,
+                format!("fsfs download-models {}", quality.manifest_id())
+            );
+            let parsed = crate::parse_cli_args(command.split_whitespace().skip(1))
+                .expect("quality recovery command must parse through the real CLI");
+            assert_eq!(parsed.command, CliCommand::Download);
+            assert_eq!(parsed.model_name.as_deref(), Some(quality.manifest_id()));
+            assert!(!parsed.quality_only && !parsed.download_list && !parsed.download_verify);
+            assert_eq!(parsed.overrides.offline, None);
+            assert_eq!(
+                FsfsRuntime::new(config.clone())
+                    .with_cli_input(parsed)
+                    .resolve_download_manifests()
+                    .unwrap(),
+                vec![quality.download_manifest()],
+                "the advertised command cannot acquire a fast-model dependency"
+            );
+            assert!(matches!(
+                FsfsRuntime::new(config).resolve_download_manifests(),
+                Err(SearchError::InvalidConfig { field, .. }) if field == "indexing.fast_model"
+            ));
+            assert!(hint.contains("same --config and environment"));
+            assert!(hint.contains("respects --offline"));
+            assert!(hint.contains("fsfs doctor --quality-only"));
+            assert!(
+                !model_root.exists(),
+                "guidance must not acquire model artifacts"
+            );
+        }
+    }
+
+    #[cfg(feature = "semantic-support")]
+    #[test]
+    fn quality_only_readiness_requires_registered_selection_before_download() {
+        let directory = tempfile::tempdir().unwrap();
+        let model_root = directory.path().join("missing-models");
+        for selection in ["", "unregistered-quality-producer"] {
+            let mut config = FsfsConfig::default();
+            config.indexing.fast_model = "unused-invalid-fast-producer".to_owned();
+            config.indexing.quality_model = selection.to_owned();
+            config.indexing.model_dir = model_root.display().to_string();
+            config.indexing.offline = true;
+            config.storage.index_dir = directory.path().join("missing-index").display().to_string();
+            let runtime = FsfsRuntime::new(config.clone()).with_cli_input(CliInput {
+                command: CliCommand::Search,
+                quality_only: true,
+                ..CliInput::default()
+            });
+            let (hint, actionable) = runtime.search_readiness().unwrap().unwrap();
+            assert!(actionable);
+            let command = hint
+                .split('`')
+                .find(|part| part.starts_with("fsfs download-models"))
+                .expect("unknown quality selection must offer registry discovery");
+            assert_eq!(command, "fsfs download-models --list");
+            let parsed = crate::parse_cli_args(command.split_whitespace().skip(1)).unwrap();
+            assert_eq!(parsed.command, CliCommand::Download);
+            assert!(parsed.download_list);
+            assert!(parsed.model_name.is_none());
+            let listed = FsfsRuntime::new(config)
+                .with_cli_input(parsed)
+                .resolve_download_manifests()
+                .unwrap();
+            let mut expected = ModelManifest::builtin_catalog().models;
+            expected.extend(ModelManifest::opt_in_catalog().models);
+            assert_eq!(listed, expected);
+            assert!(hint.contains("set indexing.quality_model"));
+            if !selection.is_empty() {
+                assert!(
+                    !hint.contains(selection),
+                    "unregistered text is not a shell argument"
+                );
+            }
+            assert!(
+                !model_root.exists(),
+                "registry guidance remains observational"
+            );
+        }
+    }
+
+    #[cfg(feature = "semantic-support")]
+    #[test]
+    fn runtime_bare_download_models_selects_configured_supported_producers() {
+        use frankensearch_embed::RegisteredQualityModel as Quality;
+
+        for verify in [false, true] {
+            for quality in [
+                Quality::MiniLmOnnx,
+                Quality::SnowflakeOnnx,
+                Quality::NomicOnnx,
+                Quality::MiniLmNative,
+                Quality::MultilingualNative,
+            ] {
+                let mut config = FsfsConfig::default();
+                config.indexing.fast_model = "potion-base-8M".to_owned();
+                config.indexing.quality_model = quality.manifest_id().to_owned();
+                let runtime = FsfsRuntime::new(config).with_cli_input(CliInput {
+                    command: CliCommand::Download,
+                    download_verify: verify,
+                    ..CliInput::default()
+                });
+                let selected = runtime.resolve_download_manifests();
+                #[allow(clippy::needless_bool)]
+                let supported = if quality.is_native() {
+                    cfg!(feature = "rerank")
+                } else {
+                    cfg!(feature = "semantic-loaders")
+                };
+                if supported {
+                    assert_eq!(
+                        selected.unwrap(),
+                        vec![ModelManifest::potion_base_8m(), quality.download_manifest()],
+                        "configured producers for verify={verify} and {quality:?}"
+                    );
+                } else {
+                    assert!(matches!(
+                        selected,
+                        Err(SearchError::EmbedderUnavailable { model, .. })
+                            if model == quality.manifest_id()
+                    ));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "semantic-support")]
+    #[test]
+    fn runtime_bare_download_models_respects_disabled_quality_and_enabled_reranking() {
+        let mut config = FsfsConfig::default();
+        config.indexing.fast_model = "potion-base-32M".to_owned();
+        config.indexing.quality_model = "disabled-invalid-quality-model".to_owned();
+        config.search.rerank = true;
+        for (fast_only, degradation) in [
+            (true, DegradationOverrideMode::Auto),
+            (false, DegradationOverrideMode::ForceEmbedDeferred),
+        ] {
+            config.search.fast_only = fast_only;
+            config.pressure.degradation_override = degradation;
+            assert_eq!(
+                FsfsRuntime::new(config.clone())
+                    .resolve_download_manifests()
+                    .unwrap(),
+                vec![ModelManifest::potion_base_32m()]
+            );
+        }
+        config.search.fast_only = false;
+        config.pressure.degradation_override = DegradationOverrideMode::Auto;
+        config.indexing.quality_model.clear();
+        let selected = FsfsRuntime::new(config.clone()).resolve_download_manifests();
+        #[cfg(feature = "rerank")]
+        assert_eq!(
+            selected.unwrap(),
+            vec![
+                ModelManifest::potion_base_32m(),
+                ModelManifest::ms_marco_reranker()
+            ]
+        );
+        #[cfg(not(feature = "rerank"))]
+        assert!(matches!(
+            selected,
+            Err(SearchError::EmbedderUnavailable { model, .. })
+                if model == super::FSFS_RERANKER_MODEL_ID
+        ));
+        config.search.rerank = false;
+        assert_eq!(
+            FsfsRuntime::new(config)
+                .resolve_download_manifests()
+                .unwrap(),
+            vec![ModelManifest::potion_base_32m()]
+        );
+    }
+
+    #[test]
+    fn runtime_download_model_catalog_and_explicit_selection_ignore_unrelated_config() {
+        let mut config = FsfsConfig::default();
+        config.indexing.fast_model = "invalid-fast-model".to_owned();
+        config.indexing.quality_model = "invalid-quality-model".to_owned();
+        let listed = FsfsRuntime::new(config.clone()).with_cli_input(CliInput {
+            command: CliCommand::Download,
+            download_list: true,
+            ..CliInput::default()
+        });
+        let mut expected = ModelManifest::builtin_catalog().models;
+        expected.extend(ModelManifest::opt_in_catalog().models);
+        assert_eq!(listed.resolve_download_manifests().unwrap(), expected);
+        let explicit = FsfsRuntime::new(config.clone()).with_cli_input(CliInput {
+            command: CliCommand::Download,
+            model_name: Some("potion-base-8m".to_owned()),
+            ..CliInput::default()
+        });
+        assert_eq!(
+            explicit.resolve_download_manifests().unwrap(),
+            vec![ModelManifest::potion_base_8m()]
+        );
+        #[cfg(feature = "semantic-support")]
+        assert!(matches!(
+            FsfsRuntime::new(config).resolve_download_manifests(),
+            Err(SearchError::InvalidConfig { field, .. })
+                if field == "indexing.quality_model" || field == "indexing.fast_model"
+        ));
+    }
+
+    #[cfg(feature = "semantic-support")]
+    #[test]
+    fn runtime_bare_download_models_verifies_selected_cache_and_preserves_offline_policy() {
+        run_test_with_cx(|cx| async move {
+            let directory = tempfile::tempdir().unwrap();
+            let model_root = directory.path().join("missing-models");
+            let mut config = FsfsConfig::default();
+            config.indexing.fast_model = "potion-base-8m".to_owned();
+            config.indexing.quality_model.clear();
+            config.indexing.model_dir = model_root.display().to_string();
+            config.indexing.offline = true;
+            for verify in [true, false] {
+                let runtime = FsfsRuntime::new(config.clone()).with_cli_input(CliInput {
+                    command: CliCommand::Download,
+                    download_verify: verify,
+                    ..CliInput::default()
+                });
+                let error = runtime
+                    .collect_download_models_payload(&cx)
+                    .await
+                    .unwrap_err();
+                if verify {
+                    assert!(
+                        matches!(&error, SearchError::ModelNotFound { .. }),
+                        "{error}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            &error,
+                            SearchError::InvalidConfig { field, .. } if field == "indexing.offline"
+                        ),
+                        "{error}"
+                    );
+                }
+                assert!(error.to_string().contains("potion-base-8m"), "{error}");
+                assert!(
+                    !model_root.exists(),
+                    "failed verification/acquisition cannot create a cache"
+                );
+            }
+        });
     }
 
     #[cfg(all(feature = "semantic-native", not(feature = "semantic-loaders")))]

@@ -26,6 +26,14 @@ fsfs status --format json
 fsfs doctor --format json
 ```
 
+Bare `fsfs download-models` selects the configured, enabled fast and quality
+models and any enabled cross-encoder. `fsfs download-models --verify` checks
+that same set; use the same `--config` and environment as indexing and search.
+Fast-only and deferred-quality policies skip disabled quality and reranking
+stages. `--list` shows the full catalog, while an explicit model argument keeps
+selecting that model independently of the configuration. The model-free lite
+profile retains catalog acquisition for preparing a semantic build's cache.
+
 Downloads are revision-pinned, SHA-verified, and atomically promoted. Explicit
 verification refreshes the durable receipt and returns a typed nonzero error for
 a missing, incomplete, or corrupt registered cache. Status is observational: it

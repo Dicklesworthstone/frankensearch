@@ -133,7 +133,16 @@ Replay it with `scripts/check_fsfs_executable_quickstart.sh --negative-probes --
 its SHA-256 is recorded, while its source revision remains explicitly unknown.
 The checker checkout revision cannot establish where that binary was built.
 
-The two downloads use revision-pinned manifests and verify every file before
+In semantic builds, bare `fsfs download-models` installs the configured fast
+and quality models, plus the cross-encoder when `search.rerank` is enabled.
+Fast-only or deferred-quality policies omit the disabled quality and reranker
+stages. Bare `fsfs download-models --verify` checks this same selected set.
+Use the same configuration and environment as indexing and search, including
+`--config` when needed. `--list` still shows the full catalog, and an explicit
+model argument selects that model independently of these defaults. The model-free
+lite build retains catalog acquisition for preparing caches for a semantic build.
+
+Downloads use revision-pinned manifests and verify every file before
 atomic promotion. Explicit `--verify` is fail-closed: a missing or corrupt
 registered cache returns a typed nonzero error rather than a successful payload.
 `fsfs status` reports manifest states (`missing`, `incomplete`, `mismatch`, or
@@ -196,7 +205,8 @@ target/release/fsfs search "your query"
 This profile includes Model2Vec, native quality inference and native reranking,
 without the `fastembed` or `ort` dependency. It defaults to English native F32
 MiniLM; bare `download-models` provisions the configured fast and quality models.
-The optional reranker still needs `fsfs download-models ms-marco-minilm-l-6-v2`.
+It also provisions the optional reranker when `search.rerank` is enabled; use
+`fsfs download-models ms-marco-minilm-l-6-v2` to install it explicitly.
 Existing ONNX quality generations need re-embedding with the native producer.
 Enabling both `semantic-native` and `semantic-loaders` keeps the standard ONNX
 default. Native-only builds update from source; `fsfs update` refuses to replace
