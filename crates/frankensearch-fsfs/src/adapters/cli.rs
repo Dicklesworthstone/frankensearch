@@ -5694,6 +5694,7 @@ mod tests {
             DegradationFailureKind::UnverifiableEmbeddingSpace,
             DegradationFailureKind::VectorProducerMismatch,
             DegradationFailureKind::Timeout,
+            DegradationFailureKind::IndexIncompatible,
             DegradationFailureKind::CorruptIndex,
             DegradationFailureKind::CacheMiss,
             DegradationFailureKind::SemanticZeroSignal,

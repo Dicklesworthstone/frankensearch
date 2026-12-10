@@ -12,7 +12,9 @@ use frankensearch_core::traits::ModelTier;
 use frankensearch_core::types::RetrievalTopology;
 use serde::{Deserialize, Serialize};
 
-pub const DEGRADATION_ADVICE_SCHEMA_VERSION: &str = "fsfs.degradation.advice.v3";
+// v4 distinguishes index incompatibility from observed storage corruption.
+// The typed distinction survives transport without inspecting human diagnostics.
+pub const DEGRADATION_ADVICE_SCHEMA_VERSION: &str = "fsfs.degradation.advice.v4";
 
 /// Resolved request policy retained for a failed search's public diagnostics.
 ///
@@ -98,6 +100,8 @@ pub enum DegradationFailureKind {
     /// Local admission observed an incompatible stored producer revision.
     VectorProducerMismatch,
     Timeout,
+    /// The index format or vector dimensions do not match this reader.
+    IndexIncompatible,
     CorruptIndex,
     CacheMiss,
     /// Live records exist, but none of their stored vectors is usable.
@@ -119,6 +123,7 @@ impl DegradationFailureKind {
             Self::UnverifiableEmbeddingSpace => "degrade.advice.embedding_space_unverifiable",
             Self::VectorProducerMismatch => "degrade.advice.vector_producer_mismatch",
             Self::Timeout => "degrade.advice.timeout",
+            Self::IndexIncompatible => "degrade.advice.index_incompatible",
             Self::CorruptIndex => "degrade.advice.index_corrupt",
             Self::CacheMiss => "degrade.advice.cache_miss",
             Self::SemanticZeroSignal => "degrade.advice.semantic_zero_signal",
@@ -144,6 +149,9 @@ impl DegradationFailureKind {
                 "stored vector producer revision is incompatible with the active embedder"
             }
             Self::Timeout => "quality stage exceeded its latency budget",
+            Self::IndexIncompatible => {
+                "index format or vector dimensions do not match the active search configuration"
+            }
             Self::CorruptIndex => "index artifact could not be read safely",
             Self::CacheMiss => "expected cache artifact was missing or stale",
             Self::SemanticZeroSignal => {
@@ -172,7 +180,7 @@ impl DegradationFailureKind {
             | Self::SemanticZeroSignal
             | Self::AnnZeroSignal
             | Self::HashControlGeneration => true,
-            Self::CorruptIndex | Self::ArtifactIntegrityFailure => false,
+            Self::IndexIncompatible | Self::CorruptIndex | Self::ArtifactIntegrityFailure => false,
         }
     }
 }
@@ -362,9 +370,10 @@ pub fn advice_for_zero_signal(
 pub fn classify_search_error(error: &SearchError) -> DegradationFailureKind {
     match error {
         SearchError::SearchTimeout { .. } => DegradationFailureKind::Timeout,
-        SearchError::IndexCorrupted { .. }
-        | SearchError::IndexVersionMismatch { .. }
-        | SearchError::DimensionMismatch { .. } => DegradationFailureKind::CorruptIndex,
+        SearchError::IndexCorrupted { .. } => DegradationFailureKind::CorruptIndex,
+        SearchError::IndexVersionMismatch { .. } | SearchError::DimensionMismatch { .. } => {
+            DegradationFailureKind::IndexIncompatible
+        }
         SearchError::EmbedderUnavailable { .. }
         | SearchError::ModelNotFound { .. }
         | SearchError::ModelLoadFailed { .. } => DegradationFailureKind::ModelUnavailable,
@@ -438,6 +447,7 @@ pub const fn semantic_readiness_for_failure(
             SemanticReadiness::IndexEmpty(ZeroSignalReason::AnnReturnedEmptyDespiteUsableVectors)
         }
         DegradationFailureKind::HashControlGeneration
+        | DegradationFailureKind::IndexIncompatible
         | DegradationFailureKind::VectorProducerMismatch => SemanticReadiness::IdentityMismatch,
     }
 }
@@ -451,8 +461,11 @@ pub const fn semantic_readiness_for_failure(
 /// A missing index does not establish that a compatible model is installed,
 /// and an unverifiable space can come from local generation admission as well
 /// as a remote producer. Only the fixed local vector-revision mismatch cause
-/// independently establishes an identity mismatch; other failures require
-/// independent readiness evidence.
+/// independently establishes a producer identity mismatch. Typed index-version
+/// and dimension mismatches also establish incompatibility, without proving
+/// that the stored artifact is corrupt. Other failures require independent
+/// readiness evidence. This projection uses the same failure classification as
+/// serialized degradation advice so both surfaces retain identical facts.
 /// Use [`recovery_plan_for_readiness`] with independently observed typed model
 /// and index readiness when choosing a tier-specific recovery action.
 #[must_use]
@@ -461,38 +474,7 @@ pub fn semantic_readiness_for_search_error(
     mode: RequestMode,
     requested_topology: RetrievalTopology,
 ) -> SemanticReadiness {
-    if matches!(mode, RequestMode::HashControl) {
-        return SemanticReadiness::HashControl;
-    }
-    match error {
-        SearchError::UnverifiableRemoteSpace { .. }
-            if crate::output_schema::is_vector_producer_revision_mismatch(error) =>
-        {
-            SemanticReadiness::IdentityMismatch
-        }
-        SearchError::ModelNotFound { .. }
-        | SearchError::EmbedderUnavailable { .. }
-        | SearchError::ModelLoadFailed { .. }
-        | SearchError::HashMismatch { .. }
-        | SearchError::IndexNotFound { .. }
-        | SearchError::IndexCandidatesNotFound { .. }
-        | SearchError::UnverifiableRemoteSpace { .. } => {
-            // IndexAbsent requires a verified, loadable model. RemoteUnverified
-            // requires explicit remote intent. Neither fact is in these errors.
-            SemanticReadiness::ReadinessUnproven
-        }
-        SearchError::DimensionMismatch { .. } | SearchError::IndexVersionMismatch { .. } => {
-            SemanticReadiness::IdentityMismatch
-        }
-        SearchError::InvalidConfig { field, value, .. }
-            if field == "semantic.vector_generation" && value == "legacy_hash" =>
-        {
-            SemanticReadiness::IdentityMismatch
-        }
-        other => {
-            semantic_readiness_for_failure(classify_search_error(other), mode, requested_topology)
-        }
-    }
+    semantic_readiness_for_failure(classify_search_error(error), mode, requested_topology)
 }
 
 /// Map a [`ZeroSignalReason`] to its canonical [`SemanticReadiness`] state.
@@ -579,6 +561,7 @@ pub fn synthetic_degradation_advice_fixture() -> Vec<DegradationAdvice> {
         DegradationFailureKind::UnverifiableEmbeddingSpace,
         DegradationFailureKind::VectorProducerMismatch,
         DegradationFailureKind::Timeout,
+        DegradationFailureKind::IndexIncompatible,
         DegradationFailureKind::CorruptIndex,
         DegradationFailureKind::CacheMiss,
         DegradationFailureKind::SemanticZeroSignal,
@@ -612,9 +595,9 @@ const fn severity_for(failure: DegradationFailureKind) -> DegradationAdviceSever
         | DegradationFailureKind::AnnZeroSignal
         | DegradationFailureKind::HashControlGeneration => DegradationAdviceSeverity::Warn,
         DegradationFailureKind::LexicalFallback => DegradationAdviceSeverity::Info,
-        DegradationFailureKind::CorruptIndex | DegradationFailureKind::ArtifactIntegrityFailure => {
-            DegradationAdviceSeverity::Error
-        }
+        DegradationFailureKind::IndexIncompatible
+        | DegradationFailureKind::CorruptIndex
+        | DegradationFailureKind::ArtifactIntegrityFailure => DegradationAdviceSeverity::Error,
     }
 }
 
@@ -668,14 +651,20 @@ fn next_actions_for(
             action(
                 1,
                 "degrade.action.check_model_cache",
-                "Check model cache path, revision, and offline/download settings.",
+                "Check model cache path, revision, and offline/download settings using the same --config and environment as the search.",
                 Some("fsfs status --format json".to_owned()),
             ),
             action(
                 2,
                 "degrade.action.download_models",
-                "Populate the configured model cache when quality refinement is required.",
-                Some("fsfs download-models --verify".to_owned()),
+                "Acquire and verify the configured models using the same --config and environment as the search. This respects the configured offline policy.",
+                Some("fsfs download-models".to_owned()),
+            ),
+            action(
+                3,
+                "degrade.action.inspect_readiness",
+                "Inspect readiness after acquisition; installed models do not establish a compatible, nonempty vector generation. Use the same --config and environment as the search before choosing any index recovery.",
+                with_index("fsfs doctor", " --format json"),
             ),
         ],
         DegradationFailureKind::UnverifiableEmbeddingSpace => vec![
@@ -724,6 +713,20 @@ fn next_actions_for(
                 "degrade.action.raise_quality_timeout",
                 "Inspect the quality timeout using the same configuration and environment as the search. If the host has spare capacity, choose a value above the reported budget.",
                 Some("fsfs config get search.quality_timeout_ms".to_owned()),
+            ),
+        ],
+        DegradationFailureKind::IndexIncompatible => vec![
+            action(
+                1,
+                "degrade.action.inspect_index_compatibility",
+                "Inspect the index format, vector dimensions, and configured producer before choosing recovery.",
+                with_index("fsfs doctor", " --format json"),
+            ),
+            action(
+                2,
+                "degrade.action.select_compatible_index",
+                "Select a supported index and verified producer with matching dimensions, or rebuild from the original source through an executor bound to the intended semantic space and retrieval topology.",
+                None,
             ),
         ],
         DegradationFailureKind::CorruptIndex => vec![
@@ -947,6 +950,171 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn index_compatibility_advice_and_terminal_plans_agree_after_transport() {
+        use frankensearch_core::recovery_plan::{
+            InteractionPolicy, NetworkPolicy, RecoveryPolicy, RecoveryRequest, RequestMode,
+            SemanticReadiness, TrustedRecoveryContext, UntrustedRecoveryPlan,
+        };
+        use frankensearch_core::types::RetrievalTopology;
+
+        let requests = [
+            (RequestMode::ExplicitSemantic, RetrievalTopology::FastOnly),
+            (
+                RequestMode::ExplicitSemantic,
+                RetrievalTopology::QualityOnly,
+            ),
+            (
+                RequestMode::ExplicitSemantic,
+                RetrievalTopology::FullProgressive,
+            ),
+            (RequestMode::Hybrid, RetrievalTopology::FastOnly),
+            (RequestMode::Hybrid, RetrievalTopology::QualityOnly),
+            (RequestMode::Hybrid, RetrievalTopology::FullProgressive),
+            (RequestMode::HashControl, RetrievalTopology::HashControl),
+        ]
+        .map(|(mode, requested_topology)| RecoveryRequest {
+            mode,
+            requested_topology,
+        });
+        for (error, failure, observed_state) in [
+            (
+                SearchError::DimensionMismatch {
+                    expected: 384,
+                    found: 256,
+                },
+                DegradationFailureKind::IndexIncompatible,
+                SemanticReadiness::IdentityMismatch,
+            ),
+            (
+                SearchError::IndexVersionMismatch {
+                    expected: 2,
+                    found: 1,
+                },
+                DegradationFailureKind::IndexIncompatible,
+                SemanticReadiness::IdentityMismatch,
+            ),
+            (
+                SearchError::IndexCorrupted {
+                    path: PathBuf::from("/private/index/fast.fsvi"),
+                    detail: "private provider body".to_owned(),
+                },
+                DegradationFailureKind::CorruptIndex,
+                SemanticReadiness::ManifestUnsafe,
+            ),
+        ] {
+            let advice = advice_for_search_error("query", Some(Path::new("/index")), &error);
+            assert_eq!(advice.failure, failure);
+            assert_eq!(advice.reason_code, failure.reason_code());
+            assert_eq!(advice.schema_version, "fsfs.degradation.advice.v4");
+            let mut decoded: super::DegradationAdvice =
+                serde_json::from_value(serde_json::to_value(&advice).unwrap()).unwrap();
+            assert_eq!(decoded, advice);
+            // Transported human detail cannot override the typed diagnosis.
+            decoded.original_error = Some("a model is missing; index is corrupt".to_owned());
+            for request in requests {
+                let state = if request.mode == RequestMode::HashControl {
+                    SemanticReadiness::HashControl
+                } else {
+                    observed_state.clone()
+                };
+                for interaction in [
+                    InteractionPolicy::Interactive,
+                    InteractionPolicy::NonInteractive,
+                ] {
+                    for network in [NetworkPolicy::Allowed, NetworkPolicy::Offline] {
+                        let policy = RecoveryPolicy {
+                            interaction,
+                            network,
+                            acquisition_authorization: None,
+                        };
+                        let direct = super::recovery_plan_for_search_error(
+                            &error, request, &policy, None, 0,
+                        )
+                        .expect("typed index failure must retain its canonical recovery plan");
+                        assert_eq!(direct.state(), &state);
+                        assert_eq!(
+                            decoded.recovery_plan(request, &policy, None, 0).unwrap(),
+                            direct,
+                            "serialized advice must agree with the typed error for {request:?} and {policy:?}"
+                        );
+                        let output = super::SearchRecoveryContext::new(request, policy.clone())
+                            .output_error(&error);
+                        let untrusted: UntrustedRecoveryPlan = serde_json::from_value(
+                            output
+                                .recovery_plan
+                                .clone()
+                                .expect("terminal recovery plan"),
+                        )
+                        .unwrap();
+                        let terminal = untrusted
+                            .validate_against(TrustedRecoveryContext::new(
+                                &state, request, &policy, None, 0,
+                            ))
+                            .expect("terminal transport must retain the observed readiness");
+                        assert_eq!(terminal, direct);
+                        let mut expected = crate::output_schema::output_error_from(&error);
+                        expected.recovery_plan = Some(serde_json::to_value(&direct).unwrap());
+                        assert_eq!(output, expected, "public error code and status stay intact");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_quality_advice_acquires_models_then_inspects_index_readiness() {
+        let advice = super::DegradationAdvice::from_input(super::DegradationAdviceInput {
+            failure: DegradationFailureKind::MissingQualityModel,
+            query: "query",
+            index_dir: Some(Path::new("/selected-index")),
+            original_error: None,
+            replay_command: None,
+        });
+        let acquire = advice
+            .next_actions
+            .iter()
+            .find(|action| action.reason_code == "degrade.action.download_models")
+            .expect("an observed missing quality model needs actionable acquisition guidance");
+        let command = acquire
+            .command
+            .as_deref()
+            .expect("model acquisition command");
+        assert_eq!(command, "fsfs download-models");
+        let parsed = crate::parse_cli_args(command.split_whitespace().skip(1))
+            .expect("acquisition guidance must parse through the actual CLI");
+        assert_eq!(parsed.command, crate::CliCommand::Download);
+        assert!(!parsed.download_verify && !parsed.download_verify_loader && !parsed.download_list);
+        assert!(
+            !parsed.full_reindex,
+            "do not force replacement of verified models"
+        );
+        assert!(
+            parsed.model_name.is_none(),
+            "do not assume a particular quality producer"
+        );
+        assert_eq!(
+            parsed.overrides.offline, None,
+            "respect the existing network policy"
+        );
+        assert!(acquire.action.contains("same --config and environment"));
+        let inspect = advice
+            .next_actions
+            .iter()
+            .find(|action| action.reason_code == "degrade.action.inspect_readiness")
+            .expect("model installation alone does not establish semantic availability");
+        assert!(inspect.order > acquire.order);
+        assert!(
+            inspect
+                .action
+                .contains("compatible, nonempty vector generation")
+        );
+        assert_eq!(
+            inspect.command.as_deref(),
+            Some("fsfs doctor --index-dir '/selected-index' --format json")
+        );
     }
 
     #[test]
@@ -1356,6 +1524,7 @@ mod tests {
                 "degrade.advice.embedding_space_unverifiable",
                 "degrade.advice.vector_producer_mismatch",
                 "degrade.advice.timeout",
+                "degrade.advice.index_incompatible",
                 "degrade.advice.index_corrupt",
                 "degrade.advice.cache_miss",
                 "degrade.advice.semantic_zero_signal",
@@ -2090,6 +2259,8 @@ mod public_advice_tests {
                 .filter_map(|action| action.command.as_deref())
             {
                 let observed = argv(&shell(command, None));
+                crate::parse_cli_args(observed.iter().map(String::as_str))
+                    .expect("the losslessly rendered action must parse through the actual CLI");
                 if let Some(index) = observed.iter().position(|word| word == "--index-dir") {
                     assert_eq!(observed[index + 1], path);
                     if let Some((reason, diagnostic_index)) = diagnostic {
@@ -2108,8 +2279,9 @@ mod public_advice_tests {
                 }
             }
         }
-        // Preserve the original nine-kind census, then require both additions.
-        assert_eq!(checked, 11);
+        // Include the compatibility inspection and post-acquisition readiness
+        // check as well as the existing index-bound actions.
+        assert_eq!(checked, 14);
         assert_eq!(diagnostic_checked, [1, 1]);
     }
 

@@ -138,7 +138,7 @@ fn serialized_zero_signal_advice_preserves_the_exact_repair() {
     ] {
         let mut advice = advice_for_zero_signal("query", None, reason).unwrap();
         assert_eq!(advice.failure, failure);
-        assert_eq!(advice.schema_version, "fsfs.degradation.advice.v3");
+        assert_eq!(advice.schema_version, "fsfs.degradation.advice.v4");
         assert_eq!(advice.schema_version, DEGRADATION_ADVICE_SCHEMA_VERSION);
         // Human detail is optional and cannot be parsed to recover lost facts.
         advice.original_error = None;

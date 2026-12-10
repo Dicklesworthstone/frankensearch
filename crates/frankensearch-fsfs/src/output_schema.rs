@@ -1735,11 +1735,14 @@ mod tests {
                     reason.as_str(),
                     "degrade.advice.model_unavailable"
                         | "degrade.advice.artifact_integrity_failure"
+                        | "degrade.advice.vector_producer_mismatch"
+                        | "degrade.advice.ann_zero_signal"
+                        | "degrade.advice.index_incompatible"
                 )
             })
             .count();
         assert_eq!(original_advice_count, 9);
-        assert_eq!(decoded.degradation_advice.len(), 11);
+        assert_eq!(decoded.degradation_advice.len(), 14);
         for (reason, failure) in [
             (
                 "degrade.advice.model_unavailable",
@@ -1761,6 +1764,22 @@ mod tests {
                 "degrade.action.inspect_readiness"
             );
         }
+        let incompatible = decoded
+            .degradation_advice
+            .get("degrade.advice.index_incompatible")
+            .expect("index incompatibility must survive successful payload transport");
+        assert_eq!(
+            incompatible.failure,
+            crate::degradation_advisor::DegradationFailureKind::IndexIncompatible
+        );
+        assert_eq!(incompatible.schema_version, "fsfs.degradation.advice.v4");
+        assert_eq!(
+            incompatible.semantic_readiness(
+                frankensearch_core::recovery_plan::RequestMode::ExplicitSemantic,
+                frankensearch_core::types::RetrievalTopology::QualityOnly,
+            ),
+            frankensearch_core::recovery_plan::SemanticReadiness::IdentityMismatch
+        );
         assert_eq!(
             decoded
                 .degradation_advice
