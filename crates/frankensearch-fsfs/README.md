@@ -176,6 +176,34 @@ For an authenticated historical read, add
 `--authority-current-receipt /data/receipts/current.json` alongside the older
 `--authority-receipt`; append and deletion require the current receipt directly.
 
+### Complete quality coverage in bounded batches
+
+A fast-only or partial-quality native generation can gain quality coverage from
+its authenticated retained source without rereading the original files. Install
+the matching producers separately, enable quality in the pressure policy, and run:
+
+```bash
+fsfs index --complete-quality --max-new-quality-documents 1000 \
+  --authority-receipt /data/receipts/current.json \
+  --authority-work-dir /data/quality-batch-1-work \
+  --authority-output-receipt /data/receipts/quality-batch-1.json \
+  --no-fast-only --format json
+```
+
+The limit is 1 through 100000 new quality documents per publication. Omitting it
+completes every missing quality row in one run. Each successor preserves the
+source, lexical image, fast vectors, existing quality vectors, and retrieval
+policies. The response's `quality_documents_remaining` and `quality_complete`
+report whether more work is needed; `quality_documents_added` counts this run's
+new coverage. Resume from the returned receipt with fresh work and output paths.
+The final batch publishes full coverage automatically. Stale receipts and a
+competing publisher are refused without rebasing or replacing their selection.
+
+Partial successors are searchable with `--authority-mode partial` to use their
+available quality coverage; default search remains fast-only until completion.
+The inference bound does not change source/image byte budgets, and it is only
+supported with `--authority-receipt`, not cooperative `--index-dir` completion.
+
 ### Read a retained document window
 
 Pass the exact `doc_id` from a search result and its selection receipt.

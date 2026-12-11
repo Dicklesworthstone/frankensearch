@@ -1,8 +1,9 @@
 //! Complete missing quality coverage from one trusted native authority.
 //!
 //! The retained source and fast vectors stay fixed. Only missing quality rows
-//! require inference, and the fully admitted successor is published against the
-//! exact predecessor authority after its recovery receipt is durable.
+//! require inference. An optional document limit checkpoints partial coverage;
+//! the fully admitted successor is published against the exact predecessor
+//! authority after its recovery receipt is durable.
 
 use std::fs;
 use std::future::Future;
@@ -66,6 +67,8 @@ struct PreparedCompletion {
     output_receipt: PathBuf,
     sequence: u64,
     authority_sequence: u64,
+    previous_quality_ids: Vec<String>,
+    expected_quality_documents: u64,
 }
 
 impl FsfsRuntime {
@@ -197,7 +200,11 @@ impl FsfsRuntime {
             .workload_scheduler
             .acquire(cx, WorkloadClass::Embed)
             .await?;
-        let built = Box::pin(completion.build(cx, max_image_bytes)).await?;
+        let built = if let Some(limit) = self.cli_input.authority_max_new_quality_documents {
+            Box::pin(completion.build_next_batch(cx, limit, max_image_bytes)).await?
+        } else {
+            Box::pin(completion.build(cx, max_image_bytes)).await?
+        };
         drop(workload);
         control.admit_work(cx, "authority_quality.publish").await?;
         // Keep the commit boundary synchronous. Cancellation of a worker join
@@ -209,9 +216,11 @@ impl FsfsRuntime {
             if self.cli_input.format == OutputFormat::Table {
                 writeln!(
                     writer,
-                    "Completed quality coverage: added {} vectors; {} documents ({})",
+                    "Quality coverage: added {} vectors; {} of {} documents covered, {} remaining ({})",
                     report["quality_documents_added"],
+                    report["quality_documents"],
                     report["documents"],
+                    report["quality_documents_remaining"],
                     report["topology"].as_str().unwrap_or_default(),
                 )?;
                 writeln!(
@@ -387,6 +396,38 @@ fn prepare_completion(
             ));
         }
     }
+    let previous_quality_ids = match snapshot.topology() {
+        NativeGenerationTopology::FastOnly => Vec::new(),
+        NativeGenerationTopology::PartialQuality { .. } => {
+            snapshot.partial_quality_document_ids(cx)?
+        }
+        NativeGenerationTopology::QualityOnly | NativeGenerationTopology::FullProgressive => {
+            return Err(refused(
+                "topology",
+                "quality completion requires incomplete coverage",
+            ));
+        }
+    };
+    let quality_documents_before = u64::try_from(previous_quality_ids.len()).unwrap_or(u64::MAX);
+    let missing = receipt
+        .documents
+        .checked_sub(quality_documents_before)
+        .ok_or_else(|| refused("source", "quality coverage exceeds the retained source"))?;
+    let expected_quality_documents = if let Some(limit) = input.authority_max_new_quality_documents
+    {
+        if !documents
+            .iter()
+            .any(|document| previous_quality_ids.binary_search(&document.id).is_err())
+        {
+            return Err(refused(
+                "source",
+                "a quality batch requires at least one uncovered source document",
+            ));
+        }
+        quality_documents_before + missing.min(u64::try_from(limit).unwrap_or(u64::MAX))
+    } else {
+        receipt.documents
+    };
     drop(documents);
     retained_search_checkpoint(cx)?;
     Ok(PreparedCompletion {
@@ -397,6 +438,8 @@ fn prepare_completion(
         output_receipt,
         sequence,
         authority_sequence,
+        previous_quality_ids,
+        expected_quality_documents,
     })
 }
 
@@ -416,6 +459,11 @@ fn publish_completion(
             )
         })?
         .frozen_identity();
+    let expected_coverage = if prepared.expected_quality_documents == prepared.receipt.documents {
+        VectorCohortCoverage::Complete
+    } else {
+        VectorCohortCoverage::PartialQuality
+    };
     if built.binding().frozen_identity() != &prepared.receipt.identity
         || prepared
             .receipt
@@ -426,7 +474,7 @@ fn publish_completion(
         || built.metadata().total_documents != prepared.receipt.documents
         || built.metadata().commit_range != prepared.snapshot.metadata().commit_range
         || built.metadata().vector_artifacts[0].embedder_tier != EmbedderTierTag::Fast
-        || built.coverage() != VectorCohortCoverage::Complete
+        || built.coverage() != expected_coverage
         || built.retrieval_configuration() != prepared.snapshot.retrieval_configuration()
         || (prepared.receipt.quality_identity.is_some()
             && built.quality_retrieval_configuration()
@@ -461,6 +509,36 @@ fn publish_completion(
             "quality completion must preserve the exact source cohort and lexical image",
         ));
     }
+    let quality_documents = if built.coverage() == VectorCohortCoverage::PartialQuality {
+        // Physical vector counts may include tombstones. Admit the candidate
+        // and prove live membership before staging any publication objects.
+        let preview = built.preview_candidate(cx, &candidate)?;
+        let ids = preview.partial_quality_document_ids(cx)?;
+        // A larger count alone could hide a dropped retained row.
+        if ids.len() <= prepared.previous_quality_ids.len()
+            || prepared
+                .previous_quality_ids
+                .iter()
+                .any(|id| ids.binary_search(id).is_err())
+        {
+            return Err(refused(
+                "successor",
+                "partial quality completion must add coverage and retain every existing quality row",
+            ));
+        }
+        u64::try_from(ids.len()).unwrap_or(u64::MAX)
+    } else {
+        // Fast primary + quality binding + complete coverage above require a
+        // full successor. The shared publisher admits its exact images before
+        // staging, including the complete source/quality membership join.
+        prepared.receipt.documents
+    };
+    if quality_documents != prepared.expected_quality_documents {
+        return Err(refused(
+            "successor",
+            "quality coverage does not match the requested completion batch",
+        ));
+    }
     let published = publish_native_generation(
         cx,
         NativeGenerationPublication {
@@ -480,6 +558,8 @@ fn publish_completion(
     )
     .map_err(authority_error)?;
     let selected = published.receipt;
+    let quality_documents_before =
+        u64::try_from(prepared.previous_quality_ids.len()).unwrap_or(u64::MAX);
     Ok(serde_json::json!({
         "backend": "native_authority",
         "operation": "complete-quality",
@@ -489,9 +569,11 @@ fn publish_completion(
         "documents": selected.documents,
         "topology_before": prepared.receipt.topology_name(),
         "topology": selected.topology_name(),
-        "quality_documents_before": prepared.receipt.quality_documents.unwrap_or(0),
-        "quality_documents": selected.documents,
-        "quality_documents_added": selected.documents.saturating_sub(prepared.receipt.quality_documents.unwrap_or(0)),
+        "quality_documents_before": quality_documents_before,
+        "quality_documents": quality_documents,
+        "quality_documents_added": quality_documents - quality_documents_before,
+        "quality_documents_remaining": selected.documents - quality_documents,
+        "quality_complete": selected.topology() == NativeGenerationTopology::FullProgressive,
         "fast_vectors_reused": selected.documents,
         "generation": selected.generation,
         "authority_sequence": prepared.authority_sequence,

@@ -31142,7 +31142,10 @@ Index flags:  --watch --force/--full --roots <a,b> --exclude <glob,glob> --index
               Native completion uses --complete-quality --authority-receipt CURRENT with
               --authority-work-dir NEW_DIR --authority-output-receipt NEW. It computes only missing quality vectors.
               Native completion preserves retained source, fast vectors and existing quality rows; install matching models separately.
-              Quality completion is one-shot and requires no source path or discovery flags.
+              Add --max-new-quality-documents N (1..=100000) to publish bounded quality progress from a native receipt.
+              Resume from the returned receipt with fresh work/output destinations; the last batch publishes full coverage.
+              Query an intermediate partial successor with --authority-mode partial; default search remains fast-only until full coverage.
+              Quality completion runs once per invocation and requires no source path or discovery flags.
 ",
     )?;
     stdout.flush().map_err(SearchError::Io)

@@ -1,6 +1,6 @@
 //! Complete quality through the fsfs route against real retained generations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use crate::config::DegradationOverrideMode;
@@ -119,6 +119,8 @@ fn authority_quality_completion_preserves_source_fast_vectors_and_retained_reade
                 assert_eq!(data["quality_documents_before"], previous_quality);
                 assert_eq!(data["quality_documents_added"], 4 - previous_quality);
                 assert_eq!(data["quality_documents"], 4);
+                assert_eq!(data["quality_documents_remaining"], 0);
+                assert_eq!(data["quality_complete"], true);
                 assert_eq!(data["fast_vectors_reused"], 4);
                 assert_eq!(data["output_receipt_written"], true);
                 let next = NativeGenerationReceipt::read(
@@ -229,6 +231,202 @@ fn authority_quality_completion_preserves_source_fast_vectors_and_retained_reade
 }
 
 #[test]
+fn authority_quality_completion_batches_resume_and_serve_retained_coverage() {
+    run_test_with_cx(|cx| async move {
+        for topology in [Topology::Fast, Topology::Partial] {
+            for graph in [false, true] {
+                let fixture = append_tests::append_fixture(&cx, topology, graph).await;
+                let original = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+                let documents = original.source_documents(&cx, IMAGE_BUDGET).unwrap();
+                let source = serde_json::to_value(&documents).unwrap();
+                let source_ids: BTreeSet<_> = documents.iter().map(|doc| doc.id.clone()).collect();
+                let mut covered: BTreeSet<_> = if matches!(topology, Topology::Partial) {
+                    original
+                        .partial_quality_document_ids(&cx)
+                        .unwrap()
+                        .into_iter()
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
+                let mut receipt = fixture.receipt.clone();
+                let mut receipt_path = fixture.receipt_path.clone();
+                let mut retained = Vec::new();
+                for (batch, limit) in [1, 1, 2].into_iter().enumerate() {
+                    let previous = receipt.open(&cx, IMAGE_BUDGET).unwrap();
+                    let before = covered.len();
+                    let added: Vec<_> = source_ids
+                        .difference(&covered)
+                        .take(limit)
+                        .cloned()
+                        .collect();
+                    covered.extend(added.iter().cloned());
+                    let complete_coverage = covered == source_ids;
+                    let mut runtime = completion_runtime(&fixture, &format!("batch-{batch}"));
+                    runtime.cli_input.authority_receipt = Some(receipt_path.clone());
+                    runtime.cli_input.authority_max_new_quality_documents = Some(limit);
+                    // The inference request size is independent of the total new-row limit.
+                    runtime.config.indexing.embedding_batch_size = 1;
+                    let mut output = Vec::new();
+                    fixture.fast.reset();
+                    fixture.quality.reset();
+                    let (result, loads) = complete(&cx, &runtime, &fixture, &mut output).await;
+                    result.unwrap();
+                    assert_eq!(loads, [EmbedderTierTag::Fast, EmbedderTierTag::Quality]);
+                    assert_eq!(fixture.fast.calls(), 0);
+                    assert_eq!(fixture.quality.calls(), added.len());
+                    let data = payload(&output);
+                    assert_eq!(data["quality_documents_before"], before);
+                    assert_eq!(data["quality_documents_added"], added.len());
+                    assert_eq!(data["quality_documents"], covered.len());
+                    assert_eq!(
+                        data["quality_documents_remaining"],
+                        source_ids.len() - covered.len()
+                    );
+                    assert_eq!(data["quality_complete"], complete_coverage);
+                    assert_eq!(data["fast_vectors_reused"], source_ids.len());
+                    assert_eq!(data["topology_before"], receipt.topology_name());
+                    receipt_path = runtime.cli_input.authority_output_receipt.clone().unwrap();
+                    let next = NativeGenerationReceipt::read(&receipt_path).unwrap();
+                    let reopened = next.open(&cx, IMAGE_BUDGET).unwrap();
+                    assert_eq!(next.generation.sequence, receipt.generation.sequence + 1);
+                    assert_eq!(
+                        next.authority().unwrap().sequence,
+                        receipt.authority().unwrap().sequence + 1
+                    );
+                    assert_eq!(
+                        next.recovery_attempt().unwrap().expected,
+                        previous.retained_snapshot().authority_pair()
+                    );
+                    assert_eq!(next.identity, receipt.identity);
+                    if receipt.quality_identity.is_some() {
+                        assert_eq!(next.quality_identity, receipt.quality_identity);
+                        assert_eq!(
+                            reopened.quality_retrieval_configuration(),
+                            previous.quality_retrieval_configuration()
+                        );
+                    }
+                    assert_eq!(
+                        reopened.retrieval_configuration(),
+                        previous.retrieval_configuration()
+                    );
+                    assert_eq!(
+                        reopened.metadata().commit_range,
+                        previous.metadata().commit_range
+                    );
+                    assert_eq!(
+                        reopened.retained_snapshot().manifest().components().lexical,
+                        previous.retained_snapshot().manifest().components().lexical
+                    );
+                    assert_eq!(
+                        serde_json::to_value(reopened.source_documents(&cx, IMAGE_BUDGET).unwrap())
+                            .unwrap(),
+                        source
+                    );
+                    if complete_coverage {
+                        assert_eq!(next.topology_name(), "full_progressive");
+                        assert!(next.quality_documents.is_none());
+                    } else {
+                        assert_eq!(next.topology_name(), "partial_quality");
+                        assert_eq!(
+                            next.quality_documents,
+                            Some(u64::try_from(covered.len()).unwrap())
+                        );
+                        let ids = reopened.partial_quality_document_ids(&cx).unwrap();
+                        assert_eq!(ids, covered.iter().cloned().collect::<Vec<_>>());
+                        retained.push((reopened, ids));
+                    }
+
+                    let mut search = fixture.runtime(None, "semantic-query", 1);
+                    search.cli_input.authority_receipt = Some(receipt_path.clone());
+                    search.cli_input.filter = Some("path:fast".to_owned());
+                    let mut search_output = Vec::new();
+                    search
+                        .run_authority_search_with_writer_and_loader(
+                            &cx,
+                            &mut search_output,
+                            |tier| {
+                                if !complete_coverage {
+                                    assert_eq!(tier, EmbedderTierTag::Fast);
+                                }
+                                let provider: Arc<dyn Embedder> = match tier {
+                                    EmbedderTierTag::Fast => fixture.fast.clone(),
+                                    EmbedderTierTag::Quality => fixture.quality.clone(),
+                                };
+                                ready(Ok(provider))
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    let page = payload(&search_output);
+                    assert_eq!(
+                        page["mode"],
+                        if complete_coverage { "full" } else { "fast" }
+                    );
+                    assert_eq!(page["results"][0]["doc_id"], "fast-leader");
+                    if !complete_coverage {
+                        search.cli_input.authority_mode = Some("partial".to_owned());
+                        search_output.clear();
+                        search
+                            .run_authority_search_with_writer_and_loader(
+                                &cx,
+                                &mut search_output,
+                                |tier| {
+                                    let provider: Arc<dyn Embedder> = match tier {
+                                        EmbedderTierTag::Fast => fixture.fast.clone(),
+                                        EmbedderTierTag::Quality => fixture.quality.clone(),
+                                    };
+                                    ready(Ok(provider))
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        let page = payload(&search_output);
+                        assert_eq!(page["mode"], "partial");
+                        assert_eq!(page["phase"], "refined");
+                        assert_eq!(page["quality_coverage"]["quality_documents"], covered.len());
+                        assert_eq!(page["results"][0]["doc_id"], "fast-leader");
+                        assert_eq!(page["results"][0]["quality_score"], 0.0);
+                    } else {
+                        assert_eq!(page["phase"], "refined");
+                        assert_eq!(page["results"][0]["quality_score"], 0.0);
+                    }
+                    receipt = next;
+                }
+                assert_eq!(covered, source_ids);
+                for (snapshot, ids) in retained {
+                    assert_eq!(snapshot.partial_quality_document_ids(&cx).unwrap(), ids);
+                    assert_eq!(
+                        serde_json::to_value(snapshot.source_documents(&cx, IMAGE_BUDGET).unwrap())
+                            .unwrap(),
+                        source
+                    );
+                }
+                assert_eq!(
+                    original
+                        .search_lexical_text(&cx, "guidance", 4)
+                        .await
+                        .unwrap()[0]
+                        .doc_id,
+                    "fast-leader"
+                );
+                fixture.fast.reset();
+                fixture.quality.reset();
+                let mut stale = completion_runtime(&fixture, "stale-batch");
+                stale.cli_input.authority_max_new_quality_documents = Some(1);
+                let before = root_files(&fixture.root_path);
+                let (result, loads) = complete(&cx, &stale, &fixture, &mut Vec::new()).await;
+                assert!(result.is_err());
+                assert!(loads.is_empty());
+                assert_no_outputs(&stale);
+                assert_eq!(root_files(&fixture.root_path), before);
+                assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 0));
+            }
+        }
+    });
+}
+
+#[test]
 fn authority_quality_completion_refuses_incompatible_topology_before_loading() {
     run_test_with_cx(|cx| async move {
         for topology in [Topology::Quality, Topology::Full] {
@@ -249,6 +447,171 @@ fn authority_quality_completion_refuses_incompatible_topology_before_loading() {
 }
 
 #[test]
+fn authority_quality_completion_batches_preserve_retained_quality_precision() {
+    run_test_with_cx(|cx| async move {
+        let mut fixture = Fixture::new(&cx, Topology::Fast).await;
+        let previous = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+        let built = NativeIndexBuilder::new(
+            fixture.parent.path().join("f16-work"),
+            ArtifactGenerationIdentityV1::new(2, [2; 16]).unwrap(),
+            fixture.fast.clone(),
+        )
+        .unwrap()
+        .with_fast_storage(NativeBuildPrecision::F32, NativeBuildRetrieval::Exact)
+        .with_quality_embedder(fixture.quality.clone())
+        .unwrap()
+        .with_quality_storage(NativeBuildPrecision::F16, NativeBuildRetrieval::Exact)
+        .unwrap()
+        .add_documents(documents("original"))
+        .build_partial_quality_generation(
+            &cx,
+            previous.metadata().commit_range.clone(),
+            ["quality-leader".to_owned()],
+            IMAGE_BUDGET,
+        )
+        .await
+        .unwrap();
+        fixture.receipt_path = fixture.parent.path().join("f16.json");
+        fixture.receipt = publish(
+            &cx,
+            &fixture.root,
+            &fixture.root_path,
+            &fixture.receipt_path,
+            &built,
+            Topology::Partial,
+            Some(&previous),
+            0x92,
+        );
+        let original_identity = fixture.receipt.quality_identity.clone();
+        for (limit, added, remaining) in [(1, 1, 2), (8, 2, 0)] {
+            fixture.fast.reset();
+            fixture.quality.reset();
+            let mut runtime = completion_runtime(&fixture, &format!("f16-batch-{limit}"));
+            runtime.cli_input.authority_max_new_quality_documents = Some(limit);
+            let mut output = Vec::new();
+            complete(&cx, &runtime, &fixture, &mut output)
+                .await
+                .0
+                .unwrap();
+            assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, added));
+            let data = payload(&output);
+            assert_eq!(data["quality_documents_remaining"], remaining);
+            assert_eq!(data["quality_complete"], remaining == 0);
+            fixture.receipt_path = runtime.cli_input.authority_output_receipt.unwrap();
+            fixture.receipt = NativeGenerationReceipt::read(&fixture.receipt_path).unwrap();
+            assert_eq!(fixture.receipt.quality_identity, original_identity);
+            fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+        }
+        assert_eq!(fixture.receipt.topology_name(), "full_progressive");
+    });
+}
+
+#[test]
+fn authority_quality_completion_failed_batch_keeps_authority_and_can_retry() {
+    struct FailingQuality {
+        inner: Arc<Producer>,
+        calls: AtomicUsize,
+    }
+
+    impl Embedder for FailingQuality {
+        fn identity(&self) -> SearchResult<&EmbeddingIdentityBundleV1> {
+            self.inner.identity()
+        }
+
+        fn embed<'a>(&'a self, cx: &'a Cx, text: &'a str) -> SearchFuture<'a, Vec<f32>> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                Box::pin(async {
+                    Err(SearchError::SubsystemError {
+                        subsystem: "test_quality_batch",
+                        source: Box::new(io::Error::other("quality inference failed")),
+                    })
+                })
+            } else {
+                self.inner.embed(cx, text)
+            }
+        }
+
+        fn dimension(&self) -> usize {
+            self.inner.dimension()
+        }
+
+        fn id(&self) -> &str {
+            self.inner.id()
+        }
+
+        fn model_name(&self) -> &str {
+            self.inner.model_name()
+        }
+
+        fn is_semantic(&self) -> bool {
+            true
+        }
+
+        fn category(&self) -> ModelCategory {
+            self.inner.category()
+        }
+    }
+
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Partial).await;
+        let before = root_files(&fixture.root_path);
+        let quality = Arc::new(FailingQuality {
+            inner: fixture.quality.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let mut runtime = completion_runtime(&fixture, "failed-batch");
+        runtime.cli_input.authority_max_new_quality_documents = Some(2);
+        runtime.config.indexing.embedding_batch_size = 1;
+        let mut output = Vec::new();
+        let result = runtime
+            .run_authority_quality_completion_with_writer_and_loader(&cx, &mut output, |tier| {
+                let provider: Arc<dyn Embedder> = match tier {
+                    EmbedderTierTag::Fast => fixture.fast.clone(),
+                    EmbedderTierTag::Quality => quality.clone(),
+                };
+                ready(Ok(provider))
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(quality.calls.load(Ordering::SeqCst), 2);
+        assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 1));
+        assert!(output.is_empty());
+        assert!(
+            !runtime
+                .cli_input
+                .authority_output_receipt
+                .as_ref()
+                .unwrap()
+                .exists()
+        );
+        assert_eq!(root_files(&fixture.root_path), before);
+        assert_eq!(
+            fixture
+                .receipt
+                .open(&cx, IMAGE_BUDGET)
+                .unwrap()
+                .partial_quality_document_ids(&cx)
+                .unwrap(),
+            ["quality-leader"]
+        );
+
+        fixture.quality.reset();
+        let mut retry = completion_runtime(&fixture, "retry-batch");
+        retry.cli_input.authority_max_new_quality_documents = Some(2);
+        complete(&cx, &retry, &fixture, &mut output)
+            .await
+            .0
+            .unwrap();
+        assert_eq!((fixture.fast.calls(), fixture.quality.calls()), (0, 2));
+        let data = payload(&output);
+        assert_eq!(data["quality_documents_before"], 1);
+        assert_eq!(data["quality_documents_added"], 2);
+        assert_eq!(data["quality_documents_remaining"], 1);
+        assert_eq!(data["quality_complete"], false);
+    });
+}
+
+#[test]
 fn authority_quality_completion_preflight_enforces_limits_policy_and_cancellation() {
     run_test_with_cx(|cx| async move {
         let fixture = Fixture::new(&cx, Topology::Partial).await;
@@ -258,6 +621,8 @@ fn authority_quality_completion_preflight_enforces_limits_policy_and_cancellatio
             "image-budget",
             "zero-batch",
             "oversized-batch",
+            "zero-new-documents",
+            "oversized-new-documents",
             "fast-only",
             "paused",
             "deferred",
@@ -272,6 +637,12 @@ fn authority_quality_completion_preflight_enforces_limits_policy_and_cancellatio
                 "image-budget" => runtime.cli_input.authority_max_image_bytes = Some(1),
                 "zero-batch" => runtime.config.indexing.embedding_batch_size = 0,
                 "oversized-batch" => runtime.config.indexing.embedding_batch_size = 100_001,
+                "zero-new-documents" => {
+                    runtime.cli_input.authority_max_new_quality_documents = Some(0)
+                }
+                "oversized-new-documents" => {
+                    runtime.cli_input.authority_max_new_quality_documents = Some(100_001)
+                }
                 "fast-only" => runtime.config.search.fast_only = true,
                 "paused" => {
                     runtime.config.pressure.degradation_override =
@@ -480,6 +851,7 @@ fn authority_quality_completion_cancels_suspended_loaders_without_staging() {
                     "pending-quality"
                 },
             );
+            runtime.cli_input.authority_max_new_quality_documents = Some(1);
             runtime.config.pressure.degradation_override = DegradationOverrideMode::ForceFull;
             let pending_polls = AtomicUsize::new(0);
             let pending_drops = AtomicUsize::new(0);
@@ -556,7 +928,8 @@ fn authority_quality_completion_never_rebases_onto_a_concurrent_publisher() {
         fixture.fast.reset();
         fixture.quality.reset();
         let winner_path = fixture.parent.path().join("winner.json");
-        let runtime = completion_runtime(&fixture, "loser");
+        let mut runtime = completion_runtime(&fixture, "loser");
+        runtime.cli_input.authority_max_new_quality_documents = Some(1);
         let mut published = None;
         let mut output = Vec::new();
         let result = runtime
@@ -616,6 +989,16 @@ fn authority_quality_completion_empty_source_binds_both_tiers_without_inference(
     run_test_with_cx(|cx| async move {
         let fixture = Fixture::with_documents(&cx, Topology::Fast, Vec::new()).await;
         let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+        let mut bounded = completion_runtime(&fixture, "empty-batch");
+        bounded.cli_input.authority_max_new_quality_documents = Some(1);
+        let before = root_files(&fixture.root_path);
+        let (result, loads) = complete(&cx, &bounded, &fixture, &mut Vec::new()).await;
+        assert!(
+            matches!(result, Err(SearchError::InvalidConfig { ref field, .. }) if field == "index.authority_quality_source")
+        );
+        assert!(loads.is_empty());
+        assert_no_outputs(&bounded);
+        assert_eq!(root_files(&fixture.root_path), before);
         let runtime = completion_runtime(&fixture, "empty");
         let mut output = Vec::new();
         complete(&cx, &runtime, &fixture, &mut output)
@@ -626,6 +1009,8 @@ fn authority_quality_completion_empty_source_binds_both_tiers_without_inference(
         let data = payload(&output);
         assert_eq!(data["documents"], 0);
         assert_eq!(data["quality_documents_added"], 0);
+        assert_eq!(data["quality_documents_remaining"], 0);
+        assert_eq!(data["quality_complete"], true);
         assert_eq!(data["topology"], "full_progressive");
         let next = NativeGenerationReceipt::read(
             runtime.cli_input.authority_output_receipt.as_ref().unwrap(),

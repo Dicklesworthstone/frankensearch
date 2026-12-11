@@ -9,6 +9,9 @@ use crate::config::{CliOverrides, PressureProfile, TuiTheme, UpgradeReusePolicy}
 /// Shared document bound for retained source export pages and input batches.
 pub(crate) const MAX_EXPORT_PAGE_DOCUMENTS: usize = 100_000;
 
+/// Maximum new quality vectors in one native authority completion publication.
+pub(crate) const MAX_QUALITY_COMPLETION_DOCUMENTS: usize = 100_000;
+
 // ─── Exit Codes ──────────────────────────────────────────────────────────────
 
 /// Standardized exit codes for the fsfs CLI.
@@ -287,6 +290,8 @@ pub struct CliInput {
     pub full_reindex: bool,
     /// Complete durable quality work from one selected retained generation.
     pub complete_quality: bool,
+    /// Bound new quality inference before publishing a native authority successor.
+    pub authority_max_new_quality_documents: Option<usize>,
     /// Target model name (for download command).
     pub model_name: Option<String>,
     /// Whether `--list` was requested (for download command).
@@ -378,6 +383,7 @@ impl CliInput {
             || self.authority_max_source_bytes.is_some()
             || self.authority_output_receipt.is_some()
             || self.authority_work_dir.is_some()
+            || self.authority_max_new_quality_documents.is_some()
             || self.authority_source_high.is_some()
             || self.authority_replace_source
             || self.authority_mutations
@@ -407,6 +413,10 @@ impl CliInput {
                 && !(quality_completion && self.overrides.fast_only == Some(false)));
         let reason = if self.authority_receipt.is_none() {
             Some("authority options require --authority-receipt PATH")
+        } else if self.authority_max_new_quality_documents.is_some() && !quality_completion {
+            Some(
+                "--max-new-quality-documents requires index --complete-quality with --authority-receipt PATH",
+            )
         } else if !quality_completion
             && !matches!(
                 self.command,
@@ -855,6 +865,31 @@ impl CliInput {
     }
 
     pub(crate) fn validate_quality_completion(&self) -> SearchResult<()> {
+        let authority_selected = self
+            .authority_receipt
+            .as_ref()
+            .is_some_and(|receipt| !receipt.as_os_str().is_empty());
+        if let Some(limit) = self.authority_max_new_quality_documents {
+            let reason = if !(1..=MAX_QUALITY_COMPLETION_DOCUMENTS).contains(&limit) {
+                Some("--max-new-quality-documents must be between 1 and 100000")
+            } else if self.command != CliCommand::Index
+                || !self.complete_quality
+                || !authority_selected
+            {
+                Some(
+                    "--max-new-quality-documents requires index --complete-quality with --authority-receipt PATH",
+                )
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Err(SearchError::InvalidConfig {
+                    field: "cli.index.max_new_quality_documents".into(),
+                    value: limit.to_string(),
+                    reason: reason.into(),
+                });
+            }
+        }
         if !self.complete_quality {
             return Ok(());
         }
@@ -862,10 +897,6 @@ impl CliInput {
             .index_dir
             .as_ref()
             .is_some_and(|root| !root.as_os_str().is_empty());
-        let authority_selected = self
-            .authority_receipt
-            .as_ref()
-            .is_some_and(|receipt| !receipt.as_os_str().is_empty());
         if self.command != CliCommand::Index
             || store_selected == authority_selected
             || self.target_path.is_some()
@@ -1258,6 +1289,26 @@ where
             "--complete-quality" => {
                 input.complete_quality = true;
                 idx += 1;
+            }
+            "--max-new-quality-documents" => {
+                let value = expect_value(&tokens, idx, flag)?;
+                let limit = parse_flag_usize(
+                    value,
+                    "cli.index.max_new_quality_documents",
+                    "--max-new-quality-documents expects a positive whole number up to 100000",
+                )?;
+                if input
+                    .authority_max_new_quality_documents
+                    .replace(limit)
+                    .is_some()
+                {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.index.max_new_quality_documents".into(),
+                        value: flag.into(),
+                        reason: "supply --max-new-quality-documents only once".into(),
+                    });
+                }
+                idx += 2;
             }
             "--upgrade-reuse" => {
                 let value = expect_value(&tokens, idx, "--upgrade-reuse")?;
@@ -2184,6 +2235,7 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--force"
                 | "--full"
                 | "--complete-quality"
+                | "--max-new-quality-documents"
                 | "--upgrade-reuse"
                 | "--check"
                 | "--purge"
@@ -4489,6 +4541,97 @@ mod tests {
             arguments[0] = command;
             assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
         }
+    }
+
+    #[test]
+    fn authority_quality_completion_accepts_bounded_publications() {
+        let unbounded = parse_cli_args(authority_quality_completion_arguments()).unwrap();
+        assert_eq!(unbounded.authority_max_new_quality_documents, None);
+        for (arguments, expected) in [
+            (vec!["--max-new-quality-documents", "1"], 1),
+            (vec!["--max-new-quality-documents=37"], 37),
+            (
+                vec!["--max-new-quality-documents=100000"],
+                MAX_QUALITY_COMPLETION_DOCUMENTS,
+            ),
+        ] {
+            let mut command = authority_quality_completion_arguments();
+            command.extend(arguments);
+            let input = parse_cli_args(command).expect("bounded native quality completion");
+            assert_eq!(input.authority_max_new_quality_documents, Some(expected));
+            assert!(input.complete_quality);
+            assert!(input.authority_selection_requested());
+            input.validate_quality_completion().unwrap();
+        }
+    }
+
+    #[test]
+    fn authority_quality_completion_rejects_invalid_or_repeated_bounds() {
+        for extra in [
+            vec!["--max-new-quality-documents"],
+            vec!["--max-new-quality-documents="],
+            vec!["--max-new-quality-documents=0"],
+            vec!["--max-new-quality-documents=100001"],
+            vec!["--max-new-quality-documents=-1"],
+            vec!["--max-new-quality-documents=1.5"],
+            vec!["--max-new-quality-documents=all"],
+            vec!["--max-new-quality-documents=18446744073709551616"],
+            vec!["--max-new-quality-documents", "--format=json"],
+            vec![
+                "--max-new-quality-documents=1",
+                "--max-new-quality-documents",
+                "2",
+            ],
+        ] {
+            let mut arguments = authority_quality_completion_arguments();
+            arguments.extend(extra);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        let mut input = parse_cli_args(authority_quality_completion_arguments()).unwrap();
+        for invalid in [0, MAX_QUALITY_COMPLETION_DOCUMENTS + 1, usize::MAX] {
+            input.authority_max_new_quality_documents = Some(invalid);
+            assert!(input.validate_quality_completion().is_err());
+        }
+    }
+
+    #[test]
+    fn quality_completion_bound_cannot_be_ignored_by_another_operation() {
+        for mut arguments in [
+            vec!["index", "source"],
+            vec!["index", "--complete-quality", "--index-dir=store"],
+            vec!["search", "query", "--authority-receipt=current.json"],
+            vec!["status", "--authority-receipt=current.json"],
+            vec!["doctor", "--authority-receipt=current.json"],
+            vec!["recover", "--authority-receipt=current.json"],
+            vec!["export", "--authority-receipt=current.json"],
+            vec!["download-models"],
+        ] {
+            arguments.push("--max-new-quality-documents=2");
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        assert!(parse_cli_args(["search", "--max-new-quality-documents=2"]).is_err());
+        let literal_query =
+            parse_cli_args(["search", "--", "--max-new-quality-documents=2"]).unwrap();
+        assert_eq!(
+            literal_query.query.as_deref(),
+            Some("--max-new-quality-documents=2")
+        );
+        assert_eq!(literal_query.authority_max_new_quality_documents, None);
+
+        let mut input = parse_cli_args(authority_quality_completion_arguments()).unwrap();
+        input.authority_max_new_quality_documents = Some(2);
+        input.complete_quality = false;
+        assert!(input.validate_authority_selection().is_err());
+        assert!(input.validate_quality_completion().is_err());
+        input.complete_quality = true;
+        input.command = CliCommand::Search;
+        assert!(input.validate_authority_selection().is_err());
+        assert!(input.validate_quality_completion().is_err());
+        input.command = CliCommand::Index;
+        input.authority_receipt = None;
+        input.index_dir = Some(PathBuf::from("store"));
+        assert!(input.validate_authority_selection().is_err());
+        assert!(input.validate_quality_completion().is_err());
     }
 
     #[test]

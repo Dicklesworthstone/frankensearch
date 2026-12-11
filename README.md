@@ -760,6 +760,37 @@ receipt supports explicit recovery; a failed output stream after a successful
 commit reports that publication separately from the delivery error. Existing
 readers retain their original generation throughout completion.
 
+For bounded backfill, add `--max-new-quality-documents N` with a value from
+1 to 100000. Each run embeds at most that many previously uncovered documents
+and publishes its progress durably. Existing quality rows are retained, so a
+later run does not repeat their inference:
+
+```bash
+fsfs index --complete-quality --max-new-quality-documents 1000 \
+  --authority-receipt ./current.json \
+  --authority-work-dir ./quality-batch-1-work \
+  --authority-output-receipt ./quality-batch-1.json \
+  --no-fast-only --format json
+```
+
+The response reports `quality_documents`, `quality_documents_added`,
+`quality_documents_remaining`, and `quality_complete`. Resume with the returned
+receipt as `--authority-receipt` and new work/output destinations for each batch.
+The final batch publishes full quality coverage automatically. The bound limits
+new inference; it does not relax retained-source or component-image budgets.
+It is available only for native receipt completion, not `--index-dir` completion.
+
+While the returned generation is partial, request its available quality coverage
+explicitly:
+
+```bash
+fsfs search "structured concurrency" \
+  --authority-receipt ./quality-batch-1.json --authority-mode partial --format json
+```
+
+Default search on a partial generation remains fast-only. Once
+`quality_complete` is true, default search uses both complete tiers.
+
 To build a standalone quality-tier index, select a registered quality model in
 the configuration and run:
 
