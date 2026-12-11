@@ -452,6 +452,34 @@ and the durable successor receipt. Stale or competing authorities never rebase.
 If publication delivery fails, use the reported receipt with `fsfs recover`
 to reconcile the exact saved attempt before retrying.
 
+When vector images are damaged too, add explicit `--repair-from-source` to
+recompute embeddings from authenticated retained document bodies:
+
+```bash
+fsfs repair --repair-from-source --authority-receipt /data/receipts/damaged.json \
+  --authority-work-dir /data/source-repair-work \
+  --authority-output-receipt /data/receipts/source-repaired.json \
+  --repair-retrieval exact --authority-max-source-bytes 16777216 --format json
+```
+
+This mode bypasses damaged vector and ANN images but still requires authentic
+controls, lexical source, and an independent quality-membership proof for a
+partial generation. It preserves the document set, source checkpoint, topology,
+exact partial-quality IDs, producer identities, and F16/F32 storage precision.
+It loads only matching installed producers for the selected tiers; a
+quality-only authority needs no fast producer. Neither model migration nor
+quality completion is implicit. Models are never acquired during repair.
+
+The source byte budget, 100,000-document cap, and 16 MiB content cap per document are
+enforced before loaders and staging. Inference must be enabled for the selected
+tiers, and paused writes are refused. Failed inference, identity mismatch or
+drift, cancellation, and concurrent publication leave the selected authority
+unchanged. Source repair reports `source: "authenticated_retained_source"`,
+`vectors_reused: false`, and `model_inference: true` for a nonempty generation.
+An empty generation performs no embedding inference. Retrieval policies, seeds, immutable
+publication, and durable recovery receipts follow the same rules as vector
+repair.
+
 ### Delete retained documents
 
 Deletion uses literal retained document IDs. `--prefix` applies case-sensitive

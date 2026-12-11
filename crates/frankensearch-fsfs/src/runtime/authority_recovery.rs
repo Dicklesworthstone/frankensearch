@@ -1,24 +1,35 @@
-//! Reconcile publication receipts or explicitly repair retained native vectors.
+//! Reconcile publication receipts or explicitly repair a native generation.
 //!
 //! The synchronous reconciliation boundary preserves commit knowledge even if
 //! reader admission or result delivery subsequently fails. Recovery never
 //! adopts a successor in place of the exact receipted attempt. Repair separately
 //! builds an immutable successor from authenticated source and vectors without
-//! requiring the selected ANN image, model inference, or source-body export.
+//! requiring the selected ANN image. The default reuses retained vector bits;
+//! explicit source repair reembeds bounded retained inputs with matching local
+//! producers when vector images are damaged too.
 
 use std::fs;
+use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use asupersync::Cx;
-use frankensearch::native_ann::builder::{NativeBuildRetrieval, NativeBuiltExactGeneration};
-use frankensearch::native_ann::{
-    NativeGenerationPublication, NativeGenerationReceipt, NativeGenerationTopology,
-    NativeGenerationVectorSource, publish_native_generation, recover_native_generation,
+use frankensearch::IndexableDocument;
+use frankensearch::native_ann::builder::{
+    NativeBuildPrecision, NativeBuildRetrieval, NativeBuiltExactGeneration, NativeIndexBuilder,
 };
-use frankensearch_core::generation::{GenerationAuthorityActionV1, GenerationComponentRole};
-use frankensearch_core::{SearchError, SearchResult};
+use frankensearch::native_ann::{
+    NativeGenerationPublication, NativeGenerationReceipt, NativeGenerationSource,
+    NativeGenerationTopology, NativeGenerationVectorSource, publish_native_generation,
+    recover_native_generation,
+};
+use frankensearch_core::generation::{
+    FrozenEmbeddingIdentityBundleV1, GenerationAuthorityActionV1, GenerationComponentRole,
+    QuantizationFormat,
+};
+use frankensearch_core::{Embedder, EmbedderTierTag, SearchError, SearchResult, with_cancellation};
 use frankensearch_index::generation_root::authority_publisher::{
     AUTHORITY_PUBLISHER_LOCK_BYTES_V1, WriterIdentityV1,
 };
@@ -28,7 +39,7 @@ use frankensearch_index::vector_cohort::VectorCohortCoverage;
 use sha2::{Digest as _, Sha256};
 
 use super::authority_delete::{new_destination, new_generation};
-use super::authority_search::DEFAULT_IMAGE_BYTES;
+use super::authority_search::{DEFAULT_IMAGE_BYTES, DEFAULT_SOURCE_BYTES};
 use super::{
     FsfsRuntime, IndexRunControl, WorkloadClass, iso_timestamp_now, retained_search_checkpoint,
     sha256_digest_hex,
@@ -41,6 +52,9 @@ use crate::output_schema::{
     OutputEnvelope, OutputError, OutputErrorCode, exit_code_for, output_error_from,
 };
 use crate::{CliCommand, CliInput, OutputFormat};
+
+const MAX_REPAIR_DOCUMENTS: usize = 100_000;
+const MAX_REPAIR_BATCH_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 fn repair_refused(field: &str, reason: &str) -> SearchError {
     SearchError::InvalidConfig {
@@ -60,13 +74,34 @@ fn repair_error(error: impl std::error::Error + Send + Sync + 'static) -> Search
 struct PreparedRepair {
     receipt: NativeGenerationReceipt,
     root: QualifiedGenerationRoot,
-    source: NativeGenerationVectorSource,
+    source: RepairSource,
     work: PathBuf,
     output_receipt: PathBuf,
     sequence: u64,
     authority_sequence: u64,
     primary_policy: NativeBuildRetrieval,
     quality_policy: Option<NativeBuildRetrieval>,
+}
+
+enum RepairSource {
+    Vectors(NativeGenerationVectorSource),
+    Documents {
+        source: NativeGenerationSource,
+        documents: Vec<IndexableDocument>,
+    },
+}
+
+impl RepairSource {
+    const fn source(&self) -> &NativeGenerationSource {
+        match self {
+            Self::Vectors(source) => source.source(),
+            Self::Documents { source, .. } => source,
+        }
+    }
+
+    const fn vectors_reused(&self) -> bool {
+        matches!(self, Self::Vectors(_))
+    }
 }
 
 /// Preserve a native operation's publication knowledge and its explicit local
@@ -150,12 +185,54 @@ impl FsfsRuntime {
             .await
     }
 
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
+    #[allow(clippy::future_not_send)]
     pub(super) async fn run_authority_repair_with_writer<W: Write>(
         &self,
         cx: &Cx,
         writer: &mut W,
     ) -> SearchResult<()> {
+        let load = |tier| async move {
+            let mut runtime = self.clone();
+            // Source repair authorizes installed matching producers, never
+            // acquisition. The vector branch never invokes this closure.
+            runtime.config.indexing.offline = true;
+            runtime.config.pressure.degradation_override = runtime
+                .cli_input
+                .overrides
+                .degradation_override
+                .unwrap_or(runtime.config.pressure.degradation_override);
+            let load = move || match tier {
+                EmbedderTierTag::Fast => runtime.resolve_fast_embedder(),
+                EmbedderTierTag::Quality => runtime.resolve_quality_embedder()?.ok_or_else(|| {
+                    SearchError::EmbedderUnavailable {
+                        model: runtime.config.indexing.quality_model.clone(),
+                        reason: "source repair requires the selected installed quality producer"
+                            .to_owned(),
+                    }
+                }),
+            };
+            if cx.blocking_pool_handle().is_some() {
+                Self::search_blocking(cx, load).await?
+            } else {
+                load()
+            }
+        };
+        self.run_authority_repair_with_writer_and_loader(cx, writer, load)
+            .await
+    }
+
+    #[allow(clippy::future_not_send, clippy::too_many_lines)]
+    pub(super) async fn run_authority_repair_with_writer_and_loader<W, F, Fut>(
+        &self,
+        cx: &Cx,
+        writer: &mut W,
+        mut load: F,
+    ) -> SearchResult<()>
+    where
+        W: Write,
+        F: FnMut(EmbedderTierTag) -> Fut,
+        Fut: Future<Output = SearchResult<Arc<dyn Embedder>>>,
+    {
         self.cli_input.validate_authority_selection()?;
         retained_search_checkpoint(cx)?;
         if self.cli_input.command != CliCommand::Repair {
@@ -164,7 +241,12 @@ impl FsfsRuntime {
                 "use repair with a trusted authority receipt",
             ));
         }
-        if self.config.pressure.degradation_override == DegradationOverrideMode::ForcePaused
+        if self
+            .cli_input
+            .overrides
+            .degradation_override
+            .unwrap_or(self.config.pressure.degradation_override)
+            == DegradationOverrideMode::ForcePaused
             || self
                 .cli_input
                 .overrides
@@ -195,28 +277,48 @@ impl FsfsRuntime {
         } else {
             prepare()?
         };
-        control.admit_work(cx, "authority_repair.build").await?;
-        let context = cx.clone();
-        let rebuild = move || {
-            // This source capability admits actual source/vector images but
-            // never opens the damaged ANN or exports document bodies.
-            let built = prepared.source.rebuild(
-                &context,
-                &prepared.work,
-                new_generation(prepared.sequence)?,
-                prepared.primary_policy,
-                prepared.quality_policy,
-                max_image_bytes,
-            )?;
-            retained_search_checkpoint(&context)?;
-            Ok::<_, SearchError>((prepared, built))
-        };
-        let (prepared, built) = if cx.blocking_pool_handle().is_some() {
-            Self::search_blocking(cx, rebuild).await??
-        } else {
-            rebuild()?
-        };
         drop(workload);
+        let (prepared, built) = if prepared.source.vectors_reused() {
+            control.admit_work(cx, "authority_repair.build").await?;
+            let workload = self
+                .workload_scheduler
+                .acquire(cx, WorkloadClass::Ingest)
+                .await?;
+            let context = cx.clone();
+            let rebuild = move || {
+                let RepairSource::Vectors(source) = &prepared.source else {
+                    return Err(repair_refused("source", "retained vectors are required"));
+                };
+                // This source capability admits actual source/vector images
+                // without opening the damaged ANN or exporting document bodies.
+                let built = source.rebuild(
+                    &context,
+                    &prepared.work,
+                    new_generation(prepared.sequence)?,
+                    prepared.primary_policy,
+                    prepared.quality_policy,
+                    max_image_bytes,
+                )?;
+                retained_search_checkpoint(&context)?;
+                Ok::<_, SearchError>((prepared, built))
+            };
+            let rebuilt = if cx.blocking_pool_handle().is_some() {
+                Self::search_blocking(cx, rebuild).await??
+            } else {
+                rebuild()?
+            };
+            drop(workload);
+            rebuilt
+        } else {
+            Box::pin(self.rebuild_authority_source(
+                cx,
+                prepared,
+                &mut control,
+                &mut load,
+                max_image_bytes,
+            ))
+            .await?
+        };
         control.admit_work(cx, "authority_repair.publish").await?;
         // Publication remains synchronous: a cancelled worker join must never
         // hide a known commit. The recovery receipt is durable before the CAS.
@@ -233,9 +335,17 @@ impl FsfsRuntime {
                 )?;
                 writeln!(
                     writer,
-                    "Publication: committed; generation {}; retained vectors reused without model inference",
+                    "Publication: committed; generation {}",
                     report["generation"]["sequence"],
                 )?;
+                if prepared.source.vectors_reused() {
+                    writeln!(writer, "Retained vectors reused without model inference.")?;
+                } else {
+                    writeln!(
+                        writer,
+                        "Vectors rebuilt from retained source with matching producers."
+                    )?;
+                }
                 writeln!(
                     writer,
                     "Selection receipt: {}",
@@ -261,6 +371,187 @@ impl FsfsRuntime {
                 "Native authority repair committed, but its result could not be delivered.",
             )
         })
+    }
+
+    #[allow(clippy::future_not_send, clippy::too_many_lines)]
+    async fn rebuild_authority_source<F, Fut>(
+        &self,
+        cx: &Cx,
+        mut prepared: PreparedRepair,
+        control: &mut IndexRunControl,
+        load: &mut F,
+        max_image_bytes: usize,
+    ) -> SearchResult<(PreparedRepair, NativeBuiltExactGeneration)>
+    where
+        F: FnMut(EmbedderTierTag) -> Fut,
+        Fut: Future<Output = SearchResult<Arc<dyn Embedder>>>,
+    {
+        self.validate_source_repair_policy(&prepared.receipt)?;
+        let batch_size = self.config.indexing.embedding_batch_size;
+        if !(1..=MAX_REPAIR_DOCUMENTS).contains(&batch_size) {
+            return Err(repair_refused(
+                "batch_size",
+                "embedding batch size must be 1..=100000",
+            ));
+        }
+        let primary_precision = repair_precision(&prepared.receipt.identity)?;
+        let quality_precision = prepared
+            .receipt
+            .quality_identity
+            .as_ref()
+            .map(repair_precision)
+            .transpose()?;
+        let quality_ids = if matches!(
+            prepared.receipt.topology(),
+            NativeGenerationTopology::PartialQuality { .. }
+        ) {
+            Some(prepared.source.source().partial_quality_document_ids(cx)?)
+        } else {
+            None
+        };
+        control
+            .admit_work(cx, "authority_repair.primary_model")
+            .await?;
+        let primary = with_cancellation(
+            cx,
+            "fsfs.authority_repair.primary_model",
+            load(prepared.receipt.tier),
+        )
+        .await?;
+        retained_search_checkpoint(cx)?;
+        admit_repair_model(&prepared.receipt.identity, primary.as_ref())?;
+        let quality = if let Some(identity) = &prepared.receipt.quality_identity {
+            control
+                .admit_work(cx, "authority_repair.quality_model")
+                .await?;
+            let provider = with_cancellation(
+                cx,
+                "fsfs.authority_repair.quality_model",
+                load(EmbedderTierTag::Quality),
+            )
+            .await?;
+            retained_search_checkpoint(cx)?;
+            admit_repair_model(identity, provider.as_ref())?;
+            Some(provider)
+        } else {
+            None
+        };
+        // Loading another provider cannot change an already admitted producer
+        // before the builder freezes it. Recheck both together before staging.
+        admit_repair_models(&prepared.receipt, primary.as_ref(), quality.as_deref())?;
+        retained_search_checkpoint(cx)?;
+        let RepairSource::Documents { source, documents } = &mut prepared.source else {
+            return Err(repair_refused(
+                "source",
+                "retained source documents are required",
+            ));
+        };
+        let source_checkpoint = source.metadata().commit_range.clone();
+        let mut builder = NativeIndexBuilder::new(
+            &prepared.work,
+            new_generation(prepared.sequence)?,
+            Arc::clone(&primary),
+        )?
+        .with_batch_size(batch_size)?
+        .with_max_batch_input_bytes(MAX_REPAIR_BATCH_INPUT_BYTES)?
+        .with_fast_storage(primary_precision, prepared.primary_policy)
+        .add_documents(std::mem::take(documents));
+        if let Some(provider) = &quality {
+            builder = builder
+                .with_quality_embedder(Arc::clone(provider))?
+                .with_quality_storage(
+                    quality_precision
+                        .ok_or_else(|| repair_refused("precision", "missing quality precision"))?,
+                    prepared
+                        .quality_policy
+                        .ok_or_else(|| repair_refused("retrieval", "missing quality retrieval"))?,
+                )?;
+        }
+        if let Some(pool) = self
+            .search_blocking_pool
+            .clone()
+            .or_else(|| cx.blocking_pool_handle())
+        {
+            builder = builder.with_blocking_pool(pool);
+        }
+        control
+            .admit_work(cx, "authority_repair.source_build")
+            .await?;
+        let workload = self
+            .workload_scheduler
+            .acquire(cx, WorkloadClass::Embed)
+            .await?;
+        let built = if let Some(ids) = quality_ids {
+            Box::pin(builder.build_partial_quality_generation(
+                cx,
+                source_checkpoint,
+                ids,
+                max_image_bytes,
+            ))
+            .await?
+        } else if quality.is_some() {
+            Box::pin(builder.build_progressive_generation(cx, source_checkpoint, max_image_bytes))
+                .await?
+        } else {
+            Box::pin(builder.build_exact_generation(
+                cx,
+                prepared.receipt.tier,
+                source_checkpoint,
+                max_image_bytes,
+            ))
+            .await?
+        };
+        drop(workload);
+        retained_search_checkpoint(cx)?;
+        admit_repair_models(&prepared.receipt, primary.as_ref(), quality.as_deref())?;
+        Ok((prepared, built))
+    }
+
+    fn validate_source_repair_policy(&self, receipt: &NativeGenerationReceipt) -> SearchResult<()> {
+        let policy = self
+            .cli_input
+            .overrides
+            .degradation_override
+            .unwrap_or(self.config.pressure.degradation_override);
+        if matches!(
+            policy,
+            DegradationOverrideMode::ForcePaused
+                | DegradationOverrideMode::ForceMetadataOnly
+                | DegradationOverrideMode::ForceLexicalOnly
+        ) {
+            return Err(repair_refused(
+                "policy",
+                "source repair requires semantic inference to be enabled",
+            ));
+        }
+        let needs_quality =
+            receipt.tier == EmbedderTierTag::Quality || receipt.quality_identity.is_some();
+        if needs_quality
+            && (policy == DegradationOverrideMode::ForceEmbedDeferred
+                || self.indexing_quality_deferral.is_some()
+                || self
+                    .cli_input
+                    .overrides
+                    .fast_only
+                    .unwrap_or(self.config.search.fast_only)
+                || !self
+                    .cli_input
+                    .overrides
+                    .profile
+                    .unwrap_or(self.config.pressure.profile)
+                    .quality_enabled()
+                || self
+                    .cli_input
+                    .overrides
+                    .quality_circuit_open
+                    .unwrap_or(self.config.pressure.quality_circuit_open))
+        {
+            return Err(repair_refused(
+                "policy",
+                "source repair must preserve its quality tier; quality inference cannot be disabled, deferred or circuit-open",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn run_authority_recover(&self, cx: &Cx) -> SearchResult<()> {
@@ -390,6 +681,7 @@ fn repair_policy(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn prepare_repair(
     cx: &Cx,
     input: &CliInput,
@@ -465,9 +757,43 @@ fn prepare_repair(
         GenerationRootAnchorLayout::new(AUTHORITY_PUBLISHER_LOCK_BYTES_V1).map_err(repair_error)?,
     )
     .map_err(repair_error)?;
-    // This is an expected-current source/vector open, never an ordinary reader
-    // open. A missing or corrupt ANN cannot prevent an otherwise valid repair.
-    let source = receipt.open_recovery_vectors_on_root(cx, &root, max_image_bytes)?;
+    // Recovery capabilities never admit the damaged derived images they
+    // replace. Both keep the exact source and originally observed authority.
+    let source = if input.authority_repair_from_source {
+        if receipt.documents > MAX_REPAIR_DOCUMENTS as u64 {
+            return Err(repair_refused(
+                "source",
+                "retained source exceeds 100000 documents",
+            ));
+        }
+        let source = receipt.open_recovery_source_on_root(cx, &root, max_image_bytes)?;
+        // Refuse exhausted publication sequences before exporting any bodies.
+        source.authority().next_sequence().map_err(repair_error)?;
+        let documents = source.source_documents(
+            cx,
+            input
+                .authority_max_source_bytes
+                .unwrap_or(DEFAULT_SOURCE_BYTES),
+        )?;
+        if u64::try_from(documents.len()).unwrap_or(u64::MAX) != receipt.documents {
+            return Err(repair_refused(
+                "source",
+                "retained source does not cover the selected generation",
+            ));
+        }
+        for document in &documents {
+            retained_search_checkpoint(cx)?;
+            if document.content.len() > MAX_REPAIR_BATCH_INPUT_BYTES {
+                return Err(repair_refused(
+                    "source",
+                    "a retained document exceeds the 16 MiB inference input limit; repair never truncates stored content",
+                ));
+            }
+        }
+        RepairSource::Documents { source, documents }
+    } else {
+        RepairSource::Vectors(receipt.open_recovery_vectors_on_root(cx, &root, max_image_bytes)?)
+    };
     let authority_sequence = source
         .source()
         .authority()
@@ -484,6 +810,62 @@ fn prepare_repair(
         primary_policy,
         quality_policy,
     })
+}
+
+fn repair_precision(
+    identity: &FrozenEmbeddingIdentityBundleV1,
+) -> SearchResult<NativeBuildPrecision> {
+    match identity.identity.storage.quantization {
+        QuantizationFormat::F32 => Ok(NativeBuildPrecision::F32),
+        QuantizationFormat::F16 => Ok(NativeBuildPrecision::F16),
+        _ => Err(repair_refused(
+            "precision",
+            "source repair requires retained F32 or F16 persistence",
+        )),
+    }
+}
+
+fn admit_repair_model(
+    expected: &FrozenEmbeddingIdentityBundleV1,
+    model: &dyn Embedder,
+) -> SearchResult<()> {
+    let mut identity = model.identity()?.clone();
+    identity.validate()?;
+    if usize::try_from(identity.space.dimension).ok() != Some(model.dimension()) {
+        return Err(repair_refused(
+            "identity",
+            "the repair provider dimension differs from its complete identity",
+        ));
+    }
+    // Providers advertise their raw output encoding. Rebuilding preserves the
+    // selected persistent precision without relaxing producer, space or input
+    // identity. Prepared retained content is never reinterpreted or migrated.
+    "fsvi-v2".clone_into(&mut identity.storage.format);
+    identity.storage.quantization = expected.identity.storage.quantization;
+    "little-endian".clone_into(&mut identity.storage.endianness);
+    if &identity.freeze()? != expected {
+        return Err(repair_refused(
+            "identity",
+            "source repair requires the exact selected producer and prepared-input identity",
+        ));
+    }
+    Ok(())
+}
+
+fn admit_repair_models(
+    receipt: &NativeGenerationReceipt,
+    primary: &dyn Embedder,
+    quality: Option<&dyn Embedder>,
+) -> SearchResult<()> {
+    admit_repair_model(&receipt.identity, primary)?;
+    match (&receipt.quality_identity, quality) {
+        (Some(identity), Some(provider)) => admit_repair_model(identity, provider),
+        (None, None) => Ok(()),
+        _ => Err(repair_refused(
+            "identity",
+            "repair providers must match the selected tier topology",
+        )),
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -563,7 +945,9 @@ fn publish_repair(
             "repair must use a new ANN object address",
         ));
     }
-    if built.component_bytes(GenerationComponentRole::Lexical) != Some(retained.lexical_bytes()) {
+    if prepared.source.vectors_reused()
+        && built.component_bytes(GenerationComponentRole::Lexical) != Some(retained.lexical_bytes())
+    {
         return Err(repair_refused(
             "source",
             "retained-vector repair must preserve exact Quill bytes",
@@ -608,12 +992,13 @@ fn publish_repair(
         .quality_policy
         .map(repair_policy_report)
         .map_or((None, None), |(policy, seed)| (Some(policy), seed));
+    let vectors_reused = prepared.source.vectors_reused();
     Ok(serde_json::json!({
         "backend": "native_authority",
         "operation": "repair",
-        "source": "authenticated_retained_vectors",
-        "vectors_reused": true,
-        "model_inference": false,
+        "source": if vectors_reused { "authenticated_retained_vectors" } else { "authenticated_retained_source" },
+        "vectors_reused": vectors_reused,
+        "model_inference": !vectors_reused && selected.documents != 0,
         "publication": "committed",
         "serving": "activated",
         "generation_changed": true,

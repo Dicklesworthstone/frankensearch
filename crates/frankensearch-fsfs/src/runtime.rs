@@ -25601,6 +25601,14 @@ impl FsfsRuntime {
     /// semantic work.
     #[cfg(feature = "embedded-models")]
     fn prepare_bundled_semantic_models_for_execution(&self) -> SearchResult<()> {
+        if self.cli_input.command == CliCommand::Repair
+            && self.cli_input.authority_repair_from_source
+        {
+            // Explicit source repair uses the selected installed producers.
+            // Offline alone forbids downloads but still permits bundled model
+            // extraction, which would mutate the cache before identity admission.
+            return Ok(());
+        }
         let model_root = PathBuf::from(&self.config.indexing.model_dir);
         if let Some(executable) = &self.bundled_model_materializer {
             if default_semantic_models_are_materialized(&model_root)? {
@@ -31068,7 +31076,7 @@ Commands:
   fetch --authority-receipt PATH --doc-id ID  Read a retained document window
   tui [--quality-only]      Search interactively; quality-only uses its independent tier
   recover [options]         Inspect, prepare, restore or repair a receipted generation (see recover --help)
-  repair [options]          Rebuild native derived artifacts from authenticated retained vectors
+  repair [options]          Rebuild native derived artifacts from authenticated retained vectors or source
   rollback [options]        Restore an authenticated native ancestor under a new authority sequence
   update [--check]          Check/apply binary updates
   completions <shell>       Generate shell completions
@@ -31135,9 +31143,12 @@ Native repair: repair --authority-receipt CURRENT --authority-work-dir NEW_DIR -
                HNSW requires --repair-hnsw-seed N; --repair-quality-hnsw-seed N can override the inherited quality graph seed.
                Quality HNSW with an exact primary requires its own seed. Exact tiers reject graph seeds.
                Reuses authenticated vector values and exact lexical bytes without model loading or source-body export.
+               --repair-from-source explicitly reembeds bounded retained source when vectors are damaged, using matching installed models.
+               Source repair preserves producer identities, storage precision, topology and exact partial-quality membership; it never downloads models.
+               --authority-max-source-bytes bounds source repair; 100000 documents and 16 MiB of content per document are also enforced before loading models.
                HNSW uses default graph parameters and must produce a new ANN object address; an unchanged graph is refused.
                Publishes a higher-sequence Repair generation against the exact current authority; stale receipts never rebase.
-               Current controls, source and vectors must authenticate. Work/output paths must be new and outside the root.
+               Current controls and source must authenticate; default vector reuse also requires intact vectors. Work/output paths must be new and outside the root.
 Native rollback: rollback --authority-receipt CURRENT --authority-target-receipt ANCESTOR --authority-output-receipt NEW
                  Restores authenticated retained components without loading models; the new authority sequence is greater than the current one.
                  The target must belong to the exact current ancestry. Existing readers, source checkpoints and component identities remain intact.
@@ -65855,6 +65866,19 @@ mod tests {
         assert!(
             !model_root.exists(),
             "failed child must not extract in parent"
+        );
+
+        let repair = runtime.with_cli_input(CliInput {
+            command: CliCommand::Repair,
+            authority_repair_from_source: true,
+            ..CliInput::default()
+        });
+        repair
+            .prepare_bundled_semantic_models_for_execution()
+            .expect("source repair must not spawn the missing bundled materializer");
+        assert!(
+            !model_root.exists(),
+            "source repair must leave a missing installed-model cache absent"
         );
     }
 

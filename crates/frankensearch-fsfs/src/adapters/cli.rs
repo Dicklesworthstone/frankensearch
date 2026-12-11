@@ -257,6 +257,8 @@ pub struct CliInput {
     pub authority_allow_coverage_transition: bool,
     /// Explicitly permit rollback from intact current controls with damaged component images.
     pub authority_allow_damaged_current: bool,
+    /// Reembed authenticated retained source with matching installed producers during repair.
+    pub authority_repair_from_source: bool,
     /// Explicit retrieval policy for the primary tier of a native repair.
     pub authority_repair_retrieval: Option<String>,
     /// Independent repaired quality retrieval policy; absent inherits the primary policy.
@@ -567,10 +569,11 @@ impl CliInput {
             )
         } else if self.command == CliCommand::Repair && self.authority_source_high.is_some() {
             Some("authority repair preserves the source checkpoint; omit --authority-source-high")
-        } else if self.command == CliCommand::Repair && self.authority_max_source_bytes.is_some() {
-            Some(
-                "retained-vector repair does not hydrate source bodies; omit --authority-max-source-bytes",
-            )
+        } else if self.command == CliCommand::Repair
+            && !self.authority_repair_from_source
+            && self.authority_max_source_bytes.is_some()
+        {
+            Some("--authority-max-source-bytes requires --repair-from-source for native repair")
         } else if self.command == CliCommand::Repair && search_options_requested {
             Some(
                 "authority repair rebuilds retained artifacts; query, ranking, filtering and streaming options are not applicable",
@@ -761,7 +764,8 @@ impl CliInput {
     }
 
     const fn authority_repair_options_requested(&self) -> bool {
-        self.authority_repair_retrieval.is_some()
+        self.authority_repair_from_source
+            || self.authority_repair_retrieval.is_some()
             || self.authority_repair_quality_retrieval.is_some()
             || self.authority_repair_hnsw_seed.is_some()
             || self.authority_repair_quality_hnsw_seed.is_some()
@@ -775,7 +779,7 @@ impl CliInput {
             .or(primary);
         let reason = if self.command != CliCommand::Repair {
             self.authority_repair_options_requested()
-                .then_some("repair retrieval and seed options require the repair command")
+                .then_some("repair source, retrieval and seed options require the repair command")
         } else if !matches!(primary, Some("exact" | "hnsw")) {
             Some("repair requires explicit --repair-retrieval exact|hnsw")
         } else if !matches!(quality, Some("exact" | "hnsw")) {
@@ -1844,6 +1848,23 @@ where
                 }
                 idx += 2;
             }
+            "--repair-from-source" => {
+                if std::mem::replace(&mut input.authority_repair_from_source, true) {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.authority_repair_from_source".into(),
+                        value: flag.into(),
+                        reason: "supply --repair-from-source only once".into(),
+                    });
+                }
+                idx += 1;
+            }
+            value if value.starts_with("--repair-from-source=") => {
+                return Err(SearchError::InvalidConfig {
+                    field: "cli.authority_repair_from_source".into(),
+                    value: value.into(),
+                    reason: "--repair-from-source takes no value; use the bare flag to authorize reembedding retained source, or omit it".into(),
+                });
+            }
             "--repair-retrieval" | "--repair-quality-retrieval" => {
                 let value = expect_value(&tokens, idx, flag)?;
                 let field = if flag == "--repair-retrieval" {
@@ -2309,6 +2330,7 @@ fn split_long_flag_values(tokens: Vec<String>) -> Vec<String> {
                     | "--include-metadata"
                     | "--authority-allow-coverage-transition"
                     | "--authority-allow-damaged-current"
+                    | "--repair-from-source"
             )
             && is_known_cli_flag(flag)
         {
@@ -2370,6 +2392,7 @@ fn is_known_cli_flag(token: &str) -> bool {
         || token.starts_with("--authority-mutations=")
         || token.starts_with("--authority-allow-coverage-transition=")
         || token.starts_with("--authority-allow-damaged-current=")
+        || token.starts_with("--repair-from-source=")
         || matches!(
             token,
             "--roots"
@@ -2440,6 +2463,7 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--include-metadata"
                 | "--authority-allow-coverage-transition"
                 | "--authority-allow-damaged-current"
+                | "--repair-from-source"
                 | "--repair-retrieval"
                 | "--repair-quality-retrieval"
                 | "--repair-hnsw-seed"
@@ -2903,6 +2927,7 @@ mod tests {
             );
             assert!(input.authority_repair_hnsw_seed.is_none());
             assert!(input.authority_repair_quality_hnsw_seed.is_none());
+            assert!(!input.authority_repair_from_source);
             assert!(!input.daemon);
         }
         for extra in [
@@ -2930,6 +2955,69 @@ mod tests {
             let input = parse_cli_args(arguments.clone()).expect("explicit repair graph policy");
             input.validate_authority_selection().unwrap();
         }
+    }
+
+    #[test]
+    fn authority_repair_source_requires_explicit_consent_and_bounded_input() {
+        let mut arguments = authority_repair_arguments();
+        arguments.extend([
+            "--repair-from-source",
+            "--authority-max-source-bytes=16777216",
+            "--offline",
+        ]);
+        let input = parse_cli_args(arguments).expect("explicit bounded source repair");
+        assert!(input.authority_repair_from_source);
+        assert_eq!(input.authority_max_source_bytes, Some(16 * 1024 * 1024));
+        assert!(input.authority_selection_requested());
+        assert!(!input.acquire_models);
+        input.validate_authority_selection().unwrap();
+
+        for extra in [
+            vec!["--repair-from-source=true"],
+            vec!["--repair-from-source=false"],
+            vec!["--repair-from-source="],
+            vec!["--repair-from-source", "true"],
+            vec!["--repair-from-source", "--repair-from-source"],
+            vec!["--repair-from-source", "--authority-max-source-bytes=0"],
+            vec!["--repair-from-source", "--authority-max-source-bytes=-1"],
+            vec!["--repair-from-source", "--acquire-models"],
+            vec!["--repair-from-source", "--online"],
+            vec!["--repair-from-source", "--recover-source=other-source"],
+            vec!["--repair-from-source", "--complete-quality"],
+            vec!["--repair-from-source", "--complete-fast"],
+            vec![
+                "--repair-from-source",
+                "--authority-allow-coverage-transition",
+            ],
+        ] {
+            let mut arguments = authority_repair_arguments();
+            arguments.extend(extra);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        for command in CliCommand::ALL_NAMES {
+            if *command == "repair" || *command == "help" {
+                continue;
+            }
+            assert!(
+                parse_cli_args([*command, "--repair-from-source"]).is_err(),
+                "{command}"
+            );
+            assert!(
+                parse_cli_args([*command, "--repair-from-source=false"]).is_err(),
+                "{command} must reject a valued source-repair flag"
+            );
+        }
+        assert!(parse_cli_args(["repair", "--repair-from-source"]).is_err());
+        let mut programmatic = input;
+        programmatic.command = CliCommand::Recover;
+        programmatic.authority_repair_retrieval = None;
+        assert!(programmatic.validate_authority_selection().is_err());
+        let literal = parse_cli_args(["search", "--", "--repair-from-source"]).unwrap();
+        assert_eq!(literal.query.as_deref(), Some("--repair-from-source"));
+        assert!(!literal.authority_selection_requested());
+        let literal = parse_cli_args(["search", "--", "--repair-from-source=false"]).unwrap();
+        assert_eq!(literal.query.as_deref(), Some("--repair-from-source=false"));
+        assert!(!literal.authority_selection_requested());
     }
 
     #[test]

@@ -829,7 +829,7 @@ fsfs repair --authority-receipt ./damaged-current.json \
   --repair-retrieval exact --format json
 ```
 
-Repair authenticates the retained controls, source, and vectors; it preserves
+By default, repair authenticates the retained controls, source, and vectors; it preserves
 vector values and precision, the exact lexical image, and the existing tier
 topology and partial-quality membership. It publishes a new immutable generation
 with a higher authority sequence, leaving the original artifacts untouched.
@@ -843,11 +843,31 @@ them. Quality HNSW with an exact primary requires its own seed. Exact tiers
 reject graph seeds, and repair refuses a graph that would reuse the old ANN
 object address. Work and output paths must be fresh and disjoint from the root.
 
-The repair report identifies `source: "authenticated_retained_vectors"`,
+The default repair report identifies `source: "authenticated_retained_vectors"`,
 `vectors_reused: true`, and `model_inference: false`. Models can be absent and
-embedding inference deferred. Damaged source or vector images still refuse
-this operation. `fsfs recover` remains the command for reconciling the exact
-saved publication attempt when the outcome or delivery was interrupted.
+embedding inference deferred.
+
+If vector images are also damaged, explicitly rebuild embeddings from the
+authenticated retained source with the original matching installed models:
+
+```bash
+fsfs repair --repair-from-source --authority-receipt ./damaged-current.json \
+  --authority-work-dir ./source-repair-work \
+  --authority-output-receipt ./source-repaired-current.json \
+  --repair-retrieval exact --authority-max-source-bytes 16777216 --format json
+```
+
+Source repair preserves the producer identities and stored precision, document
+set, source checkpoint, topology, and exact partial-quality membership. It loads
+only the selected tiers, never acquires models, and requires inference to be
+enabled for those tiers. Source bytes, a 100,000-document limit, and a 16 MiB
+content limit per document are checked before model loading and staging. Missing models,
+identity drift, unauthenticated source, or partial coverage without an
+independent membership proof refuse repair without changing the authority.
+The report identifies `source: "authenticated_retained_source"` and
+`vectors_reused: false`; `model_inference` is true for a nonempty generation.
+`fsfs recover` remains the command for reconciling the exact saved publication
+attempt when the outcome or delivery was interrupted.
 
 To build a standalone quality-tier index, select a registered quality model in
 the configuration and run:
