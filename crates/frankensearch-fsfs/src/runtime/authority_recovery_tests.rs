@@ -1,12 +1,17 @@
-//! Recover genuine saved publication permits without publishing another
-//! generation, loading models, or substituting a subsequently observed head.
+//! Reconcile saved publication permits and repair damaged derived images while
+//! preserving immutable evidence, exact authority and retained readers.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 
-use frankensearch_core::generation::GenerationComponentRole;
+use frankensearch_core::generation::{
+    ActivationManifest, GenerationComponentRole, SourceCheckpointV1,
+};
 use frankensearch_index::generation_root::generation_reader::component_object_name_v1;
+use frankensearch_index::native_hnsw::HnswParams;
+use frankensearch_index::vector_cohort::{ExactVectorCohortV1, VectorCohortCoverage};
+use frankensearch_index::{Quantization, ValidatedFsviBytes};
 
 use crate::config::DegradationOverrideMode;
 use crate::output_schema::output_error_from;
@@ -494,6 +499,623 @@ fn authority_recovery_delivery_failure_preserves_each_proven_outcome_without_tra
             knowledge["current_authority"],
             serde_json::json!(successor.authority)
         );
+        assert_model_free(&fixture);
+    });
+}
+
+fn repair_runtime(fixture: &Fixture, label: &str) -> FsfsRuntime {
+    let mut runtime = recovery_runtime(fixture, &fixture.receipt_path);
+    runtime.cli_input = CliInput {
+        command: CliCommand::Repair,
+        authority_receipt: Some(fixture.receipt_path.clone()),
+        authority_work_dir: Some(fixture.parent.path().join(format!("{label}-work"))),
+        authority_output_receipt: Some(fixture.parent.path().join(format!("{label}.json"))),
+        authority_repair_retrieval: Some("hnsw".to_owned()),
+        authority_repair_hnsw_seed: Some(137),
+        format: OutputFormat::Json,
+        ..CliInput::default()
+    };
+    runtime.config.discovery.roots = vec![
+        fixture
+            .parent
+            .path()
+            .join("missing-original-source")
+            .display()
+            .to_string(),
+    ];
+    runtime
+}
+
+async fn repair_fixture(cx: &Cx, topology: Topology, precision: NativeBuildPrecision) -> Fixture {
+    let mut fixture = Fixture::new(cx, topology).await;
+    let previous = fixture.receipt.open(cx, IMAGE_BUDGET).unwrap();
+    let primary: Arc<dyn Embedder> = if matches!(topology, Topology::Quality) {
+        fixture.quality.clone()
+    } else {
+        fixture.fast.clone()
+    };
+    let retrieval = NativeBuildRetrieval::Hnsw {
+        params: HnswParams::default(),
+        seed: 97,
+    };
+    let mut builder = NativeIndexBuilder::new(
+        fixture.parent.path().join("repair-original-work"),
+        ArtifactGenerationIdentityV1::new(2, [2; 16]).unwrap(),
+        primary,
+    )
+    .unwrap()
+    .with_fast_storage(precision, retrieval)
+    .add_documents(documents("original"));
+    if matches!(topology, Topology::Full | Topology::Partial) {
+        builder = builder
+            .with_quality_embedder(fixture.quality.clone())
+            .unwrap()
+            .with_quality_storage(precision, retrieval)
+            .unwrap();
+    }
+    let checkpoint = previous.metadata().commit_range.clone();
+    let built = match topology {
+        Topology::Fast | Topology::Quality => {
+            builder
+                .build_exact_generation(
+                    cx,
+                    if matches!(topology, Topology::Quality) {
+                        EmbedderTierTag::Quality
+                    } else {
+                        EmbedderTierTag::Fast
+                    },
+                    checkpoint,
+                    IMAGE_BUDGET,
+                )
+                .await
+        }
+        Topology::Full => {
+            builder
+                .build_progressive_generation(cx, checkpoint, IMAGE_BUDGET)
+                .await
+        }
+        Topology::Partial => {
+            builder
+                .build_partial_quality_generation(
+                    cx,
+                    checkpoint,
+                    ["quality-leader".to_owned()],
+                    IMAGE_BUDGET,
+                )
+                .await
+        }
+    }
+    .unwrap();
+    fixture.receipt_path = fixture.parent.path().join("repair-original.json");
+    fixture.receipt = publish(
+        cx,
+        &fixture.root,
+        &fixture.root_path,
+        &fixture.receipt_path,
+        &built,
+        topology,
+        Some(&previous),
+        0x94,
+    );
+    // Neither the original producer work tree nor source files are a repair input.
+    fs::rename(
+        fixture.parent.path().join("repair-original-work"),
+        fixture.parent.path().join("retired-repair-work"),
+    )
+    .unwrap();
+    fixture.fast.reset();
+    fixture.quality.reset();
+    fixture
+}
+
+fn damage_repair_component(
+    fixture: &Fixture,
+    retained: &NativeGenerationSnapshot,
+    role: GenerationComponentRole,
+    missing: bool,
+) -> PathBuf {
+    let receipt = retained
+        .retained_snapshot()
+        .manifest()
+        .components()
+        .iter()
+        .find_map(|(candidate, receipt)| (candidate == role).then_some(receipt))
+        .unwrap();
+    let path = fixture
+        .root_path
+        .join(component_object_name_v1(role, receipt.sha256));
+    // Retain the original inode as evidence instead of deleting or truncating it.
+    fs::rename(
+        &path,
+        fixture.parent.path().join(format!("undamaged-{role:?}")),
+    )
+    .unwrap();
+    if !missing {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"damaged-repair-component-evidence")
+            .unwrap();
+        file.sync_all().unwrap();
+    }
+    path
+}
+
+fn repair_vector_owners(
+    cx: &Cx,
+    receipt: &NativeGenerationReceipt,
+    retained: &NativeGenerationSnapshot,
+) -> Vec<Arc<ValidatedFsviBytes>> {
+    let bytes = retained
+        .retained_snapshot()
+        .closure()
+        .bytes(GenerationComponentRole::Vector)
+        .unwrap();
+    let primary = receipt.binding().unwrap();
+    if let Some(quality) = receipt.quality_binding().unwrap() {
+        let cohort = ExactVectorCohortV1::admit_with_coverage(
+            cx,
+            bytes,
+            &primary,
+            &quality,
+            SourceCheckpointV1::derive(&retained.metadata().commit_range),
+            if receipt.quality_documents.is_some() {
+                VectorCohortCoverage::PartialQuality
+            } else {
+                VectorCohortCoverage::Complete
+            },
+            IMAGE_BUDGET,
+        )
+        .unwrap();
+        vec![Arc::clone(cohort.fast()), Arc::clone(cohort.quality())]
+    } else {
+        vec![Arc::new(
+            ValidatedFsviBytes::from_arc(bytes, &primary).unwrap(),
+        )]
+    }
+}
+
+async fn repair_search_results(
+    cx: &Cx,
+    fixture: &Fixture,
+    retained: &NativeGenerationSnapshot,
+    topology: Topology,
+) -> serde_json::Value {
+    let results = match topology {
+        Topology::Fast => {
+            retained
+                .search_text(cx, fixture.fast.as_ref(), "semantic-query", 4)
+                .await
+        }
+        Topology::Quality => {
+            retained
+                .search_quality_text(cx, fixture.quality.as_ref(), "semantic-query", 4)
+                .await
+        }
+        Topology::Full => {
+            retained
+                .search_refined_text(
+                    cx,
+                    fixture.fast.as_ref(),
+                    fixture.quality.as_ref(),
+                    "semantic-query",
+                    4,
+                )
+                .await
+        }
+        Topology::Partial => {
+            assert!(
+                retained
+                    .search_progressive_with_quality(
+                        cx,
+                        fixture.fast.as_ref(),
+                        fixture.quality.as_ref(),
+                        "semantic-query",
+                        4,
+                    )
+                    .is_err()
+            );
+            retained
+                .search_progressive_with_partial_quality(
+                    cx,
+                    fixture.fast.as_ref(),
+                    fixture.quality.as_ref(),
+                    "semantic-query",
+                    4,
+                )
+                .unwrap()
+                .collect()
+                .await
+        }
+    }
+    .unwrap();
+    assert_eq!(results.len(), 4);
+    if matches!(topology, Topology::Partial) {
+        for hit in &results {
+            assert_eq!(hit.quality_score.is_some(), hit.doc_id == "quality-leader");
+        }
+    }
+    serde_json::to_value(results).unwrap()
+}
+
+#[test]
+fn authority_repair_rebuilds_graphs_without_models_and_preserves_every_retained_topology() {
+    run_test_with_cx(|cx| async move {
+        for (topology, missing) in [
+            (Topology::Fast, false),
+            (Topology::Quality, true),
+            (Topology::Full, false),
+            (Topology::Partial, true),
+        ] {
+            let fixture = repair_fixture(&cx, topology, NativeBuildPrecision::F16).await;
+            let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+            let before_rows = repair_vector_owners(&cx, &fixture.receipt, &retained);
+            let source =
+                serde_json::to_value(retained.source_documents(&cx, IMAGE_BUDGET).unwrap())
+                    .unwrap();
+            let expected_hits = repair_search_results(&cx, &fixture, &retained, topology).await;
+            fixture.fast.reset();
+            fixture.quality.reset();
+            let receipt_bytes = fs::read(&fixture.receipt_path).unwrap();
+            let damaged =
+                damage_repair_component(&fixture, &retained, GenerationComponentRole::Ann, missing);
+            assert!(fixture.receipt.open(&cx, IMAGE_BUDGET).is_err());
+            let before = root_files(&fixture.root_path);
+            let mut runtime = repair_runtime(&fixture, "repaired");
+            runtime.config.search.fast_only = true;
+            runtime.config.pressure.quality_circuit_open = true;
+            runtime.config.pressure.degradation_override =
+                DegradationOverrideMode::ForceEmbedDeferred;
+            let mut output = Vec::new();
+            runtime
+                .run_authority_repair_with_writer(&cx, &mut output)
+                .await
+                .unwrap();
+            assert_model_free(&fixture);
+            let data = payload(&output);
+            assert_eq!(data["operation"], "repair");
+            assert_eq!(data["publication"], "committed");
+            assert_eq!(data["serving"], "activated");
+            assert_eq!(data["source"], "authenticated_retained_vectors");
+            assert_eq!(data["vectors_reused"], true);
+            assert_eq!(data["model_inference"], false);
+            assert_eq!(data["output_receipt_written"], true);
+            let next = NativeGenerationReceipt::read(
+                runtime.cli_input.authority_output_receipt.as_ref().unwrap(),
+            )
+            .unwrap();
+            let repaired = next.open(&cx, IMAGE_BUDGET).unwrap();
+            assert_eq!(repaired.topology(), retained.topology());
+            assert_eq!(next.identity, fixture.receipt.identity);
+            assert_eq!(next.quality_identity, fixture.receipt.quality_identity);
+            assert_eq!(next.quality_documents, fixture.receipt.quality_documents);
+            assert_eq!(next.documents, fixture.receipt.documents);
+            assert_eq!(
+                next.generation.sequence,
+                fixture.receipt.generation.sequence + 1
+            );
+            assert_eq!(
+                next.authority().unwrap().sequence,
+                fixture.receipt.authority().unwrap().sequence + 1
+            );
+            assert_eq!(
+                next.recovery_attempt().unwrap().expected,
+                retained.retained_snapshot().authority_pair()
+            );
+            assert_eq!(
+                repaired.metadata().commit_range,
+                retained.metadata().commit_range
+            );
+            let manifest = repaired.retained_snapshot().manifest();
+            let original = retained.retained_snapshot().manifest();
+            assert_eq!(
+                manifest.predecessor(),
+                Some(fixture.receipt.authority().unwrap())
+            );
+            assert_eq!(
+                manifest.document_set_sha256(),
+                original.document_set_sha256()
+            );
+            assert_eq!(
+                manifest.source_checkpoint_sha256(),
+                original.source_checkpoint_sha256()
+            );
+            assert_eq!(manifest.components().lexical, original.components().lexical);
+            assert_ne!(manifest.components().ann, original.components().ann);
+            let action = match manifest {
+                ActivationManifest::V1(manifest) => manifest.action,
+                ActivationManifest::V2(manifest) => manifest.action,
+            };
+            assert_eq!(action, GenerationAuthorityActionV1::Repair);
+            assert_eq!(
+                serde_json::to_value(repaired.source_documents(&cx, IMAGE_BUDGET).unwrap())
+                    .unwrap(),
+                source
+            );
+            let after_rows = repair_vector_owners(&cx, &next, &repaired);
+            assert_eq!(after_rows.len(), before_rows.len());
+            for (old, new) in before_rows.iter().zip(&after_rows) {
+                assert_eq!(old.quantization(), Quantization::F16);
+                assert_eq!(old.quantization(), new.quantization());
+                assert_eq!(old.record_count(), new.record_count());
+                for physical in 0..old.record_count() {
+                    let old = old.row(physical).unwrap();
+                    let new = new.row(physical).unwrap();
+                    assert_eq!(old.doc_id(), new.doc_id());
+                    assert_eq!(old.flags(), new.flags());
+                    assert_eq!(old.vector_bytes(), new.vector_bytes());
+                }
+            }
+            for (path, bytes) in before {
+                if path.file_name().unwrap() != "AUTHORITY" && path.file_name().unwrap() != "LOCK" {
+                    assert_eq!(fs::read(path).unwrap(), bytes);
+                }
+            }
+            assert_eq!(fs::read(&fixture.receipt_path).unwrap(), receipt_bytes);
+            if missing {
+                assert!(!damaged.exists());
+            } else {
+                assert_eq!(
+                    fs::read(damaged).unwrap(),
+                    b"damaged-repair-component-evidence"
+                );
+            }
+            assert_eq!(
+                repair_search_results(&cx, &fixture, &repaired, topology).await,
+                expected_hits
+            );
+            assert_eq!(
+                repair_search_results(&cx, &fixture, &retained, topology).await,
+                expected_hits
+            );
+        }
+    });
+}
+
+#[test]
+fn authority_repair_applies_independent_exact_and_hnsw_policies_to_retained_tiers() {
+    run_test_with_cx(|cx| async move {
+        for (topology, primary_graph, quality_graph) in [
+            (Topology::Fast, false, None),
+            (Topology::Quality, false, None),
+            (Topology::Full, false, Some(true)),
+            (Topology::Partial, true, Some(false)),
+        ] {
+            let fixture = repair_fixture(&cx, topology, NativeBuildPrecision::F32).await;
+            let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+            damage_repair_component(&fixture, &retained, GenerationComponentRole::Ann, false);
+            let mut runtime = repair_runtime(&fixture, "mixed-repair");
+            runtime.cli_input.authority_repair_retrieval =
+                Some(if primary_graph { "hnsw" } else { "exact" }.to_owned());
+            runtime.cli_input.authority_repair_hnsw_seed = primary_graph.then_some(137);
+            runtime.cli_input.authority_repair_quality_retrieval =
+                quality_graph.map(|graph| if graph { "hnsw" } else { "exact" }.to_owned());
+            runtime.cli_input.authority_repair_quality_hnsw_seed =
+                quality_graph.filter(|graph| *graph).map(|_| 139);
+            let mut output = Vec::new();
+            runtime
+                .run_authority_repair_with_writer(&cx, &mut output)
+                .await
+                .unwrap();
+            assert_model_free(&fixture);
+            let next = NativeGenerationReceipt::read(
+                runtime.cli_input.authority_output_receipt.as_ref().unwrap(),
+            )
+            .unwrap();
+            let repaired = next.open(&cx, IMAGE_BUDGET).unwrap();
+            assert_eq!(repaired.topology(), retained.topology());
+            let policy = |graph, seed| {
+                if graph {
+                    NativeBuildRetrieval::Hnsw {
+                        params: HnswParams::default(),
+                        seed,
+                    }
+                } else {
+                    NativeBuildRetrieval::Exact
+                }
+            };
+            assert_eq!(
+                repaired.retrieval_configuration(),
+                policy(primary_graph, 137)
+            );
+            assert_eq!(
+                repaired.quality_retrieval_configuration(),
+                quality_graph.map(|graph| policy(graph, 139)),
+            );
+            repair_search_results(&cx, &fixture, &repaired, topology).await;
+        }
+    });
+}
+
+fn assert_no_repair_outputs(runtime: &FsfsRuntime) {
+    assert!(
+        !runtime
+            .cli_input
+            .authority_work_dir
+            .as_ref()
+            .unwrap()
+            .exists()
+    );
+    assert!(
+        !runtime
+            .cli_input
+            .authority_output_receipt
+            .as_ref()
+            .unwrap()
+            .exists()
+    );
+}
+
+#[test]
+fn authority_repair_refuses_bounds_pause_and_cancellation_without_publishing() {
+    run_test_with_cx(|cx| async move {
+        let fixture = repair_fixture(&cx, Topology::Fast, NativeBuildPrecision::F32).await;
+        let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+        damage_repair_component(&fixture, &retained, GenerationComponentRole::Ann, false);
+        let before = root_files(&fixture.root_path);
+        for case in ["image-budget", "cancelled", "paused", "hard-pause"] {
+            let mut runtime = repair_runtime(&fixture, case);
+            match case {
+                "image-budget" => runtime.cli_input.authority_max_image_bytes = Some(1),
+                "cancelled" => cx.set_cancel_requested(true),
+                "paused" => {
+                    runtime.config.pressure.degradation_override =
+                        DegradationOverrideMode::ForcePaused;
+                }
+                "hard-pause" => runtime.config.pressure.hard_pause_requested = true,
+                _ => unreachable!(),
+            }
+            let mut output = Vec::new();
+            let result = runtime
+                .run_authority_repair_with_writer(&cx, &mut output)
+                .await;
+            cx.set_cancel_requested(false);
+            if case == "cancelled" {
+                assert!(matches!(result, Err(SearchError::Cancelled { .. })));
+            } else {
+                assert!(result.is_err(), "{case}");
+            }
+            assert!(output.is_empty(), "{case}");
+            assert_no_repair_outputs(&runtime);
+            assert_eq!(root_files(&fixture.root_path), before, "{case}");
+            assert_model_free(&fixture);
+        }
+    });
+}
+
+#[test]
+fn authority_repair_cannot_adopt_the_same_damaged_graph_object() {
+    run_test_with_cx(|cx| async move {
+        let fixture = repair_fixture(&cx, Topology::Full, NativeBuildPrecision::F16).await;
+        let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+        let damaged =
+            damage_repair_component(&fixture, &retained, GenerationComponentRole::Ann, false);
+        let before = root_files(&fixture.root_path);
+        let mut runtime = repair_runtime(&fixture, "same-address");
+        runtime.cli_input.authority_repair_hnsw_seed = Some(97);
+        let mut output = Vec::new();
+        assert!(
+            runtime
+                .run_authority_repair_with_writer(&cx, &mut output)
+                .await
+                .is_err()
+        );
+        assert!(output.is_empty());
+        assert!(
+            !runtime
+                .cli_input
+                .authority_output_receipt
+                .as_ref()
+                .unwrap()
+                .exists()
+        );
+        assert_eq!(root_files(&fixture.root_path), before);
+        assert_eq!(
+            fs::read(damaged).unwrap(),
+            b"damaged-repair-component-evidence"
+        );
+        assert_model_free(&fixture);
+    });
+}
+
+#[test]
+fn authority_repair_refuses_damaged_vectors_or_source_without_model_fallback() {
+    run_test_with_cx(|cx| async move {
+        for role in [
+            GenerationComponentRole::Vector,
+            GenerationComponentRole::Lexical,
+            GenerationComponentRole::Metadata,
+        ] {
+            let fixture = repair_fixture(&cx, Topology::Partial, NativeBuildPrecision::F16).await;
+            let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+            damage_repair_component(&fixture, &retained, GenerationComponentRole::Ann, false);
+            damage_repair_component(&fixture, &retained, role, false);
+            let before = root_files(&fixture.root_path);
+            let runtime = repair_runtime(&fixture, "damaged-input");
+            let mut output = Vec::new();
+            assert!(
+                runtime
+                    .run_authority_repair_with_writer(&cx, &mut output)
+                    .await
+                    .is_err()
+            );
+            assert!(output.is_empty());
+            assert_no_repair_outputs(&runtime);
+            assert_eq!(root_files(&fixture.root_path), before);
+            assert_model_free(&fixture);
+        }
+    });
+}
+
+#[test]
+fn authority_repair_never_rebases_a_stale_receipt_onto_a_new_authority() {
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Fast).await;
+        let original = fs::read(&fixture.receipt_path).unwrap();
+        let successor = publish_successor(&cx, &fixture).await;
+        let before = root_files(&fixture.root_path);
+        let runtime = repair_runtime(&fixture, "stale-repair");
+        let mut output = Vec::new();
+        assert!(
+            runtime
+                .run_authority_repair_with_writer(&cx, &mut output)
+                .await
+                .is_err()
+        );
+        assert!(output.is_empty());
+        assert_no_repair_outputs(&runtime);
+        assert_eq!(root_files(&fixture.root_path), before);
+        assert_eq!(fs::read(&fixture.receipt_path).unwrap(), original);
+        let current = successor.open(&cx, IMAGE_BUDGET).unwrap();
+        for document in current.source_documents(&cx, IMAGE_BUDGET).unwrap() {
+            assert_eq!(document.metadata["version"], "successor");
+        }
+        assert_model_free(&fixture);
+    });
+}
+
+#[test]
+fn authority_repair_lost_delivery_keeps_the_committed_attempt_recoverable() {
+    run_test_with_cx(|cx| async move {
+        let fixture = repair_fixture(&cx, Topology::Partial, NativeBuildPrecision::F16).await;
+        let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
+        damage_repair_component(&fixture, &retained, GenerationComponentRole::Ann, false);
+        let runtime = repair_runtime(&fixture, "delivery-lost");
+        let error = runtime
+            .run_authority_repair_with_writer(&cx, &mut BrokenOutput)
+            .await
+            .unwrap_err();
+        let rendered = output_error_from(&error);
+        let knowledge = rendered.authority_publication.as_ref().unwrap();
+        assert_eq!(knowledge["operation"], "repair");
+        assert_eq!(knowledge["publication"], "committed");
+        assert_eq!(knowledge["serving"], "activated");
+        assert_eq!(knowledge["reason"], "result_delivery_failed");
+        let path = runtime.cli_input.authority_output_receipt.as_ref().unwrap();
+        assert_eq!(knowledge["receipt"], serde_json::json!(path));
+        let next = NativeGenerationReceipt::read(path).unwrap();
+        next.open(&cx, IMAGE_BUDGET).unwrap();
+        assert_eq!(knowledge["authority"], serde_json::json!(next.authority));
+        assert!(
+            !serde_json::to_string(&rendered)
+                .unwrap()
+                .contains("private-recovery-output-transport-detail")
+        );
+        let before = root_files(&fixture.root_path);
+        let saved = fs::read(path).unwrap();
+        let mut output = Vec::new();
+        recovery_runtime(&fixture, path)
+            .run_authority_recover_with_writer(&cx, &mut output)
+            .unwrap();
+        let recovered = payload(&output);
+        assert_eq!(recovered["publication"], "committed");
+        assert_eq!(recovered["serving"], "activated");
+        assert_exact_attempt(&recovered, &next);
+        assert_eq!(root_files(&fixture.root_path), before);
+        assert_eq!(fs::read(path).unwrap(), saved);
         assert_model_free(&fixture);
     });
 }

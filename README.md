@@ -818,6 +818,37 @@ It refuses concurrent publication without rebasing; failed inference or
 cancellation preserves the current authority. This native receipt operation
 does not accept `--index-dir` or source/discovery flags.
 
+Native authorities can also recover from missing or damaged ANN artifacts
+without loading models or recomputing embeddings. Select the current trusted
+receipt and the retrieval policy for the new generation explicitly:
+
+```bash
+fsfs repair --authority-receipt ./damaged-current.json \
+  --authority-work-dir ./repair-work \
+  --authority-output-receipt ./repaired-current.json \
+  --repair-retrieval exact --format json
+```
+
+Repair authenticates the retained controls, source, and vectors; it preserves
+vector values and precision, the exact lexical image, and the existing tier
+topology and partial-quality membership. It publishes a new immutable generation
+with a higher authority sequence, leaving the original artifacts untouched.
+The returned receipt supports ordinary searches and mutations. A stale receipt
+or competing publisher is refused without rebasing.
+
+To rebuild HNSW, use `--repair-retrieval hnsw --repair-hnsw-seed N`; graph
+parameters use their defaults. A second quality tier inherits this policy and
+seed unless `--repair-quality-retrieval` or `--repair-quality-hnsw-seed` overrides
+them. Quality HNSW with an exact primary requires its own seed. Exact tiers
+reject graph seeds, and repair refuses a graph that would reuse the old ANN
+object address. Work and output paths must be fresh and disjoint from the root.
+
+The repair report identifies `source: "authenticated_retained_vectors"`,
+`vectors_reused: true`, and `model_inference: false`. Models can be absent and
+embedding inference deferred. Damaged source or vector images still refuse
+this operation. `fsfs recover` remains the command for reconciling the exact
+saved publication attempt when the outcome or delivery was interrupted.
+
 To build a standalone quality-tier index, select a registered quality model in
 the configuration and run:
 

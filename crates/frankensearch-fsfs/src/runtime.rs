@@ -9242,6 +9242,7 @@ impl FsfsRuntime {
                         | CliCommand::Status
                         | CliCommand::Doctor
                         | CliCommand::Recover
+                        | CliCommand::Repair
                         | CliCommand::Rollback
                         | CliCommand::Explain
                         | CliCommand::AppendBatch
@@ -31067,6 +31068,7 @@ Commands:
   fetch --authority-receipt PATH --doc-id ID  Read a retained document window
   tui [--quality-only]      Search interactively; quality-only uses its independent tier
   recover [options]         Inspect, prepare, restore or repair a receipted generation (see recover --help)
+  repair [options]          Rebuild native derived artifacts from authenticated retained vectors
   rollback [options]        Restore an authenticated native ancestor under a new authority sequence
   update [--check]          Check/apply binary updates
   completions <shell>       Generate shell completions
@@ -31087,7 +31089,7 @@ Search flags: --limit/-l <n|all> --filter \"lang:rust glob:src/** -path:generate
               --generation ID --manifest-sha256 HASH --index-dir STORE searches an exact retained generation locally.
               Copy both values from one trusted publication receipt. The same selectors support the follow-up explain command.
               --previous --index-dir STORE searches the most recent distinct predecessor; also supported by explain.
-              --authority-receipt PATH selects one trusted native fixed-authority generation for search, status, doctor, append-batch, delete, export, fetch, recover or rollback.
+              --authority-receipt PATH selects one trusted native fixed-authority generation for search, status, doctor, append-batch, delete, export, fetch, recover, repair or rollback.
               Add --authority-current-receipt HEAD to read an authenticated ancestor with search, status, doctor, export or fetch.
               Authority status verifies component admission; doctor also validates every retained source document without loading models.
               --authority-mode lexical|source-only|fast|quality|full|partial selects its query tier; default follows the receipt (partial defaults to fast).
@@ -31127,6 +31129,15 @@ Native recover: recover --authority-receipt RECEIPT [--authority-max-image-bytes
                 Reconciles that exact saved publication attempt without rebuilding, republishing or loading models.
                 Reports committed, not_committed or unknown separately from reader admission; a superseded attempt never activates a newer reader.
                 Unknown outcomes and admission failures preserve error.authority_publication and the receipt for a later explicit recovery.
+Native repair: repair --authority-receipt CURRENT --authority-work-dir NEW_DIR --authority-output-receipt NEW
+               --repair-retrieval exact|hnsw selects the repaired primary retrieval policy explicitly.
+               --repair-quality-retrieval exact|hnsw overrides the policy inherited by a second quality tier.
+               HNSW requires --repair-hnsw-seed N; --repair-quality-hnsw-seed N can override the inherited quality graph seed.
+               Quality HNSW with an exact primary requires its own seed. Exact tiers reject graph seeds.
+               Reuses authenticated vector values and exact lexical bytes without model loading or source-body export.
+               HNSW uses default graph parameters and must produce a new ANN object address; an unchanged graph is refused.
+               Publishes a higher-sequence Repair generation against the exact current authority; stale receipts never rebase.
+               Current controls, source and vectors must authenticate. Work/output paths must be new and outside the root.
 Native rollback: rollback --authority-receipt CURRENT --authority-target-receipt ANCESTOR --authority-output-receipt NEW
                  Restores authenticated retained components without loading models; the new authority sequence is greater than the current one.
                  The target must belong to the exact current ancestry. Existing readers, source checkpoints and component identities remain intact.
@@ -31164,7 +31175,7 @@ pub(crate) const fn completion_script(shell: CompletionShell) -> &'static str {
         CompletionShell::Bash => {
             r#"_fsfs_complete() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
-    local choices="search serve index watch explain status flush config download-models download doctor recover rollback update completions uninstall help tui version append-batch delete export fetch compact daemon --upgrade-reuse"
+    local choices="search serve index watch explain status flush config download-models download doctor recover repair rollback update completions uninstall help tui version append-batch delete export fetch compact daemon --upgrade-reuse"
     if (( COMP_CWORD > 0 )) && [[ "${COMP_WORDS[COMP_CWORD-1]}" == "--upgrade-reuse" ]]; then
         choices="same-executable compatible-contract"
     fi
@@ -31173,10 +31184,10 @@ pub(crate) const fn completion_script(shell: CompletionShell) -> &'static str {
 complete -F _fsfs_complete fsfs"#
         }
         CompletionShell::Zsh => {
-            r#"compdef '_arguments "1: :((search serve index watch explain status flush config download-models download doctor recover rollback update completions uninstall help tui version append-batch delete export fetch compact daemon))" "--upgrade-reuse[Executable upgrade reuse policy]:policy:(same-executable compatible-contract)"' fsfs"#
+            r#"compdef '_arguments "1: :((search serve index watch explain status flush config download-models download doctor recover repair rollback update completions uninstall help tui version append-batch delete export fetch compact daemon))" "--upgrade-reuse[Executable upgrade reuse policy]:policy:(same-executable compatible-contract)"' fsfs"#
         }
         CompletionShell::Fish => {
-            r#"complete -c fsfs -f -a "search serve index watch explain status flush config download-models download doctor recover rollback update completions uninstall help tui version append-batch delete export fetch compact daemon"
+            r#"complete -c fsfs -f -a "search serve index watch explain status flush config download-models download doctor recover repair rollback update completions uninstall help tui version append-batch delete export fetch compact daemon"
 complete -c fsfs -l upgrade-reuse -x -a "same-executable compatible-contract" -d "Executable upgrade reuse policy""#
         }
         CompletionShell::PowerShell => {
@@ -31186,7 +31197,7 @@ complete -c fsfs -l upgrade-reuse -x -a "same-executable compatible-contract" -d
     $choices = if ($previous -and $previous.Extent.Text -eq '--upgrade-reuse') {
         'same-executable','compatible-contract'
     } else {
-        'search','serve','index','watch','explain','status','flush','config','download-models','download','doctor','recover','rollback','update','completions','uninstall','help','tui','version','append-batch','delete','export','fetch','compact','daemon','--upgrade-reuse'
+        'search','serve','index','watch','explain','status','flush','config','download-models','download','doctor','recover','repair','rollback','update','completions','uninstall','help','tui','version','append-batch','delete','export','fetch','compact','daemon','--upgrade-reuse'
     }
     $choices | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)

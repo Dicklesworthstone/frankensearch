@@ -291,6 +291,7 @@ impl FsfsRuntime {
             CliCommand::AppendBatch => self.run_authority_append(cx).await,
             CliCommand::Delete => self.run_authority_delete(cx).await,
             CliCommand::Recover => self.run_authority_recover(cx),
+            CliCommand::Repair => self.run_authority_repair(cx).await,
             CliCommand::Rollback => self.run_authority_rollback(cx),
             CliCommand::Export => {
                 self.run_authority_export_with_writer(cx, &mut io::stdout())

@@ -371,6 +371,7 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
                 | CliCommand::Export
                 | CliCommand::Fetch
                 | CliCommand::Recover
+                | CliCommand::Repair
                 | CliCommand::Rollback
         );
     if source_recovery_requested && !runtime_cli_input.acquire_models {
@@ -435,6 +436,7 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
                 | CliCommand::Status
                 | CliCommand::Doctor
                 | CliCommand::Recover
+                | CliCommand::Repair
                 | CliCommand::Rollback
                 | CliCommand::Explain
                 | CliCommand::Watch
@@ -1002,6 +1004,7 @@ const fn cli_command_name(command: CliCommand) -> &'static str {
         CliCommand::Download => "download-models",
         CliCommand::Doctor => "doctor",
         CliCommand::Recover => "recover",
+        CliCommand::Repair => "repair",
         CliCommand::Rollback => "rollback",
         CliCommand::Update => "update",
         CliCommand::Completions => "completions",

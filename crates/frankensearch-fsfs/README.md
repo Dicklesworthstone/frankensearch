@@ -412,6 +412,46 @@ consent and produces an empty fast-only generation. Ordinary upserts do not
 accept the coverage-transition flag, and replacement does not expand quality
 coverage or change either producer identity.
 
+### Repair native derived artifacts
+
+Repair missing or damaged ANN images from authenticated retained vectors without
+models, source-directory access, document-body export, or embedding inference:
+
+```bash
+fsfs repair --authority-receipt /data/receipts/damaged.json \
+  --authority-work-dir /data/repair-work \
+  --authority-output-receipt /data/receipts/repaired.json \
+  --repair-retrieval exact --format json
+```
+
+The current controls, retained source, and vectors must still authenticate.
+Repair preserves stored vector values and precision, exact lexical bytes,
+source checkpoint, and the fast-only, quality-only, full, or partial topology.
+Partial-quality repair preserves the exact covered document IDs. A fully admitted
+new generation is published with a higher authority sequence and `Repair` action;
+the damaged artifacts remain untouched. Existing readers keep their snapshot.
+
+Retrieval is explicit: `--repair-retrieval exact` chooses exact search, while
+`--repair-retrieval hnsw --repair-hnsw-seed N` rebuilds a graph with default
+parameters and the given seed. A second quality tier inherits the primary policy
+and seed. Override it with `--repair-quality-retrieval exact|hnsw` and, for an
+independent HNSW seed, `--repair-quality-hnsw-seed N`. Quality HNSW with an exact
+primary needs its own seed. Exact tiers reject seeds, and single-tier generations
+reject quality-policy overrides. An unchanged ANN object address is refused;
+choose another seed or exact retrieval instead of reusing a damaged graph.
+
+Work and output destinations must be new, disjoint paths outside the root.
+`--authority-max-image-bytes` bounds admitted and rebuilt components. This mode
+does not accept source byte budgets, source mutations, model acquisition, or
+historical selection. Embedding-deferred and quality-disabled configurations
+remain usable because models are never loaded; forced pause prevents repair.
+
+The output includes `source: "authenticated_retained_vectors"`,
+`vectors_reused: true`, `model_inference: false`, topology, retrieval policies,
+and the durable successor receipt. Stale or competing authorities never rebase.
+If publication delivery fails, use the reported receipt with `fsfs recover`
+to reconcile the exact saved attempt before retrying.
+
 ### Delete retained documents
 
 Deletion uses literal retained document IDs. `--prefix` applies case-sensitive

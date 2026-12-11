@@ -136,6 +136,8 @@ pub enum CliCommand {
     Doctor,
     /// Reconcile one saved native-authority publication attempt without republishing.
     Recover,
+    /// Rebuild derived images and publish a new immutable native authority.
+    Repair,
     /// Publish an authenticated retained native generation as a new authority.
     Rollback,
     /// Self-update the fsfs binary.
@@ -180,6 +182,7 @@ impl CliCommand {
         "download-models",
         "doctor",
         "recover",
+        "repair",
         "rollback",
         "update",
         "completions",
@@ -254,6 +257,14 @@ pub struct CliInput {
     pub authority_allow_coverage_transition: bool,
     /// Explicitly permit rollback from intact current controls with damaged component images.
     pub authority_allow_damaged_current: bool,
+    /// Explicit retrieval policy for the primary tier of a native repair.
+    pub authority_repair_retrieval: Option<String>,
+    /// Independent repaired quality retrieval policy; absent inherits the primary policy.
+    pub authority_repair_quality_retrieval: Option<String>,
+    /// Explicit deterministic graph seed for primary HNSW repair.
+    pub authority_repair_hnsw_seed: Option<u64>,
+    /// Optional independent quality HNSW seed; absent inherits the primary seed.
+    pub authority_repair_quality_hnsw_seed: Option<u64>,
     /// Explicitly rebuild a complete store from these sources before searching.
     /// Models must already be available unless acquisition is explicitly requested.
     pub recover_source: Option<PathBuf>,
@@ -374,7 +385,11 @@ impl CliInput {
     pub(crate) fn authority_selection_requested(&self) -> bool {
         matches!(
             self.command,
-            CliCommand::Recover | CliCommand::Rollback | CliCommand::Export | CliCommand::Fetch
+            CliCommand::Recover
+                | CliCommand::Repair
+                | CliCommand::Rollback
+                | CliCommand::Export
+                | CliCommand::Fetch
         ) || self.authority_receipt.is_some()
             || self.complete_fast
             || self.authority_current_receipt.is_some()
@@ -392,9 +407,11 @@ impl CliInput {
             || self.authority_mutations
             || self.authority_allow_coverage_transition
             || self.authority_allow_damaged_current
+            || self.authority_repair_options_requested()
     }
 
     pub(crate) fn validate_authority_selection(&self) -> SearchResult<()> {
+        self.validate_authority_repair_options()?;
         if !self.authority_selection_requested() {
             return Ok(());
         }
@@ -433,13 +450,14 @@ impl CliInput {
                     | CliCommand::Delete
                     | CliCommand::AppendBatch
                     | CliCommand::Recover
+                    | CliCommand::Repair
                     | CliCommand::Rollback
                     | CliCommand::Export
                     | CliCommand::Fetch
             )
         {
             Some(
-                "--authority-receipt supports search, status, doctor, append-batch, delete, export, fetch, recover, rollback and index with --complete-quality or --complete-fast; source indexing, explain, watch, serve and daemon commands are not supported",
+                "--authority-receipt supports search, status, doctor, append-batch, delete, export, fetch, recover, repair, rollback and index with --complete-quality or --complete-fast; source indexing, explain, watch, serve and daemon commands are not supported",
             )
         } else if tier_completion
             && (self.authority_work_dir.is_none() || self.authority_output_receipt.is_none())
@@ -537,21 +555,48 @@ impl CliInput {
             Some(
                 "authority recover reconciles one saved publication attempt; query, ranking, filtering and streaming options are not applicable",
             )
+        } else if self.command == CliCommand::Repair
+            && (self.authority_work_dir.is_none() || self.authority_output_receipt.is_none())
+        {
+            Some(
+                "authority repair requires --authority-work-dir PATH and --authority-output-receipt PATH",
+            )
+        } else if self.command == CliCommand::Repair && self.authority_current_receipt.is_some() {
+            Some(
+                "authority repair requires the current receipt directly; retained history cannot authorize repair",
+            )
+        } else if self.command == CliCommand::Repair && self.authority_source_high.is_some() {
+            Some("authority repair preserves the source checkpoint; omit --authority-source-high")
+        } else if self.command == CliCommand::Repair && self.authority_max_source_bytes.is_some() {
+            Some(
+                "retained-vector repair does not hydrate source bodies; omit --authority-max-source-bytes",
+            )
+        } else if self.command == CliCommand::Repair && search_options_requested {
+            Some(
+                "authority repair rebuilds retained artifacts; query, ranking, filtering and streaming options are not applicable",
+            )
+        } else if self.command == CliCommand::Repair && self.overrides.offline == Some(false) {
+            Some("authority repair is local; omit --online")
         } else if !matches!(
             self.command,
-            CliCommand::Delete | CliCommand::AppendBatch | CliCommand::Rollback
+            CliCommand::Delete
+                | CliCommand::AppendBatch
+                | CliCommand::Rollback
+                | CliCommand::Repair
         ) && !tier_completion
             && self.authority_output_receipt.is_some()
         {
             Some(
-                "--authority-output-receipt requires an authority append-batch, delete, rollback or tier completion operation",
+                "--authority-output-receipt requires an authority append-batch, delete, rollback, repair or tier completion operation",
             )
-        } else if !matches!(self.command, CliCommand::Delete | CliCommand::AppendBatch)
-            && !tier_completion
+        } else if !matches!(
+            self.command,
+            CliCommand::Delete | CliCommand::AppendBatch | CliCommand::Repair
+        ) && !tier_completion
             && build_options_requested
         {
             Some(
-                "authority work directory options require append-batch, delete or tier completion; source checkpoint options require append-batch or delete",
+                "authority work directory options require append-batch, delete, repair or tier completion; source checkpoint options require append-batch or delete",
             )
         } else if self.authority_allow_coverage_transition
             && !(self.command == CliCommand::Delete
@@ -709,6 +754,50 @@ impl CliInput {
             return Err(SearchError::InvalidConfig {
                 field: "cli.authority_receipt".into(),
                 value: self.authority_mode.clone().unwrap_or_default(),
+                reason: reason.into(),
+            });
+        }
+        Ok(())
+    }
+
+    const fn authority_repair_options_requested(&self) -> bool {
+        self.authority_repair_retrieval.is_some()
+            || self.authority_repair_quality_retrieval.is_some()
+            || self.authority_repair_hnsw_seed.is_some()
+            || self.authority_repair_quality_hnsw_seed.is_some()
+    }
+
+    fn validate_authority_repair_options(&self) -> SearchResult<()> {
+        let primary = self.authority_repair_retrieval.as_deref();
+        let quality = self
+            .authority_repair_quality_retrieval
+            .as_deref()
+            .or(primary);
+        let reason = if self.command != CliCommand::Repair {
+            self.authority_repair_options_requested()
+                .then_some("repair retrieval and seed options require the repair command")
+        } else if !matches!(primary, Some("exact" | "hnsw")) {
+            Some("repair requires explicit --repair-retrieval exact|hnsw")
+        } else if !matches!(quality, Some("exact" | "hnsw")) {
+            Some("--repair-quality-retrieval expects exact|hnsw")
+        } else if primary == Some("hnsw") && self.authority_repair_hnsw_seed.is_none() {
+            Some("primary HNSW repair requires --repair-hnsw-seed N")
+        } else if primary == Some("exact") && self.authority_repair_hnsw_seed.is_some() {
+            Some("--repair-hnsw-seed requires primary HNSW retrieval")
+        } else if quality == Some("exact") && self.authority_repair_quality_hnsw_seed.is_some() {
+            Some("--repair-quality-hnsw-seed requires quality HNSW retrieval")
+        } else if quality == Some("hnsw")
+            && self.authority_repair_quality_hnsw_seed.is_none()
+            && self.authority_repair_hnsw_seed.is_none()
+        {
+            Some("quality HNSW repair with an exact primary requires --repair-quality-hnsw-seed N")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(SearchError::InvalidConfig {
+                field: "cli.authority_repair".into(),
+                value: primary.unwrap_or_default().into(),
                 reason: reason.into(),
             });
         }
@@ -1617,6 +1706,7 @@ where
                 let strict_path_value = matches!(
                     command,
                     CliCommand::Recover
+                        | CliCommand::Repair
                         | CliCommand::Rollback
                         | CliCommand::AppendBatch
                         | CliCommand::Export
@@ -1630,7 +1720,9 @@ where
                             && value
                                 .split_once('=')
                                 .is_some_and(|(key, _)| is_known_cli_flag(key)))
-                        || (strict_path_value && value.starts_with("--authority-")))
+                        || (strict_path_value
+                            && (value.starts_with("--authority-")
+                                || value.starts_with("--repair-"))))
                 {
                     return Err(SearchError::InvalidConfig {
                         field: "cli.authority_receipt".into(),
@@ -1748,6 +1840,45 @@ where
                         field: "cli.authority_mode".into(),
                         value: flag.into(),
                         reason: "supply --authority-mode only once".into(),
+                    });
+                }
+                idx += 2;
+            }
+            "--repair-retrieval" | "--repair-quality-retrieval" => {
+                let value = expect_value(&tokens, idx, flag)?;
+                let field = if flag == "--repair-retrieval" {
+                    &mut input.authority_repair_retrieval
+                } else {
+                    &mut input.authority_repair_quality_retrieval
+                };
+                if field.replace(value.to_owned()).is_some() {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.authority_repair".into(),
+                        value: flag.into(),
+                        reason: "supply each repair retrieval policy only once".into(),
+                    });
+                }
+                idx += 2;
+            }
+            "--repair-hnsw-seed" | "--repair-quality-hnsw-seed" => {
+                let value = expect_value(&tokens, idx, flag)?;
+                let seed = value
+                    .parse::<u64>()
+                    .map_err(|_| SearchError::InvalidConfig {
+                        field: "cli.authority_repair".into(),
+                        value: value.into(),
+                        reason: format!("{flag} requires a non-negative 64-bit integer"),
+                    })?;
+                let field = if flag == "--repair-hnsw-seed" {
+                    &mut input.authority_repair_hnsw_seed
+                } else {
+                    &mut input.authority_repair_quality_hnsw_seed
+                };
+                if field.replace(seed).is_some() {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.authority_repair".into(),
+                        value: flag.into(),
+                        reason: "supply each repair graph seed only once".into(),
                     });
                 }
                 idx += 2;
@@ -2019,6 +2150,7 @@ fn parse_command(token: &str) -> SearchResult<CliCommand> {
         "download-models" | "download" | "dl" => Ok(CliCommand::Download),
         "doctor" | "doc" => Ok(CliCommand::Doctor),
         "recover" => Ok(CliCommand::Recover),
+        "repair" => Ok(CliCommand::Repair),
         "rollback" => Ok(CliCommand::Rollback),
         "update" | "up" => Ok(CliCommand::Update),
         "completions" | "comp" => Ok(CliCommand::Completions),
@@ -2308,6 +2440,10 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--include-metadata"
                 | "--authority-allow-coverage-transition"
                 | "--authority-allow-damaged-current"
+                | "--repair-retrieval"
+                | "--repair-quality-retrieval"
+                | "--repair-hnsw-seed"
+                | "--repair-quality-hnsw-seed"
                 | "--generation"
                 | "--previous"
                 | "--manifest-sha256"
@@ -2731,6 +2867,195 @@ mod tests {
         assert!(deletion.validate_authority_selection().is_err());
         input.authority_receipt = Some(PathBuf::new());
         assert!(input.validate_authority_selection().is_err());
+    }
+
+    fn authority_repair_arguments() -> Vec<&'static str> {
+        vec![
+            "repair",
+            "--authority-receipt=damaged.json",
+            "--authority-work-dir=repair-work",
+            "--authority-output-receipt=repaired.json",
+            "--repair-retrieval=exact",
+        ]
+    }
+
+    #[test]
+    fn authority_repair_accepts_explicit_independent_retrieval_and_seeds() {
+        for format in ["table", "json", "jsonl", "toon", "csv"] {
+            let mut arguments = authority_repair_arguments();
+            arguments.extend([
+                "--format",
+                format,
+                "--offline",
+                "--authority-max-image-bytes=1048576",
+            ]);
+            let input = parse_cli_args(arguments).expect("model-free native repair");
+            assert_eq!(input.command, CliCommand::Repair);
+            assert!(input.authority_selection_requested());
+            assert_eq!(input.authority_repair_retrieval.as_deref(), Some("exact"));
+            assert_eq!(
+                input.authority_work_dir.as_deref(),
+                Some(Path::new("repair-work"))
+            );
+            assert_eq!(
+                input.authority_output_receipt.as_deref(),
+                Some(Path::new("repaired.json"))
+            );
+            assert!(input.authority_repair_hnsw_seed.is_none());
+            assert!(input.authority_repair_quality_hnsw_seed.is_none());
+            assert!(!input.daemon);
+        }
+        for extra in [
+            vec!["--repair-retrieval=hnsw", "--repair-hnsw-seed=0"],
+            vec![
+                "--repair-retrieval=hnsw",
+                "--repair-hnsw-seed",
+                "18446744073709551615",
+                "--repair-quality-retrieval=exact",
+            ],
+            vec![
+                "--repair-retrieval=hnsw",
+                "--repair-hnsw-seed=12",
+                "--repair-quality-hnsw-seed=34",
+            ],
+            vec![
+                "--repair-retrieval=exact",
+                "--repair-quality-retrieval=hnsw",
+                "--repair-quality-hnsw-seed=56",
+            ],
+        ] {
+            let mut arguments = authority_repair_arguments();
+            arguments.pop();
+            arguments.extend(extra);
+            let input = parse_cli_args(arguments.clone()).expect("explicit repair graph policy");
+            input.validate_authority_selection().unwrap();
+        }
+    }
+
+    #[test]
+    fn authority_repair_rejects_missing_conflicting_and_ignored_options() {
+        for omitted in [
+            "--authority-receipt=damaged.json",
+            "--authority-work-dir=repair-work",
+            "--authority-output-receipt=repaired.json",
+            "--repair-retrieval=exact",
+        ] {
+            let arguments: Vec<_> = authority_repair_arguments()
+                .into_iter()
+                .filter(|argument| *argument != omitted)
+                .collect();
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        for extra in [
+            vec!["--authority-current-receipt=history.json"],
+            vec!["--authority-target-receipt=ancestor.json"],
+            vec!["--authority-source-high=9"],
+            vec!["--authority-max-source-bytes=4096"],
+            vec!["--authority-max-image-bytes=0"],
+            vec!["--authority-mode=fast"],
+            vec!["--authority-allow-damaged-current"],
+            vec!["--authority-allow-coverage-transition"],
+            vec!["--authority-replace-source"],
+            vec!["--authority-mutations"],
+            vec!["--repair-retrieval=exact"],
+            vec!["--repair-hnsw-seed=1"],
+            vec!["--repair-quality-hnsw-seed=1"],
+            vec!["--repair-quality-retrieval=hnsw"],
+            vec!["--repair-quality-retrieval=invalid"],
+            vec![
+                "--repair-quality-retrieval=exact",
+                "--repair-quality-retrieval=exact",
+            ],
+            vec!["--index-dir=legacy"],
+            vec!["--previous"],
+            vec!["--file=input.jsonl"],
+            vec!["--filter=path:src"],
+            vec!["--limit=10"],
+            vec!["--stream", "--format=jsonl"],
+            vec!["--rerank"],
+            vec!["--explain"],
+            vec!["--ranking-priors"],
+            vec!["--quality-only"],
+            vec!["--fast-only"],
+            vec!["--watch"],
+            vec!["--watch-mode"],
+            vec!["--full"],
+            vec!["--complete-quality"],
+            vec!["--complete-fast"],
+            vec!["--max-new-quality-documents=1"],
+            vec!["--recover-source=sources"],
+            vec!["--acquire-models"],
+            vec!["--online"],
+            vec!["--daemon"],
+            vec!["source-path"],
+        ] {
+            let mut arguments = authority_repair_arguments();
+            arguments.extend(extra);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        for extra in [
+            vec!["--repair-retrieval=invalid"],
+            vec!["--repair-retrieval=hnsw"],
+            vec!["--repair-retrieval=hnsw", "--repair-hnsw-seed=-1"],
+            vec!["--repair-retrieval=hnsw", "--repair-hnsw-seed=1.5"],
+            vec![
+                "--repair-retrieval=hnsw",
+                "--repair-hnsw-seed=18446744073709551616",
+            ],
+            vec![
+                "--repair-retrieval=hnsw",
+                "--repair-hnsw-seed=1",
+                "--repair-hnsw-seed=2",
+            ],
+            vec![
+                "--repair-retrieval=hnsw",
+                "--repair-hnsw-seed=1",
+                "--repair-quality-hnsw-seed=2",
+                "--repair-quality-hnsw-seed=3",
+            ],
+            vec![
+                "--repair-retrieval=hnsw",
+                "--repair-hnsw-seed=1",
+                "--repair-quality-retrieval=exact",
+                "--repair-quality-hnsw-seed=2",
+            ],
+            vec!["--repair-retrieval"],
+            vec!["--repair-retrieval=hnsw", "--repair-hnsw-seed"],
+        ] {
+            let mut arguments = authority_repair_arguments();
+            arguments.pop();
+            arguments.extend(extra);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn authority_repair_cannot_be_silently_routed_to_another_operation() {
+        for command in CliCommand::ALL_NAMES {
+            if *command == "repair" || *command == "help" {
+                continue;
+            }
+            let mut arguments = authority_repair_arguments();
+            arguments[0] = command;
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        let mut input = parse_cli_args(authority_repair_arguments()).unwrap();
+        input.command = CliCommand::Recover;
+        assert!(input.validate_authority_selection().is_err());
+        input.command = CliCommand::Repair;
+        input.authority_repair_retrieval = None;
+        assert!(input.validate_authority_selection().is_err());
+        input.authority_repair_retrieval = Some("hnsw".into());
+        assert!(input.validate_authority_selection().is_err());
+        input.authority_repair_hnsw_seed = Some(0);
+        input.validate_authority_selection().unwrap();
+        input.authority_receipt = None;
+        assert!(input.authority_selection_requested());
+        assert!(input.validate_authority_selection().is_err());
+        let literal = parse_cli_args(["search", "--", "--repair-retrieval=exact"]).unwrap();
+        assert_eq!(literal.query.as_deref(), Some("--repair-retrieval=exact"));
+        assert!(!literal.authority_selection_requested());
+        assert!(parse_cli_args(["repair", "--authority-receipt", "--repair-unknown"]).is_err());
     }
 
     fn authority_rollback_arguments() -> Vec<&'static str> {
@@ -5792,6 +6117,7 @@ mod tests {
                     "doc-id",
                 ]),
                 "recover" => parse_cli_args(["recover", "--authority-receipt", "attempt.json"]),
+                "repair" => parse_cli_args(authority_repair_arguments()),
                 "rollback" => parse_cli_args([
                     "rollback",
                     "--authority-receipt=current.json",
