@@ -204,6 +204,33 @@ available quality coverage; default search remains fast-only until completion.
 The inference bound does not change source/image byte budgets, and it is only
 supported with `--authority-receipt`, not cooperative `--index-dir` completion.
 
+### Add a fast tier to a native quality-only authority
+
+`--complete-fast` upgrades the selected native quality-only generation to full
+progressive search using its retained source. Install both matching producers
+first and use a quality-enabled pressure profile:
+
+```bash
+fsfs index --complete-fast \
+  --authority-receipt /data/receipts/quality.json \
+  --authority-work-dir /data/fast-completion-work \
+  --authority-output-receipt /data/receipts/full.json \
+  --no-fast-only --format json
+```
+
+Only the new fast tier performs document inference. Its prepared-input contract
+must match the source; the successor preserves the quality producer, stored
+quality values and precision, quality retrieval policy, source checkpoint, and
+lexical image. The new fast tier uses F32 exact retrieval. The response reports
+`fast_documents_added` and `quality_vectors_reused`; subsequent searches through
+the returned receipt use full progressive search by default.
+
+This operation requires a current quality-only authority and fresh work/output
+destinations. It refuses stale receipts and competing publishers without rebasing.
+Failed inference or cancellation leaves the selected authority intact. It does
+not accept a source path, `--index-dir`, `--complete-quality`, or a quality-batch
+limit, and it does not acquire models. Existing readers keep their old snapshot.
+
 ### Read a retained document window
 
 Pass the exact `doc_id` from a search result and its selection receipt.

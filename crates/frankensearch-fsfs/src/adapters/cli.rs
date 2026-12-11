@@ -290,6 +290,8 @@ pub struct CliInput {
     pub full_reindex: bool,
     /// Complete durable quality work from one selected retained generation.
     pub complete_quality: bool,
+    /// Add a fast tier to one selected native quality-only authority.
+    pub complete_fast: bool,
     /// Bound new quality inference before publishing a native authority successor.
     pub authority_max_new_quality_documents: Option<usize>,
     /// Target model name (for download command).
@@ -374,6 +376,7 @@ impl CliInput {
             self.command,
             CliCommand::Recover | CliCommand::Rollback | CliCommand::Export | CliCommand::Fetch
         ) || self.authority_receipt.is_some()
+            || self.complete_fast
             || self.authority_current_receipt.is_some()
             || self.authority_export_after_id.is_some()
             || self.authority_fetch.is_some()
@@ -396,6 +399,8 @@ impl CliInput {
             return Ok(());
         }
         let quality_completion = self.command == CliCommand::Index && self.complete_quality;
+        let fast_completion = self.command == CliCommand::Index && self.complete_fast;
+        let tier_completion = quality_completion || fast_completion;
         let build_options_requested =
             self.authority_work_dir.is_some() || self.authority_source_high.is_some();
         let rollback_options_requested =
@@ -410,14 +415,16 @@ impl CliInput {
             || self.overrides.rerank.is_some()
             || self.overrides.ranking_priors.is_some()
             || (self.overrides.fast_only.is_some()
-                && !(quality_completion && self.overrides.fast_only == Some(false)));
-        let reason = if self.authority_receipt.is_none() {
+                && !(tier_completion && self.overrides.fast_only == Some(false)));
+        let reason = if self.complete_quality && self.complete_fast {
+            Some("--complete-quality and --complete-fast are mutually exclusive")
+        } else if self.authority_receipt.is_none() {
             Some("authority options require --authority-receipt PATH")
         } else if self.authority_max_new_quality_documents.is_some() && !quality_completion {
             Some(
                 "--max-new-quality-documents requires index --complete-quality with --authority-receipt PATH",
             )
-        } else if !quality_completion
+        } else if !tier_completion
             && !matches!(
                 self.command,
                 CliCommand::Search
@@ -432,29 +439,29 @@ impl CliInput {
             )
         {
             Some(
-                "--authority-receipt supports search, status, doctor, append-batch, delete, export, fetch, recover, rollback and index --complete-quality; source indexing, explain, watch, serve and daemon commands are not supported",
+                "--authority-receipt supports search, status, doctor, append-batch, delete, export, fetch, recover, rollback and index with --complete-quality or --complete-fast; source indexing, explain, watch, serve and daemon commands are not supported",
             )
-        } else if quality_completion
+        } else if tier_completion
             && (self.authority_work_dir.is_none() || self.authority_output_receipt.is_none())
         {
             Some(
-                "authority quality completion requires --authority-work-dir PATH and --authority-output-receipt PATH",
+                "authority tier completion requires --authority-work-dir PATH and --authority-output-receipt PATH",
             )
-        } else if quality_completion && self.authority_source_high.is_some() {
+        } else if tier_completion && self.authority_source_high.is_some() {
             Some(
-                "authority quality completion preserves the source checkpoint; omit --authority-source-high",
+                "authority tier completion preserves the source checkpoint; omit --authority-source-high",
             )
-        } else if quality_completion && self.authority_current_receipt.is_some() {
+        } else if tier_completion && self.authority_current_receipt.is_some() {
             Some(
-                "authority quality completion requires the current receipt directly; retained history cannot authorize a successor",
+                "authority tier completion requires the current receipt directly; retained history cannot authorize a successor",
             )
-        } else if quality_completion && search_options_requested {
+        } else if tier_completion && search_options_requested {
             Some(
-                "authority quality completion fills missing quality vectors from retained source; query, ranking, filtering and streaming options are not applicable",
+                "authority tier completion adds vectors from retained source; query, ranking, filtering and streaming options are not applicable",
             )
-        } else if quality_completion && self.overrides.offline == Some(false) {
+        } else if tier_completion && self.overrides.offline == Some(false) {
             Some(
-                "authority quality completion uses locally installed matching producers; omit --online and install models separately",
+                "authority tier completion uses locally installed matching producers; omit --online and install models separately",
             )
         } else if self.command == CliCommand::Fetch && self.authority_fetch.is_none() {
             Some("authority fetch requires --doc-id ID")
@@ -533,18 +540,18 @@ impl CliInput {
         } else if !matches!(
             self.command,
             CliCommand::Delete | CliCommand::AppendBatch | CliCommand::Rollback
-        ) && !quality_completion
+        ) && !tier_completion
             && self.authority_output_receipt.is_some()
         {
             Some(
-                "--authority-output-receipt requires an authority append-batch, delete, rollback or quality completion operation",
+                "--authority-output-receipt requires an authority append-batch, delete, rollback or tier completion operation",
             )
         } else if !matches!(self.command, CliCommand::Delete | CliCommand::AppendBatch)
-            && !quality_completion
+            && !tier_completion
             && build_options_requested
         {
             Some(
-                "authority work directory options require append-batch, delete or quality completion; source checkpoint options require append-batch or delete",
+                "authority work directory options require append-batch, delete or tier completion; source checkpoint options require append-batch or delete",
             )
         } else if self.authority_allow_coverage_transition
             && !(self.command == CliCommand::Delete
@@ -681,6 +688,7 @@ impl CliInput {
         } else if self.watch
             || self.full_reindex
             || (self.complete_quality && !quality_completion)
+            || (self.complete_fast && !fast_completion)
             || self.target_path.is_some()
             || (self.command != CliCommand::AppendBatch && self.input_file.is_some())
             || (self.command != CliCommand::Delete
@@ -689,7 +697,7 @@ impl CliInput {
             || self.overrides.exclude_patterns.is_some()
             || self.overrides.upgrade_reuse.is_some()
             || (self.overrides.allow_background_indexing.is_some()
-                && !(quality_completion && self.overrides.allow_background_indexing == Some(false)))
+                && !(tier_completion && self.overrides.allow_background_indexing == Some(false)))
         {
             Some(
                 "authority receipt operations cannot accept source indexing or unrelated mutation options",
@@ -722,8 +730,11 @@ impl CliInput {
             Some("--quality-only is only valid for search, index, watch, doctor and tui commands")
         } else if self.overrides.fast_only == Some(true) {
             Some("quality-only and fast-only are mutually exclusive")
-        } else if self.command == CliCommand::Index && self.complete_quality {
-            Some("--quality-only builds a standalone quality generation; omit --complete-quality")
+        } else if self.command == CliCommand::Index && (self.complete_quality || self.complete_fast)
+        {
+            Some(
+                "--quality-only builds a standalone quality generation; omit tier completion flags",
+            )
         } else {
             None
         };
@@ -843,6 +854,7 @@ impl CliInput {
             || self.watch
             || self.full_reindex
             || self.complete_quality
+            || self.complete_fast
             || self.overrides.allow_background_indexing == Some(true)
             || self.overrides.roots.is_some()
             || self.overrides.exclude_patterns.is_some()
@@ -898,6 +910,7 @@ impl CliInput {
             .as_ref()
             .is_some_and(|root| !root.as_os_str().is_empty());
         if self.command != CliCommand::Index
+            || self.complete_fast
             || store_selected == authority_selected
             || self.target_path.is_some()
             || self.full_reindex
@@ -914,6 +927,26 @@ impl CliInput {
             });
         }
         Ok(())
+    }
+
+    pub(crate) fn validate_fast_completion(&self) -> SearchResult<()> {
+        if !self.complete_fast {
+            return Ok(());
+        }
+        if self.command != CliCommand::Index
+            || self.complete_quality
+            || !self
+                .authority_receipt
+                .as_ref()
+                .is_some_and(|receipt| !receipt.as_os_str().is_empty())
+        {
+            return Err(SearchError::InvalidConfig {
+                field: "cli.index.complete_fast".into(),
+                value: "--complete-fast".into(),
+                reason: "fast completion requires index --complete-fast with --authority-receipt PATH; it adds fast vectors to a retained quality-only generation".into(),
+            });
+        }
+        self.validate_authority_selection()
     }
 }
 
@@ -1288,6 +1321,10 @@ where
             }
             "--complete-quality" => {
                 input.complete_quality = true;
+                idx += 1;
+            }
+            "--complete-fast" => {
+                input.complete_fast = true;
                 idx += 1;
             }
             "--max-new-quality-documents" => {
@@ -1882,6 +1919,7 @@ fn validate_required_args(input: &CliInput) -> SearchResult<()> {
     input.validate_retained_selection()?;
     input.validate_search_recovery()?;
     input.validate_quality_completion()?;
+    input.validate_fast_completion()?;
     if input.command == CliCommand::Search && input.query.is_none() {
         return Err(SearchError::InvalidConfig {
             field: "cli.search_query".into(),
@@ -2235,6 +2273,7 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--force"
                 | "--full"
                 | "--complete-quality"
+                | "--complete-fast"
                 | "--max-new-quality-documents"
                 | "--upgrade-reuse"
                 | "--check"
@@ -4683,6 +4722,148 @@ mod tests {
         let mut result = input;
         result.result_id = Some("R1".into());
         assert!(result.validate_authority_selection().is_err());
+    }
+
+    fn authority_fast_completion_arguments() -> Vec<&'static str> {
+        vec![
+            "index",
+            "--complete-fast",
+            "--authority-receipt=quality.json",
+            "--authority-work-dir=new-fast-work",
+            "--authority-output-receipt=full.json",
+        ]
+    }
+
+    #[test]
+    fn authority_fast_completion_selects_retained_quality_and_new_destinations() {
+        let mut arguments = authority_fast_completion_arguments();
+        arguments.extend([
+            "--no-fast-only",
+            "--no-watch-mode",
+            "--offline",
+            "--authority-max-image-bytes=16777216",
+            "--authority-max-source-bytes=1048576",
+            "--format=json",
+        ]);
+        let input = parse_cli_args(arguments).expect("retained native fast completion");
+        assert_eq!(input.command, CliCommand::Index);
+        assert!(input.complete_fast);
+        assert!(!input.complete_quality);
+        assert!(input.authority_selection_requested());
+        assert!(input.index_dir.is_none());
+        assert!(input.target_path.is_none());
+        assert_eq!(
+            input.authority_receipt.as_deref(),
+            Some(Path::new("quality.json"))
+        );
+        assert_eq!(
+            input.authority_work_dir.as_deref(),
+            Some(Path::new("new-fast-work"))
+        );
+        assert_eq!(
+            input.authority_output_receipt.as_deref(),
+            Some(Path::new("full.json"))
+        );
+        assert_eq!(input.authority_max_image_bytes, Some(16_777_216));
+        assert_eq!(input.authority_max_source_bytes, Some(1_048_576));
+        assert_eq!(input.overrides.fast_only, Some(false));
+        assert_eq!(input.overrides.allow_background_indexing, Some(false));
+        assert_eq!(input.format, OutputFormat::Json);
+        input.validate_fast_completion().unwrap();
+    }
+
+    #[test]
+    fn authority_fast_completion_requires_current_authority_and_no_source_work() {
+        for omitted in [
+            "--complete-fast",
+            "--authority-receipt=quality.json",
+            "--authority-work-dir=new-fast-work",
+            "--authority-output-receipt=full.json",
+        ] {
+            let arguments: Vec<_> = authority_fast_completion_arguments()
+                .into_iter()
+                .filter(|argument| *argument != omitted)
+                .collect();
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        for extra in [
+            vec!["source-path"],
+            vec!["--complete-quality"],
+            vec!["--max-new-quality-documents=1"],
+            vec!["--authority-current-receipt=head.json"],
+            vec!["--authority-target-receipt=old.json"],
+            vec!["--authority-source-high=9"],
+            vec!["--authority-mode=quality"],
+            vec!["--authority-replace-source"],
+            vec!["--authority-mutations"],
+            vec!["--authority-allow-coverage-transition"],
+            vec!["--authority-allow-damaged-current"],
+            vec!["--authority-max-image-bytes=0"],
+            vec!["--authority-max-source-bytes=0"],
+            vec!["--index-dir=legacy"],
+            vec!["--previous"],
+            vec!["--file=input.jsonl"],
+            vec!["--filter=path:src"],
+            vec!["--stream", "--format=jsonl"],
+            vec!["--limit=10"],
+            vec!["--explain"],
+            vec!["--rerank"],
+            vec!["--ranking-priors"],
+            vec!["--fast-only"],
+            vec!["--quality-only"],
+            vec!["--watch"],
+            vec!["--watch-mode"],
+            vec!["--full"],
+            vec!["--roots=sources"],
+            vec!["--exclude=generated"],
+            vec!["--upgrade-reuse=same-executable"],
+            vec!["--recover-source=sources"],
+            vec!["--acquire-models"],
+            vec!["--online"],
+            vec!["--daemon"],
+        ] {
+            let mut arguments = authority_fast_completion_arguments();
+            arguments.extend(extra);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        assert!(parse_cli_args(["index", "--complete-fast", "--index-dir=store"]).is_err());
+        assert!(parse_cli_args(["index", "--complete-fast"]).is_err());
+    }
+
+    #[test]
+    fn authority_fast_completion_cannot_be_ignored_by_another_operation() {
+        for command in [
+            "search",
+            "status",
+            "doctor",
+            "watch",
+            "serve",
+            "append-batch",
+            "delete",
+            "recover",
+            "export",
+        ] {
+            let mut arguments = authority_fast_completion_arguments();
+            arguments[0] = command;
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
+        let literal = parse_cli_args(["search", "--", "--complete-fast"]).unwrap();
+        assert_eq!(literal.query.as_deref(), Some("--complete-fast"));
+        assert!(!literal.complete_fast);
+        let mut input = parse_cli_args(authority_fast_completion_arguments()).unwrap();
+        input.command = CliCommand::Search;
+        assert!(input.validate_authority_selection().is_err());
+        assert!(input.validate_fast_completion().is_err());
+        input.command = CliCommand::Index;
+        input.complete_quality = true;
+        assert!(input.validate_authority_selection().is_err());
+        assert!(input.validate_fast_completion().is_err());
+        assert!(input.validate_quality_completion().is_err());
+        input.complete_quality = false;
+        input.authority_receipt = None;
+        assert!(input.authority_selection_requested());
+        assert!(input.validate_authority_selection().is_err());
+        assert!(input.validate_fast_completion().is_err());
     }
 
     #[test]

@@ -64,6 +64,9 @@ mod append_tests;
 #[path = "authority_quality_completion_tests.rs"]
 mod quality_completion_tests;
 
+#[path = "authority_fast_completion_tests.rs"]
+mod fast_completion_tests;
+
 const IMAGE_BUDGET: usize = 16 * 1024 * 1024;
 const ROOT_ID: [u8; 16] = [0x51; 16];
 const PROFILE: GenerationRootSecurityProfileV1 = GenerationRootSecurityProfileV1::CooperativeLocal;

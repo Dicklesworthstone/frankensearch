@@ -791,6 +791,33 @@ fsfs search "structured concurrency" \
 Default search on a partial generation remains fast-only. Once
 `quality_complete` is true, default search uses both complete tiers.
 
+For a native **quality-only authority**, add the missing fast tier without
+recomputing quality embeddings or rereading the original files:
+
+```bash
+fsfs index --complete-fast \
+  --authority-receipt ./quality-current.json \
+  --authority-work-dir ./fast-completion-work \
+  --authority-output-receipt ./full-current.json \
+  --no-fast-only --format json
+fsfs search "structured concurrency" \
+  --authority-receipt ./full-current.json --format json
+```
+
+Install the matching quality producer and the intended fast producer separately.
+The fast producer must accept the retained prepared-input contract. Completion
+embeds only the fast tier, preserving all quality values (including F16 storage),
+the quality retrieval policy, source checkpoint, and lexical image. The new fast
+tier uses F32 exact retrieval. The result reports `fast_documents_added` and
+`quality_vectors_reused`, and its receipt selects a full progressive generation.
+
+Fast completion requires the exact current quality-only receipt, fresh disjoint
+work/output paths, and a pressure profile that permits quality. It is a single
+publication, with no partial-fast mode or `--max-new-quality-documents` option.
+It refuses concurrent publication without rebasing; failed inference or
+cancellation preserves the current authority. This native receipt operation
+does not accept `--index-dir` or source/discovery flags.
+
 To build a standalone quality-tier index, select a registered quality model in
 the configuration and run:
 

@@ -285,6 +285,9 @@ impl FsfsRuntime {
             CliCommand::Index if self.cli_input.complete_quality => {
                 self.run_authority_quality_completion(cx).await
             }
+            CliCommand::Index if self.cli_input.complete_fast => {
+                self.run_authority_fast_completion(cx).await
+            }
             CliCommand::AppendBatch => self.run_authority_append(cx).await,
             CliCommand::Delete => self.run_authority_delete(cx).await,
             CliCommand::Recover => self.run_authority_recover(cx),
@@ -425,12 +428,23 @@ impl FsfsRuntime {
                 let (_root, snapshot) =
                     receipt.open_read_selection(&context, current.as_deref(), max_image_bytes)?;
                 if let Some(limit) = page_limit {
-                    snapshot.source_document_page(&context, after.as_deref(), limit, max_source_bytes)?
+                    snapshot.source_document_page(
+                        &context,
+                        after.as_deref(),
+                        limit,
+                        max_source_bytes,
+                    )?
                 } else {
                     snapshot.source_documents(&context, max_source_bytes)?
                 }
             } else if let Some(limit) = page_limit {
-                receipt.export_current_source_page(&context, after.as_deref(), limit, max_image_bytes, max_source_bytes)?
+                receipt.export_current_source_page(
+                    &context,
+                    after.as_deref(),
+                    limit,
+                    max_image_bytes,
+                    max_source_bytes,
+                )?
             } else {
                 receipt.export_current_source_documents(
                     &context,

@@ -28930,6 +28930,7 @@ impl FsfsRuntime {
     /// explicit false that keeps `index` as a one-shot operation.
     fn watch_requested(&self, command: CliCommand) -> bool {
         !self.cli_input.complete_quality
+            && !self.cli_input.complete_fast
             && (command == CliCommand::Watch
                 || (command == CliCommand::Index
                     && self
@@ -28967,6 +28968,7 @@ impl FsfsRuntime {
             ));
         }
         self.cli_input.validate_quality_completion()?;
+        self.cli_input.validate_fast_completion()?;
         if matches!(
             self.cli_input.command,
             CliCommand::Index | CliCommand::Watch
@@ -31145,7 +31147,11 @@ Index flags:  --watch --force/--full --roots <a,b> --exclude <glob,glob> --index
               Add --max-new-quality-documents N (1..=100000) to publish bounded quality progress from a native receipt.
               Resume from the returned receipt with fresh work/output destinations; the last batch publishes full coverage.
               Query an intermediate partial successor with --authority-mode partial; default search remains fast-only until full coverage.
-              Quality completion runs once per invocation and requires no source path or discovery flags.
+              --complete-fast --authority-receipt CURRENT adds a fast tier to a quality-only native authority.
+              Use new --authority-work-dir and --authority-output-receipt destinations; matching producers must be installed.
+              Fast completion preserves quality vectors and their storage/retrieval policy, performing only fast inference.
+              Tier completion requires a quality-enabled profile and --no-fast-only; it publishes against the original current authority.
+              Tier completion runs once per invocation and requires no source path or discovery flags.
 ",
     )?;
     stdout.flush().map_err(SearchError::Io)
