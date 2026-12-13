@@ -1654,8 +1654,9 @@ impl TwoTierSearcher {
     /// to exclude unknown documents. A metadata source is needed for those
     /// filters to admit semantic-only candidates; eligible candidates below an
     /// initially rejected window are retrieved before the result is truncated.
-    /// Enumerable document-ID bounds and hash allow-sets select exact filtered
-    /// vector retrieval in both tiers before metadata lookup. Their final
+    /// Enumerable document-ID and hash bounds, including intersections with
+    /// metadata filters, select exact filtered vector retrieval in both tiers
+    /// and narrow deferred lexical and graph metadata reads. Their final
     /// predicate still runs against pinned metadata, and unbounded filters keep
     /// the configured retrieval policy with eligible-candidate refill.
     ///
@@ -17241,6 +17242,11 @@ mod tests {
             assert!(full_ranking[..2].iter().all(|hit| hit.doc_id != tail));
             let filter =
                 frankensearch_core::filter::IncludeDocIdsFilter::new(["doc-0", tail.as_str()]);
+            let lexical = Arc::new(BoundedCandidateMetadataLexical {
+                permitted: ["doc-0".to_owned(), tail.to_string()].into(),
+                lookups: Mutex::new(Vec::new()),
+                defer_initial: false,
+            });
             let searcher = TwoTierSearcher::new(
                 index,
                 Arc::new(StubEmbedder::new("fast", 4)),
@@ -17251,7 +17257,8 @@ mod tests {
                     ..TwoTierConfig::default()
                 },
             )
-            .with_document_graph(Arc::new(graph));
+            .with_document_graph(Arc::new(graph))
+            .with_lexical(lexical.clone());
             let mut phases = Vec::new();
             searcher
                 .search_with_filter(
@@ -17275,6 +17282,15 @@ mod tests {
             );
             assert!(results.iter().any(|hit| hit.doc_id == "doc-0"));
             assert!(results.iter().any(|hit| hit.doc_id == tail));
+            assert!(
+                lexical
+                    .lookups
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .flatten()
+                    .any(|id| id == tail.as_str())
+            );
         });
     }
 
@@ -18631,14 +18647,7 @@ mod tests {
                 assert_eq!(phase.vectors_searched, 0);
                 assert_eq!(phase.skip_reason.as_deref(), Some("lexical_complement"));
                 assert!(lexical.searches.load(Ordering::Relaxed) > 1);
-                assert!(
-                    lexical
-                        .queries
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .all(String::is_empty)
-                );
+                assert!(lexical.queries.lock().unwrap().iter().all(String::is_empty));
                 assert_eq!(
                     lexical.hydrated.lock().unwrap().as_slice(),
                     &[vec!["doc-quality-only".to_owned()]]
@@ -23657,7 +23666,9 @@ mod tests {
 
     #[test]
     fn async_hash_and_empty_candidate_bounds_avoid_unrelated_metadata() {
-        use frankensearch_core::filter::{BitsetFilter, IncludeDocIdsFilter};
+        use frankensearch_core::filter::{
+            BitsetFilter, DocTypeFilter, FilterChain, FilterMode, IncludeDocIdsFilter,
+        };
 
         asupersync::test_utils::run_test_with_cx(|cx| async move {
             let fast_rows: &[(&str, &[f32])] = &[
@@ -23671,16 +23682,21 @@ mod tests {
             for layout in ["stamped-v1", "exact-v2", "native-v2"] {
                 let (_dir, index) =
                     query_admission_index_with_rows(layout, fast_rows, quality_rows);
-                for kind in ["hashes", "empty-hashes", "empty-ids"] {
-                    let permitted: std::collections::HashSet<String> = if kind == "hashes" {
-                        ["fast-allowed".to_owned(), "quality-allowed".to_owned()].into()
-                    } else {
-                        std::collections::HashSet::new()
+                for kind in ["hashes", "strict-hashes", "empty-hashes", "empty-ids"] {
+                    let permitted: std::collections::HashSet<String> = match kind {
+                        "hashes" | "strict-hashes" => {
+                            ["fast-allowed".to_owned(), "quality-allowed".to_owned()].into()
+                        }
+                        _ => std::collections::HashSet::new(),
                     };
-                    let filter: Box<dyn SearchFilter> = if kind == "empty-ids" {
-                        Box::new(IncludeDocIdsFilter::new(&permitted))
-                    } else {
-                        Box::new(BitsetFilter::from_doc_ids(&permitted))
+                    let filter: Box<dyn SearchFilter> = match kind {
+                        "empty-ids" => Box::new(IncludeDocIdsFilter::new(&permitted)),
+                        "strict-hashes" => Box::new(
+                            FilterChain::new(FilterMode::All)
+                                .with(Box::new(BitsetFilter::from_doc_ids(&permitted)))
+                                .with(Box::new(DocTypeFilter::new_strict(["active"]))),
+                        ),
+                        _ => Box::new(BitsetFilter::from_doc_ids(&permitted)),
                     };
                     let lexical = Arc::new(BoundedCandidateMetadataLexical {
                         permitted,
@@ -23710,7 +23726,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
-                    if kind == "hashes" {
+                    if matches!(kind, "hashes" | "strict-hashes") {
                         assert_eq!(progressive.len(), 2, "{layout}/{kind}");
                         assert_eq!(quality.len(), 1, "{layout}/{kind}");
                         assert_eq!(quality[0].doc_id, "quality-allowed");
@@ -23824,6 +23840,56 @@ mod tests {
                         .flatten()
                         .any(|id| id == "fast-allowed-tail")
                 );
+            }
+        });
+    }
+
+    #[test]
+    fn async_filter_bounds_precede_deferred_hydration_and_preserve_lexical_refill() {
+        use frankensearch_core::filter::{
+            BitsetFilter, FilterChain, FilterMode, IncludeDocIdsFilter,
+        };
+
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let (_dir, index) = build_test_index(4);
+            let lexical = Arc::new(RetainedMetadataLexical::default());
+            let searcher = TwoTierSearcher::new(
+                index,
+                Arc::new(StubEmbedder::new("fast", 4)),
+                TwoTierConfig::default(),
+            )
+            .with_lexical(lexical.clone());
+            for bound in [
+                Box::new(BitsetFilter::from_doc_ids(["doc-quality-only"])) as Box<dyn SearchFilter>,
+                Box::new(IncludeDocIdsFilter::new(["doc-quality-only"])),
+            ] {
+                let filter =
+                    FilterChain::new(FilterMode::All)
+                        .with(bound)
+                        .with(Box::new(AsyncTestFilter(
+                            |_: &str, metadata: Option<&serde_json::Value>| {
+                                metadata.is_some_and(|value| value["epoch"] == 0)
+                            },
+                        )));
+                let (hits, _) = searcher
+                    .search_collect_with_mode(
+                        &cx,
+                        "needle",
+                        1,
+                        SearchExecutionMode::LexicalOnly,
+                        Some(&filter),
+                        |_| None,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].doc_id, "doc-quality-only");
+                let mut hydrated = lexical.hydrated.lock().unwrap();
+                assert_eq!(
+                    hydrated.iter().flatten().collect::<Vec<_>>(),
+                    ["doc-quality-only"]
+                );
+                hydrated.clear();
             }
         });
     }

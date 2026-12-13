@@ -71,6 +71,17 @@ pub trait SearchFilter: Send + Sync {
         None
     }
 
+    /// FNV-1a hashes bounding every possible match before metadata lookup.
+    ///
+    /// Unlike [`Self::candidate_hashes`], this can be a **superset**. A hash
+    /// miss rules out the document, but a hit still requires [`Self::matches`]
+    /// with the original ID and resolved metadata. This permits a metadata
+    /// predicate intersected with a hash allow-list to avoid unrelated reads
+    /// without treating the allow-list alone as the final predicate.
+    fn candidate_hash_bound(&self) -> Option<&DocIdHashSet> {
+        self.candidate_hashes()
+    }
+
     /// Optional exact document IDs bounding every possible match.
     ///
     /// A selective scanner can look up these IDs instead of walking the corpus.
@@ -187,6 +198,11 @@ impl SearchFilter for ExcludeDocIdsFilter<'_> {
         // Exclusions can only narrow the inner candidate set. Gatherers still
         // apply this view's exact predicate before admitting a row.
         self.inner.and_then(SearchFilter::candidate_doc_ids)
+    }
+
+    fn candidate_hash_bound(&self) -> Option<&DocIdHashSet> {
+        // Never subtract an excluded hash: a different ID can share it.
+        self.inner.and_then(SearchFilter::candidate_hash_bound)
     }
 
     fn immutable_candidate_hashes(&self) -> Option<&DocIdHashSet> {
@@ -398,6 +414,22 @@ impl SearchFilter for FilterChain {
         match self.filters.as_slice() {
             [filter] => filter.candidate_hashes(),
             _ => self.compiled_hashes.as_ref(),
+        }
+    }
+
+    fn candidate_hash_bound(&self) -> Option<&DocIdHashSet> {
+        if let Some(compiled) = &self.compiled_hashes {
+            return Some(compiled);
+        }
+        match self.filters.as_slice() {
+            [filter] => filter.candidate_hash_bound(),
+            _ if self.mode == FilterMode::All => self
+                .filters
+                .iter()
+                .filter_map(|filter| filter.candidate_hash_bound())
+                .min_by_key(|hashes| hashes.len()),
+            // An uncompiled OR may match outside any one child's bound.
+            _ => None,
         }
     }
 
@@ -878,6 +910,32 @@ mod tests {
             .with(Box::new(PredicateFilter::new("anything", |_| true)));
         assert!(disjunction.candidate_doc_ids().is_none());
         assert!(disjunction.matches("outside", None));
+    }
+
+    #[test]
+    fn hash_bounds_survive_metadata_intersections_without_granting_membership() {
+        let narrow = BitsetFilter::from_doc_ids(["a", "b"]);
+        let expected = narrow.candidate_hashes().unwrap().clone();
+        let nested = FilterChain::new(FilterMode::All)
+            .with(Box::new(DocTypeFilter::new_strict(["active"])))
+            .with(Box::new(narrow));
+        let chain = FilterChain::new(FilterMode::All)
+            .with(Box::new(BitsetFilter::from_doc_ids(["a", "b", "c"])))
+            .with(Box::new(nested));
+        let excluded = ExcludeDocIdsFilter::new(Some(&chain), ["b"]);
+        let active = json!({"doc_type": "active"});
+        assert_eq!(excluded.candidate_hash_bound(), Some(&expected));
+        assert!(excluded.candidate_hashes().is_none());
+        assert!(excluded.immutable_candidate_hashes().is_none());
+        assert!(!excluded.matches("a", None));
+        assert!(!excluded.matches("b", Some(&active)));
+        assert!(excluded.matches("a", Some(&active)));
+
+        let any = FilterChain::new(FilterMode::Any)
+            .with(Box::new(chain))
+            .with(Box::new(DocTypeFilter::new_strict(["active"])));
+        assert!(any.candidate_hash_bound().is_none());
+        assert!(any.matches("outside", Some(&active)));
     }
 
     struct ExclusionMetadataFilter;

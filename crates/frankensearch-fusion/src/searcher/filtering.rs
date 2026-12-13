@@ -27,18 +27,30 @@ pub struct RequestFilter<'a> {
 
 /// An enumerable identity bound, never the metadata-dependent final predicate.
 ///
-/// Exact ID bounds may be supersets, while hash allow-sets have exact hash
-/// membership semantics. Both can safely narrow vector retrieval before pinned
-/// metadata is available. The original predicate still decides membership after
-/// hydration; an arbitrary predicate is never evaluated with fabricated `None`.
+/// Both ID and hash bounds can be supersets of the final matches. This adapter
+/// tests only the bound, so a vector scanner can gather its hashes exactly.
+/// The original predicate still decides membership after hydration; an
+/// arbitrary predicate is never evaluated with fabricated `None`.
 pub struct MetadataCandidateFilter<'a>(pub &'a dyn SearchFilter);
+
+impl MetadataCandidateFilter<'_> {
+    /// Narrow a scored prefix before deferred hydration or selected-ID reads.
+    /// The caller determines exhaustion from the original, unfiltered length.
+    pub(crate) fn retain_candidates(&self, results: &mut Vec<ScoredResult>) {
+        if let Some(ids) = self.0.candidate_doc_ids() {
+            results.retain(|hit| ids.contains(hit.doc_id.as_str()));
+        } else if let Some(hashes) = self.0.candidate_hash_bound() {
+            results.retain(|hit| hashes.contains(&fnv1a_hash(hit.doc_id.as_bytes())));
+        }
+    }
+}
 
 impl SearchFilter for MetadataCandidateFilter<'_> {
     fn matches(&self, doc_id: &str, _metadata: Option<&serde_json::Value>) -> bool {
         self.0.candidate_doc_ids().map_or_else(
             || {
                 self.0
-                    .candidate_hashes()
+                    .candidate_hash_bound()
                     .is_none_or(|hashes| hashes.contains(&fnv1a_hash(doc_id.as_bytes())))
             },
             |ids| ids.contains(doc_id),
@@ -55,7 +67,7 @@ impl SearchFilter for MetadataCandidateFilter<'_> {
         } else {
             Some(
                 self.0
-                    .candidate_hashes()
+                    .candidate_hash_bound()
                     .is_none_or(|hashes| hashes.contains(&doc_id_hash)),
             )
         }
@@ -71,7 +83,7 @@ impl SearchFilter for MetadataCandidateFilter<'_> {
         if self.0.candidate_doc_ids().is_some() {
             None
         } else {
-            self.0.candidate_hashes()
+            self.0.candidate_hash_bound()
         }
     }
 
@@ -108,7 +120,8 @@ impl<'a> RequestFilter<'a> {
     pub(super) fn candidate_filter(&self) -> Option<MetadataCandidateFilter<'a>> {
         self.predicate
             .filter(|predicate| {
-                predicate.candidate_doc_ids().is_some() || predicate.candidate_hashes().is_some()
+                predicate.candidate_doc_ids().is_some()
+                    || predicate.candidate_hash_bound().is_some()
             })
             .map(MetadataCandidateFilter)
     }
@@ -377,6 +390,9 @@ impl<'a> RequestFilter<'a> {
             cancellation_checkpoint(cx, "filter_lexical_candidates")?;
             let (mut results, context) = batch.into_parts();
             let exhausted = results.len() < limit;
+            if let Some(filter) = self.predicate {
+                MetadataCandidateFilter(filter).retain_candidates(&mut results);
+            }
             if let Some(context) = context.as_ref() {
                 self.read_for_filter(
                     cx,
@@ -766,9 +782,10 @@ impl<'a> RequestFilter<'a> {
         lexical: Option<&dyn LexicalRead>,
         mut results: Vec<ScoredResult>,
     ) -> SearchResult<Vec<ScoredResult>> {
-        if !self.is_active() {
+        let Some(filter) = self.predicate else {
             return Ok(results);
-        }
+        };
+        MetadataCandidateFilter(filter).retain_candidates(&mut results);
         self.observe(&results);
         let ids: Vec<_> = results.iter().map(|hit| hit.doc_id.as_str()).collect();
         self.hydrate(cx, lexical, &ids).await?;

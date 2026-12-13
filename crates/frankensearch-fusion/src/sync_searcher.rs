@@ -2953,6 +2953,9 @@ fn search_lexical_candidates(
             .search_sync(query_vec, limit)
             .map_err(SyncLexicalFailure::Retrieval)?;
         let exhausted = hits.len() < limit;
+        if let Some(filter) = filter {
+            MetadataCandidateFilter(filter).retain_candidates(&mut hits);
+        }
         // Keep rejected observations too: the vector lane must not reintroduce
         // a document whose actual metadata this batch already ruled out.
         // Unpinned custom sources may change between refills, so only the last
@@ -6766,6 +6769,71 @@ mod tests {
         assert_eq!(refined.len(), 2);
         assert_eq!(metrics.vectors_searched, 2);
         assert!(refined.iter().all(|hit| hit.doc_id != "filtered-out"));
+    }
+
+    #[test]
+    fn sync_hash_bounds_precede_lexical_and_semantic_metadata_reads() {
+        use frankensearch_core::filter::{BitsetFilter, DocTypeFilter, FilterChain, FilterMode};
+
+        struct LimitedMetadata;
+        impl SyncLexicalSearch for LimitedMetadata {
+            fn search_sync(&self, _: &[f32], limit: usize) -> SearchResult<Vec<ScoredResult>> {
+                Ok(["outside", "archived", "lexical"]
+                    .into_iter()
+                    .take(limit)
+                    .map(|id| lexical_result(id, 1.0))
+                    .collect())
+            }
+
+            fn metadata_for_documents(
+                &self,
+                ids: &[&str],
+            ) -> SearchResult<Vec<Option<Arc<serde_json::Value>>>> {
+                Ok(ids
+                    .iter()
+                    .map(|&id| {
+                        assert_ne!(id, "outside", "metadata is unavailable beyond the scope");
+                        Some(Arc::new(serde_json::json!({
+                            "doc_type": if id == "archived" { "archived" } else { "active" }
+                        })))
+                    })
+                    .collect())
+            }
+        }
+
+        let fast = InMemoryVectorIndex::from_vectors(
+            ["outside", "archived", "semantic"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            vec![vec![1.0, 0.0], vec![0.8, 0.6], vec![0.6, 0.8]],
+            2,
+        )
+        .unwrap();
+        let searcher = SyncTwoTierSearcher::new(
+            Arc::new(InMemoryTwoTierIndex::new(fast, None).unwrap()),
+            TwoTierConfig {
+                candidate_multiplier: 1,
+                fast_only: true,
+                ..TwoTierConfig::default()
+            },
+        )
+        .with_lexical(Arc::new(LimitedMetadata));
+        let filter = FilterChain::new(FilterMode::All)
+            .with(Box::new(BitsetFilter::from_doc_ids([
+                "archived", "lexical", "semantic",
+            ])))
+            .with(Box::new(DocTypeFilter::new_strict(["active"])));
+        let (hits, _) = searcher
+            .search_collect_with_filter(&fast_only_query(vec![1.0, 0.0]), 2, Some(&filter))
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|hit| hit.doc_id == "lexical"));
+        assert!(hits.iter().any(|hit| hit.doc_id == "semantic"));
+        assert!(
+            hits.iter()
+                .all(|hit| hit.metadata.as_deref().unwrap()["doc_type"] == "active")
+        );
     }
 
     #[test]
