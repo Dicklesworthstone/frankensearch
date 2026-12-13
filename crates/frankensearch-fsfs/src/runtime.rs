@@ -25601,12 +25601,9 @@ impl FsfsRuntime {
     /// semantic work.
     #[cfg(feature = "embedded-models")]
     fn prepare_bundled_semantic_models_for_execution(&self) -> SearchResult<()> {
-        if self.cli_input.command == CliCommand::Repair
-            && self.cli_input.authority_repair_from_source
-        {
-            // Explicit source repair uses the selected installed producers.
-            // Offline alone forbids downloads but still permits bundled model
-            // extraction, which would mutate the cache before identity admission.
+        if self.cli_input.installed_authority_models_only() {
+            // Offline still permits bundled extraction. A retained mutation
+            // must never install or replace weights while checking identities.
             return Ok(());
         }
         let model_root = PathBuf::from(&self.config.indexing.model_dir);
@@ -65868,18 +65865,26 @@ mod tests {
             "failed child must not extract in parent"
         );
 
-        let repair = runtime.with_cli_input(CliInput {
-            command: CliCommand::Repair,
-            authority_repair_from_source: true,
-            ..CliInput::default()
-        });
-        repair
-            .prepare_bundled_semantic_models_for_execution()
-            .expect("source repair must not spawn the missing bundled materializer");
-        assert!(
-            !model_root.exists(),
-            "source repair must leave a missing installed-model cache absent"
-        );
+        for command in [
+            CliCommand::Repair,
+            CliCommand::Index,
+            CliCommand::AppendBatch,
+        ] {
+            let mutation = runtime.clone().with_cli_input(CliInput {
+                command,
+                authority_receipt: Some(temp.path().join("current.json")),
+                authority_repair_from_source: command == CliCommand::Repair,
+                complete_fast: command == CliCommand::Index,
+                ..CliInput::default()
+            });
+            mutation
+                .prepare_bundled_semantic_models_for_execution()
+                .expect("authority mutations must not spawn the bundled materializer");
+            assert!(
+                !model_root.exists(),
+                "unexpected extraction for {command:?}"
+            );
+        }
     }
 
     #[test]

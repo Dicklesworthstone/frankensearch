@@ -179,6 +179,44 @@ pub(super) fn authority_delivery_failure(
 }
 
 impl FsfsRuntime {
+    /// Load one installed producer for an existing authority mutation. The
+    /// selection must remain usable even when the other tier is unavailable.
+    #[allow(clippy::future_not_send)]
+    pub(super) async fn load_authority_model(
+        &self,
+        cx: &Cx,
+        tier: EmbedderTierTag,
+    ) -> SearchResult<Arc<dyn Embedder>> {
+        if !self.cli_input.installed_authority_models_only() {
+            return Err(repair_refused(
+                "selection",
+                "loading a mutation model requires an explicit native authority selection",
+            ));
+        }
+        let mut runtime = self.clone();
+        runtime.config.indexing.offline = true;
+        runtime.config.pressure.degradation_override = runtime
+            .cli_input
+            .overrides
+            .degradation_override
+            .unwrap_or(runtime.config.pressure.degradation_override);
+        let load = move || match tier {
+            EmbedderTierTag::Fast => runtime.resolve_fast_embedder(),
+            EmbedderTierTag::Quality => runtime.resolve_quality_embedder()?.ok_or_else(|| {
+                SearchError::EmbedderUnavailable {
+                    model: runtime.config.indexing.quality_model.clone(),
+                    reason: "this authority update requires an installed quality producer"
+                        .to_owned(),
+                }
+            }),
+        };
+        if cx.blocking_pool_handle().is_some() {
+            Self::search_blocking(cx, load).await?
+        } else {
+            load()
+        }
+    }
+
     #[allow(clippy::future_not_send)]
     pub(super) async fn run_authority_repair(&self, cx: &Cx) -> SearchResult<()> {
         self.run_authority_repair_with_writer(cx, &mut io::stdout())
@@ -191,32 +229,7 @@ impl FsfsRuntime {
         cx: &Cx,
         writer: &mut W,
     ) -> SearchResult<()> {
-        let load = |tier| async move {
-            let mut runtime = self.clone();
-            // Source repair authorizes installed matching producers, never
-            // acquisition. The vector branch never invokes this closure.
-            runtime.config.indexing.offline = true;
-            runtime.config.pressure.degradation_override = runtime
-                .cli_input
-                .overrides
-                .degradation_override
-                .unwrap_or(runtime.config.pressure.degradation_override);
-            let load = move || match tier {
-                EmbedderTierTag::Fast => runtime.resolve_fast_embedder(),
-                EmbedderTierTag::Quality => runtime.resolve_quality_embedder()?.ok_or_else(|| {
-                    SearchError::EmbedderUnavailable {
-                        model: runtime.config.indexing.quality_model.clone(),
-                        reason: "source repair requires the selected installed quality producer"
-                            .to_owned(),
-                    }
-                }),
-            };
-            if cx.blocking_pool_handle().is_some() {
-                Self::search_blocking(cx, load).await?
-            } else {
-                load()
-            }
-        };
+        let load = |tier| self.load_authority_model(cx, tier);
         self.run_authority_repair_with_writer_and_loader(cx, writer, load)
             .await
     }

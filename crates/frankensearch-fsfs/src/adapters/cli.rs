@@ -384,6 +384,14 @@ impl CliInput {
         )
     }
 
+    /// Mutations of an existing native authority admit installed producers
+    /// only. Ordinary source indexing retains first-run provisioning.
+    pub(crate) fn installed_authority_models_only(&self) -> bool {
+        (self.command == CliCommand::Repair && self.authority_repair_from_source)
+            || (self.authority_receipt.is_some()
+                && matches!(self.command, CliCommand::Index | CliCommand::AppendBatch))
+    }
+
     pub(crate) fn authority_selection_requested(&self) -> bool {
         matches!(
             self.command,
@@ -5135,6 +5143,29 @@ mod tests {
         let mut result = input;
         result.result_id = Some("R1".into());
         assert!(result.validate_authority_selection().is_err());
+    }
+
+    #[test]
+    fn authority_mutations_require_installed_models_without_disabling_source_provisioning() {
+        for args in [
+            authority_fast_completion_arguments(),
+            authority_quality_completion_arguments(),
+            authority_append_arguments(),
+        ] {
+            let input = parse_cli_args(args).unwrap();
+            assert!(input.installed_authority_models_only());
+        }
+        for args in [
+            vec!["index", "."],
+            vec!["append-batch"],
+            vec!["search", "query"],
+        ] {
+            assert!(
+                !parse_cli_args(args)
+                    .unwrap()
+                    .installed_authority_models_only()
+            );
+        }
     }
 
     fn authority_fast_completion_arguments() -> Vec<&'static str> {

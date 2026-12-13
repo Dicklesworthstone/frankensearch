@@ -74,27 +74,7 @@ struct PreparedCompletion {
 impl FsfsRuntime {
     #[allow(clippy::future_not_send)]
     pub(super) async fn run_authority_quality_completion(&self, cx: &Cx) -> SearchResult<()> {
-        let load = |tier| async move {
-            let mut runtime = self.clone();
-            // Provisioning is an independent explicit operation. Completion
-            // admits installed producers against the retained source contract.
-            runtime.config.indexing.offline = true;
-            let load = move || match tier {
-                EmbedderTierTag::Fast => runtime.resolve_fast_embedder(),
-                EmbedderTierTag::Quality => runtime.resolve_quality_embedder()?.ok_or_else(|| {
-                    SearchError::EmbedderUnavailable {
-                        model: runtime.config.indexing.quality_model.clone(),
-                        reason: "quality completion requires an installed quality producer"
-                            .to_owned(),
-                    }
-                }),
-            };
-            if cx.blocking_pool_handle().is_some() {
-                Self::search_blocking(cx, load).await?
-            } else {
-                load()
-            }
-        };
+        let load = |tier| self.load_authority_model(cx, tier);
         self.run_authority_quality_completion_with_writer_and_loader(cx, &mut io::stdout(), load)
             .await
     }
