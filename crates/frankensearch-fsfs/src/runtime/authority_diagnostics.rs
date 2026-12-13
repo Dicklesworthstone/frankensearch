@@ -288,6 +288,9 @@ impl FsfsRuntime {
             CliCommand::Index if self.cli_input.complete_fast => {
                 self.run_authority_fast_completion(cx).await
             }
+            CliCommand::Index if self.cli_input.migrate_model => {
+                Box::pin(self.run_authority_model_migration(cx)).await
+            }
             CliCommand::AppendBatch => self.run_authority_append(cx).await,
             CliCommand::Delete => self.run_authority_delete(cx).await,
             CliCommand::Recover => self.run_authority_recover(cx),

@@ -305,6 +305,8 @@ pub struct CliInput {
     pub complete_quality: bool,
     /// Add a fast tier to one selected native quality-only authority.
     pub complete_fast: bool,
+    /// Explicitly replace changed producers using a native authority's retained inputs.
+    pub migrate_model: bool,
     /// Bound new quality inference before publishing a native authority successor.
     pub authority_max_new_quality_documents: Option<usize>,
     /// Target model name (for download command).
@@ -402,6 +404,7 @@ impl CliInput {
                 | CliCommand::Fetch
         ) || self.authority_receipt.is_some()
             || self.complete_fast
+            || self.migrate_model
             || self.authority_current_receipt.is_some()
             || self.authority_export_after_id.is_some()
             || self.authority_fetch.is_some()
@@ -427,7 +430,8 @@ impl CliInput {
         }
         let quality_completion = self.command == CliCommand::Index && self.complete_quality;
         let fast_completion = self.command == CliCommand::Index && self.complete_fast;
-        let tier_completion = quality_completion || fast_completion;
+        let model_migration = self.command == CliCommand::Index && self.migrate_model;
+        let retained_build = quality_completion || fast_completion || model_migration;
         let build_options_requested =
             self.authority_work_dir.is_some() || self.authority_source_high.is_some();
         let rollback_options_requested =
@@ -442,8 +446,14 @@ impl CliInput {
             || self.overrides.rerank.is_some()
             || self.overrides.ranking_priors.is_some()
             || (self.overrides.fast_only.is_some()
-                && !(tier_completion && self.overrides.fast_only == Some(false)));
-        let reason = if self.complete_quality && self.complete_fast {
+                && !(retained_build && self.overrides.fast_only == Some(false)));
+        let reason = if self.migrate_model
+            && (!model_migration || self.complete_quality || self.complete_fast)
+        {
+            Some(
+                "--migrate-model requires index with a native receipt and cannot be combined with tier completion",
+            )
+        } else if self.complete_quality && self.complete_fast {
             Some("--complete-quality and --complete-fast are mutually exclusive")
         } else if self.authority_receipt.is_none() {
             Some("authority options require --authority-receipt PATH")
@@ -451,7 +461,7 @@ impl CliInput {
             Some(
                 "--max-new-quality-documents requires index --complete-quality with --authority-receipt PATH",
             )
-        } else if !tier_completion
+        } else if !retained_build
             && !matches!(
                 self.command,
                 CliCommand::Search
@@ -467,29 +477,25 @@ impl CliInput {
             )
         {
             Some(
-                "--authority-receipt supports search, status, doctor, append-batch, delete, export, fetch, recover, repair, rollback and index with --complete-quality or --complete-fast; source indexing, explain, watch, serve and daemon commands are not supported",
+                "--authority-receipt supports search, status, doctor, append-batch, delete, export, fetch, recover, repair, rollback and index with --complete-quality, --complete-fast or --migrate-model; source indexing, explain, watch, serve and daemon commands are not supported",
             )
-        } else if tier_completion
+        } else if retained_build
             && (self.authority_work_dir.is_none() || self.authority_output_receipt.is_none())
         {
             Some(
-                "authority tier completion requires --authority-work-dir PATH and --authority-output-receipt PATH",
+                "retained indexing requires --authority-work-dir PATH and --authority-output-receipt PATH",
             )
-        } else if tier_completion && self.authority_source_high.is_some() {
+        } else if retained_build && self.authority_source_high.is_some() {
+            Some("retained indexing preserves the source checkpoint; omit --authority-source-high")
+        } else if retained_build && self.authority_current_receipt.is_some() {
             Some(
-                "authority tier completion preserves the source checkpoint; omit --authority-source-high",
+                "retained indexing requires the current receipt directly; retained history cannot authorize a successor",
             )
-        } else if tier_completion && self.authority_current_receipt.is_some() {
+        } else if retained_build && search_options_requested {
+            Some("retained indexing cannot accept query, ranking, filtering or streaming options")
+        } else if retained_build && self.overrides.offline == Some(false) {
             Some(
-                "authority tier completion requires the current receipt directly; retained history cannot authorize a successor",
-            )
-        } else if tier_completion && search_options_requested {
-            Some(
-                "authority tier completion adds vectors from retained source; query, ranking, filtering and streaming options are not applicable",
-            )
-        } else if tier_completion && self.overrides.offline == Some(false) {
-            Some(
-                "authority tier completion uses locally installed matching producers; omit --online and install models separately",
+                "retained indexing uses locally installed producers; omit --online and install models separately",
             )
         } else if self.command == CliCommand::Fetch && self.authority_fetch.is_none() {
             Some("authority fetch requires --doc-id ID")
@@ -594,20 +600,20 @@ impl CliInput {
                 | CliCommand::AppendBatch
                 | CliCommand::Rollback
                 | CliCommand::Repair
-        ) && !tier_completion
+        ) && !retained_build
             && self.authority_output_receipt.is_some()
         {
             Some(
-                "--authority-output-receipt requires an authority append-batch, delete, rollback, repair or tier completion operation",
+                "--authority-output-receipt requires an authority append-batch, delete, rollback, repair or retained index operation",
             )
         } else if !matches!(
             self.command,
             CliCommand::Delete | CliCommand::AppendBatch | CliCommand::Repair
-        ) && !tier_completion
+        ) && !retained_build
             && build_options_requested
         {
             Some(
-                "authority work directory options require append-batch, delete, repair or tier completion; source checkpoint options require append-batch or delete",
+                "authority work directory options require append-batch, delete, repair or retained indexing; source checkpoint options require append-batch or delete",
             )
         } else if self.authority_allow_coverage_transition
             && !(self.command == CliCommand::Delete
@@ -753,7 +759,7 @@ impl CliInput {
             || self.overrides.exclude_patterns.is_some()
             || self.overrides.upgrade_reuse.is_some()
             || (self.overrides.allow_background_indexing.is_some()
-                && !(tier_completion && self.overrides.allow_background_indexing == Some(false)))
+                && !(retained_build && self.overrides.allow_background_indexing == Some(false)))
         {
             Some(
                 "authority receipt operations cannot accept source indexing or unrelated mutation options",
@@ -1427,6 +1433,24 @@ where
             "--complete-fast" => {
                 input.complete_fast = true;
                 idx += 1;
+            }
+            "--migrate-model" => {
+                if std::mem::replace(&mut input.migrate_model, true) {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.index.migrate_model".into(),
+                        value: flag.into(),
+                        reason: "supply --migrate-model only once".into(),
+                    });
+                }
+                idx += 1;
+            }
+            value if value.starts_with("--migrate-model=") => {
+                return Err(SearchError::InvalidConfig {
+                    field: "cli.index.migrate_model".into(),
+                    value: "--migrate-model".into(),
+                    reason: "use the bare --migrate-model flag to authorize model replacement"
+                        .into(),
+                });
             }
             "--max-new-quality-documents" => {
                 let value = expect_value(&tokens, idx, flag)?;
@@ -2339,6 +2363,7 @@ fn split_long_flag_values(tokens: Vec<String>) -> Vec<String> {
                     | "--authority-allow-coverage-transition"
                     | "--authority-allow-damaged-current"
                     | "--repair-from-source"
+                    | "--migrate-model"
             )
             && is_known_cli_flag(flag)
         {
@@ -2401,6 +2426,7 @@ fn is_known_cli_flag(token: &str) -> bool {
         || token.starts_with("--authority-allow-coverage-transition=")
         || token.starts_with("--authority-allow-damaged-current=")
         || token.starts_with("--repair-from-source=")
+        || token.starts_with("--migrate-model=")
         || matches!(
             token,
             "--roots"
@@ -2437,6 +2463,7 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--full"
                 | "--complete-quality"
                 | "--complete-fast"
+                | "--migrate-model"
                 | "--max-new-quality-documents"
                 | "--upgrade-reuse"
                 | "--check"
@@ -5165,6 +5192,64 @@ mod tests {
                     .unwrap()
                     .installed_authority_models_only()
             );
+        }
+    }
+
+    #[test]
+    fn authority_migration_requires_explicit_consent_current_receipt_and_fresh_destinations() {
+        let mut args = authority_fast_completion_arguments();
+        args[1] = "--migrate-model";
+        let input = parse_cli_args(args.clone()).unwrap();
+        assert!(input.migrate_model && input.installed_authority_models_only());
+        for extra in [
+            "--complete-fast",
+            "--complete-quality",
+            "--migrate-model",
+            "--full",
+            "--watch",
+            "--max-new-quality-documents=1",
+            "--online",
+            "--acquire-models",
+            "--fast-only",
+            "--authority-source-high=3",
+            "--index-dir=other",
+            "--authority-current-receipt=other",
+            "--authority-allow-coverage-transition",
+            "--repair-from-source",
+            "--quality-only",
+            ".",
+        ] {
+            let mut bad = args.clone();
+            bad.push(extra);
+            assert!(parse_cli_args(bad).is_err(), "{extra}");
+        }
+        for index in 1..args.len() {
+            let mut bad = args.clone();
+            bad.remove(index);
+            assert!(parse_cli_args(bad).is_err(), "missing {}", args[index]);
+        }
+        for command in [
+            "append-batch",
+            "repair",
+            "watch",
+            "search",
+            "doctor",
+            "delete",
+        ] {
+            let mut bad = args.clone();
+            bad[0] = command;
+            assert!(parse_cli_args(bad).is_err(), "{command}");
+        }
+        for flag in [
+            "--migrate-model=",
+            "--migrate-model=true",
+            "--migrate-model=false",
+        ] {
+            args[1] = flag;
+            assert!(parse_cli_args(args.clone()).is_err());
+            let literal = parse_cli_args(["search", "--", flag]).unwrap();
+            assert!(!literal.migrate_model);
+            assert_eq!(literal.query.as_deref(), Some(flag));
         }
     }
 

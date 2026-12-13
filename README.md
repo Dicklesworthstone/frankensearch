@@ -818,6 +818,30 @@ It refuses concurrent publication without rebasing; failed inference or
 cancellation preserves the current authority. This native receipt operation
 does not accept `--index-dir` or source/discovery flags.
 
+To switch the models of an intact native authority, install the intended
+models and set `indexing.fast_model` and `indexing.quality_model` for its
+existing tiers. Authorize the change explicitly with the current receipt:
+
+```bash
+fsfs index --migrate-model --authority-receipt ./current.json \
+  --authority-work-dir ./migration-work \
+  --authority-output-receipt ./migrated.json --no-fast-only --format json
+fsfs search "structured concurrency" --authority-receipt ./migrated.json --format json
+```
+
+This command uses retained documents and installed models only. It preserves
+the source checkpoint, exact Quill image, per-tier precision and retrieval
+policies. Only changed tiers run document inference. A partial quality tier
+keeps its exact covered IDs. The result reports the rebuilt and reused vector
+counts for each tier. Changing the prepared-input contract requires fresh
+source indexing. If all identities already match, the command refuses the
+redundant migration before staging files.
+
+Use fresh work and output paths outside the sealed root. Migration publishes
+against the original selection and refuses a competing publication. Keep the
+returned receipt for subsequent searches and the original receipt for rollback.
+Ordinary append and repair operations still require their original producers.
+
 Native authorities can also recover from missing or damaged ANN artifacts
 without loading models or recomputing embeddings. Select the current trusted
 receipt and the retrieval policy for the new generation explicitly:

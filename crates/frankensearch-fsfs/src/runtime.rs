@@ -28937,6 +28937,7 @@ impl FsfsRuntime {
     fn watch_requested(&self, command: CliCommand) -> bool {
         !self.cli_input.complete_quality
             && !self.cli_input.complete_fast
+            && !self.cli_input.migrate_model
             && (command == CliCommand::Watch
                 || (command == CliCommand::Index
                     && self
@@ -31171,6 +31172,9 @@ Index flags:  --watch --force/--full --roots <a,b> --exclude <glob,glob> --index
               Fast completion preserves quality vectors and their storage/retrieval policy, performing only fast inference.
               Tier completion requires a quality-enabled profile and --no-fast-only; it publishes against the original current authority.
               Tier completion runs once per invocation and requires no source path or discovery flags.
+              --migrate-model --authority-receipt CURRENT updates changed producers from retained documents.
+              Install the configured models first. Use fresh --authority-work-dir and --authority-output-receipt paths.
+              Unchanged tiers reuse vectors. Source, quality membership and retrieval policies are preserved.
 ",
     )?;
     stdout.flush().map_err(SearchError::Io)

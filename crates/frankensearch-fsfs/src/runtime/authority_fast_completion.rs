@@ -41,8 +41,8 @@ use crate::config::DegradationOverrideMode;
 use crate::output_schema::OutputEnvelope;
 use crate::{CliCommand, CliInput, OutputFormat};
 
-const MAX_DOCUMENTS: usize = 100_000;
-const MAX_BATCH_INPUT_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_DOCUMENTS: usize = 100_000;
+pub(super) const MAX_BATCH_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 fn refused(field: &str, reason: &str) -> SearchError {
     SearchError::InvalidConfig {
@@ -59,14 +59,16 @@ fn authority_error(error: impl std::error::Error + Send + Sync + 'static) -> Sea
     }
 }
 
-struct PreparedCompletion {
-    receipt: NativeGenerationReceipt,
+/// One pinned source cut for retained indexing. Neither completion nor model
+/// migration can obtain a different parent after asynchronous model work.
+pub(super) struct RetainedIndexBuild {
+    pub(super) receipt: NativeGenerationReceipt,
     root: QualifiedGenerationRoot,
-    snapshot: NativeGenerationSnapshot,
-    work: PathBuf,
-    output_receipt: PathBuf,
-    sequence: u64,
-    authority_sequence: u64,
+    pub(super) snapshot: NativeGenerationSnapshot,
+    pub(super) work: PathBuf,
+    pub(super) output_receipt: PathBuf,
+    pub(super) sequence: u64,
+    pub(super) authority_sequence: u64,
 }
 
 impl FsfsRuntime {
@@ -117,7 +119,7 @@ impl FsfsRuntime {
             .unwrap_or(DEFAULT_SOURCE_BYTES);
         let input = self.cli_input.clone();
         let context = cx.clone();
-        let prepare = move || prepare_completion(&context, &input, max_source_bytes);
+        let prepare = move || prepare_retained_build(&context, &input, max_source_bytes);
         let prepared = if cx.blocking_pool_handle().is_some() {
             Self::search_blocking(cx, prepare).await??
         } else {
@@ -266,11 +268,11 @@ impl FsfsRuntime {
     }
 }
 
-fn prepare_completion(
+pub(super) fn prepare_retained_build(
     cx: &Cx,
     input: &CliInput,
     max_source_bytes: usize,
-) -> SearchResult<PreparedCompletion> {
+) -> SearchResult<RetainedIndexBuild> {
     retained_search_checkpoint(cx)?;
     let receipt = NativeGenerationReceipt::read(
         input
@@ -278,7 +280,7 @@ fn prepare_completion(
             .as_deref()
             .ok_or_else(|| refused("receipt", "a trusted receipt is required"))?,
     )?;
-    if receipt.topology() != NativeGenerationTopology::QualityOnly {
+    if input.complete_fast && receipt.topology() != NativeGenerationTopology::QualityOnly {
         return Err(refused(
             "topology",
             "fast completion requires a quality-only generation",
@@ -302,7 +304,7 @@ fn prepare_completion(
     {
         return Err(refused(
             "selection",
-            "completion requires the exact current authority",
+            "retained indexing requires the exact current authority",
         ));
     }
     let authority_sequence = snapshot
@@ -357,13 +359,13 @@ fn prepare_completion(
         if document.content.len() > MAX_BATCH_INPUT_BYTES {
             return Err(refused(
                 "source",
-                "a retained document exceeds the 16 MiB inference input limit; completion never truncates stored content",
+                "a retained document exceeds the 16 MiB inference input limit; retained indexing never truncates stored content",
             ));
         }
     }
     drop(documents);
     retained_search_checkpoint(cx)?;
-    Ok(PreparedCompletion {
+    Ok(RetainedIndexBuild {
         receipt,
         root,
         snapshot,
@@ -376,7 +378,7 @@ fn prepare_completion(
 
 fn publish_completion(
     cx: &Cx,
-    prepared: &PreparedCompletion,
+    prepared: &RetainedIndexBuild,
     built: &NativeBuiltExactGeneration,
     max_image_bytes: usize,
 ) -> SearchResult<serde_json::Value> {
@@ -407,49 +409,13 @@ fn publish_completion(
             "the candidate changed its retained quality producer, source, storage or retrieval contract",
         ));
     }
-    let identity = WriterIdentityV1::for_current_process().map_err(authority_error)?;
-    let object_id = new_generation(1)?.nonce;
-    let mut fence = Sha256::new();
-    fence.update(b"frankensearch.fsfs.authority-fast-completion.v1");
-    fence.update(identity.writer_id);
-    fence.update(identity.nonce);
-    fence.update(object_id);
-    let candidate = built
-        .candidate(
-            object_id,
-            Some(prepared.snapshot.authority()),
-            GenerationAuthorityActionV1::Activate,
-            fence.finalize().into(),
-        )
-        .map_err(authority_error)?;
-    let previous = prepared.snapshot.retained_snapshot().manifest();
-    if candidate.manifest().document_set_sha256() != previous.document_set_sha256()
-        || candidate.manifest().components().lexical != previous.components().lexical
-    {
-        return Err(refused(
-            "source",
-            "fast completion must preserve the exact source cohort and lexical image",
-        ));
-    }
-    let published = publish_native_generation(
+    let selected = publish_retained_build(
         cx,
-        NativeGenerationPublication {
-            root: &prepared.root,
-            root_path: &prepared.receipt.root,
-            receipt_path: &prepared.output_receipt,
-            built,
-            candidate: &candidate,
-            root_id: prepared.receipt.root_id,
-            expected: prepared.snapshot.retained_snapshot().authority_pair(),
-            writer_id: identity.writer_id,
-            attempt_id: new_generation(1)?.nonce,
-            idempotency_key: new_generation(1)?.nonce,
-            max_image_bytes,
-            reconcile_unknown: true,
-        },
-    )
-    .map_err(authority_error)?;
-    let selected = published.receipt;
+        prepared,
+        built,
+        max_image_bytes,
+        b"frankensearch.fsfs.authority-fast-completion.v1",
+    )?;
     Ok(serde_json::json!({
         "backend": "native_authority",
         "operation": "complete-fast",
@@ -468,4 +434,80 @@ fn publish_completion(
         "receipt": &prepared.output_receipt,
         "output_receipt_written": true,
     }))
+}
+
+pub(super) fn publish_retained_build(
+    cx: &Cx,
+    prepared: &RetainedIndexBuild,
+    built: &NativeBuiltExactGeneration,
+    max_image_bytes: usize,
+    domain: &'static [u8],
+) -> SearchResult<NativeGenerationReceipt> {
+    retained_search_checkpoint(cx)?;
+    let identity = WriterIdentityV1::for_current_process().map_err(authority_error)?;
+    let object_id = new_generation(1)?.nonce;
+    let mut fence = Sha256::new();
+    fence.update(domain);
+    fence.update(identity.writer_id);
+    fence.update(identity.nonce);
+    fence.update(object_id);
+    let candidate = built
+        .candidate(
+            object_id,
+            Some(prepared.snapshot.authority()),
+            GenerationAuthorityActionV1::Activate,
+            fence.finalize().into(),
+        )
+        .map_err(authority_error)?;
+    let previous = prepared.snapshot.retained_snapshot().manifest();
+    if candidate.manifest().document_set_sha256() != previous.document_set_sha256()
+        || candidate.manifest().components().lexical != previous.components().lexical
+        || candidate.manifest().source_checkpoint_sha256() != previous.source_checkpoint_sha256()
+    {
+        return Err(refused(
+            "source",
+            "retained indexing must preserve the source cohort, checkpoint and lexical image",
+        ));
+    }
+    if candidate.owned_image_bytes() > u64::try_from(max_image_bytes).unwrap_or(u64::MAX) {
+        return Err(refused(
+            "image_budget",
+            "the complete candidate exceeds the encoded-image budget",
+        ));
+    }
+    if prepared.receipt.quality_documents.is_some() {
+        let preview = built.preview_candidate(cx, &candidate)?;
+        if preview.partial_quality_document_ids(cx)?
+            != prepared.snapshot.partial_quality_document_ids(cx)?
+        {
+            return Err(refused(
+                "coverage",
+                "model migration changed the retained quality subset",
+            ));
+        }
+    }
+    let published = publish_native_generation(
+        cx,
+        NativeGenerationPublication {
+            root: &prepared.root,
+            root_path: &prepared.receipt.root,
+            receipt_path: &prepared.output_receipt,
+            built,
+            candidate: &candidate,
+            root_id: prepared.receipt.root_id,
+            expected: prepared.snapshot.retained_snapshot().authority_pair(),
+            writer_id: identity.writer_id,
+            attempt_id: new_generation(1)?.nonce,
+            idempotency_key: new_generation(1)?.nonce,
+            max_image_bytes,
+            reconcile_unknown: true,
+        },
+    )
+    .map_err(|error| {
+        super::authority_recovery::recovery_failure(
+            authority_error(error),
+            &prepared.output_receipt,
+        )
+    })?;
+    Ok(published.receipt)
 }
