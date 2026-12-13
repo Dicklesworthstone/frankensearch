@@ -4001,10 +4001,12 @@ pub enum FlushError {
     Segment(#[from] QuillError),
 }
 
-const RADIX_DIGIT_BITS: u32 = 16;
-const RADIX_DIGIT_BUCKETS: usize = 1 << RADIX_DIGIT_BITS;
+#[cfg(test)]
+const RADIX_DIGIT_BUCKETS: usize = 1 << 16;
 const PARALLEL_RADIX_ROWS_PER_CHUNK: usize = 4_096;
-const MAX_PARALLEL_RADIX_RANGE_BYTES: usize = 64 * 1024 * 1024;
+// One cumulative end per term replaces two range endpoints. Halve the table
+// budget to preserve the existing fan-out cutoff for wide vocabularies.
+const MAX_PARALLEL_RADIX_RANGE_BYTES: usize = 32 * 1024 * 1024;
 
 type DocLenColumns = (Vec<u16>, Vec<Vec<Option<u32>>>);
 
@@ -4015,8 +4017,8 @@ struct FlushTokenRow {
     position: u32,
 }
 
-/// Once scattered, the owning range identifies the term. Only these two
-/// columns need to stay resident for every occurrence while sealing.
+/// Logical row consumed by the posting builder. The owning range identifies
+/// the term. Positions always reach the codec at full width.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct TermOccurrence {
     doc_ord: u32,
@@ -4032,10 +4034,59 @@ impl From<FlushTokenRow> for TermOccurrence {
     }
 }
 
+/// Choose a lossless representation independently for every contiguous
+/// chunk. A lease ordinal fits in 16 bits. Most text also has short positions,
+/// and positionless fields (including CASS prefixes) contribute only zeros.
+/// Only the chunks containing large positions need the full u32 width.
+#[derive(Debug)]
+enum Occurrences<D, P, W> {
+    ZeroPositions(D),
+    Short(P),
+    Wide(W),
+}
+
+type OccurrenceBuffer = Occurrences<Vec<u16>, Vec<[u16; 2]>, Vec<TermOccurrence>>;
+type OccurrenceSlice<'a> = Occurrences<&'a [u16], &'a [[u16; 2]], &'a [TermOccurrence]>;
+
+impl OccurrenceBuffer {
+    fn get(&self, range: Range<usize>) -> Option<OccurrenceSlice<'_>> {
+        Some(match self {
+            Self::ZeroPositions(rows) => Occurrences::ZeroPositions(rows.get(range)?),
+            Self::Short(rows) => Occurrences::Short(rows.get(range)?),
+            Self::Wide(rows) => Occurrences::Wide(rows.get(range)?),
+        })
+    }
+}
+
+impl OccurrenceSlice<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::ZeroPositions(rows) => rows.len(),
+            Self::Short(rows) => rows.len(),
+            Self::Wide(rows) => rows.len(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = TermOccurrence> {
+        (0..self.len()).map(|i| match self {
+            Self::ZeroPositions(rows) => TermOccurrence {
+                doc_ord: u32::from(rows[i]),
+                position: 0,
+            },
+            Self::Short(rows) => TermOccurrence {
+                doc_ord: u32::from(rows[i][0]),
+                position: u32::from(rows[i][1]),
+            },
+            Self::Wide(rows) => rows[i],
+        })
+    }
+}
+
 #[derive(Debug)]
 struct RadixPartition {
-    rows: Vec<TermOccurrence>,
-    ranges: Vec<Range<usize>>,
+    rows: OccurrenceBuffer,
+    /// Dense cumulative ends. Start of term i is the preceding term's end.
+    ends: Vec<usize>,
 }
 
 /// A stable radix partition kept as one [`RadixPartition`] per contiguous
@@ -4051,23 +4102,24 @@ impl ChunkedRadixPartition {
     fn term_slices<'a>(
         &'a self,
         term_id: u32,
-        slices: &mut Vec<&'a [TermOccurrence]>,
+        slices: &mut Vec<OccurrenceSlice<'a>>,
     ) -> Result<(), FlushError> {
         let index = usize::try_from(term_id).map_err(|_| FlushError::ArithmeticOverflow {
             field: "local term host index",
         })?;
         slices.clear();
         for chunk in &self.chunks {
-            let range = chunk
-                .ranges
+            let &end = chunk
+                .ends
                 .get(index)
                 .ok_or(FlushError::TermHasNoRows { term_id })?;
-            if range.is_empty() {
+            let start = if index == 0 { 0 } else { chunk.ends[index - 1] };
+            if start == end {
                 continue;
             }
             let rows = chunk
                 .rows
-                .get(range.clone())
+                .get(start..end)
                 .ok_or(FlushError::ArithmeticOverflow {
                     field: "radix chunk row range",
                 })?;
@@ -4136,9 +4188,9 @@ impl<'a> FlushTokenSpan<'a> {
 /// after Keeper makes the generation durable. Token rows are stably radix
 /// partitioned by dense local term id, read straight from the accumulator's
 /// columns, so the seal holds one sorted copy of the rows beside the columns
-/// it must keep. Each resulting slice is consumed directly by the posting
-/// builder, including stopword-heavy slices, without another per-term triple
-/// copy.
+/// it must keep. Each chunk uses two, four or eight bytes per row according
+/// to its actual position range. The posting builder streams these slices
+/// directly, without materializing a widened copy.
 ///
 /// # Errors
 ///
@@ -5267,7 +5319,7 @@ fn stable_radix_partition_spans(
     let chunk_count = chunk_count.max(1).min(row_count.max(1));
     let local_range_bytes = chunk_count
         .checked_mul(term_count)
-        .and_then(|count| count.checked_mul(std::mem::size_of::<Range<usize>>()));
+        .and_then(|count| count.checked_mul(std::mem::size_of::<usize>()));
     let chunk_count =
         if local_range_bytes.is_none_or(|bytes| bytes > MAX_PARALLEL_RADIX_RANGE_BYTES) {
             1
@@ -5301,10 +5353,9 @@ fn stable_radix_partition_spans(
     Ok(ChunkedRadixPartition { chunks })
 }
 
-/// Stably partition one chunk of `row_count` rows by dense term id. `rows`
-/// is read once to check term ids and twice to count and scatter; it is never
-/// collected. The only row-sized buffer is the sorted output, even when one
-/// high-digit bucket contains almost every token in a wide vocabulary.
+/// Stably partition one chunk in two passes over the borrowed columns.
+/// The histogram also establishes the row width before any rows are stored.
+/// The same array serves as counts, write cursors, then cumulative ends.
 fn stable_radix_partition_rows<I>(
     rows: I,
     row_count: usize,
@@ -5313,189 +5364,95 @@ fn stable_radix_partition_rows<I>(
 where
     I: Iterator<Item = FlushTokenRow> + Clone,
 {
-    if row_count == 0 {
-        return Ok(RadixPartition {
-            rows: Vec::new(),
-            ranges: filled_vec(term_count, 0..0, "empty term ranges")?,
-        });
-    }
-    for row in rows.clone() {
-        if usize::try_from(row.term_id).map_or(true, |term_id| term_id >= term_count) {
-            return Err(FlushError::TermIdOutOfRange {
-                field_ord: 0,
-                term_id: row.term_id,
-            });
-        }
-    }
-
-    let mut sorted = filled_vec(row_count, TermOccurrence::default(), "radix output")?;
-    let ranges = if term_count <= RADIX_DIGIT_BUCKETS {
-        stable_digit_scatter_into(rows, 0, term_count, &mut sorted)?
-    } else {
-        stable_dense_term_scatter_into(rows, term_count, &mut sorted)?
-    };
-    Ok(RadixPartition {
-        rows: sorted,
-        ranges,
-    })
-}
-
-/// Scatter directly from the borrowed columns for vocabularies wider than one
-/// radix digit. The final term ranges double as the histogram and write
-/// cursors, so this needs no scratch copy of a potentially row-sized bucket
-/// and no additional term-sized histogram. Equal-term rows retain source order.
-fn stable_dense_term_scatter_into<I>(
-    rows: I,
-    term_count: usize,
-    output: &mut [TermOccurrence],
-) -> Result<Vec<Range<usize>>, FlushError>
-where
-    I: Iterator<Item = FlushTokenRow> + Clone,
-{
-    let mut ranges = filled_vec(term_count, 0_usize..0, "term ranges")?;
+    let mut ends = filled_vec(term_count, 0_usize, "radix term ends")?;
+    let mut doc_bits = 0;
+    let mut position_bits = 0;
     for row in rows.clone() {
         let term_id = usize::try_from(row.term_id).map_err(|_| FlushError::TermIdOutOfRange {
             field_ord: 0,
             term_id: row.term_id,
         })?;
-        let range = ranges
-            .get_mut(term_id)
-            .ok_or(FlushError::TermIdOutOfRange {
-                field_ord: 0,
-                term_id: row.term_id,
-            })?;
-        range.end = range
-            .end
-            .checked_add(1)
-            .ok_or(FlushError::ArithmeticOverflow {
-                field: "radix histogram count",
-            })?;
+        let count = ends.get_mut(term_id).ok_or(FlushError::TermIdOutOfRange {
+            field_ord: 0,
+            term_id: row.term_id,
+        })?;
+        *count = count.checked_add(1).ok_or(FlushError::ArithmeticOverflow {
+            field: "radix histogram count",
+        })?;
+        doc_bits |= row.doc_ord;
+        position_bits |= row.position;
     }
 
     let mut cursor = 0_usize;
-    for range in &mut ranges {
-        let count = range.end;
-        *range = cursor..cursor;
+    for end in &mut ends {
+        let count = std::mem::replace(end, cursor);
         cursor = cursor
             .checked_add(count)
             .ok_or(FlushError::ArithmeticOverflow {
                 field: "radix prefix sum",
             })?;
     }
-    if cursor != output.len() {
+    if cursor != row_count {
         return Err(FlushError::ArithmeticOverflow {
             field: "radix prefix coverage",
         });
     }
 
-    for row in rows {
-        let term_id = usize::try_from(row.term_id).map_err(|_| FlushError::TermIdOutOfRange {
-            field_ord: 0,
-            term_id: row.term_id,
-        })?;
-        let range = ranges
-            .get_mut(term_id)
-            .ok_or(FlushError::TermIdOutOfRange {
-                field_ord: 0,
-                term_id: row.term_id,
-            })?;
-        let slot = output
-            .get_mut(range.end)
-            .ok_or(FlushError::ArithmeticOverflow {
-                field: "radix scatter destination",
-            })?;
-        *slot = row.into();
-        range.end += 1;
-    }
-
-    let mut previous_end = 0_usize;
-    for range in &ranges {
-        if range.start != previous_end {
-            return Err(FlushError::ArithmeticOverflow {
-                field: "radix partition coverage",
-            });
-        }
-        previous_end = range.end;
-    }
-    if previous_end != output.len() {
+    let sorted = if u16::try_from(doc_bits | position_bits).is_err() {
+        Occurrences::Wide(scatter_occurrences(rows, row_count, &mut ends, |row| {
+            Ok(TermOccurrence::from(row))
+        })?)
+    } else if position_bits == 0 {
+        Occurrences::ZeroPositions(scatter_occurrences(rows, row_count, &mut ends, |row| {
+            compact_component(row.doc_ord)
+        })?)
+    } else {
+        Occurrences::Short(scatter_occurrences(rows, row_count, &mut ends, |row| {
+            Ok([
+                compact_component(row.doc_ord)?,
+                compact_component(row.position)?,
+            ])
+        })?)
+    };
+    if ends.last().copied().unwrap_or(0) != row_count || !ends.is_sorted() {
         return Err(FlushError::ArithmeticOverflow {
             field: "radix partition coverage",
         });
     }
-    Ok(ranges)
+    Ok(RadixPartition { rows: sorted, ends })
 }
 
-/// Stable counting scatter of `rows` by one 16-bit digit of the term id into
-/// `output`, which must have exactly one slot per row. Returns each digit's
-/// output range.
-fn stable_digit_scatter_into<I>(
-    rows: I,
-    shift: u32,
-    bucket_count: usize,
-    output: &mut [TermOccurrence],
-) -> Result<Vec<Range<usize>>, FlushError>
-where
-    I: Iterator<Item = FlushTokenRow> + Clone,
-{
-    let mut counts = filled_vec(bucket_count, 0_usize, "radix histogram")?;
-    for row in rows.clone() {
-        let digit = ((row.term_id >> shift) & 0xffff) as usize;
-        let count = counts
-            .get_mut(digit)
-            .ok_or(FlushError::ArithmeticOverflow {
-                field: "radix digit domain",
-            })?;
-        *count = count.checked_add(1).ok_or(FlushError::ArithmeticOverflow {
-            field: "radix histogram count",
-        })?;
-    }
+fn compact_component(value: u32) -> Result<u16, FlushError> {
+    u16::try_from(value).map_err(|_| FlushError::ArithmeticOverflow {
+        field: "radix compact occurrence",
+    })
+}
 
-    let mut ranges = Vec::new();
-    ranges
-        .try_reserve_exact(bucket_count)
-        .map_err(|_| FlushError::Allocation {
-            resource: "radix prefix ranges",
-            count: bucket_count,
-        })?;
-    let mut cursor = 0_usize;
-    for count in counts {
-        let end = cursor
-            .checked_add(count)
-            .ok_or(FlushError::ArithmeticOverflow {
-                field: "radix prefix sum",
-            })?;
-        ranges.push(cursor..end);
-        cursor = end;
-    }
-    if cursor != output.len() {
-        return Err(FlushError::ArithmeticOverflow {
-            field: "radix prefix coverage",
-        });
-    }
-    let mut write_offsets = Vec::new();
-    write_offsets
-        .try_reserve_exact(ranges.len())
-        .map_err(|_| FlushError::Allocation {
-            resource: "radix write offsets",
-            count: ranges.len(),
-        })?;
-    write_offsets.extend(ranges.iter().map(|range| range.start));
+/// Scatter directly into the chosen width. Stepping each cursor in source
+/// order preserves equal-term document and position order, even at chunk cuts.
+fn scatter_occurrences<T: Default + Clone>(
+    rows: impl Iterator<Item = FlushTokenRow>,
+    row_count: usize,
+    ends: &mut [usize],
+    pack: impl Fn(FlushTokenRow) -> Result<T, FlushError>,
+) -> Result<Vec<T>, FlushError> {
+    let mut output = filled_vec(row_count, T::default(), "radix output")?;
     for row in rows {
-        let digit = ((row.term_id >> shift) & 0xffff) as usize;
-        let destination = write_offsets
-            .get_mut(digit)
-            .ok_or(FlushError::ArithmeticOverflow {
-                field: "radix scatter digit",
-            })?;
+        let destination =
+            ends.get_mut(row.term_id as usize)
+                .ok_or(FlushError::TermIdOutOfRange {
+                    field_ord: 0,
+                    term_id: row.term_id,
+                })?;
         let slot = output
             .get_mut(*destination)
             .ok_or(FlushError::ArithmeticOverflow {
                 field: "radix scatter destination",
             })?;
-        *slot = row.into();
+        *slot = pack(row)?;
         *destination += 1;
     }
-    Ok(ranges)
+    Ok(output)
 }
 
 type OrderedTermStreams<'a> = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<TermInput<'a>>);
@@ -5750,12 +5707,12 @@ where
 /// the term's rows in source order when read one after another.
 fn build_term_rows(
     term_id: u32,
-    slices: &[&[TermOccurrence]],
+    slices: &[OccurrenceSlice<'_>],
     lease_docid_base: u64,
     stores_positions: bool,
 ) -> Result<(Vec<Posting>, Option<Vec<u32>>), FlushError> {
-    let rows = || slices.iter().flat_map(|slice| slice.iter());
-    let row_count = slices.iter().map(|slice| slice.len()).sum::<usize>();
+    let rows = || slices.iter().flat_map(OccurrenceSlice::iter);
+    let row_count = slices.iter().map(OccurrenceSlice::len).sum::<usize>();
     let mut posting_count = 0_usize;
     let mut previous_doc = None;
     for row in rows() {
@@ -10509,6 +10466,63 @@ mod tests {
     }
 
     #[test]
+    fn mixed_width_seal_matches_scalar_and_unpartitioned_position_bytes() {
+        // One positional term spans short and wide chunks. The second field
+        // has the same term with no positions, so the last two chunks can
+        // omit positions entirely. Scalar sealing sees one wide chunk.
+        let text = "hot ".repeat(65_537);
+        let mut accumulator =
+            ColumnarAccumulator::new(MIXED_POSITION_SCHEMA).expect("valid mixed schema");
+        accumulator
+            .add_document(
+                7,
+                &[
+                    IndexedFieldValue::new(1, &text),
+                    IndexedFieldValue::new(2, &text),
+                ],
+            )
+            .expect("mixed document");
+        let documents = [FlushDocumentInput::from_canonical_content(
+            7,
+            "d",
+            text.as_bytes(),
+        )];
+        let input = FlushSegmentInput {
+            segment_id: 1,
+            lease_docid_base: 0,
+            created_unix_s: 0,
+            engine_version: 0,
+            documents: &documents,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("four-thread seal pool");
+        let automatic = pool
+            .install(|| flush_accumulator(&accumulator, input))
+            .expect("automatic seal");
+        let scalar = flush_accumulator_with_mode(&accumulator, input, FlushMode::Scalar)
+            .expect("scalar seal");
+        assert_eq!(automatic.as_bytes(), scalar.as_bytes());
+        let reader = SegmentReader::from_bytes(automatic.as_bytes(), MIXED_POSITION_SCHEMA)
+            .expect("reopen mixed seal");
+        reader.verify().expect("all section witnesses verify");
+        let original = accumulator.fields()[1]
+            .positions()
+            .expect("source positions");
+        assert_eq!(original.last(), Some(&65_536));
+        let expected = EncodedPositionList::encode(&[Posting::new(7, 65_537)], original)
+            .expect("encode directly from the original u32 column");
+        assert_eq!(
+            reader
+                .section(SectionKind::POSITIONS)
+                .expect("checksum")
+                .expect("positions section"),
+            expected.as_bytes()
+        );
+    }
+
+    #[test]
     fn wide_term_flush_preserves_bytes_and_accumulator_after_failed_seal() {
         use std::fmt::Write as _;
 
@@ -10739,7 +10753,10 @@ mod tests {
             .term_slices(3, &mut slices)
             .expect("term 3 slices");
         assert_eq!(
-            slices.concat(),
+            slices
+                .iter()
+                .flat_map(OccurrenceSlice::iter)
+                .collect::<Vec<_>>(),
             [
                 TermOccurrence {
                     doc_ord: 0,
@@ -10762,6 +10779,45 @@ mod tests {
             partition_rows_in_spans(&bad, &[], 9, 1),
             Err(FlushError::TermIdOutOfRange { term_id: 9, .. })
         ));
+    }
+
+    #[test]
+    fn one_term_streams_across_zero_short_and_wide_chunks_without_losing_positions() {
+        // Same term and document, with a repeated position and a crossing of
+        // the 16-bit boundary at a chunk cut. Term IDs on either side are empty.
+        let term_ids = [1; 6];
+        let doc_ords = [DOC_ORDS_PER_LEASE - 1; 6];
+        let positions = [0, 0, 1, 65_535, 65_536, u32::MAX];
+        let span = FlushTokenSpan {
+            term_ids: &term_ids,
+            doc_ords: &doc_ords,
+            positions: Some(&positions),
+        };
+        let partition = stable_radix_partition_spans(&[span], 6, 3, 3).expect("three chunks");
+        let [first, second, third] = partition.chunks.as_slice() else {
+            panic!("expected three chunks");
+        };
+        assert!(
+            matches!(&first.rows, Occurrences::ZeroPositions(v) if std::mem::size_of_val(v.as_slice()) == 4)
+        );
+        assert!(
+            matches!(&second.rows, Occurrences::Short(v) if std::mem::size_of_val(v.as_slice()) == 8)
+        );
+        assert!(
+            matches!(&third.rows, Occurrences::Wide(v) if std::mem::size_of_val(v.as_slice()) == 16)
+        );
+        for chunk in &partition.chunks {
+            assert_eq!(chunk.ends, [0, 2, 2]);
+        }
+        let mut slices = Vec::new();
+        partition.term_slices(1, &mut slices).expect("term slices");
+        let last_lease = (1_u64 << 32) - u64::from(DOC_ORDS_PER_LEASE);
+        let (postings, actual) = build_term_rows(1, &slices, last_lease, true)
+            .expect("full-width positions from mixed chunks");
+        assert_eq!(postings, [Posting::new(u32::MAX, 6)]);
+        assert_eq!(actual.as_deref(), Some(positions.as_slice()));
+        partition.term_slices(2, &mut slices).expect("empty term");
+        assert!(slices.is_empty());
     }
 
     #[test]
@@ -10810,9 +10866,9 @@ mod tests {
         let term_count = RADIX_DIGIT_BUCKETS + 1;
         let empty = stable_radix_partition_rows(std::iter::empty(), 0, term_count)
             .expect("empty wide-vocabulary partition");
-        assert!(empty.rows.is_empty());
-        assert_eq!(empty.ranges.len(), term_count);
-        assert!(empty.ranges.iter().all(Range::is_empty));
+        assert!(matches!(&empty.rows, Occurrences::ZeroPositions(v) if v.is_empty()));
+        assert_eq!(empty.ends.len(), term_count);
+        assert!(empty.ends.iter().all(|&end| end == 0));
 
         let rows = [
             FlushTokenRow {
@@ -10828,14 +10884,22 @@ mod tests {
         ];
         let partition = stable_radix_partition_rows(rows.into_iter(), rows.len(), term_count)
             .expect("one populated high term");
-        assert_eq!(partition.rows, rows.map(TermOccurrence::from));
-        assert!(
-            partition.ranges[..RADIX_DIGIT_BUCKETS]
+        assert_eq!(
+            partition
+                .rows
+                .get(0..2)
+                .expect("term rows")
                 .iter()
-                .all(Range::is_empty)
+                .collect::<Vec<_>>(),
+            rows.map(TermOccurrence::from)
         );
-        assert_eq!(partition.ranges[RADIX_DIGIT_BUCKETS], 0..2);
-        for incorrect_count in [1, 3] {
+        assert!(
+            partition.ends[..RADIX_DIGIT_BUCKETS]
+                .iter()
+                .all(|&end| end == 0)
+        );
+        assert_eq!(partition.ends[RADIX_DIGIT_BUCKETS], 2);
+        for incorrect_count in [0, 1, 3] {
             assert!(matches!(
                 stable_radix_partition_rows(rows.into_iter(), incorrect_count, term_count),
                 Err(FlushError::ArithmeticOverflow {
