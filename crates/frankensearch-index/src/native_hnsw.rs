@@ -1038,7 +1038,7 @@ pub struct ValidatedNativeHnsw {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ValidatedNativeHnswHit<'owner> {
     physical_row: u32,
-    distance: f32,
+    score: f32,
     doc_id: &'owner str,
     flags: crate::FsviRecordFlags,
 }
@@ -1050,10 +1050,17 @@ impl ValidatedNativeHnswHit<'_> {
         self.physical_row
     }
 
-    /// Native HNSW distance; smaller values rank nearer.
+    /// Dot product computed directly from the retained owner's vector bytes.
+    #[must_use]
+    pub const fn score(&self) -> f32 {
+        self.score
+    }
+
+    /// Native HNSW distance. Distinct scores can round to the same distance,
+    /// so the search ranks by the original score before this subtraction.
     #[must_use]
     pub const fn distance(&self) -> f32 {
-        self.distance
+        1.0 - self.score
     }
 
     /// Document identifier resolved from the bound admitted owner.
@@ -1425,6 +1432,8 @@ impl ValidatedNativeHnsw {
     /// deterministically, never beyond the physical row count, until exactly
     /// `min(k, owner.live_count())` hits are available. A full-width underfill
     /// is a typed structural defect rather than a silent short result.
+    /// Within the beam, results follow the exact owner's descending dot
+    /// product and ascending physical row order, even after graph reuse.
     /// Cancellation is checked during traversal and widening as well as before
     /// returning hits; a cancelled query never returns a partial result.
     ///
@@ -1485,7 +1494,7 @@ impl ValidatedNativeHnsw {
                 .graph
                 .search(query, candidate_count, Some(search_ef), &store)?;
             let mut live_hits = Vec::with_capacity(expected_live_hits);
-            for (node, distance) in candidates {
+            for (node, negative_score) in candidates {
                 store.checkpoint()?;
                 let physical_row = mapped.physical_row(node)?;
                 let physical_index =
@@ -1501,7 +1510,7 @@ impl ValidatedNativeHnsw {
                 let doc_id = owner.doc_id_at(physical_index)?;
                 live_hits.push(ValidatedNativeHnswHit {
                     physical_row,
-                    distance,
+                    score: -negative_score,
                     doc_id,
                     flags,
                 });
@@ -2067,10 +2076,18 @@ impl HnswParams {
 /// Distances are compared with [`f32::total_cmp`] so a NaN — which a
 /// corrupt vector could produce — yields a deterministic order instead of
 /// undefined heap behaviour.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 struct Candidate {
     distance: f32,
     id: u32,
+    // Physical row for queries, logical insertion ID during graph construction.
+    tie_break: u32,
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
 }
 
 impl Eq for Candidate {}
@@ -2079,6 +2096,7 @@ impl Ord for Candidate {
     fn cmp(&self, other: &Self) -> Ordering {
         self.distance
             .total_cmp(&other.distance)
+            .then_with(|| self.tie_break.cmp(&other.tie_break))
             .then_with(|| self.id.cmp(&other.id))
     }
 }
@@ -2373,7 +2391,13 @@ impl MappedFsviStore<'_> {
 
 impl VectorDistance for MappedFsviStore<'_> {
     fn distance_to_query(&self, id: u32, query: &[f32]) -> SearchResult<f32> {
-        self.owner.distance_to_query(self.physical_row(id)?, query)
+        // Negative similarity is an order-preserving distance key. Computing
+        // 1 - dot here would discard low bits before beam admission. Keep the
+        // original row-to-row metric below for reproducible graph construction.
+        let row = self.physical_row(id)? as usize;
+        Ok(-crate::search::score_key(
+            self.owner.index.scan_dot_at(row, query)?,
+        ))
     }
 
     fn distance_between(&self, a: u32, b: u32) -> SearchResult<f32> {
@@ -3400,9 +3424,14 @@ impl NativeHnsw {
         store: &D,
         visited: &mut VisitedSet,
     ) -> SearchResult<Vec<Candidate>> {
-        self.beam_search(entry_points, layer, ef, store, visited, &mut |id, store| {
-            store.distance_between(id, target_id)
-        })
+        self.beam_search::<false, _, _>(
+            entry_points,
+            layer,
+            ef,
+            store,
+            visited,
+            &mut |id, store| store.distance_between(id, target_id),
+        )
     }
 
     /// Beam search at `layer` against a raw query vector.
@@ -3415,7 +3444,7 @@ impl NativeHnsw {
         store: &D,
         visited: &mut V,
     ) -> SearchResult<Vec<Candidate>> {
-        self.beam_search(entry_points, layer, ef, store, visited, &mut |id, store| {
+        self.beam_search::<true, _, _>(entry_points, layer, ef, store, visited, &mut |id, store| {
             store.distance_to_query(id, query)
         })
     }
@@ -3425,7 +3454,7 @@ impl NativeHnsw {
     /// Maintains a visited set, a min-heap frontier and a max-heap result
     /// set of size `ef`, expanding the nearest unexplored candidate until
     /// nothing closer than the current worst result remains.
-    fn beam_search<D: VectorDistance, V: VisitTracker>(
+    fn beam_search<const QUERY: bool, D: VectorDistance, V: VisitTracker>(
         &self,
         entry_points: &[u32],
         layer: usize,
@@ -3438,15 +3467,26 @@ impl NativeHnsw {
         visited.begin(self.adjacency.len());
         let mut frontier: BinaryHeap<Nearest> = BinaryHeap::new();
         let mut results: BinaryHeap<Candidate> = BinaryHeap::new();
+        // A reused graph preserves logical node IDs across a sorted FSVI
+        // append. Only queries use its admitted physical-row permutation.
+        // During construction that permutation may still be incomplete.
+        let mut candidate_for = |id| -> SearchResult<Candidate> {
+            Ok(Candidate {
+                distance: distance(id, store)?,
+                id,
+                tie_break: if QUERY {
+                    self.source_rows[id as usize]
+                } else {
+                    id
+                },
+            })
+        };
 
         for &entry in entry_points {
             if visited.visit(entry) {
                 continue;
             }
-            let candidate = Candidate {
-                distance: distance(entry, store)?,
-                id: entry,
-            };
+            let candidate = candidate_for(entry)?;
             frontier.push(Nearest(candidate));
             results.push(candidate);
         }
@@ -3468,14 +3508,17 @@ impl NativeHnsw {
                 if visited.visit(neighbour) {
                     continue;
                 }
-                let candidate = Candidate {
-                    distance: distance(neighbour, store)?,
-                    id: neighbour,
-                };
+                let candidate = candidate_for(neighbour)?;
+                // At a full query beam even a tied neighbour can displace
+                // the cutoff. Preserve construction's strict-distance rule.
                 let keep = results.len() < ef
-                    || results
-                        .peek()
-                        .is_some_and(|worst| candidate.distance < worst.distance);
+                    || results.peek().is_some_and(|worst| {
+                        if QUERY {
+                            candidate < *worst
+                        } else {
+                            candidate.distance < worst.distance
+                        }
+                    });
                 if keep {
                     frontier.push(Nearest(candidate));
                     results.push(candidate);
@@ -3617,6 +3660,7 @@ impl NativeHnsw {
             scored.push(Candidate {
                 distance: store.distance_between(id, neighbour)?,
                 id: neighbour,
+                tie_break: neighbour,
             });
         }
         scored.sort_unstable();
@@ -5873,6 +5917,133 @@ mod tests {
             "doc-alpha",
             "the owner-built graph must continue to resolve through admitted bytes"
         );
+    }
+
+    #[test]
+    fn remapped_ties_use_the_live_owners_row_order_before_the_beam_cutoff() {
+        let directory = tempfile::tempdir().unwrap();
+        let cx = Cx::for_testing();
+        let mut ids = ["first", "second", "third"];
+        ids.sort_by_key(|id| fnv1a_hash(id.as_bytes()));
+        let rows = [
+            (ids[0].to_owned(), vec![0.0, 1.0], FsviRecordFlags::LIVE),
+            (
+                ids[1].to_owned(),
+                vec![1.0, 0.0],
+                FsviRecordFlags::TOMBSTONE,
+            ),
+            (ids[2].to_owned(), vec![0.0, 1.0], FsviRecordFlags::LIVE),
+        ];
+        // The predecessor owns only the row that sorts last after append.
+        let original = admitted_fsvi_owner_with_flags(
+            directory.path(),
+            "before.fsvi",
+            &fsvi_v2_binding(1, 1, "remapped-tie", 2),
+            &rows[2..],
+        );
+        let successor = admitted_fsvi_owner_with_flags(
+            directory.path(),
+            "after.fsvi",
+            &fsvi_v2_binding(2, 2, "remapped-tie", 2),
+            &rows,
+        );
+        let original = ValidatedNativeHnsw::build(&cx, original, params(), 3).unwrap();
+        let appended = original
+            .try_reuse_for_owner(&cx, Arc::clone(&successor))
+            .unwrap()
+            .unwrap();
+        assert_eq!(appended.graph.source_rows, [2, 0, 1]);
+        let path = directory.path().join("appended.fshnsw");
+        appended.save(&path).unwrap();
+        let (reopened, _) = ValidatedNativeHnsw::load(Arc::clone(&successor), &path).unwrap();
+        // The first query ties the two live rows at the top. The second
+        // ranks the tombstone first, forcing a wider beam before selection.
+        for query in [[0.0, 1.0], [1.0, 0.0]] {
+            for k in [1, 2] {
+                let exact = successor.search_top_k(&query, k, None).unwrap();
+                assert_eq!(exact[0].index, 0);
+                for graph in [&appended, &reopened] {
+                    for ef in [1, 3] {
+                        let hits = graph.search(&cx, &query, k, Some(ef)).unwrap();
+                        assert_eq!(hits.len(), exact.len());
+                        for (hit, expected) in hits.iter().zip(&exact) {
+                            assert_eq!(hit.physical_row(), expected.index);
+                            assert_eq!(hit.doc_id(), expected.doc_id.as_str());
+                            assert_eq!(hit.score().to_bits(), expected.score.to_bits());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_beam_keeps_distinct_scores_that_round_to_one_distance() {
+        let directory = tempfile::tempdir().unwrap();
+        let cx = Cx::for_testing();
+        let mut ids = ["left", "right"];
+        ids.sort_by_key(|id| fnv1a_hash(id.as_bytes()));
+        let rows = [
+            (ids[0].to_owned(), vec![0.0, 0.0, 1.0]),
+            (ids[1].to_owned(), vec![0.0, 1.0, 0.0]),
+        ];
+        let query = [1.0, 1.0e-8, 0.0];
+        for precision in [QuantizationFormat::F16, QuantizationFormat::F32] {
+            let owner = admitted_fsvi_owner(
+                directory.path(),
+                "close.fsvi",
+                &fsvi_v2_binding_with_quantization(1, 1, "close-scores", 3, precision),
+                &rows,
+            );
+            let exact = owner.search_top_k(&query, 2, None).unwrap();
+            assert_eq!(exact[0].index, 1);
+            assert!(exact[0].score > exact[1].score);
+            let graph = ValidatedNativeHnsw::build(&cx, owner, params(), 3).unwrap();
+            for (k, ef) in [(1, 1), (1, 2), (2, 2)] {
+                let hits = graph.search(&cx, &query, k, Some(ef)).unwrap();
+                assert_eq!(hits.len(), k);
+                for (hit, expected) in hits.iter().zip(&exact) {
+                    assert_eq!(hit.physical_row(), expected.index);
+                    assert_eq!(hit.score().to_bits(), expected.score.to_bits());
+                    assert_eq!(hit.distance().to_bits(), 1.0_f32.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_full_beam_matches_exact_scan_bits_with_simd_and_scalar_tails() {
+        let directory = tempfile::tempdir().unwrap();
+        let cx = Cx::for_testing();
+        for dim in [32_u32, 45] {
+            let rows: Vec<_> = TestStore::synthetic(24, dim as usize)
+                .vectors
+                .into_iter()
+                .enumerate()
+                .map(|(i, vector)| (format!("doc-{i}"), vector))
+                .collect();
+            for precision in [QuantizationFormat::F16, QuantizationFormat::F32] {
+                let owner = admitted_fsvi_owner(
+                    directory.path(),
+                    "tails.fsvi",
+                    &fsvi_v2_binding_with_quantization(1, 1, "scan-tails", dim, precision),
+                    &rows,
+                );
+                let graph =
+                    ValidatedNativeHnsw::build(&cx, Arc::clone(&owner), params(), 3).unwrap();
+                for seed in 0..4 {
+                    let query = TestStore::query(seed, dim as usize);
+                    let exact = owner.search_top_k(&query, 9, None).unwrap();
+                    let hits = graph.search(&cx, &query, 9, Some(rows.len())).unwrap();
+                    assert_eq!(hits.len(), exact.len());
+                    for (hit, expected) in hits.iter().zip(&exact) {
+                        assert_eq!(hit.physical_row(), expected.index);
+                        assert_eq!(hit.score().to_bits(), expected.score.to_bits());
+                        assert_eq!(hit.distance().to_bits(), (1.0 - expected.score).to_bits());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

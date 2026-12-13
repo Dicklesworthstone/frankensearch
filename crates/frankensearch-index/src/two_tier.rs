@@ -3555,7 +3555,6 @@ pub struct ActivatedTier<'index, 'query> {
     cx: Cx,
     owner: &'index ValidatedFsviBytes,
     query: &'query BoundQueryEmbedding,
-    tier: &'static str,
     native_hnsw: Option<(&'index ValidatedNativeHnsw, usize)>,
 }
 
@@ -3632,8 +3631,8 @@ impl ActivatedTier<'_, '_> {
         })
     }
 
-    /// Retrieve with this activation's configured backend. Exact rescoring
-    /// reads the same retained allocation and uses the exact lane's scorer.
+    /// Retrieve with this activation's configured backend. Both backends
+    /// use the exact lane's scorer over the same retained allocation.
     fn search_candidates(&self, k: usize) -> SearchResult<ClassifiedHits> {
         let Some((graph, ef_search)) = self.native_hnsw else {
             return self.search_exact_classified(k, None);
@@ -3657,29 +3656,17 @@ impl ActivatedTier<'_, '_> {
         }
         let width = target.max(ef_search).min(self.owner.record_count());
         let candidates = graph.search(&self.cx, self.query.vector(), width, Some(width))?;
-        let mut hits = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
-            tier_checkpoint(&self.cx, "search_activation.rescore")?;
-            let index = candidate.physical_row();
-            let row = usize::try_from(index).map_err(|_| SearchError::InvalidConfig {
-                field: format!("search_activation.{}.physical_row", self.tier),
-                value: index.to_string(),
-                reason: "native graph row does not fit usize".to_owned(),
-            })?;
-            let score = self.owner.index.dot_query_at(row, self.query.vector())?;
+        // The graph already ranks its live beam by the exact scan's score
+        // and physical row. Copy only winners, without decoding rows twice.
+        let mut hits = Vec::with_capacity(target);
+        for candidate in candidates.into_iter().take(target) {
+            tier_checkpoint(&self.cx, "search_activation.candidates")?;
             hits.push(VectorHit {
-                index,
-                score,
+                index: candidate.physical_row(),
+                score: candidate.score(),
                 doc_id: candidate.doc_id().into(),
             });
         }
-        // The exact VectorIndex lane resolves equal scores by physical row,
-        // whose FSVI order is doc-id hash order, not lexical doc-id order.
-        hits.sort_unstable_by(|left, right| {
-            left.cmp_by_score(right)
-                .then_with(|| left.index.cmp(&right.index))
-        });
-        hits.truncate(target);
         tier_checkpoint(&self.cx, "search_activation.candidates")?;
         Ok(hits)
     }
@@ -4243,7 +4230,6 @@ fn activate_tier<'index, 'query>(
         cx: cx.clone(),
         owner,
         query,
-        tier,
         native_hnsw,
     })
 }

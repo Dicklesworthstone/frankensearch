@@ -3881,6 +3881,13 @@ impl VectorIndex {
             let vector = self.vector_at_f32(index)?;
             return dot_product_f32_f32(&vector, query);
         }
+        self.scan_dot_at(index, query)
+    }
+
+    /// Use the exact scan's byte kernels even for widths with a scalar tail.
+    /// Native ANN selection must use the scan's reduction order before cutting
+    /// the candidate window. The public rescore API keeps its historical tail.
+    fn scan_dot_at(&self, index: usize, query: &[f32]) -> SearchResult<f32> {
         let bytes = self.vector_bytes(index)?;
         match self.quantization() {
             Quantization::F16 => dot_product_f16_bytes_f32(bytes, query),
