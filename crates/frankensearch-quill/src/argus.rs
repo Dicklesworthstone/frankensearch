@@ -32,7 +32,10 @@ const DELTA_LOGICAL_BLOCK_POSTINGS: u32 = 128;
 /// Match-all's implicit postings use the same coarse unit as a Delta scan.
 pub(crate) const ALL_LOGICAL_BLOCK_DOCIDS: u64 = 128;
 const UNION_HORIZON: usize = 4_096;
-const UNION_HORIZON_U64: u64 = 4_096;
+const UNION_HORIZON_U64: u64 = UNION_HORIZON as u64;
+const UNION_WORD: usize = u64::BITS as usize;
+// One summary word indexes all words in a 4096-document union horizon.
+const _: () = assert!(UNION_HORIZON == UNION_WORD * UNION_WORD);
 pub(crate) const MAX_SCORE_MAX_CLAUSES: usize = 8;
 pub(crate) const BMW_MIN_CLAUSES: usize = MAX_SCORE_MAX_CLAUSES + 1;
 const BMW_MIN_TOTAL_COST: u64 = 16_384;
@@ -4444,7 +4447,7 @@ impl<'a> ReferenceScorer<'a> {
     fn group_competitive_docs(
         &self,
         horizon_end: u64,
-        docs: &mut Vec<u32>,
+        docs: &mut CandidateDocs,
     ) -> Result<bool, ArgusError> {
         let ScorerNode::Union(union) = &self.node else {
             return Ok(false);
@@ -4459,28 +4462,20 @@ impl<'a> ReferenceScorer<'a> {
         if let Some(doc) = union.current
             && u64::from(doc) < horizon_end
         {
-            docs.push(doc);
+            docs.insert(doc)?;
         }
 
         // (2) Buffered residue: scored but not yet consumed by `next()`.
         // Covers [group window_start, group horizon).
         if let Some(window_start) = union.window_start {
-            for (offset, score) in union
-                .score_window
-                .iter()
-                .enumerate()
-                .skip(union.scan_offset)
-            {
-                if score.is_none() {
-                    continue;
-                }
+            for offset in union.score_window.offsets() {
                 let doc = u64::from(window_start).saturating_add(offset as u64);
                 if doc >= horizon_end {
                     break;
                 }
-                docs.push(u32::try_from(doc).map_err(|_| {
+                docs.insert(u32::try_from(doc).map_err(|_| {
                     ArgusError::CursorInvariant("buffered union residue docid does not fit u32")
-                })?);
+                })?)?;
             }
         }
 
@@ -4494,7 +4489,7 @@ impl<'a> ReferenceScorer<'a> {
                 if u64::from(doc) >= horizon_end {
                     break;
                 }
-                docs.push(doc);
+                docs.insert(doc)?;
                 cursor.next()?;
             }
         }
@@ -5897,9 +5892,158 @@ impl PruningTelemetry {
     }
 }
 
+/// Enumerate only occupied lanes, in ascending order. Each horizon uses one
+/// summary bit per word and one bit per document within that word.
+fn set_bits(mut bits: u64) -> impl Iterator<Item = u32> {
+    std::iter::from_fn(move || {
+        if bits == 0 {
+            return None;
+        }
+        let bit = bits.trailing_zeros();
+        bits &= bits - 1;
+        Some(bit)
+    })
+}
+
+#[derive(Clone)]
+struct UnionScoreWord {
+    pending: u64,
+    scores: [f32; UNION_WORD],
+}
+
+/// Occupancy is independent of the score, including zero and negative scores.
+/// Keep the per-word masks in the same allocation as the payload: an inline
+/// mask array here would also enlarge every non-union `ScorerNode`.
+struct UnionScoreWindow {
+    ready: u64,
+    words: Vec<UnionScoreWord>,
+}
+
+impl UnionScoreWindow {
+    fn new() -> Result<Self, ArgusError> {
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(UNION_WORD)
+            .map_err(|_| ArgusError::Allocation {
+                resource: "buffered union score window",
+                count: UNION_HORIZON,
+            })?;
+        words.resize(
+            UNION_WORD,
+            UnionScoreWord {
+                pending: 0,
+                scores: [0.0; UNION_WORD],
+            },
+        );
+        Ok(Self { ready: 0, words })
+    }
+
+    const fn clear(&mut self) {
+        // A seek can abandon a partially consumed window. The first write
+        // to each word replaces its stale mask, so no payload sweep is needed.
+        self.ready = 0;
+    }
+
+    fn offsets(&self) -> impl Iterator<Item = usize> {
+        set_bits(self.ready).flat_map(|word| {
+            set_bits(self.words[word as usize].pending)
+                .map(move |lane| word as usize * UNION_WORD + lane as usize)
+        })
+    }
+
+    /// Start a new accumulator only on the first contribution for this offset.
+    fn entry(&mut self, offset: usize) -> &mut f32 {
+        let word = offset / UNION_WORD;
+        let lane = offset % UNION_WORD;
+        let block = &mut self.words[word];
+        if self.ready & (1 << word) == 0 {
+            self.ready |= 1 << word;
+            block.pending = 0;
+        }
+        if block.pending & (1 << lane) == 0 {
+            block.pending |= 1 << lane;
+            block.scores[lane] = 0.0;
+        }
+        &mut block.scores[lane]
+    }
+
+    fn pop_first(&mut self) -> Option<(usize, f32)> {
+        if self.ready == 0 {
+            return None;
+        }
+        let word = self.ready.trailing_zeros() as usize;
+        let block = &mut self.words[word];
+        let lane = block.pending.trailing_zeros() as usize;
+        block.pending &= block.pending - 1;
+        if block.pending == 0 {
+            self.ready &= self.ready - 1;
+        }
+        Some((word * UNION_WORD + lane, block.scores[lane]))
+    }
+}
+
+/// Shadow cursors often nominate the same document once per term or field.
+/// Discovery needs only a set, never a postings-sized vector or a final sort.
+/// Store offsets, not absolute IDs, so the last horizon can include u32::MAX.
+struct CandidateDocs {
+    start: u32,
+    ready: u64,
+    words: [u64; UNION_WORD],
+    len: usize,
+}
+
+impl CandidateDocs {
+    const fn new(start: u32) -> Self {
+        Self {
+            start,
+            ready: 0,
+            words: [0; UNION_WORD],
+            len: 0,
+        }
+    }
+
+    fn insert(&mut self, doc: u32) -> Result<(), ArgusError> {
+        let offset = doc.saturating_sub(self.start) as usize;
+        if doc < self.start || offset >= UNION_HORIZON {
+            return Err(ArgusError::CursorInvariant(
+                "competitive candidate escaped its union window",
+            ));
+        }
+        let word = offset / UNION_WORD;
+        let bit = 1_u64 << (offset % UNION_WORD);
+        self.len += usize::from(self.words[word] & bit == 0);
+        self.words[word] |= bit;
+        self.ready |= 1 << word;
+        Ok(())
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> {
+        set_bits(self.ready).flat_map(move |word| {
+            set_bits(self.words[word as usize])
+                .map(move |lane| self.start + (word * u64::BITS + lane))
+        })
+    }
+
+    fn at_or_after(&self, doc: u32) -> Option<u32> {
+        let offset = doc.saturating_sub(self.start);
+        let word = offset / u64::BITS;
+        let hits = *self.words.get(word as usize)? & (u64::MAX << (offset % u64::BITS));
+        if hits != 0 {
+            return Some(self.start + (word * u64::BITS + hits.trailing_zeros()));
+        }
+        // Mask strictly later words without ever shifting by 64.
+        let later = self.ready & ((!1_u64) << word);
+        if later == 0 {
+            return None;
+        }
+        let next = later.trailing_zeros();
+        Some(self.start + (next * u64::BITS + self.words[next as usize].trailing_zeros()))
+    }
+}
+
 struct CompetitiveCandidates {
     strategy: UnionPruningStrategy,
-    docs: Vec<u32>,
+    docs: CandidateDocs,
     blocks_skipped: u64,
 }
 
@@ -5911,9 +6055,8 @@ struct BufferedUnionScorer<'a> {
     /// scorers, and stably re-sorts survivors by their next document. The
     /// resulting f32 addition order is observable in raw score bits.
     tantivy_topdocs_term_union: bool,
-    score_window: Vec<Option<f32>>,
+    score_window: UnionScoreWindow,
     window_start: Option<u32>,
-    scan_offset: usize,
     current: Option<u32>,
     current_score: f32,
     segment_num_docs: u32,
@@ -5969,14 +6112,7 @@ impl<'a> BufferedUnionScorer<'a> {
             && scorers
                 .iter()
                 .all(ReferenceScorer::is_tantivy_topdocs_frequency_term);
-        let mut score_window = Vec::new();
-        score_window
-            .try_reserve_exact(UNION_HORIZON)
-            .map_err(|_| ArgusError::Allocation {
-                resource: "buffered union score window",
-                count: UNION_HORIZON,
-            })?;
-        score_window.resize(UNION_HORIZON, None);
+        let score_window = UnionScoreWindow::new()?;
         // Capture the whole-group ceiling from the original children, before
         // the refill below drains any of them into the score window.
         let group_ceiling = if scorers
@@ -6008,7 +6144,6 @@ impl<'a> BufferedUnionScorer<'a> {
             tantivy_topdocs_term_union,
             score_window,
             window_start: None,
-            scan_offset: 0,
             current: None,
             current_score: 0.0,
             segment_num_docs,
@@ -6048,8 +6183,7 @@ impl<'a> BufferedUnionScorer<'a> {
     }
 
     fn clear_buffer(&mut self) {
-        self.score_window.fill(None);
-        self.scan_offset = 0;
+        self.score_window.clear();
         self.current = None;
         self.current_score = 0.0;
     }
@@ -6188,14 +6322,14 @@ impl<'a> BufferedUnionScorer<'a> {
             self.pruning_stats.candidate_docs = self
                 .pruning_stats
                 .candidate_docs
-                .saturating_add(u64::try_from(candidates.docs.len()).unwrap_or(u64::MAX));
+                .saturating_add(u64::try_from(candidates.docs.len).unwrap_or(u64::MAX));
             #[cfg(any(test, feature = "pruning-conformance"))]
             let strategy = match candidates.strategy {
                 UnionPruningStrategy::MaxScore => ConformanceUnionRefillStrategy::MaxScore,
                 UnionPruningStrategy::BlockMaxWand => ConformanceUnionRefillStrategy::BlockMaxWand,
             };
             #[cfg(any(test, feature = "pruning-conformance"))]
-            let candidate_docs = u64::try_from(candidates.docs.len()).unwrap_or(u64::MAX);
+            let candidate_docs = u64::try_from(candidates.docs.len).unwrap_or(u64::MAX);
             self.fill_candidate_window(window_start, horizon_end, &candidates.docs)?;
             #[cfg(feature = "pruning-conformance")]
             self.clear_conformance_query_work_context();
@@ -6218,13 +6352,7 @@ impl<'a> BufferedUnionScorer<'a> {
             horizon_end,
             cutoff.filter(|value| value.is_finite()).map(f32::to_bits),
             ConformanceUnionRefillStrategy::Exhaustive,
-            u64::try_from(
-                self.score_window
-                    .iter()
-                    .filter(|score| score.is_some())
-                    .count(),
-            )
-            .unwrap_or(u64::MAX),
+            u64::try_from(self.score_window.offsets().count()).unwrap_or(u64::MAX),
         );
         Ok(true)
     }
@@ -6248,7 +6376,7 @@ impl<'a> BufferedUnionScorer<'a> {
             cutoff_bits,
             strategy,
             candidate_docs,
-            buffer_empty: self.score_window.iter().all(Option::is_none),
+            buffer_empty: self.score_window.ready == 0,
             live_work_remains: !self.active.is_empty(),
         });
     }
@@ -6275,9 +6403,10 @@ impl<'a> BufferedUnionScorer<'a> {
                 let offset = usize::try_from(u64::from(doc) - u64::from(window_start))
                     .map_err(|_| ArgusError::CursorInvariant("union offset does not fit usize"))?;
                 let contribution = self.active[index].score()?;
-                let accumulator = self.score_window[offset].unwrap_or(0.0);
+                let slot = self.score_window.entry(offset);
+                let accumulator = *slot;
                 let total = accumulator + contribution;
-                self.score_window[offset] = Some(finite_score(total, doc)?);
+                *slot = finite_score(total, doc)?;
                 #[cfg(feature = "pruning-conformance")]
                 self.trace(UnionTraceEvent::Add(UnionAddTrace {
                     refill_ordinal: self.trace_refill_ordinal,
@@ -6364,7 +6493,7 @@ impl<'a> BufferedUnionScorer<'a> {
                     result_bits: score.to_bits(),
                 }));
             }
-            self.score_window[offset] = Some(finite_score(score, doc)?);
+            *self.score_window.entry(offset) = finite_score(score, doc)?;
 
             for scorer in &mut self.active[..pivot_len] {
                 scorer.next()?;
@@ -6404,21 +6533,12 @@ impl<'a> BufferedUnionScorer<'a> {
                 .iter()
                 .all(ReferenceScorer::competitive_is_groupable)
         {
-            let Some(candidates) =
-                Self::grouped_max_score_candidates(&self.active, horizon_end, cutoff)?
-            else {
-                return Ok(None);
-            };
-            if candidates
-                .docs
-                .iter()
-                .any(|doc| *doc < window_start || u64::from(*doc) >= horizon_end)
-            {
-                return Err(ArgusError::CursorInvariant(
-                    "grouped competitive candidate escaped its union window",
-                ));
-            }
-            return Ok(Some(candidates));
+            return Self::grouped_max_score_candidates(
+                &self.active,
+                window_start,
+                horizon_end,
+                cutoff,
+            );
         }
         let strategy = match self.active.len() {
             2..=MAX_SCORE_MAX_CLAUSES
@@ -6478,33 +6598,20 @@ impl<'a> BufferedUnionScorer<'a> {
             };
             cursors.push(cursor);
         }
-        let candidates = match strategy {
+        match strategy {
             UnionPruningStrategy::MaxScore => {
-                let Some(candidates) =
-                    Self::max_score_candidates(&mut cursors, horizon_end, cutoff)?
-                else {
-                    return Ok(None);
-                };
-                candidates
+                Self::max_score_candidates(&mut cursors, window_start, horizon_end, cutoff)
             }
             UnionPruningStrategy::BlockMaxWand => {
-                Self::block_max_wand_candidates(&mut cursors, horizon_end, cutoff)?
+                Self::block_max_wand_candidates(&mut cursors, window_start, horizon_end, cutoff)
+                    .map(Some)
             }
-        };
-        if candidates
-            .docs
-            .iter()
-            .any(|doc| *doc < window_start || u64::from(*doc) >= horizon_end)
-        {
-            return Err(ArgusError::CursorInvariant(
-                "competitive candidate escaped its union window",
-            ));
         }
-        Ok(Some(candidates))
     }
 
     fn max_score_candidates(
         cursors: &mut [CompetitiveTermCursor<'_>],
+        window_start: u32,
         horizon_end: u64,
         cutoff: f32,
     ) -> Result<Option<CompetitiveCandidates>, ArgusError> {
@@ -6544,29 +6651,16 @@ impl<'a> BufferedUnionScorer<'a> {
             return Ok(None);
         }
 
-        let maximum_candidates = UNION_HORIZON
-            .checked_mul(cursors.len().saturating_sub(nonessential))
-            .ok_or(ArgusError::Allocation {
-                resource: "MaxScore candidates",
-                count: usize::MAX,
-            })?;
-        let mut docs = Vec::new();
-        docs.try_reserve_exact(maximum_candidates)
-            .map_err(|_| ArgusError::Allocation {
-                resource: "MaxScore candidates",
-                count: maximum_candidates,
-            })?;
+        let mut docs = CandidateDocs::new(window_start);
         for &index in &by_upper_bound[nonessential..] {
             while let Some(doc) = cursors[index].doc() {
                 if u64::from(doc) >= horizon_end {
                     break;
                 }
-                docs.push(doc);
+                docs.insert(doc)?;
                 cursors[index].next()?;
             }
         }
-        docs.sort_unstable();
-        docs.dedup();
         Ok(Some(CompetitiveCandidates {
             strategy: UnionPruningStrategy::MaxScore,
             docs,
@@ -6586,6 +6680,7 @@ impl<'a> BufferedUnionScorer<'a> {
     /// (`bd-quill-e8-perf-doctrine-x4e4.5.1`).
     fn grouped_max_score_candidates(
         groups: &[ReferenceScorer<'_>],
+        window_start: u32,
         horizon_end: u64,
         cutoff: f32,
     ) -> Result<Option<CompetitiveCandidates>, ArgusError> {
@@ -6637,14 +6732,12 @@ impl<'a> BufferedUnionScorer<'a> {
             return Ok(None);
         }
 
-        let mut docs = Vec::new();
+        let mut docs = CandidateDocs::new(window_start);
         for &index in &by_upper_bound[nonessential..] {
             if !groups[index].group_competitive_docs(horizon_end, &mut docs)? {
                 return Ok(None);
             }
         }
-        docs.sort_unstable();
-        docs.dedup();
         Ok(Some(CompetitiveCandidates {
             strategy: UnionPruningStrategy::MaxScore,
             docs,
@@ -6654,15 +6747,11 @@ impl<'a> BufferedUnionScorer<'a> {
 
     fn block_max_wand_candidates(
         cursors: &mut [CompetitiveTermCursor<'_>],
+        window_start: u32,
         horizon_end: u64,
         cutoff: f32,
     ) -> Result<CompetitiveCandidates, ArgusError> {
-        let mut docs = Vec::new();
-        docs.try_reserve_exact(UNION_HORIZON)
-            .map_err(|_| ArgusError::Allocation {
-                resource: "block-max WAND candidates",
-                count: UNION_HORIZON,
-            })?;
+        let mut docs = CandidateDocs::new(window_start);
         let mut order = Vec::new();
         order
             .try_reserve_exact(cursors.len())
@@ -6762,7 +6851,7 @@ impl<'a> BufferedUnionScorer<'a> {
                 continue;
             }
 
-            docs.push(pivot_doc);
+            docs.insert(pivot_doc)?;
             for &index in &order {
                 if cursors[index].doc() == Some(pivot_doc) {
                     cursors[index].next()?;
@@ -6783,7 +6872,7 @@ impl<'a> BufferedUnionScorer<'a> {
         &mut self,
         window_start: u32,
         horizon_end: u64,
-        candidates: &[u32],
+        candidates: &CandidateDocs,
     ) -> Result<(), ArgusError> {
         if self.tantivy_topdocs_term_union {
             return self.fill_tantivy_topdocs_candidate_window(
@@ -6805,8 +6894,7 @@ impl<'a> BufferedUnionScorer<'a> {
                 if u64::from(doc) >= horizon_end {
                     break;
                 }
-                let candidate_index = candidates.partition_point(|candidate| *candidate < doc);
-                let Some(&candidate) = candidates.get(candidate_index) else {
+                let Some(candidate) = candidates.at_or_after(doc) else {
                     #[cfg(feature = "pruning-conformance")]
                     self.set_conformance_query_work_context(
                         ConformanceQueryWorkPhase::Seek,
@@ -6829,8 +6917,8 @@ impl<'a> BufferedUnionScorer<'a> {
                 let offset = usize::try_from(u64::from(doc) - u64::from(window_start))
                     .map_err(|_| ArgusError::CursorInvariant("union offset does not fit usize"))?;
                 let contribution = self.active[index].score()?;
-                let total = self.score_window[offset].unwrap_or(0.0) + contribution;
-                self.score_window[offset] = Some(finite_score(total, doc)?);
+                let slot = self.score_window.entry(offset);
+                *slot = finite_score(*slot + contribution, doc)?;
                 #[cfg(feature = "pruning-conformance")]
                 self.set_conformance_query_work_context(
                     ConformanceQueryWorkPhase::Drain,
@@ -6893,7 +6981,7 @@ impl<'a> BufferedUnionScorer<'a> {
         &mut self,
         window_start: u32,
         horizon_end: u64,
-        candidates: &[u32],
+        candidates: &CandidateDocs,
     ) -> Result<(), ArgusError> {
         if self.arrival_order_is_reconstructible(horizon_end) {
             return self.fill_tantivy_topdocs_seeking_window(window_start, horizon_end, candidates);
@@ -6949,11 +7037,11 @@ impl<'a> BufferedUnionScorer<'a> {
         &mut self,
         window_start: u32,
         horizon_end: u64,
-        candidates: &[u32],
+        candidates: &CandidateDocs,
     ) -> Result<(), ArgusError> {
         let mut floor = window_start;
         let mut arrival_keys = Vec::new();
-        for &candidate in candidates {
+        for candidate in candidates.iter() {
             if u64::from(candidate) >= horizon_end {
                 break;
             }
@@ -6986,7 +7074,7 @@ impl<'a> BufferedUnionScorer<'a> {
             for scorer in &mut self.active[..pivot_len] {
                 score += scorer.score()?;
             }
-            self.score_window[offset] = Some(finite_score(score, candidate)?);
+            *self.score_window.entry(offset) = finite_score(score, candidate)?;
             #[cfg(feature = "pruning-conformance")]
             self.set_conformance_query_work_context(
                 ConformanceQueryWorkPhase::Drain,
@@ -7155,7 +7243,7 @@ impl<'a> BufferedUnionScorer<'a> {
         &mut self,
         window_start: u32,
         horizon_end: u64,
-        candidates: &[u32],
+        candidates: &CandidateDocs,
     ) -> Result<(), ArgusError> {
         self.active.sort_by_key(ReferenceScorer::doc);
         while let Some(doc) = self.active.first().and_then(ReferenceScorer::doc) {
@@ -7167,9 +7255,7 @@ impl<'a> BufferedUnionScorer<'a> {
                 .iter()
                 .take_while(|scorer| scorer.doc() == Some(doc))
                 .count();
-            // Discovery emits its documents sorted and deduplicated, which is
-            // the same ordering the ordinary candidate fill partitions over.
-            let selected = candidates.binary_search(&doc).is_ok();
+            let selected = candidates.at_or_after(doc) == Some(doc);
             if selected {
                 let offset = usize::try_from(u64::from(doc) - u64::from(window_start))
                     .map_err(|_| ArgusError::CursorInvariant("union offset does not fit usize"))?;
@@ -7177,7 +7263,7 @@ impl<'a> BufferedUnionScorer<'a> {
                 for scorer in &mut self.active[..pivot_len] {
                     score += scorer.score()?;
                 }
-                self.score_window[offset] = Some(finite_score(score, doc)?);
+                *self.score_window.entry(offset) = finite_score(score, doc)?;
             }
             // Same phase vocabulary the ordinary candidate fill installs: a
             // scored pivot drains, an unselected one is passed over.
@@ -7222,18 +7308,10 @@ impl<'a> BufferedUnionScorer<'a> {
 
     fn advance_buffered(&mut self) -> Option<u32> {
         let start = self.window_start?;
-        while self.scan_offset < self.score_window.len() {
-            let offset = self.scan_offset;
-            self.scan_offset += 1;
-            if let Some(score) = self.score_window[offset].take() {
-                let doc = u64::from(start) + offset as u64;
-                let doc = u32::try_from(doc).ok()?;
-                self.current = Some(doc);
-                self.current_score = score;
-                return self.current;
-            }
-        }
-        None
+        let (offset, score) = self.score_window.pop_first()?;
+        self.current = Some(u32::try_from(u64::from(start) + offset as u64).ok()?);
+        self.current_score = score;
+        self.current
     }
 
     fn next(&mut self) -> Result<Option<u32>, ArgusError> {
@@ -12073,6 +12151,121 @@ mod tests {
         swap_removed += score(1.0e8);
         assert_ne!(retained.to_bits(), swap_removed.to_bits());
         assert_eq!(query.score()?.to_bits(), retained.to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_bitmap_matches_sorted_unique_union_at_every_seek_position() {
+        for start in [0, 99, u32::MAX - 4095, u32::MAX - 65, u32::MAX] {
+            let last = start.saturating_add(4095);
+            for stride in [1, 3, 63, 64, 65, 4095] {
+                let mut docs = CandidateDocs::new(start);
+                assert_eq!(docs.at_or_after(start), None);
+                let mut oracle = Vec::new();
+                for base in [last, start, start.saturating_add(1).min(last), start] {
+                    for doc in (base..=last).step_by(stride) {
+                        docs.insert(doc).unwrap();
+                        oracle.push(doc);
+                    }
+                }
+                oracle.sort_unstable();
+                oracle.dedup();
+                assert_eq!(docs.len, oracle.len());
+                assert!(docs.iter().eq(oracle.iter().copied()));
+                for target in start.saturating_sub(1)..=last.saturating_add(1) {
+                    let index = oracle.partition_point(|&doc| doc < target);
+                    assert_eq!(docs.at_or_after(target), oracle.get(index).copied());
+                }
+                // A malformed cursor must not wrap a low doc into the final horizon.
+                if start > 0 {
+                    assert!(docs.insert(0).is_err());
+                }
+                if last < u32::MAX {
+                    assert!(docs.insert(last + 1).is_err());
+                }
+                assert!(docs.iter().eq(oracle));
+            }
+        }
+    }
+
+    #[test]
+    fn union_score_bitmap_matches_dense_window_after_partial_drains_and_seeks() {
+        let mut window = UnionScoreWindow::new().unwrap();
+        let mut reference = vec![None; UNION_HORIZON];
+        for (round, stride) in [1, 64, 4095, 63, 65, 7, 1].into_iter().enumerate() {
+            window.clear();
+            reference.fill(None);
+            assert_eq!(window.pop_first(), None);
+            for (base, contribution) in [(0, 0.0), (1, -3.0), (63, 1.0e8), (63, -1.0e8), (63, 1.0)]
+            {
+                for offset in (base..UNION_HORIZON).step_by(stride).rev() {
+                    *window.entry(offset) += contribution;
+                    *reference[offset].get_or_insert(0.0_f32) += contribution;
+                }
+            }
+            let expected = reference
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, &score)| score.map(|score| (offset, score.to_bits())))
+                .collect::<Vec<_>>();
+            let split = if round % 2 == 0 {
+                expected.len() / 2
+            } else {
+                expected.len()
+            };
+            for &(offset, bits) in &expected[..split] {
+                let (found, score) = window.pop_first().unwrap();
+                assert_eq!((found, score.to_bits()), (offset, bits));
+            }
+            assert!(
+                window
+                    .offsets()
+                    .eq(expected[split..].iter().map(|hit| hit.0))
+            );
+        }
+    }
+
+    #[test]
+    fn buffered_union_seek_abandons_stale_words_and_allows_zero_score_matches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lengths = vec![Some(1); 8_192];
+        let encoded =
+            EncodedDocLenSection::encode(0, 8_192, &[1], &[DocLenFieldInput::new(1, &lengths)])?;
+        let section = encoded.section(&[1])?;
+        let field = section.field(1).expect("field exists");
+        let snapshot = snapshot(1, 8_192, 8_192)?;
+        for ranked in [false, true] {
+            let clauses = vec![
+                ScorerClause::should(term(
+                    postings(&[0, 1, 63, 64, 65, 4032, 4095]),
+                    field,
+                    &snapshot,
+                    7,
+                    7,
+                    1.0,
+                )?),
+                ScorerClause::should(term(
+                    postings(&[4096, 4160, 8191]),
+                    field,
+                    &snapshot,
+                    3,
+                    3,
+                    0.0,
+                )?),
+            ];
+            let mut query = if ranked {
+                ReferenceScorer::boolean_topdocs(clauses)?
+            } else {
+                ReferenceScorer::boolean(clauses)?
+            };
+            assert_eq!(query.doc(), Some(0));
+            assert!(query.score()? > 0.0);
+            assert_eq!(query.advance(4096)?, Some(4096));
+            for next in [Some(4160), Some(8191), None] {
+                assert_eq!(query.score()?.to_bits(), 0.0_f32.to_bits());
+                assert_eq!(query.next()?, next);
+            }
+        }
         Ok(())
     }
 
