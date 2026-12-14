@@ -23,6 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use asupersync::Cx;
 use frankensearch_core::{SearchError, SearchResult};
 use frankensearch_index::VectorIndex;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -60,6 +61,9 @@ const LEGACY_RECEIPT_VERSION: u16 = 1;
 const MAX_RECEIPT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_COPY_DEPTH: usize = 64;
 const MAX_COPY_ENTRIES: usize = 200_000;
+// Each pending verification owns two file handles. Bound descriptors and the
+// number of 64 KiB read buffers even when the caller supplies a large pool.
+const MAX_COPY_VERIFICATIONS: usize = 32;
 const MAX_LEGACY_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 static SESSION: OnceLock<String> = OnceLock::new();
 
@@ -1393,6 +1397,7 @@ impl<'a> ReprotectingBuild<'a> {
     fn restore_missing_sidecars(&self, cx: &Cx) -> SearchResult<()> {
         let sealed = self.predecessor.sealed_artifacts()?;
         let mut restored = CopyStats::default();
+        let mut batch = CopyBatch::new(&mut restored);
         for (_, relative) in super::FSFS_VECTOR_GENERATION_FILES {
             retained_search_checkpoint(cx)?;
             let Some((bytes, digest)) = sealed.get(relative) else {
@@ -1417,16 +1422,12 @@ impl<'a> ReprotectingBuild<'a> {
             if frankensearch_storage::ContentHasher::to_hex(&hash) != *digest {
                 continue;
             }
-            copy_file(
-                cx,
-                &self.predecessor.path().join(sidecar),
-                &target,
-                &mut restored,
-            )?;
+            batch.copy_file(cx, &self.predecessor.path().join(sidecar), &target)?;
             if let Some(parent) = target.parent() {
                 File::open(parent)?.sync_all()?;
             }
         }
+        batch.verify(cx)?;
         if restored.files != 0 {
             restored.confirm(cx, self.store, &self.predecessor, self.path())?;
         }
@@ -1579,6 +1580,7 @@ fn copy_legacy_seed(
         ));
     }
     let mut stats = CopyStats::default();
+    let mut batch = CopyBatch::new(&mut stats);
     for source in legacy_artifacts(root)? {
         retained_search_checkpoint(cx)?;
         let relative = source
@@ -1595,21 +1597,23 @@ fn copy_legacy_seed(
         }
         if metadata.is_dir() {
             fs::create_dir(&target)?;
-            copy_tree(
+            copy_tree_into(
                 cx,
                 &source,
                 &target,
                 relative.components().count(),
-                &mut stats,
+                &mut batch,
+                &[],
             )?;
         } else if metadata.is_file() {
-            copy_file(cx, &source, &target, &mut stats)?;
+            batch.copy_file(cx, &source, &target)?;
         } else {
             return Err(reuse_error(
                 "legacy index contains a symlink or special filesystem object",
             ));
         }
     }
+    batch.verify(cx)?;
     // The copy holds exactly the bytes the receipt binds: its digest, taken
     // before the sentinel is rebased, equals the one admitted for the root.
     let receipt = evidence.receipt;
@@ -1698,13 +1702,26 @@ fn copy_tree_except(
     stats: &mut CopyStats,
     deferred: &[PathBuf],
 ) -> SearchResult<()> {
+    let mut batch = CopyBatch::new(stats);
+    copy_tree_into(cx, source, destination, depth, &mut batch, deferred)?;
+    batch.verify(cx)
+}
+
+fn copy_tree_into(
+    cx: &Cx,
+    source: &Path,
+    destination: &Path,
+    depth: usize,
+    batch: &mut CopyBatch<'_>,
+    deferred: &[PathBuf],
+) -> SearchResult<()> {
     retained_search_checkpoint(cx)?;
     if depth > MAX_COPY_DEPTH || !fs::symlink_metadata(source)?.file_type().is_dir() {
         return Err(reuse_error(
             "invalid or excessively deep predecessor directory",
         ));
     }
-    let mut entries = collect_copy_entries(cx, fs::read_dir(source)?, stats)?;
+    let mut entries = collect_copy_entries(cx, fs::read_dir(source)?, batch.stats)?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
         retained_search_checkpoint(cx)?;
@@ -1743,33 +1760,119 @@ fn copy_tree_except(
         }
         if file_type.is_dir() {
             fs::create_dir(&target)?;
-            copy_tree_except(cx, &entry.path(), &target, depth + 1, stats, deferred)?;
+            copy_tree_into(cx, &entry.path(), &target, depth + 1, batch, deferred)?;
         } else {
-            copy_file(cx, &entry.path(), &target, stats)?;
+            batch.copy_file(cx, &entry.path(), &target)?;
         }
     }
     File::open(destination)?.sync_all()?;
     Ok(())
 }
 
-/// Only immutable Quill segments may share an inode. Tombstones, mmap writes,
-/// catalogs and manifests in the candidate must never reach a retained reader.
-fn copy_file(cx: &Cx, source: &Path, target: &Path, stats: &mut CopyStats) -> SearchResult<()> {
-    retained_search_checkpoint(cx)?;
-    if target.file_name().is_some_and(is_quill_segment_name)
-        && fs::hard_link(source, target).is_ok()
-    {
-        // Quill writes a segment once and afterwards only renames or unlinks
-        // it, so the candidate shares the predecessor's instead of writing and
-        // syncing a copy of the largest file in the bundle (bd-dnqgr). A
-        // filesystem without hard links gets the copy.
-        stats.linked += 1;
-        return Ok(());
+/// Keep traversal, writes and durability barriers on the caller. Only these
+/// bounded, already-private copies are read by the joined verification pass,
+/// which remains synchronous work belonging to the caller's task and `Cx`.
+struct CopyBatch<'a> {
+    stats: &'a mut CopyStats,
+    pending: Vec<CopyVerification>,
+}
+
+impl<'a> CopyBatch<'a> {
+    const fn new(stats: &'a mut CopyStats) -> Self {
+        Self {
+            stats,
+            pending: Vec::new(),
+        }
     }
-    let input = open_regular(source)?;
-    let metadata = input.metadata()?;
-    let (output, cloned) = create_copy_target(&input, &metadata, target)?;
-    finish_copy(cx, &input, &output, target, metadata.len(), cloned, stats)
+
+    /// Only immutable Quill segments may share an inode. Tombstones, mmap
+    /// writes, catalogs and manifests must stay private to the candidate.
+    fn copy_file(&mut self, cx: &Cx, source: &Path, target: &Path) -> SearchResult<()> {
+        retained_search_checkpoint(cx)?;
+        if target.file_name().is_some_and(is_quill_segment_name)
+            && fs::hard_link(source, target).is_ok()
+        {
+            // A filesystem without hard links gets an independent copy.
+            self.stats.linked += 1;
+            return Ok(());
+        }
+        let input = open_regular(source)?;
+        let metadata = input.metadata()?;
+        let (output, cloned) = create_copy_target(&input, &metadata, target)?;
+        self.pending.push(prepare_copy_verification(
+            cx,
+            input,
+            &output,
+            target,
+            metadata.len(),
+            cloned,
+        )?);
+        if self.pending.len() == MAX_COPY_VERIFICATIONS {
+            self.verify(cx)?;
+        }
+        Ok(())
+    }
+
+    fn verify(&mut self, cx: &Cx) -> SearchResult<()> {
+        retained_search_checkpoint(cx)?;
+        // Indexed collection preserves walk order. Collecting Result<Vec<_>>
+        // directly would let whichever worker fails first choose the error.
+        let verified: Vec<_> = if self.pending.len() <= 1 {
+            self.pending.iter().map(|copy| copy.verify(cx)).collect()
+        } else {
+            self.pending
+                .par_iter()
+                .map(|copy| copy.verify(cx))
+                .collect()
+        };
+        for (copy, result) in self.pending.drain(..).zip(verified) {
+            let sha256 = result?;
+            self.stats.bytes = self
+                .stats
+                .bytes
+                .checked_add(copy.expected)
+                .ok_or_else(|| reuse_error("total copied artifact length overflow"))?;
+            self.stats.copied.push((copy.target, copy.expected, sha256));
+            self.stats.files += 1;
+            if copy.cloned {
+                self.stats.cloned_files += 1;
+                self.stats.cloned_bytes += copy.expected;
+            }
+        }
+        // All workers have joined, including on failure. Preserve the first
+        // read error above; otherwise even cancellation after the last read
+        // must refuse the candidate.
+        retained_search_checkpoint(cx)
+    }
+}
+
+struct CopyVerification {
+    input: File,
+    verification: File,
+    target: PathBuf,
+    expected: u64,
+    source_digest: Option<[u8; 32]>,
+    cloned: bool,
+}
+
+impl CopyVerification {
+    fn verify(&self, cx: &Cx) -> SearchResult<[u8; 32]> {
+        // Clones are atomic snapshots. Hash their actual bytes, bypassing the
+        // digest memo, so confirm() continues to detect silent decay.
+        let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
+        let sha256 = stream_artifact(cx, &self.verification, None, self.expected, &mut buffer)?;
+        if self.input.metadata()?.len() != self.expected {
+            return Err(reuse_error(
+                "predecessor artifact changed length during copying",
+            ));
+        }
+        if self.source_digest.is_some_and(|digest| digest != sha256) {
+            return Err(reuse_error(
+                "copied artifact digest differs from its source stream",
+            ));
+        }
+        Ok(sha256)
+    }
 }
 
 /// Return an exclusive new file, either a complete copy-on-write snapshot or
@@ -1816,22 +1919,21 @@ fn create_copy_target(
     Ok((output, false))
 }
 
-fn finish_copy(
+fn prepare_copy_verification(
     cx: &Cx,
-    input: &File,
+    input: File,
     output: &File,
     target: &Path,
     expected: u64,
     cloned: bool,
-    stats: &mut CopyStats,
-) -> SearchResult<()> {
-    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
+) -> SearchResult<CopyVerification> {
     let source_digest = if cloned {
         None
     } else {
+        let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
         Some(stream_artifact(
             cx,
-            input,
+            &input,
             Some(output),
             expected,
             &mut buffer,
@@ -1849,30 +1951,14 @@ fn finish_copy(
             return Err(reuse_error("candidate artifact is not the private copy"));
         }
     }
-    // A successful clone is an atomic snapshot. Hash its actual bytes once,
-    // bypassing the digest memo, so confirm() still detects silent decay.
-    let sha256 = stream_artifact(cx, &verification, None, expected, &mut buffer)?;
-    if input.metadata()?.len() != expected {
-        return Err(reuse_error(
-            "predecessor artifact changed length during copying",
-        ));
-    }
-    if source_digest.is_some_and(|digest| digest != sha256) {
-        return Err(reuse_error(
-            "copied artifact digest differs from its source stream",
-        ));
-    }
-    stats.bytes = stats
-        .bytes
-        .checked_add(expected)
-        .ok_or_else(|| reuse_error("total copied artifact length overflow"))?;
-    stats.copied.push((target.to_path_buf(), expected, sha256));
-    stats.files += 1;
-    if cloned {
-        stats.cloned_files += 1;
-        stats.cloned_bytes += expected;
-    }
-    Ok(())
+    Ok(CopyVerification {
+        input,
+        verification,
+        target: target.to_path_buf(),
+        expected,
+        source_digest,
+        cloned,
+    })
 }
 
 /// Hash exactly the admitted length, optionally streaming it to a new file.
@@ -2179,6 +2265,169 @@ mod copy_tests {
     }
 
     #[test]
+    fn copy_verification_batches_preserve_digests_and_walk_order() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let source = parent.path().join("source");
+            fs::create_dir(&source).unwrap();
+            let count = MAX_COPY_VERIFICATIONS + 5;
+            let mut expected = Vec::new();
+            for index in 0..count {
+                let directory = if index < count / 2 { "a" } else { "b" };
+                let relative = PathBuf::from(format!("{directory}/{index:03}"));
+                let path = source.join(&relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let bytes = vec![u8::try_from(index).unwrap(); 64 * 1024 + index];
+                fs::write(&path, &bytes).unwrap();
+                expected.push((
+                    relative,
+                    bytes.len() as u64,
+                    <[u8; 32]>::from(Sha256::digest(bytes)),
+                ));
+            }
+            for workers in [1, 4] {
+                let destination = parent.path().join(format!("copy-{workers}"));
+                fs::create_dir(&destination).unwrap();
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .build()
+                    .unwrap();
+                let mut stats = CopyStats::default();
+                pool.install(|| copy_tree(&cx, &source, &destination, 0, &mut stats))
+                    .unwrap();
+                assert_eq!(stats.files, count);
+                assert_eq!(stats.entries, count + 2);
+                assert_eq!(
+                    stats.bytes,
+                    expected.iter().map(|(_, bytes, _)| bytes).sum::<u64>()
+                );
+                let actual: Vec<_> = stats
+                    .copied
+                    .iter()
+                    .map(|(path, bytes, digest)| {
+                        assert_ne!(
+                            fs::metadata(path).unwrap().ino(),
+                            fs::metadata(source.join(path.strip_prefix(&destination).unwrap()))
+                                .unwrap()
+                                .ino()
+                        );
+                        (
+                            path.strip_prefix(&destination).unwrap().to_path_buf(),
+                            *bytes,
+                            *digest,
+                        )
+                    })
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        });
+    }
+
+    #[test]
+    fn copy_verification_bounds_pending_handles_and_checks_streamed_bytes() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let source = parent.path().join("source");
+            fs::write(&source, b"original").unwrap();
+            let mut stats = CopyStats::default();
+            let mut batch = CopyBatch::new(&mut stats);
+            for index in 0..MAX_COPY_VERIFICATIONS + 1 {
+                batch
+                    .copy_file(&cx, &source, &parent.path().join(format!("copy-{index}")))
+                    .unwrap();
+                assert_eq!(batch.pending.len(), (index + 1) % MAX_COPY_VERIFICATIONS);
+            }
+            assert_eq!(batch.stats.files, MAX_COPY_VERIFICATIONS);
+            batch.verify(&cx).unwrap();
+            assert_eq!(batch.stats.files, MAX_COPY_VERIFICATIONS + 1);
+            assert!(batch.pending.is_empty());
+
+            // Force an ordinary streamed copy. Damage its private target only
+            // after the source stream was hashed and the file was synced.
+            let target = parent.path().join("damaged");
+            let output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .unwrap();
+            batch.pending.push(
+                prepare_copy_verification(
+                    &cx,
+                    open_regular(&source).unwrap(),
+                    &output,
+                    &target,
+                    8,
+                    false,
+                )
+                .unwrap(),
+            );
+            fs::write(&target, b"damaged!").unwrap();
+            assert!(matches!(batch.verify(&cx),
+                Err(SearchError::InvalidConfig { reason, .. })
+                if reason.contains("differs from its source stream")));
+            assert_eq!(batch.stats.files, MAX_COPY_VERIFICATIONS + 1);
+            assert_eq!(fs::read(source).unwrap(), b"original");
+        });
+    }
+
+    #[test]
+    fn parallel_copy_verification_reports_first_error_and_observes_cancellation() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let source = parent.path().join("source");
+            fs::write(&source, b"original").unwrap();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap();
+            let queue = |name: &str, snapshot: &[u8]| {
+                let target = parent.path().join(name);
+                fs::write(&target, snapshot).unwrap();
+                prepare_copy_verification(
+                    &cx,
+                    open_regular(&source).unwrap(),
+                    &open_regular(&target).unwrap(),
+                    &target,
+                    8,
+                    true,
+                )
+                .unwrap()
+            };
+            let mut stats = CopyStats::default();
+            let mut batch = CopyBatch::new(&mut stats);
+            batch.pending.push(queue("short", b"short"));
+            batch.pending.push(queue("long", b"much too long"));
+            let result = pool.install(|| batch.verify(&cx));
+            assert!(matches!(result,
+                Err(SearchError::InvalidConfig { reason, .. })
+                if reason.contains("changed length")));
+            assert_eq!(batch.stats.files, 0);
+
+            batch.pending.push(queue("intact-a", b"original"));
+            batch.pending.push(queue("intact-b", b"original"));
+            cx.set_cancel_requested(true);
+            let result = pool.install(|| batch.verify(&cx));
+            cx.set_cancel_requested(false);
+            assert!(matches!(result, Err(SearchError::Cancelled { .. })));
+            assert_eq!(batch.stats.files, 0);
+            // Refusal happened before a read. Retrying with the same open
+            // handles succeeds, so no abandoned verifier is still using them.
+            pool.install(|| batch.verify(&cx)).unwrap();
+            assert_eq!(batch.stats.files, 2);
+            assert!(batch.pending.is_empty());
+
+            batch.pending.push(queue("source-change-a", b"original"));
+            batch.pending.push(queue("source-change-b", b"original"));
+            fs::write(&source, b"source grew").unwrap();
+            let result = pool.install(|| batch.verify(&cx));
+            assert!(matches!(result,
+                Err(SearchError::InvalidConfig { reason, .. })
+                if reason.contains("predecessor artifact changed length")));
+            assert_eq!(batch.stats.files, 2);
+        });
+    }
+
+    #[test]
     fn mutation_copy_refuses_legacy_lexical_migration_before_copying() {
         run_test_with_cx(|cx| async move {
             let parent = tempfile::tempdir().unwrap();
@@ -2344,15 +2593,16 @@ mod copy_tests {
                 let mut input = open_regular(&predecessor.path().join("data"))?;
                 input.seek(SeekFrom::End(0))?;
                 let mut stats = CopyStats::default();
-                finish_copy(
+                let mut batch = CopyBatch::new(&mut stats);
+                batch.pending.push(prepare_copy_verification(
                     &cx,
-                    &input,
+                    input,
                     &open_regular(&target)?,
                     &target,
                     expected,
                     true,
-                    &mut stats,
-                )?;
+                )?);
+                batch.verify(&cx)?;
                 stats.confirm(&cx, &store, &predecessor, &destination)?;
                 Ok::<_, SearchError>(stats)
             };
@@ -2387,7 +2637,9 @@ mod copy_tests {
             fs::write(&source, b"read only").unwrap();
             fs::set_permissions(&source, fs::Permissions::from_mode(0o444)).unwrap();
             let mut stats = CopyStats::default();
-            copy_file(&cx, &source, &target, &mut stats).unwrap();
+            let mut batch = CopyBatch::new(&mut stats);
+            batch.copy_file(&cx, &source, &target).unwrap();
+            batch.verify(&cx).unwrap();
             #[cfg(target_os = "macos")]
             assert_eq!((stats.cloned_files, stats.cloned_bytes), (0, 0));
             assert_eq!(fs::read(&target).unwrap(), b"read only");
@@ -2421,16 +2673,19 @@ mod copy_tests {
             let (output, cloned) = create_copy_target(&input, &metadata, &target).unwrap();
             assert!(!cloned);
             let mut stats = CopyStats::default();
-            finish_copy(
-                &cx,
-                &input,
-                &output,
-                &target,
-                metadata.len(),
-                cloned,
-                &mut stats,
-            )
-            .unwrap();
+            let mut batch = CopyBatch::new(&mut stats);
+            batch.pending.push(
+                prepare_copy_verification(
+                    &cx,
+                    input.try_clone().unwrap(),
+                    &output,
+                    &target,
+                    metadata.len(),
+                    cloned,
+                )
+                .unwrap(),
+            );
+            batch.verify(&cx).unwrap();
             assert_eq!((stats.cloned_files, stats.cloned_bytes), (0, 0));
             assert_eq!((stats.files, stats.bytes), (1, bytes.len() as u64));
             assert_eq!(fs::read(&target).unwrap(), bytes);
@@ -2501,7 +2756,12 @@ mod copy_tests {
             let linked_target = parent.path().join("linked-target");
             std::os::unix::fs::symlink(source.join("data"), &linked_target).unwrap();
             let mut stats = CopyStats::default();
-            assert!(copy_file(&cx, &source.join("data"), &linked_target, &mut stats).is_err());
+            let mut batch = CopyBatch::new(&mut stats);
+            assert!(
+                batch
+                    .copy_file(&cx, &source.join("data"), &linked_target)
+                    .is_err()
+            );
             assert!(
                 fs::symlink_metadata(&linked_target)
                     .unwrap()
