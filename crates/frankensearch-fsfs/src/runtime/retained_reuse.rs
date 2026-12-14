@@ -1772,17 +1772,15 @@ fn create_copy_target(
         not(any(target_arch = "sparc", target_arch = "sparc64"))
     ))]
     {
-        use std::os::unix::fs::MetadataExt;
-
-        if metadata.mode() & 0o200 != 0 {
-            if rustix::fs::ioctl_ficlone(&output, input).is_ok() {
-                return Ok((output, true));
-            }
-            // FICLONE operates on our open file without moving either offset.
-            // Discard even a partial result without unlinking or reopening it.
-            if output.metadata()?.len() != 0 {
-                output.set_len(0)?;
-            }
+        // FICLONE shares data into our new writable inode without inheriting
+        // source mode bits, so read-only predecessors can use it too.
+        if rustix::fs::ioctl_ficlone(&output, input).is_ok() {
+            return Ok((output, true));
+        }
+        // FICLONE operates on our open file without moving either offset.
+        // Discard even a partial result without unlinking or reopening it.
+        if output.metadata()?.len() != 0 {
+            output.set_len(0)?;
         }
     }
     let _ = (input, metadata);
@@ -1933,6 +1931,40 @@ mod copy_tests {
                     fs::read(destination.join(relative)).unwrap(),
                     relative.as_bytes()
                 );
+            }
+        });
+    }
+
+    #[test]
+    fn deferred_sidecars_still_reject_symlinks_and_directories() {
+        run_test_with_cx(|cx| async move {
+            for symlink in [true, false] {
+                let parent = tempfile::tempdir().unwrap();
+                let (source, destination) =
+                    inventory_fixture(parent.path(), &[FSFS_VECTOR_INDEX_FILE]);
+                let vector = source.join(FSFS_VECTOR_INDEX_FILE);
+                let sidecar = super::super::FsviProtector::sidecar_path(&vector);
+                if symlink {
+                    std::os::unix::fs::symlink(&vector, &sidecar).unwrap();
+                } else {
+                    fs::create_dir(&sidecar).unwrap();
+                }
+                let deferred = [super::super::FsviProtector::sidecar_path(
+                    &destination.join(FSFS_VECTOR_INDEX_FILE),
+                )];
+                let error = copy_tree_except(
+                    &cx,
+                    &source,
+                    &destination,
+                    0,
+                    &mut CopyStats::default(),
+                    &deferred,
+                )
+                .unwrap_err();
+                assert!(matches!(error, SearchError::InvalidConfig { field, .. }
+                    if field == "complete_generation.reuse"));
+                assert!(!deferred[0].exists());
+                assert_eq!(fs::read(vector).unwrap(), FSFS_VECTOR_INDEX_FILE.as_bytes());
             }
         });
     }
@@ -2316,7 +2348,7 @@ mod copy_tests {
     }
 
     #[test]
-    fn read_only_predecessor_gets_a_writable_streamed_copy() {
+    fn read_only_predecessor_gets_a_writable_private_copy() {
         use std::os::unix::fs::PermissionsExt;
 
         run_test_with_cx(|cx| async move {
@@ -2327,11 +2359,58 @@ mod copy_tests {
             fs::set_permissions(&source, fs::Permissions::from_mode(0o444)).unwrap();
             let mut stats = CopyStats::default();
             copy_file(&cx, &source, &target, &mut stats).unwrap();
+            #[cfg(target_os = "macos")]
             assert_eq!((stats.cloned_files, stats.cloned_bytes), (0, 0));
             assert_eq!(fs::read(&target).unwrap(), b"read only");
             assert_ne!(fs::metadata(&target).unwrap().mode() & 0o200, 0);
             fs::write(&target, b"changed").unwrap();
             assert_eq!(fs::read(&source).unwrap(), b"read only");
+        });
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "sparc", target_arch = "sparc64"))
+    ))]
+    #[test]
+    fn unsupported_clone_falls_back_to_verified_byte_copy() {
+        use std::io::Seek as _;
+
+        run_test_with_cx(|cx| async move {
+            // A memfd cannot reflink into the destination filesystem. This
+            // forces a real failed clone attempt even on reflink-capable hosts.
+            let mut input = File::from(
+                rustix::fs::memfd_create("fsfs-copy-fallback", rustix::fs::MemfdFlags::CLOEXEC)
+                    .unwrap(),
+            );
+            let bytes = b"source bytes from an unsupported clone filesystem";
+            input.write_all(bytes).unwrap();
+            input.rewind().unwrap();
+            let metadata = input.metadata().unwrap();
+            let parent = tempfile::tempdir().unwrap();
+            let target = parent.path().join("target");
+            let (output, cloned) = create_copy_target(&input, &metadata, &target).unwrap();
+            assert!(!cloned);
+            let mut stats = CopyStats::default();
+            finish_copy(
+                &cx,
+                &input,
+                &output,
+                &target,
+                metadata.len(),
+                cloned,
+                &mut stats,
+            )
+            .unwrap();
+            assert_eq!((stats.cloned_files, stats.cloned_bytes), (0, 0));
+            assert_eq!((stats.files, stats.bytes), (1, bytes.len() as u64));
+            assert_eq!(fs::read(&target).unwrap(), bytes);
+            assert_eq!(stats.copied[0].2, <[u8; 32]>::from(Sha256::digest(bytes)));
+            fs::write(target, b"candidate update").unwrap();
+            input.rewind().unwrap();
+            let mut original = Vec::new();
+            input.read_to_end(&mut original).unwrap();
+            assert_eq!(original, bytes);
         });
     }
 
@@ -2390,6 +2469,26 @@ mod copy_tests {
                 fs::read(destination.join("data")).unwrap(),
                 b"independent evidence"
             );
+            let linked_target = parent.path().join("linked-target");
+            std::os::unix::fs::symlink(source.join("data"), &linked_target).unwrap();
+            let mut stats = CopyStats::default();
+            assert!(copy_file(&cx, &source.join("data"), &linked_target, &mut stats).is_err());
+            assert!(
+                fs::symlink_metadata(&linked_target)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                (
+                    stats.files,
+                    stats.bytes,
+                    stats.cloned_files,
+                    stats.cloned_bytes
+                ),
+                (0, 0, 0, 0)
+            );
+            assert_eq!(fs::read(source.join("data")).unwrap(), b"source");
             let links = parent.path().join("links");
             fs::create_dir(&links).unwrap();
             std::os::unix::fs::symlink(source.join("data"), links.join("linked")).unwrap();
