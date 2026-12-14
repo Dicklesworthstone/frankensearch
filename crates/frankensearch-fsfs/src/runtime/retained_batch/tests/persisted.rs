@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::runtime::{
-    CliCommand, CliInput, protect_vector_generations, read_indexed_document_text,
-    set_test_quality_embedder, test_quality_embedder_override,
+    CliCommand, CliInput, FsviVerifyResult, fsfs_fsvi_protector, protect_vector_generations,
+    read_indexed_document_text, set_test_quality_embedder, test_quality_embedder_override,
 };
 
 struct RestoreQuality(Option<Arc<dyn Embedder>>);
@@ -217,6 +217,13 @@ fn mixed_batch_publishes_once_and_preserves_untouched_documents_and_old_readers(
             let index = VectorIndex::open_read_only(&next.path().join(relative)).unwrap();
             assert_eq!(index.wal_record_count(), 0);
             assert_eq!(index.tombstone_count(), 0);
+            assert_eq!(
+                fsfs_fsvi_protector()
+                    .unwrap()
+                    .verify(&next.path().join(relative))
+                    .unwrap(),
+                FsviVerifyResult::Intact
+            );
         }
         let manifests = FsfsRuntime::read_matching_manifest_generation(next.path())
             .unwrap()
@@ -392,6 +399,9 @@ fn stale_expected_base_is_a_conflict_even_for_absent_deletions() {
         let _restore = RestoreQuality(test_quality_embedder_override());
         set_test_quality_embedder(Some(Arc::new(TestProducer::new(Reply::Good))));
         let (runtime, store, first) = fixture(&cx, parent.path(), 1).await;
+        let membership = retained_reuse::MutationMembership::read(&first)
+            .unwrap()
+            .unwrap();
         let second = durable(
             runtime
                 .apply_retained_batch(&cx, store.root(), &first, &[delete("beta.md")])
@@ -403,6 +413,22 @@ fn stale_expected_base_is_a_conflict_even_for_absent_deletions() {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("expected batch base"));
+        // Even if a caller reaches staging with an earlier membership map,
+        // the guard must reject it before creating any candidate files.
+        let build = store.begin(&cx).unwrap();
+        let destination = build.path().to_path_buf();
+        let staged = retained_reuse::ReprotectingBuild::copy(
+            &cx,
+            &runtime,
+            &store,
+            build,
+            Some(&membership),
+        );
+        assert!(
+            matches!(staged, Err(SearchError::InvalidConfig { reason, .. })
+            if reason.contains("changed after membership admission"))
+        );
+        assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
         assert_eq!(store.active(&cx).unwrap(), Some(second));
     });
 }

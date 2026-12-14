@@ -1249,7 +1249,25 @@ pub(super) fn copy_selected_generation(
     store: &CompleteGenerationStore,
     destination: &Path,
 ) -> SearchResult<PublishedGeneration> {
-    copy_selected_except(cx, runtime, store, destination, &[])
+    copy_selected_except(cx, runtime, store, destination, &[], None)
+}
+
+/// Delete and batch admission need the full membership map before allocating
+/// a candidate. Bind that comparison to the exact pinned generation so staging
+/// need not deserialize both manifests and build a second document map.
+pub(super) struct MutationMembership<'a> {
+    predecessor: &'a PublishedGeneration,
+    pub(super) entries: BTreeMap<String, IndexManifestEntry>,
+}
+
+impl<'a> MutationMembership<'a> {
+    pub(super) fn read(predecessor: &'a PublishedGeneration) -> SearchResult<Option<Self>> {
+        let entries = FsfsRuntime::read_matching_manifest_generation(predecessor.path())?;
+        Ok(entries.map(|entries| Self {
+            predecessor,
+            entries,
+        }))
+    }
 }
 
 fn copy_selected_except(
@@ -1258,6 +1276,7 @@ fn copy_selected_except(
     store: &CompleteGenerationStore,
     destination: &Path,
     deferred: &[PathBuf],
+    membership: Option<&MutationMembership<'_>>,
 ) -> SearchResult<PublishedGeneration> {
     retained_search_checkpoint(cx)?;
     let predecessor = store.active(cx)?.ok_or_else(|| {
@@ -1276,7 +1295,15 @@ fn copy_selected_except(
     }
     let mut sentinel = FsfsRuntime::read_index_sentinel(predecessor.path())?
         .ok_or_else(|| reuse_error("selected generation has no sentinel"))?;
-    if FsfsRuntime::read_matching_manifest_generation(predecessor.path())?.is_none() {
+    // The full store admission above and CopyStats::confirm below still
+    // authenticate the bytes of both manifests, even on the reuse path.
+    if let Some(checked) = membership {
+        if checked.predecessor != &predecessor {
+            return Err(reuse_error(
+                "selected predecessor changed after membership admission",
+            ));
+        }
+    } else if FsfsRuntime::read_matching_manifest_generation(predecessor.path())?.is_none() {
         return Err(reuse_error(
             "selected generation has no matching membership manifests",
         ));
@@ -1320,10 +1347,12 @@ impl<'a> ReprotectingBuild<'a> {
         runtime: &FsfsRuntime,
         store: &'a CompleteGenerationStore,
         build: GenerationBuild,
+        membership: Option<&MutationMembership<'_>>,
     ) -> SearchResult<Self> {
         let deferred = super::FSFS_VECTOR_GENERATION_FILES
             .map(|(_, tier)| super::FsviProtector::sidecar_path(&build.path().join(tier)));
-        let predecessor = copy_selected_except(cx, runtime, store, build.path(), &deferred)?;
+        let predecessor =
+            copy_selected_except(cx, runtime, store, build.path(), &deferred, membership)?;
         Ok(Self {
             build,
             store,

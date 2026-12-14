@@ -1301,8 +1301,8 @@ impl FsfsRuntime {
         })?;
         let sentinel = Self::read_index_sentinel(predecessor.path())?;
         let candidate_mode = Self::retained_generation_search_mode(predecessor.path())?;
-        let mut manifests = Self::read_matching_manifest_generation(predecessor.path())?
-            .ok_or_else(|| {
+        let membership =
+            retained_reuse::MutationMembership::read(&predecessor)?.ok_or_else(|| {
                 complete_cli::complete_cli_error(
                     "delete_membership",
                     "selected membership manifests disagree",
@@ -1343,13 +1343,20 @@ impl FsfsRuntime {
         input.daemon = false;
         input.daemon_socket = None;
         let candidate = self.clone().with_cli_input(input);
-        let build = retained_reuse::ReprotectingBuild::copy(cx, &candidate, &store, build)?;
+        let build = retained_reuse::ReprotectingBuild::copy(
+            cx,
+            &candidate,
+            &store,
+            build,
+            Some(&membership),
+        )?;
         if build.predecessor() != &predecessor {
             return Err(complete_cli::complete_cli_error(
                 "delete_selection",
                 "selected predecessor changed while preparing deletion",
             ));
         }
+        let mut manifests = membership.entries;
         let candidate_lease = crate::lifecycle::PublicationLease::acquire(build.path())?;
         candidate_lease.fence("complete-generation delete lexical mutation")?;
         let lexical_mutations = targets
@@ -1506,7 +1513,7 @@ impl FsfsRuntime {
         input.daemon = false;
         input.daemon_socket = None;
         let candidate = self.clone().with_cli_input(input);
-        let build = retained_reuse::ReprotectingBuild::copy(cx, &candidate, &store, build)?;
+        let build = retained_reuse::ReprotectingBuild::copy(cx, &candidate, &store, build, None)?;
         if build.predecessor() != &active {
             return Err(complete_cli::complete_cli_error(
                 "compact_selection",
@@ -3362,11 +3369,15 @@ mod retained_delete_tests {
             }
             drop(ordinary);
 
+            let membership = retained_reuse::MutationMembership::read(&predecessor)
+                .unwrap()
+                .unwrap();
             let build = retained_reuse::ReprotectingBuild::copy(
                 &cx,
                 &runtime,
                 &store,
                 store.begin(&cx).unwrap(),
+                Some(&membership),
             )
             .unwrap();
             for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
@@ -3421,6 +3432,7 @@ mod retained_delete_tests {
                 &runtime,
                 &store,
                 store.begin(&cx).unwrap(),
+                None,
             )
             .unwrap();
             let sidecar =

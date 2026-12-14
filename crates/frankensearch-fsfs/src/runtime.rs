@@ -22123,22 +22123,25 @@ impl FsfsRuntime {
         index_root: &Path,
         file_name: &str,
     ) -> SearchResult<Option<Vec<IndexManifestEntry>>> {
-        Self::read_index_manifest_path(&index_root.join(file_name))
+        Self::read_manifest_json(&index_root.join(file_name))?
+            .as_deref()
+            .map(Self::parse_index_manifest)
+            .transpose()
     }
 
-    fn read_index_manifest_path(path: &Path) -> SearchResult<Option<Vec<IndexManifestEntry>>> {
-        let raw = match fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let manifest = serde_json::from_str::<Vec<IndexManifestEntry>>(&raw).map_err(|source| {
-            SearchError::SubsystemError {
-                subsystem: "fsfs.status.manifest",
-                source: Box::new(source),
-            }
-        })?;
-        Ok(Some(manifest))
+    fn read_manifest_json(path: &Path) -> SearchResult<Option<String>> {
+        match fs::read_to_string(path) {
+            Ok(raw) => Ok(Some(raw)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn parse_index_manifest(raw: &str) -> SearchResult<Vec<IndexManifestEntry>> {
+        serde_json::from_str(raw).map_err(|source| SearchError::SubsystemError {
+            subsystem: "fsfs.status.manifest",
+            source: Box::new(source),
+        })
     }
 
     fn read_matching_manifest_generation(
@@ -22151,11 +22154,12 @@ impl FsfsRuntime {
         index_root: &Path,
         resolve_lexical: impl FnOnce(&Path) -> SearchResult<LexicalEngineLayout>,
     ) -> SearchResult<Option<BTreeMap<String, IndexManifestEntry>>> {
-        let Some(vector_manifest) =
-            Self::read_index_manifest_file(index_root, FSFS_VECTOR_MANIFEST_FILE)?
+        let Some(vector_json) =
+            Self::read_manifest_json(&index_root.join(FSFS_VECTOR_MANIFEST_FILE))?
         else {
             return Ok(None);
         };
+        let vector_manifest = Self::parse_index_manifest(&vector_json)?;
         let lexical_layout = resolve_lexical(index_root)?;
         let lexical_manifest_path = if lexical_layout.lexical_root() == index_root {
             lexical_layout
@@ -22165,12 +22169,17 @@ impl FsfsRuntime {
         } else {
             index_root.join(FSFS_LEXICAL_MANIFEST_FILE)
         };
-        let Some(lexical_manifest) = Self::read_index_manifest_path(&lexical_manifest_path)? else {
+        let Some(lexical_json) = Self::read_manifest_json(&lexical_manifest_path)? else {
             return Ok(None);
         };
-        if vector_manifest != lexical_manifest {
+        // Our writer emits identical JSON. Only older or independently
+        // formatted pairs need a second decode for semantic equality.
+        let identical = vector_json == lexical_json;
+        drop(vector_json);
+        if !identical && vector_manifest != Self::parse_index_manifest(&lexical_json)? {
             return Ok(None);
         }
+        drop(lexical_json);
 
         let mut by_key = BTreeMap::new();
         for entry in vector_manifest {
@@ -28895,21 +28904,15 @@ impl FsfsRuntime {
         lexical_manifest_path: &Path,
         manifests: &[IndexManifestEntry],
     ) -> SearchResult<()> {
-        let vector_manifest = serde_json::to_string_pretty(manifests).map_err(|error| {
-            SearchError::SubsystemError {
+        // The two arms publish the same membership. Serialize the complete
+        // document list once and keep the two durable writes independent.
+        let manifest =
+            serde_json::to_vec_pretty(manifests).map_err(|error| SearchError::SubsystemError {
                 subsystem: "index.vector_manifest",
                 source: Box::new(error),
-            }
-        })?;
-        write_durable(index_root.join(FSFS_VECTOR_MANIFEST_FILE), vector_manifest)?;
-
-        let lexical_manifest = serde_json::to_string_pretty(manifests).map_err(|error| {
-            SearchError::SubsystemError {
-                subsystem: "index.lexical_manifest",
-                source: Box::new(error),
-            }
-        })?;
-        write_durable(lexical_manifest_path, lexical_manifest)?;
+            })?;
+        write_durable(index_root.join(FSFS_VECTOR_MANIFEST_FILE), &manifest)?;
+        write_durable(lexical_manifest_path, &manifest)?;
 
         Ok(())
     }
@@ -57268,6 +57271,56 @@ mod tests {
             assert_eq!(finished.index.unfinished_index_run, None);
             assert_ne!(finished.index.dashboard_state, "index run unfinished");
         });
+    }
+
+    #[test]
+    fn matching_membership_accepts_equivalent_json_and_rejects_ambiguous_inputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let vector = root.join(super::FSFS_VECTOR_MANIFEST_FILE);
+        let lexical = root.join(super::FSFS_LEXICAL_MANIFEST_FILE);
+        fs::create_dir_all(vector.parent().unwrap()).unwrap();
+        fs::create_dir_all(lexical.parent().unwrap()).unwrap();
+        let read = || {
+            FsfsRuntime::read_matching_manifest_generation_with(root, |_| {
+                Ok(super::LexicalEngineLayout::Missing {
+                    lexical_root: root.join("lexical"),
+                })
+            })
+        };
+        let entries = [super::IndexManifestEntry {
+            file_key: "src/α.rs".to_owned(),
+            revision: 7,
+            ingestion_class: "lexical_only".to_owned(),
+            canonical_bytes: 11,
+            reason_code: "test".to_owned(),
+            fast_windows: None,
+        }];
+        let runtime = FsfsRuntime::new(FsfsConfig::default());
+        runtime
+            .write_index_artifacts(root, &lexical, &entries)
+            .unwrap();
+        let expected = serde_json::to_string_pretty(&entries).unwrap();
+        for path in [&vector, &lexical] {
+            assert_eq!(fs::read_to_string(path).unwrap(), expected);
+        }
+        let canonical = read().unwrap().unwrap();
+        assert_eq!(canonical["src/α.rs"], entries[0]);
+        fs::write(&lexical, serde_json::to_vec(&entries).unwrap()).unwrap();
+        assert_eq!(read().unwrap().unwrap(), canonical);
+        fs::write(&lexical, "[]").unwrap();
+        assert!(read().unwrap().is_none());
+        fs::write(&lexical, "[").unwrap();
+        assert!(read().is_err());
+
+        // Identical bytes must still pass parsing and unique-key checks.
+        fs::write(&vector, "[").unwrap();
+        assert!(read().is_err());
+        let duplicates = [entries[0].clone(), entries[0].clone()];
+        runtime
+            .write_index_artifacts(root, &lexical, &duplicates)
+            .unwrap();
+        assert!(read().unwrap().is_none());
     }
 
     #[test]

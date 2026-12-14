@@ -687,12 +687,12 @@ impl FsfsRuntime {
             ));
         }
         let candidate_mode = Self::retained_generation_search_mode(predecessor.path())?;
-        let mut manifests = Self::read_matching_manifest_generation(predecessor.path())?
+        let membership = retained_reuse::MutationMembership::read(&predecessor)?
             .ok_or_else(|| invalid("selected membership manifests disagree"))?;
         // A source deleted before it ever acquired index rows can still have
         // a content-skip witness. Invalidate it when a mixed batch publishes.
         let changed_ids = documents.keys().cloned().collect::<HashSet<_>>();
-        documents.retain(|id, body| body.is_some() || manifests.contains_key(id));
+        documents.retain(|id, body| body.is_some() || membership.entries.contains_key(id));
         let upserted = documents.values().filter(|body| body.is_some()).count();
         let deleted = documents.len() - upserted;
         if documents.is_empty() {
@@ -724,12 +724,19 @@ impl FsfsRuntime {
         input.daemon = false;
         input.daemon_socket = None;
         let candidate = self.clone().with_cli_input(input);
-        let build = retained_reuse::ReprotectingBuild::copy(cx, &candidate, &store, build)?;
+        let build = retained_reuse::ReprotectingBuild::copy(
+            cx,
+            &candidate,
+            &store,
+            build,
+            Some(&membership),
+        )?;
         if build.predecessor() != &predecessor {
             return Err(invalid(
                 "selected predecessor changed while copying the batch base",
             ));
         }
+        let mut manifests = membership.entries;
         let lease = PublicationLease::acquire(build.path())?;
         lease.fence("retained batch deferred-input admission")?;
         let deferred_upserts = upserted > 0
