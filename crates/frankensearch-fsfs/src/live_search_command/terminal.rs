@@ -478,11 +478,8 @@ async fn subscribe_existing<W: Write + Send>(
 ) -> SearchResult<u64> {
     budget.check(cx)?;
     let store = CompleteGenerationStore::open(cx, &options.root)?;
-    if options.once && store.active(cx)?.is_none() {
-        return Err(SearchError::IndexNotFound {
-            path: options.root.join("FSFS-CURRENT"),
-        });
-    }
+    // First-poll admission honors the hybrid runtime's receipt opt-in; the
+    // existing `once` result check also handles an initially empty selection.
     let mut session = Subscription::new(store, options, runtime)?;
     let mut delivered = 0_u64;
     let mut next_poll = Instant::now();

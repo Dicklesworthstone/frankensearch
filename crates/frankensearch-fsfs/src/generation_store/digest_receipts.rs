@@ -430,6 +430,139 @@ mod tests {
         });
     }
 
+    async fn assert_hybrid_receipt_admission(cx: &Cx, root: &Path, enabled: bool) {
+        use crate::adapters::live_search::LiveSearchConfig;
+        use crate::adapters::live_search_session::LiveSearchRefreshConfig;
+        use crate::adapters::retained_live_search::RetainedLiveSearchSession;
+        use crate::config::DegradationOverrideMode;
+        use crate::{FsfsConfig, FsfsRuntime};
+
+        let before = fs::read(root.join(DIRECTORY).join(FILE)).unwrap();
+        let receipt: Receipt = serde_json::from_slice(&before).unwrap();
+        assert!(!receipt.files.is_empty());
+        for entry in &receipt.files {
+            assert!(digest_memo::recall_verified(&entry.stamp).is_none());
+        }
+        let mut config = FsfsConfig::default();
+        config.storage.generation_digest_receipts = enabled;
+        config.storage.db_path = "{index_dir}/catalog.sqlite".to_owned();
+        config.indexing.offline = true;
+        config.pressure.degradation_override = DegradationOverrideMode::ForceLexicalOnly;
+        config.search.rerank = false;
+        let store = CompleteGenerationStore::open_with_profile(
+            cx,
+            root,
+            GenerationRootSecurityProfileV1::ReadOnlyUnanchored,
+        )
+        .unwrap();
+        let mut session = RetainedLiveSearchSession::new(
+            FsfsRuntime::new(config),
+            store,
+            "alpha",
+            LiveSearchConfig::default(),
+            LiveSearchRefreshConfig::default(),
+        )
+        .unwrap();
+        let mut frames = Vec::new();
+        let count = session
+            .poll_with_sink(cx, Instant::now(), &mut |frame| {
+                frames.push(frame.clone());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(frames[0].generation_id, receipt.generation);
+        assert_eq!(session.tracker().results()[0].hit.doc_id, "alpha.txt");
+        for entry in &receipt.files {
+            assert_eq!(
+                digest_memo::recall_verified(&entry.stamp).is_some(),
+                !enabled,
+                "the initial subscription observation must honor receipt policy: {}",
+                entry.path,
+            );
+        }
+        assert_eq!(fs::read(root.join(DIRECTORY).join(FILE)).unwrap(), before);
+    }
+
+    #[test]
+    fn hybrid_subscription_receipts_cross_a_real_process_boundary() {
+        use frankensearch_core::{IndexableDocument, LexicalWrite};
+        use frankensearch_quill::{QuillConfig, QuillIndex};
+
+        const CHILD_ROOT: &str = "FSFS_TEST_LIVE_RECEIPT_CHILD_ROOT";
+        const CHILD_ENABLED: &str = "FSFS_TEST_LIVE_RECEIPT_CHILD_ENABLED";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let enabled = std::env::var(CHILD_ENABLED).unwrap() == "true";
+            run_test_with_cx(|cx| async move {
+                assert_hybrid_receipt_admission(&cx, &PathBuf::from(root), enabled).await;
+            });
+            return;
+        }
+        run_test_with_cx(|cx| async move {
+            let root = tempfile::tempdir().unwrap();
+            let store = CompleteGenerationStore::create(&cx, root.path()).unwrap();
+            let build = store.begin(&cx).unwrap();
+            let index = QuillIndex::create(
+                &cx,
+                &build.path().join("lexical"),
+                QuillConfig {
+                    deterministic_ingest: true,
+                    ..QuillConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+            LexicalWrite::index_documents(
+                &index,
+                &cx,
+                &[IndexableDocument::new("alpha.txt", "alpha receipt fixture")],
+            )
+            .await
+            .unwrap();
+            LexicalWrite::commit(&index, &cx).await.unwrap();
+            drop(index);
+            let GenerationPublication::Durable(generation) =
+                build.publish(&cx, |_, _| Ok(())).unwrap()
+            else {
+                panic!("fixture publication must be durable");
+            };
+            let manifest: super::super::BundleManifest = serde_json::from_slice(
+                &fs::read(generation.path().join(COMPLETE_GENERATION_MANIFEST)).unwrap(),
+            )
+            .unwrap();
+            Fixture::settle(generation.path(), &manifest.files);
+            store
+                .with_admission_digest_receipts(true)
+                .active(&cx)
+                .unwrap();
+            let receipt: Receipt =
+                serde_json::from_slice(&fs::read(root.path().join(DIRECTORY).join(FILE)).unwrap())
+                    .unwrap();
+            assert_eq!(receipt.files.len(), manifest.files.len());
+
+            for enabled in [true, false] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "generation_store::digest_receipts::tests::hybrid_subscription_receipts_cross_a_real_process_boundary",
+                        "--test-threads=1",
+                    ])
+                    .env_clear()
+                    .env(CHILD_ROOT, root.path())
+                    .env(CHILD_ENABLED, enabled.to_string())
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "hybrid receipt child failed with enabled={enabled}: {stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+        });
+    }
+
     #[test]
     fn partial_refresh_keeps_unread_entries_original_times() {
         run_test_with_cx(|cx| async move {

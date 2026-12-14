@@ -3,7 +3,8 @@
 //! The ordinary retained reader owns retrieval, fusion, refinement and producer
 //! admission. This adapter only schedules refreshes and publishes result changes.
 //! One query's phases always use one reader, even if CURRENT changes in its sink.
-//! No runtime, index writer, persistent cache or background task is created here.
+//! No runtime, index writer, result cache or background task is created here.
+//! Selected admission follows the runtime's explicit digest-receipt policy.
 
 use std::time::Instant;
 
@@ -101,6 +102,15 @@ impl RetainedLiveSearchSession {
         }
         let query = query.into();
         let tracker = LiveSearchTracker::new(query.clone(), config).map_err(live_error)?;
+        // Apply the runtime's cache opt-in before observing selection. Otherwise
+        // this first admission reads the entire bundle before the configured
+        // retained reader can consume its receipt. Keep the caller's security
+        // profile: a read-only handle may consume receipts, never write them.
+        let store = if runtime.config().storage.generation_digest_receipts {
+            store.with_admission_digest_receipts(true)
+        } else {
+            store
+        };
         Ok(Self {
             runtime,
             store,

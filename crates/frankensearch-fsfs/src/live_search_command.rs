@@ -417,11 +417,9 @@ async fn execute_with_runtime<W: Write + Send>(
     }
     // Opening an explicit existing root never creates a generation or writer lease.
     let store = CompleteGenerationStore::open(cx, &options.root)?;
-    if options.once && store.active(cx)?.is_none() {
-        return Err(SearchError::IndexNotFound {
-            path: options.root.join("FSFS-CURRENT"),
-        });
-    }
+    // The first poll admits selection with the subscription's configured
+    // receipt policy. A separate strict preflight would defeat warm receipts.
+    // The `once` branch below still refuses an unselected store before output.
     let mut session = hybrid::Subscription::new(store, options, runtime)?;
     let mut delivered = 0_u64;
     loop {
