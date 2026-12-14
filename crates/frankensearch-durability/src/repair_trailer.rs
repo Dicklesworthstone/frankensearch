@@ -107,12 +107,12 @@ pub fn deserialize_repair_trailer(
     Ok((header, symbols))
 }
 
-/// Validate the complete trailer without allocating or copying symbol payloads.
+/// Validate the complete trailer and return its header without copying symbol payloads.
 ///
 /// Witness checks need only the header, but must still reject every malformed
 /// layout that the owning deserializer rejects. Both use the same borrowed
 /// walker; only deserialization materializes `RepairSymbol` values.
-pub(crate) fn validate_repair_trailer(bytes: &[u8]) -> SearchResult<RepairTrailerHeader> {
+pub fn validate_repair_trailer(bytes: &[u8]) -> SearchResult<RepairTrailerHeader> {
     visit_repair_trailer(bytes, |_, _| {})
 }
 

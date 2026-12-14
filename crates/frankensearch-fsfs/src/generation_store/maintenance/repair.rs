@@ -565,7 +565,7 @@ fn recover_artifact(
     let sidecar = FileProtector::sidecar_path(&path);
     {
         let bytes = read_bounded_regular(&sidecar, MAX_REPAIR_SIDECAR_BYTES)?;
-        let (header, _) = frankensearch_durability::deserialize_repair_trailer(&bytes)?;
+        let header = frankensearch_durability::validate_repair_trailer(&bytes)?;
         if header.source_len != artifact.bytes {
             return Err(invalid(
                 &sidecar,

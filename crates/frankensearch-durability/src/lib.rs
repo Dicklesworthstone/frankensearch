@@ -48,5 +48,5 @@ pub use generation_root::{
 pub use metrics::{DecodeOutcomeClass, DurabilityMetrics, DurabilityMetricsSnapshot};
 pub use repair_trailer::{
     REPAIR_TRAILER_MAGIC, REPAIR_TRAILER_VERSION, RepairSymbol, RepairTrailerHeader,
-    deserialize_repair_trailer, serialize_repair_trailer,
+    deserialize_repair_trailer, serialize_repair_trailer, validate_repair_trailer,
 };

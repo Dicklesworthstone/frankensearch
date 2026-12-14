@@ -612,26 +612,24 @@ impl FileProtector {
         fs::read(sidecar_path).map_err(SearchError::Io)
     }
 
-    /// Like [`Self::verify_file`] but also returns the fully-decoded trailer. When
-    /// verification finds corruption, [`Self::verify_and_repair_file`] hands this decode
-    /// straight to repair so it does not re-read the sidecar, re-deserialize the trailer,
-    /// and recompute the source CRC32 a second time (the residual `verify_file` +
-    /// `recover_file_internal` re-verify left by the fe866683 standalone-repair reuse).
+    /// Retain the fully validated trailer bytes for possible recovery, without
+    /// allocating a second owned copy of their symbol payloads. Actual repair
+    /// materializes symbols from these same bytes; it does not reopen the
+    /// sidecar or repeat source verification.
     fn verify_file_impl(
         &self,
         path: &Path,
         sidecar_path: &Path,
-    ) -> SearchResult<(FileVerifyResult, (RepairTrailerHeader, Vec<RepairSymbol>))> {
+    ) -> SearchResult<(FileVerifyResult, Vec<u8>)> {
         let file = fs::File::open(path)?;
         let len = file.metadata()?.len();
 
         // Read trailer first to get expected values
         let trailer_bytes = self.read_sidecar_bounded(sidecar_path)?;
-        let decoded = deserialize_repair_trailer(&trailer_bytes)?;
-        // Header fields are Copy; take them so `decoded` can be returned unmoved.
-        let source_xxh3 = decoded.0.source_xxh3;
-        let source_crc32 = decoded.0.source_crc32;
-        let source_len = decoded.0.source_len;
+        let header = validate_repair_trailer(&trailer_bytes)?;
+        let source_xxh3 = header.source_xxh3;
+        let source_crc32 = header.source_crc32;
+        let source_len = header.source_len;
 
         // Memory-map the file for hash computation
         let mmap = if len == 0 {
@@ -666,7 +664,7 @@ impl FileProtector {
                         expected_len: source_len,
                         actual_len,
                     };
-                    return Ok((result, decoded));
+                    return Ok((result, trailer_bytes));
                 }
             }
             // xxh3 mismatch — fall through to CRC32 for detailed result
@@ -690,7 +688,7 @@ impl FileProtector {
             expected_len: source_len,
             actual_len,
         };
-        Ok((result, decoded))
+        Ok((result, trailer_bytes))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -824,23 +822,23 @@ impl FileProtector {
         // When the caller (verify_and_repair_file) already detected corruption and decoded the
         // trailer, reuse that decode: skip the redundant second mmap + source CRC32 + trailer
         // deserialize this function would otherwise repeat. Standalone repair (`verified_decode
-        // = None`) verifies here, keeping the fully validated trailer when it finds corruption so
-        // it does not read and deserialize the same sidecar a second time (fe866683).
+        // = None`) verifies here, retaining the fully validated trailer bytes when it finds
+        // corruption. Healthy sources need no owned repair symbols; damaged or missing
+        // sources materialize them from the same bytes without reopening the sidecar.
         let (header, trailer_symbols) = if let Some(decoded) = verified_decode {
             decoded
         } else {
-            let decoded_trailer = if let Some(file) = source_file {
+            let trailer_bytes = if let Some(file) = source_file {
                 // Verify first - using mmap
                 let len = file.metadata()?.len();
-                let (healthy, decoded_trailer) = if len == 0 {
+                let (healthy, trailer_bytes) = if len == 0 {
                     let trailer_bytes = self.read_sidecar_bounded(sidecar_path)?;
-                    let decoded_trailer = deserialize_repair_trailer(&trailer_bytes)?;
-                    let header = &decoded_trailer.0;
+                    let header = validate_repair_trailer(&trailer_bytes)?;
                     (
                         header.source_crc32 == crc32fast::hash(&[])
                             && header.source_len == 0
                             && (header.source_xxh3 == 0 || header.source_xxh3 == xxh3_64(&[])),
-                        decoded_trailer,
+                        trailer_bytes,
                     )
                 } else {
                     // SAFETY: `Mmap::map` is unsafe because the kernel lets any other
@@ -855,32 +853,24 @@ impl FileProtector {
                     // a verification failure, never a silent bad repair.
                     let mmap = unsafe { Mmap::map(file).map_err(SearchError::Io)? };
                     let trailer_bytes = self.read_sidecar_bounded(sidecar_path)?;
-                    let decoded_trailer = deserialize_repair_trailer(&trailer_bytes)?;
-                    let header = &decoded_trailer.0;
+                    let header = validate_repair_trailer(&trailer_bytes)?;
                     let actual_crc32 = crc32fast::hash(&mmap);
                     (
                         actual_crc32 == header.source_crc32
                             && len == header.source_len
                             && (header.source_xxh3 == 0 || xxh3_64(&mmap) == header.source_xxh3),
-                        decoded_trailer,
+                        trailer_bytes,
                     )
                 };
 
                 if healthy {
                     return Ok(FileRecoveryOutcome::NotNeeded);
                 }
-                Some(decoded_trailer)
+                trailer_bytes
             } else {
-                None
+                self.read_sidecar_bounded(sidecar_path)?
             };
-
-            match decoded_trailer {
-                Some(decoded_trailer) => decoded_trailer,
-                None => {
-                    let trailer_bytes = self.read_sidecar_bounded(sidecar_path)?;
-                    deserialize_repair_trailer(&trailer_bytes)?
-                }
-            }
+            deserialize_repair_trailer(&trailer_bytes)?
         };
 
         if header.source_len == 0 {
@@ -1043,9 +1033,9 @@ impl FileProtector {
         self.verify_and_repair_file_with(path, true)
     }
 
-    /// Bench-internal twin: `reuse = false` reproduces the pre-reuse behavior (the follow-up
-    /// repair re-opens/mmaps the source, recomputes its CRC32, and re-deserializes the trailer),
-    /// so `durability_bench` can A/B the corruption-detection decode reuse against it.
+    /// Bench-internal control: `reuse = false` discards the admitted trailer, so
+    /// repair reopens/maps the source, recomputes its CRC32 and rereads the
+    /// sidecar. Both paths materialize repair symbols only when needed.
     #[cfg(feature = "bench-internals")]
     #[doc(hidden)]
     pub fn verify_and_repair_file_no_reuse(&self, path: &Path) -> SearchResult<HealthCheckResult> {
@@ -1065,23 +1055,23 @@ impl FileProtector {
             });
         }
 
-        // Verify once, retaining the decoded trailer. On corruption, hand it straight to repair
-        // so it does not re-mmap the source, recompute its CRC32, and re-deserialize the sidecar.
-        let verified_decode = match self.verify_file_impl(path, &sidecar) {
+        // Verify once and retain the exact trailer bytes. Materialize repair
+        // symbols only if recovery is needed and allowed by policy.
+        let verified_trailer = match self.verify_file_impl(path, &sidecar) {
             Ok((verify, _)) if verify.healthy => {
                 return Ok(HealthCheckResult {
                     path: path.to_path_buf(),
                     status: FileHealth::Intact,
                 });
             }
-            Ok((verify, decoded)) => {
+            Ok((verify, trailer_bytes)) => {
                 debug!(
                     path = %path.display(),
                     expected_crc32 = verify.expected_crc32,
                     actual_crc32 = verify.actual_crc32,
                     "corruption detected"
                 );
-                if reuse { Some(decoded) } else { None }
+                if reuse { Some(trailer_bytes) } else { None }
             }
             Err(SearchError::Io(ref e)) if e.kind() == ErrorKind::NotFound => {
                 // Source file missing entirely — still try repair if auto_repair enabled.
@@ -1102,6 +1092,12 @@ impl FileProtector {
                 },
             });
         }
+
+        // Keep parsing fallible data ahead of the backup rename. Recovery
+        // consumes this admitted snapshot even if the sidecar path changes.
+        let verified_decode = verified_trailer
+            .map(|bytes| deserialize_repair_trailer(&bytes))
+            .transpose()?;
 
         // Backup-before-repair: rename corrupted file to .corrupt.{timestamp}
         let timestamp = unix_timestamp_secs();
@@ -2061,13 +2057,108 @@ mod tests {
                 protector.sidecar_matches_witness(&protected.sidecar_path, witness),
                 Err(frankensearch_core::SearchError::IndexCorrupted { .. })
             ));
+            assert!(matches!(
+                protector.verify_file(&path, &protected.sidecar_path),
+                Err(frankensearch_core::SearchError::IndexCorrupted { .. })
+            ));
+            assert!(matches!(
+                protector.verify_and_repair_file(&path),
+                Err(frankensearch_core::SearchError::IndexCorrupted { .. })
+            ));
+            assert!(matches!(
+                protector.recover_file_bytes(&path, &protected.sidecar_path),
+                Err(frankensearch_core::SearchError::IndexCorrupted { .. })
+            ));
             assert_eq!(std::fs::read(&path).expect("read source"), payload);
             assert_eq!(
                 std::fs::read(&protected.sidecar_path).expect("read sidecar"),
                 malformed
             );
             assert_eq!(protector.metrics_snapshot(), metrics);
+            assert_eq!(
+                std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+                2,
+                "malformed sidecars must be rejected before creating a backup"
+            );
         }
+    }
+
+    #[test]
+    fn healthy_verification_accepts_v1_and_v2_for_empty_and_nonempty_sources() {
+        for payload in [Vec::new(), vec![0x5a; 700]] {
+            for version in [1_u16, 2] {
+                let protector =
+                    FileProtector::new(Arc::new(MockRepairCodec), test_config()).unwrap();
+                let path = temp_path("healthy-trailer-versions");
+                std::fs::write(&path, &payload).unwrap();
+                let protected = protector.protect_file(&path).unwrap();
+                if version == 1 {
+                    let trailer = std::fs::read(&protected.sidecar_path).unwrap();
+                    // V1 has no source_xxh3 field. Preserve every repair frame
+                    // while rebuilding the legacy header and whole-trailer CRC.
+                    let mut legacy = trailer[..26].to_vec();
+                    legacy[4..6].copy_from_slice(&version.to_le_bytes());
+                    legacy.extend_from_slice(&trailer[34..trailer.len() - 4]);
+                    let checksum = crc32fast::hash(&legacy);
+                    legacy.extend_from_slice(&checksum.to_le_bytes());
+                    std::fs::write(&protected.sidecar_path, legacy).unwrap();
+                }
+                let metrics = protector.metrics_snapshot();
+                let verified = protector
+                    .verify_file(&path, &protected.sidecar_path)
+                    .unwrap();
+                assert!(verified.healthy);
+                assert_eq!(verified.actual_len, payload.len() as u64);
+                assert_eq!(verified.actual_crc32, crc32fast::hash(&payload));
+                assert_eq!(verified.expected_xxh3 == 0, version == 1);
+                assert!(matches!(
+                    protector.verify_and_repair_file(&path).unwrap().status,
+                    FileHealth::Intact
+                ));
+                assert!(matches!(
+                    protector
+                        .recover_file_bytes(&path, &protected.sidecar_path)
+                        .unwrap(),
+                    FileRecoveryOutcome::NotNeeded
+                ));
+                assert_eq!(protector.metrics_snapshot(), metrics);
+                assert_eq!(std::fs::read(&path).unwrap(), payload);
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_recovery_keeps_the_admitted_sidecar_after_path_replacement() {
+        let protector = FileProtector::new(Arc::new(MockRepairCodec), test_config()).unwrap();
+        let path = temp_path("admitted-trailer-recovery");
+        let payload = vec![0x5a; 700];
+        std::fs::write(&path, &payload).unwrap();
+        let protected = protector.protect_file(&path).unwrap();
+        let original_trailer = std::fs::read(&protected.sidecar_path).unwrap();
+        let mut damaged = payload.clone();
+        damaged[17] ^= 1;
+        std::fs::write(&path, damaged).unwrap();
+
+        let (verified, admitted_trailer) = protector
+            .verify_file_impl(&path, &protected.sidecar_path)
+            .unwrap();
+        assert!(!verified.healthy);
+        assert_eq!(admitted_trailer, original_trailer);
+        std::fs::write(
+            &protected.sidecar_path,
+            b"different sidecar after admission",
+        )
+        .unwrap();
+        let decoded = crate::repair_trailer::deserialize_repair_trailer(&admitted_trailer).unwrap();
+        let recovered = protector
+            .repair_file_from(&path, &path, &protected.sidecar_path, Some(decoded))
+            .unwrap();
+        assert!(matches!(recovered, FileRepairOutcome::Repaired { .. }));
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert_eq!(
+            std::fs::read(&protected.sidecar_path).unwrap(),
+            b"different sidecar after admission"
+        );
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::file_protector::{
     FileProtector, FileRecoveryOutcome, FileSourceWitness, publish_durable,
 };
 use crate::metrics::DurabilityMetrics;
-use crate::repair_trailer::deserialize_repair_trailer;
+use crate::repair_trailer::{deserialize_repair_trailer, validate_repair_trailer};
 
 /// Owns the operation's lock independently of duplicated file descriptors.
 /// Declare after the file and before any mapping, so mappings drop first.
@@ -415,7 +415,9 @@ impl FsviProtector {
         };
         let mapping = map_locked_source(file.as_ref())?;
         let current = mapping.as_deref().unwrap_or_default();
-        let (header, symbols) = deserialize_repair_trailer(&trailer)?;
+        // Healthy verification still validates every trailer record, but does
+        // not need an owned copy of its repair-symbol payloads.
+        let header = validate_repair_trailer(&trailer)?;
         let healthy = file.is_some()
             && header.source_len == current.len() as u64
             && if header.source_xxh3 == 0 {
@@ -429,11 +431,15 @@ impl FsviProtector {
             }
             return Ok(FsviVerifyResult::Intact);
         }
+        // Materialize symbols only after source verification requires recovery,
+        // using the same sidecar bytes that passed the framing check above.
+        let decoded = deserialize_repair_trailer(&trailer)?;
+        drop(trailer);
         let recovered = self.protector.recover_from_open_file(
             path,
             path,
             &sidecar,
-            Some((header, symbols)),
+            Some(decoded),
             file.as_ref(),
         )?;
         let repairable = match recovered {
@@ -1360,6 +1366,59 @@ mod tests {
         assert_eq!(std::fs::read(&path).expect("read source"), payload);
         assert_eq!(std::fs::read(&sidecar).expect("read sidecar"), repair_bytes);
         assert_eq!(protector.metrics_snapshot(), metrics);
+    }
+
+    #[test]
+    fn healthy_verification_checks_complete_v1_and_v2_trailers() {
+        let protector = make_protector();
+        for payload in [Vec::new(), vec![42_u8; 700]] {
+            for version in [1_u16, 2] {
+                let path = temp_path("healthy-trailer-validation");
+                std::fs::write(&path, &payload).expect("write source");
+                let protection = protector.protect_atomic(&path).expect("protect source");
+                let mut trailer = std::fs::read(&protection.sidecar_path).unwrap();
+                if version == 1 {
+                    // V1 omits the V2 xxh3 field; retain the original symbols.
+                    trailer[4..6].copy_from_slice(&version.to_le_bytes());
+                    drop(trailer.drain(26..34));
+                    let end = trailer.len() - 4;
+                    let crc = crc32fast::hash(&trailer[..end]);
+                    trailer[end..].copy_from_slice(&crc.to_le_bytes());
+                }
+                std::fs::write(&protection.sidecar_path, &trailer).unwrap();
+                assert_eq!(protector.verify(&path).unwrap(), FsviVerifyResult::Intact);
+
+                for bad_crc in [true, false] {
+                    let mut damaged = trailer.clone();
+                    let end = damaged.len() - 4;
+                    if bad_crc {
+                        damaged[end] ^= 1;
+                    } else {
+                        let header_len = if version == 1 { 30 } else { 38 };
+                        if payload.is_empty() {
+                            // Declare a symbol that is absent from the body.
+                            damaged[header_len - 4..header_len]
+                                .copy_from_slice(&1_u32.to_le_bytes());
+                        } else {
+                            // Keep counts and total size valid, but make a
+                            // record extend beyond the sidecar's payload.
+                            damaged[header_len + 4..header_len + 8]
+                                .copy_from_slice(&u32::MAX.to_le_bytes());
+                        }
+                        // A valid outer CRC must not hide invalid framing.
+                        let crc = crc32fast::hash(&damaged[..end]);
+                        damaged[end..].copy_from_slice(&crc.to_le_bytes());
+                    }
+                    let expected =
+                        crate::repair_trailer::deserialize_repair_trailer(&damaged).unwrap_err();
+                    std::fs::write(&protection.sidecar_path, &damaged).unwrap();
+                    let actual = protector.verify(&path).unwrap_err();
+                    assert_eq!(actual.to_string(), expected.to_string());
+                    assert_eq!(std::fs::read(&path).unwrap(), payload);
+                    assert_eq!(std::fs::read(&protection.sidecar_path).unwrap(), damaged);
+                }
+            }
+        }
     }
 
     #[test]
