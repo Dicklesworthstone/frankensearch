@@ -1160,10 +1160,13 @@ struct CopyStats {
     entries: usize,
     files: usize,
     bytes: u64,
+    /// Subset of the logical totals above that required no data writes.
+    cloned_files: usize,
+    cloned_bytes: u64,
     /// Quill segments shared with the predecessor rather than copied.
     linked: usize,
-    /// Each copied file's destination path, length and SHA-256 of the bytes
-    /// read from the source.
+    /// Each independent file's destination path, length and SHA-256, including
+    /// clones. All are checked against the same sealed inventory.
     copied: Vec<(PathBuf, u64, [u8; 32])>,
 }
 
@@ -1283,8 +1286,10 @@ pub(super) fn copy_selected_generation(
     retained_search_checkpoint(cx)?;
     tracing::info!(
         predecessor = predecessor.id(),
-        copied_files = stats.files,
-        copied_bytes = stats.bytes,
+        copied_files = stats.files - stats.cloned_files,
+        copied_bytes = stats.bytes - stats.cloned_bytes,
+        cloned_files = stats.cloned_files,
+        cloned_bytes = stats.cloned_bytes,
         linked_segments = stats.linked,
         "copied complete generation for isolated mutation"
     );
@@ -1389,8 +1394,10 @@ fn seed_candidate(
         predecessor = predecessor.id(),
         seeded_across_process = receipt.session != session_id()?,
         eligible_semantic_files = eligible,
-        copied_files = stats.files,
-        copied_bytes = stats.bytes,
+        copied_files = stats.files - stats.cloned_files,
+        copied_bytes = stats.bytes - stats.cloned_bytes,
+        cloned_files = stats.cloned_files,
+        cloned_bytes = stats.cloned_bytes,
         linked_segments = stats.linked,
         "seeded isolated generation; ordinary source-hash and producer checks decide actual reuse"
     );
@@ -1489,8 +1496,10 @@ fn copy_legacy_seed(
     File::open(destination)?.sync_all()?;
     tracing::info!(
         eligible_semantic_files = eligible,
-        copied_files = stats.files,
-        copied_bytes = stats.bytes,
+        copied_files = stats.files - stats.cloned_files,
+        copied_bytes = stats.bytes - stats.cloned_bytes,
+        cloned_files = stats.cloned_files,
+        cloned_bytes = stats.cloned_bytes,
         linked_segments = stats.linked,
         "seeded the first complete generation from the legacy index it converts"
     );
@@ -1586,9 +1595,10 @@ fn copy_tree(
     Ok(())
 }
 
-/// Share a Quill segment by hard link, else copy `source` to the new file
-/// `target`, sync it and check the copy against the bytes read.
+/// Only immutable Quill segments may share an inode. Tombstones, mmap writes,
+/// catalogs and manifests in the candidate must never reach a retained reader.
 fn copy_file(cx: &Cx, source: &Path, target: &Path, stats: &mut CopyStats) -> SearchResult<()> {
+    retained_search_checkpoint(cx)?;
     if target.file_name().is_some_and(is_quill_segment_name)
         && fs::hard_link(source, target).is_ok()
     {
@@ -1599,20 +1609,130 @@ fn copy_file(cx: &Cx, source: &Path, target: &Path, stats: &mut CopyStats) -> Se
         stats.linked += 1;
         return Ok(());
     }
-    let mut input = open_regular(source)?;
-    let expected = input.metadata()?.len();
-    let mut output = OpenOptions::new()
+    let input = open_regular(source)?;
+    let metadata = input.metadata()?;
+    let (output, cloned) = create_copy_target(&input, &metadata, target)?;
+    finish_copy(cx, &input, &output, target, metadata.len(), cloned, stats)
+}
+
+/// Return an exclusive new file, either a complete copy-on-write snapshot or
+/// empty and ready for a streamed copy. Only the clone attempt is optional.
+fn create_copy_target(
+    input: &File,
+    metadata: &fs::Metadata,
+    target: &Path,
+) -> SearchResult<(File, bool)> {
+    // APFS clones inherit mode bits. Keep the ordinary creation mode for
+    // read-only sources so a later mutation can open its private copy.
+    #[cfg(target_os = "macos")]
+    {
+        use rustix::fs::{CWD, CloneFlags, fclonefileat};
+        use std::os::unix::fs::MetadataExt;
+
+        if metadata.mode() & 0o600 == 0o600
+            && fclonefileat(input, CWD, target, CloneFlags::NOOWNERCOPY).is_ok()
+        {
+            return Ok((open_regular(target)?, true));
+        }
+    }
+    let output = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(target)?;
-    // Nothing else is linked: tombstones, mmap writes, catalogs and Quill's
-    // manifests in the candidate must never reach a retained reader.
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "sparc", target_arch = "sparc64"))
+    ))]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        if metadata.mode() & 0o200 != 0 {
+            if rustix::fs::ioctl_ficlone(&output, input).is_ok() {
+                return Ok((output, true));
+            }
+            // FICLONE operates on our open file without moving either offset.
+            // Discard even a partial result without unlinking or reopening it.
+            if output.metadata()?.len() != 0 {
+                output.set_len(0)?;
+            }
+        }
+    }
+    let _ = (input, metadata);
+    Ok((output, false))
+}
+
+fn finish_copy(
+    cx: &Cx,
+    input: &File,
+    output: &File,
+    target: &Path,
+    expected: u64,
+    cloned: bool,
+    stats: &mut CopyStats,
+) -> SearchResult<()> {
     let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
+    let source_digest = if cloned {
+        None
+    } else {
+        Some(stream_artifact(
+            cx,
+            input,
+            Some(output),
+            expected,
+            &mut buffer,
+        )?)
+    };
+    retained_search_checkpoint(cx)?;
+    output.sync_all()?;
+    let verification = open_regular(target)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let created = output.metadata()?;
+        let opened = verification.metadata()?;
+        if opened.nlink() != 1 || (opened.dev(), opened.ino()) != (created.dev(), created.ino()) {
+            return Err(reuse_error("candidate artifact is not the private copy"));
+        }
+    }
+    // A successful clone is an atomic snapshot. Hash its actual bytes once,
+    // bypassing the digest memo, so confirm() still detects silent decay.
+    let sha256 = stream_artifact(cx, &verification, None, expected, &mut buffer)?;
+    if input.metadata()?.len() != expected {
+        return Err(reuse_error(
+            "predecessor artifact changed length during copying",
+        ));
+    }
+    if source_digest.is_some_and(|digest| digest != sha256) {
+        return Err(reuse_error(
+            "copied artifact digest differs from its source stream",
+        ));
+    }
+    stats.bytes = stats
+        .bytes
+        .checked_add(expected)
+        .ok_or_else(|| reuse_error("total copied artifact length overflow"))?;
+    stats.copied.push((target.to_path_buf(), expected, sha256));
+    stats.files += 1;
+    if cloned {
+        stats.cloned_files += 1;
+        stats.cloned_bytes += expected;
+    }
+    Ok(())
+}
+
+/// Hash exactly the admitted length, optionally streaming it to a new file.
+fn stream_artifact(
+    cx: &Cx,
+    mut input: &File,
+    mut output: Option<&File>,
+    expected: u64,
+    buffer: &mut [u8],
+) -> SearchResult<[u8; 32]> {
     let mut copied = 0_u64;
     let mut digest = Sha256::new();
     loop {
         retained_search_checkpoint(cx)?;
-        let count = input.read(&mut buffer)?;
+        let count = input.read(buffer)?;
         if count == 0 {
             break;
         }
@@ -1620,40 +1740,17 @@ fn copy_file(cx: &Cx, source: &Path, target: &Path, stats: &mut CopyStats) -> Se
             .checked_add(count as u64)
             .ok_or_else(|| reuse_error("copied artifact length overflow"))?;
         if copied > expected {
-            return Err(reuse_error("predecessor artifact grew during copying"));
+            return Err(reuse_error("artifact grew during copying"));
         }
-        output.write_all(&buffer[..count])?;
+        if let Some(file) = &mut output {
+            file.write_all(&buffer[..count])?;
+        }
         digest.update(&buffer[..count]);
     }
     if copied != expected || input.metadata()?.len() != expected {
-        return Err(reuse_error(
-            "predecessor artifact changed length during copying",
-        ));
+        return Err(reuse_error("artifact changed length during copying"));
     }
-    output.sync_all()?;
-    let mut verification = open_regular(target)?;
-    let mut copied_digest = Sha256::new();
-    loop {
-        retained_search_checkpoint(cx)?;
-        let count = verification.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        copied_digest.update(&buffer[..count]);
-    }
-    let sha256: [u8; 32] = digest.finalize().into();
-    if sha256 != <[u8; 32]>::from(copied_digest.finalize()) {
-        return Err(reuse_error(
-            "copied artifact digest differs from its source stream",
-        ));
-    }
-    stats.copied.push((target.to_path_buf(), copied, sha256));
-    stats.files += 1;
-    stats.bytes = stats
-        .bytes
-        .checked_add(copied)
-        .ok_or_else(|| reuse_error("total copied artifact length overflow"))?;
-    Ok(())
+    Ok(digest.finalize().into())
 }
 
 #[cfg(all(test, unix))]
@@ -2002,6 +2099,85 @@ mod copy_tests {
                 if detail == "a file shared with the predecessor differs from its sealed inventory"),
                 "{error}"
             );
+        });
+    }
+
+    #[test]
+    fn clone_verification_hashes_the_snapshot_and_rejects_decay() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let store = CompleteGenerationStore::create(&cx, &parent.path().join("store")).unwrap();
+            let first = store.begin(&cx).unwrap();
+            let mut bytes = vec![0x5a; 128 * 1024 + 7];
+            fs::write(first.path().join("data"), &bytes).unwrap();
+            let crate::generation_store::GenerationPublication::Durable(predecessor) =
+                first.publish(&cx, |_, _| Ok(())).unwrap()
+            else {
+                panic!("fixture publication must be durable");
+            };
+            let expected = bytes.len() as u64;
+            // Supply the snapshot directly so even a filesystem without
+            // reflinks exercises the success path. Start the source at EOF:
+            // trying to stream it again would fail the length check.
+            let verify = |name: &str, snapshot: &[u8]| {
+                use std::io::{Seek, SeekFrom};
+
+                let destination = parent.path().join(name);
+                fs::create_dir(&destination).unwrap();
+                let target = destination.join("data");
+                fs::write(&target, snapshot).unwrap();
+                let mut input = open_regular(&predecessor.path().join("data"))?;
+                input.seek(SeekFrom::End(0))?;
+                let mut stats = CopyStats::default();
+                finish_copy(
+                    &cx,
+                    &input,
+                    &open_regular(&target)?,
+                    &target,
+                    expected,
+                    true,
+                    &mut stats,
+                )?;
+                stats.confirm(&cx, &store, &predecessor, &destination)?;
+                Ok::<_, SearchError>(stats)
+            };
+            let stats = verify("intact", &bytes).unwrap();
+            assert_eq!((stats.cloned_files, stats.cloned_bytes), (1, expected));
+            assert_eq!((stats.files, stats.bytes), (1, expected));
+            bytes[128 * 1024] ^= 1;
+            assert!(matches!(verify("decayed", &bytes),
+                Err(SearchError::InvalidConfig { reason, .. })
+                if reason.contains("differs from its sealed inventory")));
+            assert!(matches!(verify("short", &bytes[..bytes.len() - 1]),
+                Err(SearchError::InvalidConfig { reason, .. })
+                if reason.contains("changed length")));
+            bytes.push(0);
+            assert!(matches!(verify("long", &bytes),
+                Err(SearchError::InvalidConfig { reason, .. }) if reason.contains("grew")));
+            cx.set_cancel_requested(true);
+            let result = verify("cancelled", &bytes);
+            cx.set_cancel_requested(false);
+            assert!(matches!(result, Err(SearchError::Cancelled { .. })));
+        });
+    }
+
+    #[test]
+    fn read_only_predecessor_gets_a_writable_streamed_copy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let source = parent.path().join("original");
+            let target = parent.path().join("copy");
+            fs::write(&source, b"read only").unwrap();
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o444)).unwrap();
+            let mut stats = CopyStats::default();
+            copy_file(&cx, &source, &target, &mut stats).unwrap();
+            assert_eq!((stats.cloned_files, stats.cloned_bytes), (0, 0));
+            assert_eq!(fs::read(&target).unwrap(), b"read only");
+            assert_ne!(fs::metadata(&target).unwrap().mode() & 0o200, 0);
+            fs::write(&target, b"changed").unwrap();
+            assert_eq!(fs::read(&source).unwrap(), b"read only");
         });
     }
 
