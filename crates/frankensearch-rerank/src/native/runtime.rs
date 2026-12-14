@@ -79,7 +79,8 @@ pub(crate) fn build_model(shared: SharedWeights) -> SearchResult<Model> {
     let mut raw_params = std::collections::HashMap::with_capacity(shared.f32_params.len());
     for (name, (values, shape)) in shared.f32_params {
         if shape.iter().copied().try_fold(1_usize, usize::checked_mul) != Some(values.len())
-            || (name.ends_with("_embeddings.weight") && !matches!(shape.as_slice(), [1.., H]))
+            || (name.ends_with("_embeddings.weight")
+                && !matches!(shape.as_slice(), [rows, H] if *rows > 0))
             || (name.contains("LayerNorm") && shape != [H])
         {
             return Err(rerank_err(

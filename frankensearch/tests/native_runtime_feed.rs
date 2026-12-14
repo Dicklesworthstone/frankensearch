@@ -31,6 +31,27 @@ const DOCS: [(&str, &str, f64); 2] = [
         -11.332_987,
     ),
 ];
+const SINGLE_PAIRS: [(&str, &str, f64); 2] = [
+    (
+        "what is the capital of france",
+        "paris is the capital and most populous city of france",
+        7.472_003,
+    ),
+    (
+        "rust memory safety",
+        "the borrow checker enforces ownership rules at compile time",
+        -11.367_251,
+    ),
+];
+
+fn check_logit(case: usize, actual: Option<f32>, expected: f64) {
+    let actual = f64::from(actual.expect("finite MS MARCO logit"));
+    eprintln!("MS MARCO case={case} expected={expected} actual={actual}");
+    assert!(
+        (expected - actual).abs() < 0.6,
+        "logit divergence at case {case}"
+    );
+}
 
 #[test]
 #[ignore = "requires pinned MINILM_FIXTURE_DIR and FRANKENSEARCH_RERANK_MODEL_DIR"]
@@ -41,14 +62,26 @@ fn native_runtime_change_feed_parity() {
         .unwrap();
     let pool = runtime.blocking_handle().unwrap();
     let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
-    let embedder = Arc::new(
-        NativeEmbedder::load_model(
-            std::env::var_os("MINILM_FIXTURE_DIR").expect("MiniLM native F32 fixture"),
-            NativeEmbeddingModel::AllMiniLmL6V2F32,
-        )
-        .unwrap()
-        .with_blocking_pool(pool.clone()),
-    );
+    let fixture = std::env::var_os("MINILM_FIXTURE_DIR").expect("MiniLM native fixture");
+    let verified = |profile| {
+        let model = NativeEmbedder::load_model(&fixture, profile)
+            .unwrap()
+            .with_blocking_pool(pool.clone());
+        let texts = &frankensearch::embed::model_manifest::MODEL_CONFORMANCE_TEXTS_V1;
+        let vectors = runtime.block_on(model.embed_batch(&cx, texts)).unwrap();
+        let golden = &model.identity().unwrap().producer.golden_vectors;
+        golden.verify_exact_f32(texts, &vectors).unwrap();
+        eprintln!(
+            "MiniLM vectors={} profile={profile:?} sha256={}",
+            vectors.len(),
+            golden.vectors_sha256
+        );
+        model
+    };
+    // Both precisions use the same source weights. Free the int8 model before
+    // building the F32 index so the consumer never holds three models at once.
+    drop(verified(NativeEmbeddingModel::AllMiniLmL6V2));
+    let embedder = Arc::new(verified(NativeEmbeddingModel::AllMiniLmL6V2F32));
     let reranker = NativeReranker::load_registered(
         std::env::var_os("FRANKENSEARCH_RERANK_MODEL_DIR").expect("MS MARCO fixture"),
     )
@@ -57,16 +90,6 @@ fn native_runtime_change_feed_parity() {
 
     let root = tempfile::tempdir().unwrap();
     runtime.block_on(async {
-        let texts = &frankensearch::embed::model_manifest::MODEL_CONFORMANCE_TEXTS_V1;
-        let vectors = embedder.embed_batch(&cx, texts).await.unwrap();
-        let golden = &embedder.identity().unwrap().producer.golden_vectors;
-        golden.verify_exact_f32(texts, &vectors).unwrap();
-        eprintln!(
-            "MiniLM vectors={} sha256={}",
-            vectors.len(),
-            golden.vectors_sha256
-        );
-
         let docs = DOCS.map(|(id, text, _)| RerankDocument {
             doc_id: id.to_owned(),
             text: text.to_owned(),
@@ -74,13 +97,17 @@ fn native_runtime_change_feed_parity() {
         let ranked = reranker.rerank(&cx, QUERY, &docs).await.unwrap();
         assert_eq!(ranked.len(), docs.len());
         for (rank, (result, (id, _, expected))) in ranked.iter().zip(DOCS).enumerate() {
-            let actual = f64::from(result.raw_logit.unwrap());
-            eprintln!("MS MARCO case={rank} expected={expected} actual={actual}");
             assert_eq!(result.doc_id, id);
-            assert!(
-                (expected - actual).abs() < 0.6,
-                "logit divergence at case {rank}"
-            );
+            check_logit(rank, result.raw_logit, expected);
+        }
+        for (index, (query, text, expected)) in SINGLE_PAIRS.into_iter().enumerate() {
+            let single = [RerankDocument {
+                doc_id: "single".into(),
+                text: text.into(),
+            }];
+            let scores = reranker.rerank(&cx, query, &single).await.unwrap();
+            assert_eq!(scores.len(), 1);
+            check_logit(DOCS.len() + index, scores[0].raw_logit, expected);
         }
 
         let initial = ArtifactGenerationIdentityV1::new(20, [1; 16]).unwrap();
