@@ -1823,7 +1823,7 @@ impl NativeIndexUpdate {
         .await
     }
 
-    fn prepare(mut self, cx: &Cx) -> SearchResult<NativeIndexBuilder> {
+    pub(super) fn prepare(mut self, cx: &Cx) -> SearchResult<NativeIndexBuilder> {
         checkpoint(cx, "native_ann.update.edits")?;
         self.builder.build_pool(cx)?;
         if self.edits.contains_key("") {

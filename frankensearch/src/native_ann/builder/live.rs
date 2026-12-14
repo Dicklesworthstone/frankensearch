@@ -24,6 +24,8 @@ use super::{
 };
 use crate::{Cx, IndexableDocument, ScoredResult, SearchError, SearchResult};
 
+mod feed;
+pub use feed::{NativeChange, NativeChangeBatch, NativeChangeLimits};
 mod migration;
 pub use migration::NativeLiveHybridMigration;
 
@@ -740,6 +742,159 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn event_feed_admission_is_bounded_contiguous_and_all_or_nothing() {
+        let cx = Cx::for_testing();
+        let delete = |sequence| {
+            Ok(NativeChange::Delete {
+                sequence,
+                id: "a".into(),
+            })
+        };
+        let limits = NativeChangeLimits {
+            max_events: 2,
+            max_payload_bytes: 6,
+            ..Default::default()
+        };
+        for offsets in [
+            vec![],
+            vec![7],
+            vec![9],
+            vec![8, 8],
+            vec![8, 10],
+            vec![8, 9, 10],
+        ] {
+            assert!(
+                NativeChangeBatch::collect(&cx, 7, offsets.into_iter().map(delete), limits)
+                    .is_err()
+            );
+        }
+        assert!(NativeChangeBatch::collect(&cx, u64::MAX, [delete(0)], limits).is_err());
+        let broken = Err(invalid("feed.test", "io", "upstream failure"));
+        assert!(NativeChangeBatch::collect(&cx, 7, [delete(8), broken], limits).is_err());
+        let insert = || {
+            Ok(NativeChange::Upsert {
+                sequence: 8,
+                document: IndexableDocument::new("a", "λ")
+                    .with_title("t")
+                    .with_metadata("k", "v"),
+            })
+        };
+        assert_eq!(
+            NativeChangeBatch::collect(&cx, 7, [insert()], limits)
+                .unwrap()
+                .through(),
+            8
+        );
+        // The superseded upsert still counts against the UTF-8 byte limit.
+        assert!(NativeChangeBatch::collect(&cx, 7, [insert(), delete(9)], limits).is_err());
+    }
+
+    #[test]
+    fn event_feed_installs_one_whole_page_and_refuses_replays_and_failed_tiers() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 1)
+            .build()
+            .unwrap();
+        let pool = runtime.blocking_handle().unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (live, fast, quality) = Box::pin(fixture(&cx, dir.path())).await;
+            let old = live.snapshot(&cx).await.unwrap();
+            let page = || {
+                NativeChangeBatch::collect(
+                    &cx,
+                    1,
+                    [
+                        Ok(NativeChange::Delete {
+                            sequence: 2,
+                            id: "b".into(),
+                        }),
+                        Ok(NativeChange::Upsert {
+                            sequence: 3,
+                            document: IndexableDocument::new("d", "superseded"),
+                        }),
+                        Ok(NativeChange::Upsert {
+                            sequence: 4,
+                            document: IndexableDocument::new("d", "vertical updatedterm"),
+                        }),
+                        Ok(NativeChange::Upsert {
+                            sequence: 5,
+                            document: IndexableDocument::new("a", "legacyterm horizontal")
+                                .with_metadata("version", "new"),
+                        }),
+                    ],
+                    NativeChangeLimits {
+                        max_batch_documents: 1,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            let apply = |name: &str, expected| {
+                live.apply_changes(
+                    &cx,
+                    expected,
+                    dir.path().join(name),
+                    [0x72; 16],
+                    page(),
+                    pool.clone(),
+                )
+            };
+            let foreign = ArtifactGenerationIdentityV1::new(1, [0x73; 16]).unwrap();
+            assert!(apply("foreign", foreign).await.is_err());
+            assert!(!dir.path().join("foreign").exists());
+            let installed = apply("next", old.generation()).await.unwrap();
+            assert_eq!(installed.generation().sequence, 5);
+            assert_eq!(fast.documents.load(Ordering::SeqCst), 4);
+            assert_eq!(quality.documents.load(Ordering::SeqCst), 4);
+            assert!(old.index().vectors().document("b").is_some());
+            assert!(old.index().vectors().document("d").is_none());
+            assert!(installed.index().vectors().document("b").is_none());
+            assert_eq!(
+                installed.index().vectors().document("a").unwrap().metadata["version"],
+                "new"
+            );
+            let hits = live
+                .search_refined(&cx, "vertical updatedterm", 3)
+                .await
+                .unwrap();
+            assert_rows(&hits);
+            assert_eq!(hits.results[0].doc_id, "d");
+            assert!(hits.results[0].lexical_score.is_some());
+            assert!(apply("replay", old.generation()).await.is_err());
+            assert!(!dir.path().join("replay").exists());
+            quality.fail_batches.store(true, Ordering::SeqCst);
+            let page = NativeChangeBatch::collect(
+                &cx,
+                5,
+                [Ok(NativeChange::Upsert {
+                    sequence: 6,
+                    document: IndexableDocument::new("c", "failed replacement"),
+                })],
+                NativeChangeLimits::default(),
+            )
+            .unwrap();
+            assert!(
+                live.apply_changes(
+                    &cx,
+                    installed.generation(),
+                    dir.path().join("bad"),
+                    [0x74; 16],
+                    page,
+                    pool
+                )
+                .await
+                .is_err()
+            );
+            assert!(Arc::ptr_eq(
+                &installed.index,
+                &live.snapshot(&cx).await.unwrap().index
+            ));
+        });
     }
 
     #[test]
