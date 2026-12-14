@@ -36,7 +36,7 @@ use frankensearch_core::types::{EmbeddingMetrics, IndexMetrics, IndexableDocumen
 #[cfg(all(feature = "durability", feature = "quill"))]
 use frankensearch_durability::FileProtector;
 #[cfg(feature = "durability")]
-use frankensearch_durability::{DefaultSymbolCodec, DurabilityConfig, FsviProtector};
+use frankensearch_durability::{DurabilityConfig, FsviProtector};
 use frankensearch_embed::DetectOptions;
 use frankensearch_embed::auto_detect::{EmbedderStack, TwoTierAvailability};
 use frankensearch_fusion::{SyncTwoTierSearcher, TwoTierSearcher};
@@ -2312,8 +2312,7 @@ async fn prepare_quill_lexical_index(
 
     #[cfg(feature = "durability")]
     let lexical = {
-        let protector =
-            FileProtector::new(Arc::new(DefaultSymbolCodec), DurabilityConfig::default())?;
+        let protector = FileProtector::with_default_codec(DurabilityConfig::default())?;
         if existing {
             QuillIndex::open_durable(cx, data_dir, config, protector).await?
         } else {
@@ -2663,7 +2662,7 @@ async fn build_tantivy_lexical_index(
 
 #[cfg(feature = "durability")]
 fn protect_durability_sidecars(data_dir: &Path) -> SearchResult<()> {
-    let protector = FsviProtector::new(Arc::new(DefaultSymbolCodec), DurabilityConfig::default())?;
+    let protector = FsviProtector::with_default_codec(DurabilityConfig::default())?;
 
     let fast_path = {
         let dedicated = data_dir.join(VECTOR_INDEX_FAST_FILENAME);

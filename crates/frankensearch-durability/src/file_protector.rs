@@ -336,23 +336,40 @@ impl FileProtector {
         Self::new_with_metrics(codec, config, metrics)
     }
 
+    /// Use the built-in `RaptorQ` codec without materializing source packet copies.
+    pub fn with_default_codec(config: DurabilityConfig) -> SearchResult<Self> {
+        Self::with_default_codec_and_metrics(config, Arc::new(DurabilityMetrics::default()))
+    }
+
+    /// Use the built-in codec with an externally-owned metrics instance.
+    pub fn with_default_codec_and_metrics(
+        config: DurabilityConfig,
+        metrics: Arc<DurabilityMetrics>,
+    ) -> SearchResult<Self> {
+        let codec = CodecFacade::with_default_codec(config, Arc::clone(&metrics))?;
+        Ok(Self::from_codec(codec, metrics))
+    }
+
     /// Create a `FileProtector` sharing an externally-owned metrics instance.
     pub fn new_with_metrics(
         codec: Arc<dyn SymbolCodec>,
         config: DurabilityConfig,
         metrics: Arc<DurabilityMetrics>,
     ) -> SearchResult<Self> {
-        let verify_on_open = config.verify_on_open;
         let codec = CodecFacade::new(codec, config, Arc::clone(&metrics))?;
+        Ok(Self::from_codec(codec, metrics))
+    }
+
+    fn from_codec(codec: CodecFacade, metrics: Arc<DurabilityMetrics>) -> Self {
         let pipeline_config = RepairPipelineConfig {
-            verify_on_open,
+            verify_on_open: codec.config().verify_on_open,
             ..RepairPipelineConfig::default()
         };
-        Ok(Self {
+        Self {
             codec,
             metrics,
             pipeline_config,
-        })
+        }
     }
 
     /// Create a `FileProtector` with full pipeline configuration.
@@ -501,19 +518,15 @@ impl FileProtector {
                     ),
                 });
             }
-            (self.codec.encode(&snapshot)?, source_xxh3)
+            (self.codec.encode_repairs(&snapshot)?, source_xxh3)
         } else if len == 0 {
-            (self.codec.encode(&[])?, xxh3_64(&[]))
+            (self.codec.encode_repairs(&[])?, xxh3_64(&[]))
         } else {
             // SAFETY: We assume the file is not modified concurrently (advisory).
             // This is a standard assumption for CLI tools operating on files.
             let mmap = unsafe { Mmap::map(file).map_err(SearchError::Io)? };
-            (self.codec.encode(&mmap)?, xxh3_64(&mmap))
+            (self.codec.encode_repairs(&mmap)?, xxh3_64(&mmap))
         };
-
-        // Sidecars contain only repair packets. Release the potentially
-        // file-sized source packets before writing the repair payload.
-        drop(encoded.source_symbols);
 
         let repair_symbol_count = u32::try_from(encoded.repair_symbols.len()).map_err(|_| {
             SearchError::InvalidConfig {
@@ -1969,6 +1982,80 @@ mod tests {
                 FileRepairOutcome::Repaired { .. }
             ));
             assert_eq!(std::fs::read(&source).expect("read repair"), payload);
+        }
+    }
+
+    #[test]
+    fn repair_only_default_protection_matches_full_codec_and_repairs_sources() {
+        let config = test_config();
+        let incumbent =
+            FileProtector::new(Arc::new(crate::codec::DefaultSymbolCodec), config.clone())
+                .expect("full codec protector");
+        let metrics = Arc::new(crate::metrics::DurabilityMetrics::default());
+        let candidate = FileProtector::with_default_codec_and_metrics(config, Arc::clone(&metrics))
+            .expect("repair-only protector");
+        assert_eq!(
+            candidate.pipeline_config().verify_on_open,
+            incumbent.pipeline_config().verify_on_open
+        );
+
+        for source_len in [0_u32, 1, 256, 257, 700, 8193] {
+            let payload = (0..source_len)
+                .map(|value| value.wrapping_mul(31).to_le_bytes()[0])
+                .collect::<Vec<_>>();
+            for with_witness in [false, true] {
+                let original = temp_path("full-codec-protection");
+                let source = temp_path("repair-only-protection");
+                std::fs::write(&original, &payload).expect("write incumbent source");
+                std::fs::write(&source, &payload).expect("write candidate source");
+                let witness = FileSourceWitness::from_bytes(&payload);
+                let (expected, actual) = if with_witness {
+                    (
+                        incumbent.protect_file_with_witness(&original, witness),
+                        candidate.protect_file_with_witness(&source, witness),
+                    )
+                } else {
+                    (
+                        incumbent.protect_file(&original),
+                        candidate.protect_file(&source),
+                    )
+                };
+                let expected = expected.expect("protect with full codec");
+                let actual = actual.expect("protect with repair-only codec");
+                assert_eq!(
+                    std::fs::read(&actual.sidecar_path).expect("read candidate sidecar"),
+                    std::fs::read(&expected.sidecar_path).expect("read incumbent sidecar"),
+                    "source length {source_len}, witness {with_witness}"
+                );
+                assert_eq!(actual.source_len, expected.source_len);
+                assert_eq!(actual.source_crc32, expected.source_crc32);
+                assert_eq!(actual.source_xxh3, expected.source_xxh3);
+                assert_eq!(actual.k_source, expected.k_source);
+                assert_eq!(actual.repair_symbol_count, expected.repair_symbol_count);
+                let before = incumbent.metrics_snapshot();
+                let after = candidate.metrics_snapshot();
+                assert_eq!(after.encode_ops, before.encode_ops);
+                assert_eq!(after.encoded_bytes_total, before.encoded_bytes_total);
+                assert_eq!(after.source_symbols_total, before.source_symbols_total);
+                assert_eq!(after.repair_symbols_total, before.repair_symbols_total);
+                assert_eq!(after, metrics.snapshot());
+                assert!(
+                    candidate
+                        .verify_file(&source, &actual.sidecar_path)
+                        .expect("verify candidate source")
+                        .healthy
+                );
+
+                std::fs::write(&source, b"lost source bytes").expect("replace source");
+                assert!(matches!(
+                    candidate
+                        .repair_file(&source, &actual.sidecar_path)
+                        .expect("repair source"),
+                    FileRepairOutcome::Repaired { .. }
+                ));
+                assert_eq!(std::fs::read(&source).expect("read repair"), payload);
+                assert_eq!(std::fs::read(&original).expect("read incumbent"), payload);
+            }
         }
     }
 

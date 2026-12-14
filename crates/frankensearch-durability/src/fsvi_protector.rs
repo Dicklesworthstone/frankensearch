@@ -249,6 +249,14 @@ impl FsviProtector {
         Ok(Self { protector, metrics })
     }
 
+    /// Use the built-in codec without materializing unused source packets.
+    pub fn with_default_codec(config: DurabilityConfig) -> SearchResult<Self> {
+        let metrics = Arc::new(DurabilityMetrics::default());
+        let protector =
+            FileProtector::with_default_codec_and_metrics(config, Arc::clone(&metrics))?;
+        Ok(Self { protector, metrics })
+    }
+
     /// Derive the `.fec` sidecar path for an FSVI file.
     #[must_use]
     pub fn sidecar_path(fsvi_path: &Path) -> PathBuf {
@@ -1145,6 +1153,59 @@ mod tests {
         drop(writer);
         let _reader_guard = acquire_shared_fsvi_map_lock(&reader, &path)
             .expect("reader maps only after the writer lock is released");
+    }
+
+    #[test]
+    fn default_codec_protection_matches_full_codec_and_respects_writer_lock() {
+        let config = DurabilityConfig {
+            symbol_size: 256,
+            repair_overhead: 2.0,
+            ..DurabilityConfig::default()
+        };
+        let incumbent = FsviProtector::new(Arc::new(crate::DefaultSymbolCodec), config.clone())
+            .expect("full codec protector");
+        let candidate = FsviProtector::with_default_codec(config).expect("repair-only protector");
+        let path = temp_path("repair-only-locks");
+        let payload: Vec<u8> = (0..700).map(|n| u8::try_from(n % 251).unwrap()).collect();
+        std::fs::write(&path, &payload).expect("write payload");
+        let expected = incumbent.protect_atomic(&path).expect("protect incumbent");
+        let expected_bytes = std::fs::read(&expected.sidecar_path).expect("read incumbent sidecar");
+
+        let writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open writer");
+        writer.try_lock().expect("hold exclusive writer lock");
+        let error = candidate
+            .protect_atomic(&path)
+            .expect_err("protection must acquire the source lock before encoding");
+        assert!(matches!(
+            error,
+            frankensearch_core::SearchError::InvalidConfig { field, .. } if field == "fsvi.map_lock"
+        ));
+        assert_eq!(candidate.metrics_snapshot().encode_ops, 0);
+        assert_eq!(
+            std::fs::read(&expected.sidecar_path).expect("read preserved sidecar"),
+            expected_bytes
+        );
+        drop(writer);
+
+        let actual = candidate.protect_atomic(&path).expect("protect candidate");
+        assert_eq!(
+            std::fs::read(&actual.sidecar_path).expect("read candidate sidecar"),
+            expected_bytes
+        );
+        assert_eq!(actual.source_size, expected.source_size);
+        assert_eq!(actual.source_hash, expected.source_hash);
+        let before = incumbent.metrics_snapshot();
+        let after = candidate.metrics_snapshot();
+        assert_eq!(after.encode_ops, 1);
+        assert_eq!(after.encoded_bytes_total, before.encoded_bytes_total);
+        assert_eq!(after.source_symbols_total, before.source_symbols_total);
+        assert_eq!(after.repair_symbols_total, before.repair_symbols_total);
+        assert_eq!(candidate.verify(&path).unwrap(), FsviVerifyResult::Intact);
+        assert_eq!(std::fs::read(&path).expect("read source"), payload);
     }
 
     #[test]

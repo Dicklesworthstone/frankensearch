@@ -55,15 +55,13 @@ impl DefaultSymbolCodec {
         // Single source block, single sub-block, alignment of 1 byte.
         ObjectTransmissionInformation::new(transfer_length, symbol_size, 1, 1, 1)
     }
-}
 
-impl SymbolCodec for DefaultSymbolCodec {
-    fn encode(
-        &self,
-        _cx: &Cx,
+    fn encode_symbols(
         source_data: &[u8],
         symbol_size: u32,
         repair_overhead: f64,
+        include_sources: bool,
+        repair_limit: u32,
     ) -> fsqlite_error::Result<CodecEncodeResult> {
         if symbol_size == 0 {
             return Err(fsqlite_error::FrankenError::OutOfRange {
@@ -95,7 +93,11 @@ impl SymbolCodec for DefaultSymbolCodec {
         // on a zero-length object.
         if source_data.is_empty() {
             return Ok(CodecEncodeResult {
-                source_symbols: vec![(0, Vec::new())],
+                source_symbols: if include_sources {
+                    vec![(0, Vec::new())]
+                } else {
+                    Vec::new()
+                },
                 repair_symbols: Vec::new(),
                 k_source: 1,
             });
@@ -124,7 +126,18 @@ impl SymbolCodec for DefaultSymbolCodec {
             0
         };
 
-        let packets = encoder.get_encoded_packets(requested_repair);
+        let requested_repair = requested_repair.min(repair_limit);
+        let packets = if include_sources {
+            encoder.get_encoded_packets(requested_repair)
+        } else {
+            // Sidecars need only repairs. Avoid source_packets(), which copies
+            // the complete padded source into owned packets before discarding it.
+            encoder
+                .get_block_encoders()
+                .iter()
+                .flat_map(|block| block.repair_packets(0, requested_repair))
+                .collect()
+        };
         let mut source_symbols = Vec::new();
         let mut repair_symbols = Vec::new();
         for packet in packets {
@@ -148,6 +161,18 @@ impl SymbolCodec for DefaultSymbolCodec {
             repair_symbols,
             k_source: k_source_u32,
         })
+    }
+}
+
+impl SymbolCodec for DefaultSymbolCodec {
+    fn encode(
+        &self,
+        _cx: &Cx,
+        source_data: &[u8],
+        symbol_size: u32,
+        repair_overhead: f64,
+    ) -> fsqlite_error::Result<CodecEncodeResult> {
+        Self::encode_symbols(source_data, symbol_size, repair_overhead, true, u32::MAX)
     }
 
     fn decode(
@@ -300,11 +325,26 @@ pub enum DecodedPayload {
     },
 }
 
+#[derive(Clone)]
+enum CodecBackend {
+    BuiltIn(DefaultSymbolCodec),
+    Custom(Arc<dyn SymbolCodec>),
+}
+
+impl CodecBackend {
+    fn as_symbol_codec(&self) -> &dyn SymbolCodec {
+        match self {
+            Self::BuiltIn(codec) => codec,
+            Self::Custom(codec) => codec.as_ref(),
+        }
+    }
+}
+
 /// Thin wrapper around a [`SymbolCodec`] with frankensearch-friendly errors
 /// and durability metrics hooks.
 #[derive(Clone)]
 pub struct CodecFacade {
-    codec: Arc<dyn SymbolCodec>,
+    backend: CodecBackend,
     config: DurabilityConfig,
     metrics: Arc<DurabilityMetrics>,
 }
@@ -325,24 +365,78 @@ impl CodecFacade {
     ) -> SearchResult<Self> {
         config.validate()?;
         Ok(Self {
-            codec,
+            backend: CodecBackend::Custom(codec),
+            config,
+            metrics,
+        })
+    }
+
+    /// Construct the built-in `RaptorQ` codec with repair-only encoding support.
+    ///
+    /// Full encode and decode retain the `SymbolCodec` contract. Sidecar and
+    /// repair-data callers can omit source packets without changing custom codecs.
+    pub fn with_default_codec(
+        config: DurabilityConfig,
+        metrics: Arc<DurabilityMetrics>,
+    ) -> SearchResult<Self> {
+        config.validate()?;
+        Ok(Self {
+            backend: CodecBackend::BuiltIn(DefaultSymbolCodec),
             config,
             metrics,
         })
     }
 
     pub fn encode(&self, source_data: &[u8]) -> SearchResult<EncodedPayload> {
+        self.encode_impl(source_data, true)
+    }
+
+    /// Encode repairs and metadata without retaining source packets.
+    ///
+    /// The returned payload always has an empty `source_symbols` vector. The
+    /// built-in codec never constructs those packets; custom codecs retain their
+    /// existing encode call, and its source packets are discarded afterward.
+    pub(crate) fn encode_repairs(&self, source_data: &[u8]) -> SearchResult<EncodedPayload> {
+        self.encode_impl(source_data, false)
+    }
+
+    fn encode_impl(
+        &self,
+        source_data: &[u8],
+        include_sources: bool,
+    ) -> SearchResult<EncodedPayload> {
         let t0 = Instant::now();
         let cx = Cx::new();
-        let mut result = self
-            .codec
-            .encode(
-                &cx,
-                source_data,
-                self.config.symbol_size,
-                self.config.repair_overhead,
-            )
-            .map_err(map_codec_error)?;
+        let (mut result, source_symbol_count) = match (&self.backend, include_sources) {
+            (CodecBackend::BuiltIn(_), false) => {
+                let result = DefaultSymbolCodec::encode_symbols(
+                    source_data,
+                    self.config.symbol_size,
+                    self.config.repair_overhead,
+                    false,
+                    self.config.max_repair_symbols,
+                )
+                .map_err(map_codec_error)?;
+                let source_symbol_count = u64::from(result.k_source);
+                (result, source_symbol_count)
+            }
+            (backend, _) => {
+                let result = backend
+                    .as_symbol_codec()
+                    .encode(
+                        &cx,
+                        source_data,
+                        self.config.symbol_size,
+                        self.config.repair_overhead,
+                    )
+                    .map_err(map_codec_error)?;
+                let source_symbol_count = saturating_u64(result.source_symbols.len());
+                (result, source_symbol_count)
+            }
+        };
+        if !include_sources {
+            result.source_symbols = Vec::new();
+        }
 
         let expected_repair = self.config.expected_repair_symbols(result.k_source);
         let max_repair_usize =
@@ -379,14 +473,14 @@ impl CodecFacade {
         let latency_us = saturating_u64_from_u128(t0.elapsed().as_micros());
         self.metrics.record_encode(
             source_len,
-            saturating_u64(result.source_symbols.len()),
+            source_symbol_count,
             saturating_u64(result.repair_symbols.len()),
             latency_us,
         );
 
         debug!(
             source_len,
-            source_symbols = result.source_symbols.len(),
+            source_symbols = source_symbol_count,
             repair_symbols = result.repair_symbols.len(),
             expected_repair,
             symbol_size = self.config.symbol_size,
@@ -467,7 +561,8 @@ impl CodecFacade {
 
         let cx = Cx::new();
         let outcome = self
-            .codec
+            .backend
+            .as_symbol_codec()
             .decode(&cx, symbols, k_source, symbol_size)
             .map_err(map_codec_error)?;
 
@@ -514,7 +609,7 @@ impl CodecFacade {
     /// Determinism contract: for identical `source_data` + identical codec/config,
     /// this returns byte-identical repair symbols and hash metadata.
     pub fn compute_repair_symbols(&self, source_data: &[u8]) -> SearchResult<RepairData> {
-        let encoded = self.encode(source_data)?;
+        let encoded = self.encode_repairs(source_data)?;
         Ok(RepairData {
             repair_symbols: encoded.repair_symbols,
             k_source: encoded.k_source,
@@ -1006,6 +1101,218 @@ mod tests {
     }
 
     #[test]
+    fn builtin_repair_only_matches_full_packets_metadata_caps_and_metrics() {
+        for (source_len, symbol_size, repair_overhead, max_repair_symbols) in [
+            (0_usize, 256_u32, 1.2_f64, 16_u32),
+            (1, 256, 1.0, 16),
+            (255, 256, 1.2, 16),
+            (256, 256, 1.5, 16),
+            (257, 256, 1.25, 16),
+            (700, 256, 1.5, 2),
+            (4096, 4096, 2.0, 1),
+            (4097, 4096, 1.2, 16),
+            (8193, 4096, 2.0, 16),
+            (65_537, 256, 2.0, 1),
+        ] {
+            let source = (0..source_len)
+                .map(|value| value.wrapping_mul(31).to_le_bytes()[0])
+                .collect::<Vec<_>>();
+            let config = DurabilityConfig {
+                symbol_size,
+                repair_overhead,
+                max_repair_symbols,
+                slack_decode: 1,
+                ..DurabilityConfig::default()
+            };
+            let full_metrics = Arc::new(DurabilityMetrics::default());
+            let full = CodecFacade::new(
+                Arc::new(DefaultSymbolCodec),
+                config.clone(),
+                Arc::clone(&full_metrics),
+            )
+            .expect("full codec");
+            let repair_metrics = Arc::new(DurabilityMetrics::default());
+            let builtin = CodecFacade::with_default_codec(config, Arc::clone(&repair_metrics))
+                .expect("built-in codec");
+
+            let expected = full.encode(&source).expect("full encode");
+            let repairs = builtin.encode_repairs(&source).expect("repair-only encode");
+            assert!(repairs.source_symbols.is_empty());
+            assert_eq!(
+                repairs.repair_symbols, expected.repair_symbols,
+                "source length {source_len}, symbol size {symbol_size}"
+            );
+            assert_eq!(repairs.k_source, expected.k_source);
+            assert_eq!(repairs.symbol_size, expected.symbol_size);
+            assert_eq!(repairs.source_len, u64::try_from(source_len).unwrap());
+            assert_eq!(repairs.source_crc32, crc32fast::hash(&source));
+            assert_eq!(repairs.source_len, expected.source_len);
+            assert_eq!(repairs.source_crc32, expected.source_crc32);
+            let mut expected_metrics = full_metrics.snapshot();
+            let mut actual_metrics = repair_metrics.snapshot();
+            expected_metrics.encode_latency_us_total = 0;
+            actual_metrics.encode_latency_us_total = 0;
+            assert_eq!(actual_metrics, expected_metrics);
+
+            // Choosing the built-in backend must not change the full encode API.
+            let full_builtin = builtin.encode(&source).expect("full built-in encode");
+            assert_eq!(full_builtin.source_symbols, expected.source_symbols);
+            assert_eq!(full_builtin.repair_symbols, expected.repair_symbols);
+        }
+    }
+
+    #[test]
+    fn repair_only_preserves_default_validation_errors() {
+        let too_many_symbols = vec![
+            0_u8;
+            usize::try_from(super::MAX_SOURCE_SYMBOLS_PER_BLOCK + 1)
+                .expect("source count fits usize")
+        ];
+        let cx = Cx::new();
+        for (source, symbol_size, repair_overhead) in [
+            (&b"x"[..], 0_u32, 1.2_f64),
+            (&b"x"[..], 65_536, 1.2),
+            (too_many_symbols.as_slice(), 1, 1.2),
+            (&b"x"[..], 256, 4_294_967_296.0),
+        ] {
+            let full = DefaultSymbolCodec
+                .encode(&cx, source, symbol_size, repair_overhead)
+                .expect_err("full encode must reject");
+            let repairs =
+                DefaultSymbolCodec::encode_symbols(source, symbol_size, repair_overhead, false, 1)
+                    .expect_err("repair cap must not hide invalid codec arguments");
+            assert_eq!(repairs.to_string(), full.to_string());
+        }
+
+        let invalid_config = DurabilityConfig {
+            symbol_size: 0,
+            ..DurabilityConfig::default()
+        };
+        let custom = CodecFacade::new(
+            Arc::new(DefaultSymbolCodec),
+            invalid_config.clone(),
+            Arc::new(DurabilityMetrics::default()),
+        )
+        .expect_err("custom constructor validates configuration");
+        let builtin =
+            CodecFacade::with_default_codec(invalid_config, Arc::new(DurabilityMetrics::default()))
+                .expect_err("built-in constructor validates configuration");
+        assert_eq!(builtin.to_string(), custom.to_string());
+    }
+
+    #[test]
+    fn repair_only_preserves_custom_codec_inputs_outputs_and_source_metrics() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct ObservedCodec {
+            calls: Arc<AtomicUsize>,
+            source: Vec<u8>,
+        }
+
+        impl SymbolCodec for ObservedCodec {
+            fn encode(
+                &self,
+                _cx: &Cx,
+                source_data: &[u8],
+                symbol_size: u32,
+                repair_overhead: f64,
+            ) -> fsqlite_error::Result<CodecEncodeResult> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(source_data, self.source.as_slice());
+                assert_eq!(symbol_size, 256);
+                assert_eq!(repair_overhead.to_bits(), 1.25_f64.to_bits());
+                Ok(CodecEncodeResult {
+                    // A custom codec may return a subset of systematic packets.
+                    // Preserve the original produced count, not an assumed K.
+                    source_symbols: vec![(0, vec![1; 256]), (1, vec![2; 256])],
+                    repair_symbols: vec![
+                        (1_000_000, vec![7; 256]),
+                        (1_000_001, vec![9; 256]),
+                        (1_000_002, vec![11; 256]),
+                    ],
+                    k_source: 3,
+                })
+            }
+
+            fn decode(
+                &self,
+                _cx: &Cx,
+                _symbols: &[(u32, Vec<u8>)],
+                _k_source: u32,
+                _symbol_size: u32,
+            ) -> fsqlite_error::Result<CodecDecodeResult> {
+                Err(FrankenError::Internal("unexpected decode".to_owned()))
+            }
+        }
+
+        let source = vec![0x5a; 700];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let metrics = Arc::new(DurabilityMetrics::default());
+        let facade = CodecFacade::new(
+            Arc::new(ObservedCodec {
+                calls: Arc::clone(&calls),
+                source: source.clone(),
+            }),
+            DurabilityConfig {
+                symbol_size: 256,
+                repair_overhead: 1.25,
+                max_repair_symbols: 2,
+                ..DurabilityConfig::default()
+            },
+            Arc::clone(&metrics),
+        )
+        .expect("custom facade");
+
+        let encoded = facade
+            .encode_repairs(&source)
+            .expect("custom repair-only encode");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(encoded.source_symbols.is_empty());
+        assert_eq!(encoded.k_source, 3);
+        assert_eq!(encoded.source_len, 700);
+        assert_eq!(encoded.source_crc32, crc32fast::hash(&source));
+        assert_eq!(
+            encoded.repair_symbols,
+            vec![(1_000_000, vec![7; 256]), (1_000_001, vec![9; 256])]
+        );
+
+        let repair_data = facade
+            .compute_repair_symbols(&source)
+            .expect("custom repair data");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(repair_data.repair_symbols, encoded.repair_symbols);
+        assert_eq!(repair_data.k_source, 3);
+        assert_eq!(repair_data.source_len, 700);
+        assert_eq!(
+            repair_data.source_hash,
+            xxhash_rust::xxh3::xxh3_64(&source).to_le_bytes()
+        );
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.encode_ops, 2);
+        assert_eq!(snapshot.encoded_bytes_total, 1400);
+        assert_eq!(snapshot.source_symbols_total, 4);
+        assert_eq!(snapshot.repair_symbols_total, 4);
+    }
+
+    #[test]
+    fn repair_only_propagates_custom_codec_errors() {
+        let metrics = Arc::new(DurabilityMetrics::default());
+        let facade = CodecFacade::new(
+            Arc::new(ErrorCodec),
+            DurabilityConfig::default(),
+            Arc::clone(&metrics),
+        )
+        .expect("facade");
+        let full = facade.encode(b"source").expect_err("full codec error");
+        let repairs = facade
+            .encode_repairs(b"source")
+            .expect_err("repair codec error");
+        assert_eq!(repairs.to_string(), full.to_string());
+        assert_eq!(metrics.snapshot().encode_ops, 0);
+    }
+
+    #[test]
     fn encode_updates_metrics_and_returns_payload() {
         let metrics = Arc::new(DurabilityMetrics::default());
         let facade = CodecFacade::new(
@@ -1432,8 +1739,7 @@ mod tests {
 
     #[test]
     fn default_codec_repairs_same_length_corruption_exactly() {
-        let facade = CodecFacade::new(
-            Arc::new(DefaultSymbolCodec),
+        let facade = CodecFacade::with_default_codec(
             DurabilityConfig {
                 symbol_size: 256,
                 ..DurabilityConfig::default()
@@ -1461,8 +1767,7 @@ mod tests {
 
     #[test]
     fn default_codec_repair_symbols_are_independent_of_source_symbols() {
-        let facade = CodecFacade::new(
-            Arc::new(DefaultSymbolCodec),
+        let facade = CodecFacade::with_default_codec(
             DurabilityConfig {
                 symbol_size: 256,
                 ..DurabilityConfig::default()
@@ -1497,8 +1802,7 @@ mod tests {
 
     #[test]
     fn default_codec_recovers_from_lost_source_symbols_using_repairs() {
-        let facade = CodecFacade::new(
-            Arc::new(DefaultSymbolCodec),
+        let facade = CodecFacade::with_default_codec(
             DurabilityConfig {
                 symbol_size: 256,
                 ..DurabilityConfig::default()
@@ -1531,8 +1835,7 @@ mod tests {
 
     #[test]
     fn default_codec_recovers_from_partial_source_corruption() {
-        let facade = CodecFacade::new(
-            Arc::new(DefaultSymbolCodec),
+        let facade = CodecFacade::with_default_codec(
             DurabilityConfig {
                 symbol_size: 256,
                 ..DurabilityConfig::default()
@@ -1564,8 +1867,7 @@ mod tests {
 
     #[test]
     fn default_codec_rejects_output_when_repair_symbols_are_poisoned() {
-        let facade = CodecFacade::new(
-            Arc::new(DefaultSymbolCodec),
+        let facade = CodecFacade::with_default_codec(
             DurabilityConfig {
                 symbol_size: 256,
                 ..DurabilityConfig::default()
@@ -1600,8 +1902,7 @@ mod tests {
 
     #[test]
     fn verify_rejects_matching_hash_with_wrong_source_length() {
-        let facade = CodecFacade::new(
-            Arc::new(DefaultSymbolCodec),
+        let facade = CodecFacade::with_default_codec(
             DurabilityConfig {
                 symbol_size: 256,
                 ..DurabilityConfig::default()

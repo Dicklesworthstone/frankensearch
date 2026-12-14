@@ -39,9 +39,7 @@ use frankensearch_core::{
     ScoreComponent, SearchError, SearchResult, VectorHit, with_cancellation,
 };
 use frankensearch_durability::fsvi_protector::FsviRepairError;
-use frankensearch_durability::{
-    DefaultSymbolCodec, DurabilityConfig, FsviProtector, FsviVerifyResult,
-};
+use frankensearch_durability::{DurabilityConfig, FsviProtector, FsviVerifyResult};
 #[cfg(feature = "semantic-loaders")]
 use frankensearch_embed::FastEmbedEmbedder;
 #[cfg(test)]
@@ -3355,7 +3353,7 @@ impl FsfsIndexPayload {
 const FSFS_QUILL_ENGINE_DIR: &str = "quill-v1";
 
 fn fsfs_fsvi_protector() -> SearchResult<FsviProtector> {
-    FsviProtector::new(Arc::new(DefaultSymbolCodec), DurabilityConfig::default())
+    FsviProtector::with_default_codec(DurabilityConfig::default())
 }
 
 /// The two vector generation files a root can carry, with the tier label used
