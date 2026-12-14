@@ -518,11 +518,7 @@ impl FsfsRuntime {
     ) -> SearchResult<LiveRetainedSearchReader> {
         retained_search_checkpoint(cx)?;
         self.validate_retained_reader_config()?;
-        let store = crate::generation_store::CompleteGenerationStore::open_with_profile(
-            cx,
-            store_root,
-            frankensearch_core::GenerationRootSecurityProfileV1::ReadOnlyUnanchored,
-        )?;
+        let store = self.open_retained_search_store(cx, store_root, true)?;
         let mut options = fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -558,7 +554,8 @@ impl FsfsRuntime {
     ///
     /// # Errors
     /// Returns missing/corrupt selection, producer mismatch, cancellation or the
-    /// ordinary search-resource admission error. The store is not modified.
+    /// ordinary search-resource admission error. The store is not modified
+    /// unless `storage.generation_digest_receipts` explicitly enables cache writes.
     pub async fn open_retained_search(
         &self,
         cx: &Cx,
@@ -602,17 +599,36 @@ impl FsfsRuntime {
         store_root: &Path,
         selection: RetainedSelection<'_>,
     ) -> SearchResult<RetainedSearchReader> {
-        use crate::generation_store::CompleteGenerationStore;
-
         retained_search_checkpoint(cx)?;
         self.validate_retained_reader_config()?;
-        let store = CompleteGenerationStore::open_with_profile(
+        let store = self.open_retained_search_store(
             cx,
             store_root,
-            frankensearch_core::GenerationRootSecurityProfileV1::ReadOnlyUnanchored,
+            matches!(selection, RetainedSelection::Current),
         )?;
         let generation = selection.open(cx, &store)?;
         self.open_retained_search_generation(cx, generation).await
+    }
+
+    fn open_retained_search_store(
+        &self,
+        cx: &Cx,
+        store_root: &Path,
+        selected_admission: bool,
+    ) -> SearchResult<crate::generation_store::CompleteGenerationStore> {
+        use frankensearch_core::GenerationRootSecurityProfileV1;
+
+        let receipts = selected_admission && self.config.storage.generation_digest_receipts;
+        // The explicit cache option permits receipt and reader-pin writes.
+        // Historical reads and the default selected read retain the existing
+        // read-only profile; rebinding a read-only store never grants writes.
+        let profile = if receipts {
+            GenerationRootSecurityProfileV1::CooperativeLocal
+        } else {
+            GenerationRootSecurityProfileV1::ReadOnlyUnanchored
+        };
+        crate::generation_store::CompleteGenerationStore::open_with_profile(cx, store_root, profile)
+            .map(|store| store.with_admission_digest_receipts(receipts))
     }
 
     fn validate_retained_reader_config(&self) -> SearchResult<()> {
@@ -1029,7 +1045,10 @@ impl FsfsRuntime {
             CompleteGenerationStore::open(cx, store_root)?
         } else {
             CompleteGenerationStore::create(cx, store_root)?
-        };
+        }
+        .with_admission_digest_receipts(
+            kind == RetainedBuildKind::Index && self.config.storage.generation_digest_receipts,
+        );
         let build = match &start {
             RetainedRebuildStart::Resume(receipt) => receipt.resume(cx, &store)?,
             RetainedRebuildStart::Observed(selection) => {
@@ -1190,7 +1209,8 @@ impl FsfsRuntime {
             // A supplied body must not cause quality inference or a partial
             // tier update. Refuse before reading stdin/JSONL or owning a build;
             // validate_append_indexing_mode rechecks the selected base later.
-            let store = CompleteGenerationStore::open(cx, store_root)?;
+            let store = CompleteGenerationStore::open(cx, store_root)?
+                .with_admission_digest_receipts(self.config.storage.generation_digest_receipts);
             if let Some(predecessor) = store.active(cx)? {
                 self.validate_deferred_quality_mutation(predecessor.path())?;
             }
@@ -1199,7 +1219,8 @@ impl FsfsRuntime {
         if documents.is_empty() {
             return Ok((None, 0));
         }
-        let store = CompleteGenerationStore::open(cx, store_root)?;
+        let store = CompleteGenerationStore::open(cx, store_root)?
+            .with_admission_digest_receipts(self.config.storage.generation_digest_receipts);
         let predecessor = store.active(cx)?.ok_or_else(|| {
             complete_cli::complete_cli_error(
                 "selection",
@@ -1269,7 +1290,8 @@ impl FsfsRuntime {
                 "document IDs and prefixes cannot contain the reserved semantic-window NUL byte",
             ));
         }
-        let store = CompleteGenerationStore::open(cx, store_root)?;
+        let store = CompleteGenerationStore::open(cx, store_root)?
+            .with_admission_digest_receipts(self.config.storage.generation_digest_receipts);
         let admission = store.admit_build(cx)?;
         let predecessor = admission.predecessor().cloned().ok_or_else(|| {
             complete_cli::complete_cli_error(
@@ -1462,7 +1484,8 @@ impl FsfsRuntime {
 
         retained_search_checkpoint(cx)?;
         validate_retained_catalog_path(&self.config.storage.db_path)?;
-        let store = CompleteGenerationStore::open(cx, store_root)?;
+        let store = CompleteGenerationStore::open(cx, store_root)?
+            .with_admission_digest_receipts(self.config.storage.generation_digest_receipts);
         // A lexical-only generation (built without semantic loaders) has no
         // vector tier to compact, and its keyword index merges itself: as on
         // the legacy layout there is nothing to do, so nothing is published.

@@ -1135,6 +1135,11 @@ impl Default for TuiConfig {
 pub struct StorageConfig {
     pub index_dir: String,
     pub db_path: String,
+    /// Reuse stamp-matching selected-generation digests for at most seven days.
+    /// Trusted local storage only: metadata-preserving faults can go unseen.
+    /// Enables best-effort receipt writes outside sealed generation bundles.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generation_digest_receipts: bool,
     pub evidence_retention_days: u16,
     pub summary_retention_days: u16,
     pub disk_budget_bytes: Option<u64>,
@@ -1146,6 +1151,7 @@ impl Default for StorageConfig {
         Self {
             index_dir: ".frankensearch".into(),
             db_path: DEFAULT_STORAGE_DB_PATH.into(),
+            generation_digest_receipts: false,
             evidence_retention_days: 7,
             summary_retention_days: 90,
             disk_budget_bytes: None,
@@ -1289,6 +1295,7 @@ struct TuiConfigPatch {
 struct StorageConfigPatch {
     index_dir: Option<String>,
     db_path: Option<String>,
+    generation_digest_receipts: Option<bool>,
     evidence_retention_days: Option<u16>,
     summary_retention_days: Option<u16>,
     disk_budget_bytes: Option<u64>,
@@ -1492,6 +1499,8 @@ pub struct ContractTuiConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContractStorageConfig {
     pub db_path: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generation_digest_receipts: bool,
     pub evidence_retention_days: u16,
     pub summary_retention_days: u16,
 }
@@ -1580,6 +1589,7 @@ impl From<&FsfsConfig> for ConfigContractValues {
             },
             storage: ContractStorageConfig {
                 db_path: config.storage.db_path.clone(),
+                generation_digest_receipts: config.storage.generation_digest_receipts,
                 evidence_retention_days: config.storage.evidence_retention_days,
                 summary_retention_days: config.storage.summary_retention_days,
             },
@@ -2630,6 +2640,9 @@ fn apply_patch(config: &mut FsfsConfig, patch: FsfsConfigPatch) {
         if let Some(db_path) = storage.db_path {
             config.storage.db_path = db_path;
         }
+        if let Some(generation_digest_receipts) = storage.generation_digest_receipts {
+            config.storage.generation_digest_receipts = generation_digest_receipts;
+        }
         if let Some(evidence_retention_days) = storage.evidence_retention_days {
             config.storage.evidence_retention_days = evidence_retention_days;
         }
@@ -2990,6 +3003,16 @@ fn apply_env_overrides(
 
     if let Some((key, value)) = env_override(
         env,
+        "FRANKENSEARCH_STORAGE_GENERATION_DIGEST_RECEIPTS",
+        "FSFS_STORAGE_GENERATION_DIGEST_RECEIPTS",
+    ) {
+        config.storage.generation_digest_receipts =
+            parse_bool(value, "storage.generation_digest_receipts")?;
+        record(key, "storage.generation_digest_receipts");
+    }
+
+    if let Some((key, value)) = env_override(
+        env,
         "FRANKENSEARCH_STORAGE_DISK_BUDGET_BYTES",
         "FSFS_STORAGE_DISK_BUDGET_BYTES",
     ) {
@@ -3220,6 +3243,7 @@ fn inspect_file_keys(
             "storage" => [
                 "index_dir",
                 "db_path",
+                "generation_digest_receipts",
                 "evidence_retention_days",
                 "summary_retention_days",
                 "disk_budget_bytes",
@@ -6442,6 +6466,7 @@ mod tests {
         let cfg = super::StorageConfig::default();
         assert_eq!(cfg.index_dir, ".frankensearch");
         assert_eq!(cfg.db_path, "{index_dir}/catalog.db");
+        assert!(!cfg.generation_digest_receipts);
         assert_eq!(cfg.evidence_retention_days, 7);
         assert_eq!(cfg.summary_retention_days, 90);
         assert_eq!(cfg.disk_budget_bytes, None);
@@ -7650,6 +7675,40 @@ shadow_max_in_flight = 8\nshadow_score_epsilon = 0.0025\n";
         let result =
             load_from_str(None, None, &env, &CliOverrides::default(), home()).expect("load");
         assert_eq!(result.config.storage.db_path, "/tmp/custom.db");
+    }
+
+    #[test]
+    fn generation_digest_receipts_are_explicit_and_environment_overrides_file() {
+        let file = "[storage]\ngeneration_digest_receipts = true\n";
+        let from_file = load_from_str(
+            Some(file),
+            None,
+            &HashMap::new(),
+            &CliOverrides::default(),
+            home(),
+        )
+        .unwrap();
+        assert!(from_file.config.storage.generation_digest_receipts);
+        assert!(from_file.warnings.is_empty());
+        let snapshot = super::ConfigContractValues::from(&from_file.config);
+        assert!(snapshot.storage.generation_digest_receipts);
+        let env = HashMap::from([(
+            "FSFS_STORAGE_GENERATION_DIGEST_RECEIPTS".into(),
+            "false".into(),
+        )]);
+        let overridden =
+            load_from_str(Some(file), None, &env, &CliOverrides::default(), home()).unwrap();
+        assert!(!overridden.config.storage.generation_digest_receipts);
+        assert!(
+            !serde_json::to_string(&overridden.config)
+                .unwrap()
+                .contains("generation_digest_receipts")
+        );
+        let env = HashMap::from([(
+            "FRANKENSEARCH_STORAGE_GENERATION_DIGEST_RECEIPTS".into(),
+            "invalid".into(),
+        )]);
+        assert!(load_from_str(None, None, &env, &CliOverrides::default(), home()).is_err());
     }
 
     #[test]

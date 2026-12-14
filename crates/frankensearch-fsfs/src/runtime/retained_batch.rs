@@ -674,7 +674,8 @@ impl FsfsRuntime {
         validate_retained_catalog_path(&self.config.storage.db_path)?;
         let mut control = super::IndexRunControl::new(&self.config)?;
         control.admit_work(cx, "retained_batch.start").await?;
-        let store = CompleteGenerationStore::open(cx, store_root)?;
+        let store = CompleteGenerationStore::open(cx, store_root)?
+            .with_admission_digest_receipts(self.config.storage.generation_digest_receipts);
         let admission = store.admit_build(cx)?;
         let predecessor = admission
             .predecessor()

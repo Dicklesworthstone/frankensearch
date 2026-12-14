@@ -261,6 +261,25 @@ the previously selected generation searchable.
   catalog; `:memory:` keeps it in memory.
 - `evidence_retention_days: int` (`1..3650`)
 - `summary_retention_days: int` (`1..3650`)
+- `generation_digest_receipts: bool` (default `false`) — opt into reuse of
+  selected-generation SHA-256 checks on trusted local Unix storage. A receipt
+  matches the generation ID, sealed inventory digest, expected artifact digest
+  and length, and the opened file's device, inode, length, mtime and ctime with
+  nanosecond precision. Each entry expires seven days after its bytes were
+  actually read; cache hits and partial receipt refreshes never extend that time.
+  Missing, malformed, expired, future-dated or stamp-mismatched entries fall back
+  to ordinary hashing. Explicit historical verification, recovery, retention,
+  candidate copy verification and sealing do not trust persisted receipts.
+  Enabling this option permits best-effort writes to `<store>/digest-receipts/`
+  and ordinary reader-pin creation during selected search admission; the default
+  search remains read-only. One bounded `selected.v1` receipt slot is outside
+  all sealed bundles; publication can evict it and cause a harmless cache miss. A pure
+  read-only store handle may consume an existing receipt but never writes one.
+  Media damage or a block-level restore preserving inode metadata can go
+  unnoticed during the window; use the strict default when that guarantee is
+  required. This setting does not change the indexing contract or require a
+  rebuild. Set `FSFS_STORAGE_GENERATION_DIGEST_RECEIPTS=true` (or its
+  `FRANKENSEARCH_` alias) to enable it through the environment.
 
 ## `[privacy]`
 

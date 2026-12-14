@@ -102,6 +102,9 @@ pub(super) fn digest(config: &FsfsConfig) -> SearchResult<String> {
     // normalizing also preserves the serialization predating this field.
     config.indexing.upgrade_reuse = UpgradeReusePolicy::SameExecutable;
     config.search.ranking_priors = false;
+    // Admission caching changes no persisted document, vector or producer.
+    // Omitting the default also preserves pre-option configuration bytes.
+    config.storage.generation_digest_receipts = false;
 
     // These controls change query presentation, ranking or deadlines. They do
     // not select indexed documents, producers or indexing coverage.
@@ -163,6 +166,7 @@ mod tests {
         let mut opted_in = config.clone();
         opted_in.indexing.upgrade_reuse = UpgradeReusePolicy::CompatibleContract;
         opted_in.search.ranking_priors = true;
+        opted_in.storage.generation_digest_receipts = true;
         assert_ne!(
             serde_json::to_value(&config).unwrap(),
             serde_json::to_value(&opted_in).unwrap()
@@ -249,7 +253,10 @@ mod tests {
         assert_ne!(changed_canonicalizer.sha256_hex().unwrap(), expected);
 
         let mut changed_classifier = baseline.clone();
-        changed_classifier.file_classification.sniff_heuristics.max_probe_bytes += 1;
+        changed_classifier
+            .file_classification
+            .sniff_heuristics
+            .max_probe_bytes += 1;
         assert_ne!(changed_classifier.sha256_hex().unwrap(), expected);
 
         let mut changed_overlap = baseline.clone();

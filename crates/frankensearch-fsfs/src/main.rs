@@ -930,6 +930,8 @@ fn flatten_config_values(config: &FsfsConfig) -> SearchResult<BTreeMap<String, V
             source: Box::new(source),
         })?;
     projected["search"]["ranking_priors"] = Value::Bool(config.search.ranking_priors);
+    projected["storage"]["generation_digest_receipts"] =
+        Value::Bool(config.storage.generation_digest_receipts);
     let mut out = BTreeMap::new();
     flatten_json_paths("", &projected, &mut out);
     Ok(out)
@@ -2374,6 +2376,19 @@ mod tests {
         limited.search.default_limit = 25;
         let values = flatten_config_values(&limited).expect("flatten limited config");
         assert_eq!(values["search.default_limit"], serde_json::Value::from(25));
+    }
+
+    #[test]
+    fn config_values_include_disabled_generation_digest_receipts() {
+        let mut config = frankensearch_fsfs::FsfsConfig::default();
+        for enabled in [false, true] {
+            config.storage.generation_digest_receipts = enabled;
+            let values = flatten_config_values(&config).unwrap();
+            assert_eq!(
+                values["storage.generation_digest_receipts"],
+                serde_json::Value::Bool(enabled)
+            );
+        }
     }
 
     #[test]

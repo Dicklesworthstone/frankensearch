@@ -256,7 +256,7 @@ impl CompleteGenerationStore {
         id: &str,
         manifest_sha256: &str,
     ) -> SearchResult<PublishedGeneration> {
-        self.open_retained_from(cx, id, manifest_sha256, None)
+        self.open_retained_from(cx, id, manifest_sha256, None, false)
     }
 
     pub(super) fn open_retained_from(
@@ -265,6 +265,7 @@ impl CompleteGenerationStore {
         id: &str,
         manifest_sha256: &str,
         root_directory: Option<&File>,
+        selected_admission: bool,
     ) -> SearchResult<PublishedGeneration> {
         checkpoint(cx)?;
         self.require_profile_admissible()?;
@@ -301,7 +302,27 @@ impl CompleteGenerationStore {
                 "invalid bundle inventory version, identity, or empty file set",
             ));
         }
-        if inventory(cx, &path, true)? != manifest.files {
+        #[cfg(unix)]
+        let receipted = selected_admission && self.admission_digest_receipts;
+        #[cfg(not(unix))]
+        let receipted = {
+            let _ = (selected_admission, self.admission_digest_receipts);
+            false
+        };
+        #[cfg(unix)]
+        if receipted {
+            super::digest_receipts::admit(
+                cx,
+                &self.root,
+                &path,
+                id,
+                manifest_sha256,
+                &manifest.files,
+                self.profile
+                    == frankensearch_core::GenerationRootSecurityProfileV1::CooperativeLocal,
+            )?;
+        }
+        if !receipted && inventory(cx, &path, true)? != manifest.files {
             return Err(invalid(
                 &path,
                 "bundle files differ from their sealed inventory",
@@ -325,9 +346,12 @@ impl CompleteGenerationStore {
         #[cfg(not(unix))]
         let _ = root_directory;
         #[cfg(unix)]
-        if self.security_profile()
-            == frankensearch_core::GenerationRootSecurityProfileV1::ReadOnlyUnanchored
+        if root_directory.is_some()
+            || self.security_profile()
+                == frankensearch_core::GenerationRootSecurityProfileV1::ReadOnlyUnanchored
         {
+            // Live readers must pin the directory whose selection they read,
+            // even when admission receipts permit cooperative cache writes.
             // The profile applies even to a store this user owns. Opening with
             // create before falling back to read-only would mutate older stores.
             let file = match root_directory {

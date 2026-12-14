@@ -107,6 +107,7 @@ ftui-extras = { workspace = true, features = ["markdown"] }
 # Cx::for_request() / test_utils stay behind [dev-dependencies] so
 # test-internals does not unify into the shipping fsfs graph.
 asupersync = { workspace = true }
+rayon = { workspace = true }
 ahash = { workspace = true }
 # compact_str: SSO short-string type (inline <=24 bytes, zero heap alloc) for
 # lexical token text — the per-token to_ascii_lowercase heap alloc dominated

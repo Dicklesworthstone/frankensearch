@@ -23,8 +23,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asupersync::Cx;
 use frankensearch_core::{
@@ -38,6 +38,8 @@ use crate::lifecycle::PublicationLease;
 
 mod maintenance;
 pub use maintenance::PreparedGenerationRestore;
+#[cfg(unix)]
+mod digest_receipts;
 
 /// A whole-bundle pointer, deliberately distinct from Quill's lexical CURRENT.
 pub const COMPLETE_GENERATION_POINTER: &str = "FSFS-CURRENT";
@@ -58,6 +60,8 @@ const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ARTIFACTS: usize = 100_000;
 const MAX_TREE_DEPTH: usize = 64;
 const MAX_ACTIVE_OPEN_ATTEMPTS: usize = 4;
+const MIN_PARALLEL_INVENTORY_BYTES: u64 = 1024 * 1024;
+const MAX_INVENTORY_WORKERS: usize = 32;
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// A v1 selection can still be searched, but supplies no activation ancestry.
@@ -94,6 +98,7 @@ enum ActivationPredecessor {
 pub struct CompleteGenerationStore {
     root: PathBuf,
     profile: GenerationRootSecurityProfileV1,
+    admission_digest_receipts: bool,
 }
 
 /// Bounded selection evidence observed before source-recovery provisioning.
@@ -387,6 +392,7 @@ impl CompleteGenerationStore {
         Ok(Self {
             root: fs::canonicalize(root)?,
             profile,
+            admission_digest_receipts: false,
         })
     }
 
@@ -406,6 +412,23 @@ impl CompleteGenerationStore {
     #[must_use]
     pub const fn with_security_profile(mut self, profile: GenerationRootSecurityProfileV1) -> Self {
         self.profile = profile;
+        self
+    }
+
+    /// Opt into stamp-keyed digests for selected-generation admission on Unix.
+    ///
+    /// Off by default. Receipts expire seven days after the bytes were actually
+    /// read; a cache hit never renews that time or seeds the in-process digest
+    /// memo. This is appropriate only for trusted local storage: media damage
+    /// or a block-level restore preserving all inode metadata can go unnoticed
+    /// during the trust window. Explicit retained opens, recovery, retention,
+    /// copy verification and sealing continue to authenticate bytes.
+    ///
+    /// Cooperative handles may best-effort write `digest-receipts/` outside the
+    /// sealed bundles. Read-only handles only consume existing receipts.
+    #[must_use]
+    pub const fn with_admission_digest_receipts(mut self, enabled: bool) -> Self {
+        self.admission_digest_receipts = enabled;
         self
     }
 
@@ -429,7 +452,9 @@ impl CompleteGenerationStore {
     /// Returns an error for malformed selection, missing/extra/changed artifacts,
     /// cancellation, unsupported filesystem objects, or repeated selection churn.
     pub fn active(&self, cx: &Cx) -> SearchResult<Option<PublishedGeneration>> {
-        self.active_with_opener(cx, Self::open_retained)
+        self.active_with_opener(cx, |store, cx, id, digest| {
+            store.open_retained_from(cx, id, digest, None, true)
+        })
     }
 
     fn active_with_opener<F>(&self, cx: &Cx, open: F) -> SearchResult<Option<PublishedGeneration>>
@@ -459,7 +484,7 @@ impl CompleteGenerationStore {
                 {
                     return Ok(current.clone());
                 }
-                store.open_retained_from(cx, id, digest, Some(directory))
+                store.open_retained_from(cx, id, digest, Some(directory), true)
             },
         )
     }
@@ -749,6 +774,17 @@ impl GenerationBuild {
         // change. Published readers also recheck this inventory on admission.
         if inventory(cx, &self.path, true)? != manifest.files {
             return Err(invalid(&self.path, "bundle changed while being sealed"));
+        }
+        #[cfg(unix)]
+        if self.store.admission_digest_receipts {
+            digest_receipts::record_sealed(
+                cx,
+                &self.store.root,
+                &self.path,
+                &self.id,
+                &manifest_sha256,
+                &manifest.files,
+            )?;
         }
         Ok(manifest_sha256)
     }
@@ -1183,7 +1219,9 @@ impl CompleteGenerationStore {
         {
             return Err(self.retention_receipt_error());
         }
-        let selected = self.active(cx)?;
+        // Collection must not authorize removal from persisted admission
+        // receipts: its protected generation is verified by this process.
+        let selected = self.active_with_opener(cx, Self::open_retained)?;
         #[cfg(unix)]
         if let Some(receipt) = receipt {
             let pin_identity = |generation: &PublishedGeneration| -> SearchResult<(u64, u64)> {
@@ -1516,9 +1554,31 @@ struct Artifact {
 }
 
 fn inventory(cx: &Cx, root: &Path, sealed: bool) -> SearchResult<Vec<Artifact>> {
+    let paths = inventory_paths(cx, root, sealed)?;
+    let mut files = map_inventory_files(cx, &paths, |file, check| {
+        let (bytes, sha256) = hash_file_with_checkpoint(&file.path, check)?;
+        Ok(Artifact {
+            path: file.relative.clone(),
+            bytes,
+            sha256,
+        })
+    })?;
+    files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    Ok(files)
+}
+
+struct InventoryFile {
+    path: PathBuf,
+    relative: String,
+    /// Walk-time size is only a scheduling hint; hashing determines the length.
+    bytes: u64,
+}
+
+/// Validate structure serially before scheduling any read-only hashing work.
+/// Keep walk order so concurrent failures have a deterministic selection rule.
+fn inventory_paths(cx: &Cx, root: &Path, sealed: bool) -> SearchResult<Vec<InventoryFile>> {
     let mut files = Vec::new();
     inventory_at(cx, root, root, sealed, 0, &mut files)?;
-    files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     Ok(files)
 }
 
@@ -1528,7 +1588,7 @@ fn inventory_at(
     directory: &Path,
     sealed: bool,
     depth: usize,
-    files: &mut Vec<Artifact>,
+    files: &mut Vec<InventoryFile>,
 ) -> SearchResult<()> {
     checkpoint(cx)?;
     if depth > MAX_TREE_DEPTH {
@@ -1564,11 +1624,10 @@ fn inventory_at(
                         .ok_or_else(|| invalid(&path, "artifact path is not UTF-8"))?,
                 );
             }
-            let (bytes, sha256) = hash_file(cx, &path)?;
-            files.push(Artifact {
-                path: components.join("/"),
-                bytes,
-                sha256,
+            files.push(InventoryFile {
+                relative: components.join("/"),
+                path,
+                bytes: metadata.len(),
             });
         } else {
             return Err(invalid(
@@ -1580,7 +1639,119 @@ fn inventory_at(
     Ok(())
 }
 
+/// Run bounded read-only work, returning values (or the first failure) in walk
+/// order. Only the calling task polls its `Cx`: Rayon workers receive a narrow
+/// stop check, never another task's context or cancellation acknowledgement.
+/// The in-place scope joins every worker before returning, including on cancel.
+fn map_inventory_files<T: Send>(
+    cx: &Cx,
+    paths: &[InventoryFile],
+    map: impl Fn(&InventoryFile, &dyn Fn() -> SearchResult<()>) -> SearchResult<T> + Sync,
+) -> SearchResult<Vec<T>> {
+    checkpoint(cx)?;
+    let total_bytes = paths
+        .iter()
+        .fold(0_u64, |total, file| total.saturating_add(file.bytes));
+    // Do not occupy a Rayon worker while waiting for work on its own pool.
+    // Small bundles also avoid initializing the global pool in a one-shot CLI.
+    let parallel = paths.len() > 1
+        && total_bytes >= MIN_PARALLEL_INVENTORY_BYTES
+        && rayon::current_thread_index().is_none();
+    let workers = if parallel {
+        rayon::current_num_threads()
+            .min(MAX_INVENTORY_WORKERS)
+            .min(paths.len())
+    } else {
+        1
+    };
+    if workers < 2 {
+        let check = || checkpoint(cx);
+        let result = paths
+            .iter()
+            .map(|file| {
+                check()?;
+                map(file, &check)
+            })
+            .collect();
+        check()?;
+        return result;
+    }
+
+    let stopped = AtomicBool::new(false);
+    let next = AtomicUsize::new(0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut results = rayon::in_place_scope(|scope| {
+        for _ in 0..workers {
+            let sender = sender.clone();
+            let (stopped, next, map) = (&stopped, &next, &map);
+            scope.spawn(move |_| {
+                let check = || {
+                    if stopped.load(Ordering::Acquire) {
+                        Err(SearchError::Cancelled {
+                            phase: "fsfs.complete_generation".to_owned(),
+                            reason: "generation inventory cancelled".to_owned(),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                };
+                let mut completed = Vec::new();
+                while !stopped.load(Ordering::Acquire) {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(file) = paths.get(index) else {
+                        break;
+                    };
+                    completed.push((index, map(file, &check)));
+                }
+                // A disconnected supervisor is already unwinding. The scope
+                // still joins this job; no result or worker escapes its owner.
+                let _ = sender.send(completed);
+            });
+        }
+        drop(sender);
+
+        let mut cancellation = None;
+        let mut completed = Vec::with_capacity(paths.len());
+        let mut remaining = workers;
+        while remaining > 0 {
+            if cancellation.is_none()
+                && let Err(error) = checkpoint(cx)
+            {
+                stopped.store(true, Ordering::Release);
+                cancellation = Some(error);
+            }
+            match receiver.recv_timeout(Duration::from_millis(10)) {
+                Ok(batch) => {
+                    completed.extend(batch);
+                    remaining -= 1;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                // A worker panicked. Let the scope join it and propagate the
+                // panic rather than waiting forever for its completion batch.
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if let Some(error) = cancellation {
+            Err(error)
+        } else {
+            checkpoint(cx)?;
+            Ok(completed)
+        }
+    })?;
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+#[cfg(all(test, unix))]
 fn hash_file(cx: &Cx, path: &Path) -> SearchResult<(u64, String)> {
+    hash_file_with_checkpoint(path, &|| checkpoint(cx))
+}
+
+fn hash_file_with_checkpoint(
+    path: &Path,
+    check: &dyn Fn() -> SearchResult<()>,
+) -> SearchResult<(u64, String)> {
+    check()?;
     let mut file = open_regular(path)?;
     #[cfg(unix)]
     let stamp = digest_memo::Stamp::of(&file.metadata()?);
@@ -1593,7 +1764,7 @@ fn hash_file(cx: &Cx, path: &Path) -> SearchResult<(u64, String)> {
     let mut total = 0_u64;
     let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
     loop {
-        checkpoint(cx)?;
+        check()?;
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
@@ -1625,7 +1796,9 @@ fn hash_file(cx: &Cx, path: &Path) -> SearchResult<(u64, String)> {
 /// set, and a digest is remembered only for a file whose ctime predates the
 /// hash by more than the timestamp granularity, so a write in the same clock
 /// tick as the previous one cannot go unseen. A new process starts empty and
-/// reads every byte. What a memo gives up is noticing media corruption between
+/// strict admission reads every byte. The separately opt-in selected-admission
+/// receipt never seeds this memo. What a memo gives up is noticing media
+/// corruption between
 /// two passes in one process, which a re-read served from the page cache
 /// rarely could; the seed copy still checks every byte it reads against the
 /// sealed inventory, and sealing a successor checks every file it shares
@@ -1646,11 +1819,12 @@ mod digest_memo {
     const MAX_ENTRIES: usize = 1 << 18;
 
     /// Device and inode to the stamp a digest was computed under.
-    type Memo = HashMap<(u64, u64), (Stamp, [u8; 32])>;
+    type Memo = HashMap<(u64, u64), (Stamp, SystemTime, [u8; 32])>;
 
     static MEMO: LazyLock<Mutex<Memo>> = LazyLock::new(Mutex::default);
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub(super) struct Stamp {
         pub(super) device: u64,
         pub(super) inode: u64,
@@ -1694,10 +1868,22 @@ mod digest_memo {
     }
 
     pub(super) fn recall(stamp: &Stamp) -> Option<[u8; 32]> {
+        recall_verified(stamp).map(|(sha256, _)| sha256)
+    }
+
+    /// Return the original byte-read time, never the time of a memo hit.
+    pub(super) fn recall_verified(stamp: &Stamp) -> Option<([u8; 32], SystemTime)> {
         let memo = MEMO.lock().unwrap_or_else(PoisonError::into_inner);
         memo.get(&(stamp.device, stamp.inode))
-            .filter(|(remembered, _)| remembered == stamp)
-            .map(|(_, sha256)| *sha256)
+            .filter(|(remembered, _, _)| remembered == stamp)
+            .map(|(_, read_at, sha256)| (*sha256, *read_at))
+    }
+
+    #[cfg(test)]
+    pub(super) fn forget(stamp: &Stamp) {
+        MEMO.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(stamp.device, stamp.inode));
     }
 
     /// Remember a digest of bytes read from `hashed_at` on, while `stamp`
@@ -1710,7 +1896,7 @@ mod digest_memo {
         if memo.len() >= MAX_ENTRIES {
             memo.clear();
         }
-        memo.insert((stamp.device, stamp.inode), (stamp, sha256));
+        memo.insert((stamp.device, stamp.inode), (stamp, hashed_at, sha256));
     }
 }
 
@@ -2282,52 +2468,54 @@ mod tests {
     #[test]
     fn live_admission_pins_the_original_store_during_path_replacement() {
         run_test_with_cx(|cx| async move {
-            let workspace = tempfile::tempdir().unwrap();
-            let root = workspace.path().join("store");
-            let relocated = workspace.path().join("original");
-            let copy = workspace.path().join("copy");
-            let store = CompleteGenerationStore::create(&cx, &root).unwrap();
-            let id = publish(&store, &cx, "first").id().to_owned();
-            let held = File::open(&root).unwrap();
-            let live = CompleteGenerationStore::open_with_profile(
-                &cx,
-                &root,
-                GenerationRootSecurityProfileV1::ReadOnlyUnanchored,
-            )
-            .unwrap();
+            for (profile, receipts) in [
+                (GenerationRootSecurityProfileV1::ReadOnlyUnanchored, false),
+                (GenerationRootSecurityProfileV1::CooperativeLocal, true),
+            ] {
+                let workspace = tempfile::tempdir().unwrap();
+                let root = workspace.path().join("store");
+                let relocated = workspace.path().join("original");
+                let copy = workspace.path().join("copy");
+                let store = CompleteGenerationStore::create(&cx, &root).unwrap();
+                let id = publish(&store, &cx, "first").id().to_owned();
+                let held = File::open(&root).unwrap();
+                let live = CompleteGenerationStore::open_with_profile(&cx, &root, profile)
+                    .unwrap()
+                    .with_admission_digest_receipts(receipts);
 
-            // Give the replacement identical bundle bytes and an independent
-            // pin inode. Digest verification alone cannot tell them apart.
-            fs::rename(&root, &relocated).unwrap();
-            let bundle = root.join(GENERATIONS).join(&id);
-            fs::create_dir_all(&bundle).unwrap();
-            write_bundle(&bundle, "first");
-            fs::copy(
-                relocated
-                    .join(GENERATIONS)
-                    .join(&id)
-                    .join(COMPLETE_GENERATION_MANIFEST),
-                bundle.join(COMPLETE_GENERATION_MANIFEST),
-            )
-            .unwrap();
-            drop(open_pin_file(&root, &id).unwrap());
-            let reader = live
-                .active_for_live_reader(&cx, &held, None)
-                .unwrap()
+                // Give the replacement identical bundle bytes and an independent
+                // pin inode. Digest verification alone cannot tell them apart.
+                fs::rename(&root, &relocated).unwrap();
+                let bundle = root.join(GENERATIONS).join(&id);
+                fs::create_dir_all(&bundle).unwrap();
+                write_bundle(&bundle, "first");
+                fs::copy(
+                    relocated
+                        .join(GENERATIONS)
+                        .join(&id)
+                        .join(COMPLETE_GENERATION_MANIFEST),
+                    bundle.join(COMPLETE_GENERATION_MANIFEST),
+                )
                 .unwrap();
-            assert_eq!(reader.id(), id);
-            assert!(exclusive_pin(&root, &id).unwrap().is_some());
+                drop(open_pin_file(&root, &id).unwrap());
+                let reader = live
+                    .active_for_live_reader(&cx, &held, None)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(reader.id(), id);
+                assert!(exclusive_pin(&root, &id).unwrap().is_some());
 
-            fs::rename(&root, &copy).unwrap();
-            fs::rename(&relocated, &root).unwrap();
-            drop(publish(&store, &cx, "successor"));
-            assert!(store.collect_retained(&cx, 0).unwrap().removed.is_empty());
-            assert_eq!(
-                fs::read(reader.path().join("content.txt")).unwrap(),
-                b"first"
-            );
-            drop(reader);
-            assert_eq!(store.collect_retained(&cx, 0).unwrap().removed, [id]);
+                fs::rename(&root, &copy).unwrap();
+                fs::rename(&relocated, &root).unwrap();
+                drop(publish(&store, &cx, "successor"));
+                assert!(store.collect_retained(&cx, 0).unwrap().removed.is_empty());
+                assert_eq!(
+                    fs::read(reader.path().join("content.txt")).unwrap(),
+                    b"first"
+                );
+                drop(reader);
+                assert_eq!(store.collect_retained(&cx, 0).unwrap().removed, [id]);
+            }
         });
     }
 
@@ -2800,6 +2988,205 @@ mod tests {
             assert_eq!(store.active(&cx).unwrap(), Some(first));
             assert!(second.path().is_dir());
             drop(store.begin(&cx).unwrap());
+        });
+    }
+
+    #[test]
+    fn parallel_inventory_matches_serial_hashes_and_canonical_order() {
+        run_test_with_cx(|cx| async move {
+            let directory = tempfile::tempdir().unwrap();
+            fs::create_dir(directory.path().join("nested")).unwrap();
+            for (path, byte, length) in [
+                ("z-last", b'z', 400_000),
+                ("nested/middle", b'm', 400_000),
+                ("a-first", b'a', 400_000),
+                ("nested/FSFS-BUNDLE.json", b'n', 3),
+                ("empty", 0, 0),
+                (COMPLETE_GENERATION_MANIFEST, b's', 7),
+            ] {
+                fs::write(directory.path().join(path), vec![byte; length]).unwrap();
+            }
+            let paths = inventory_paths(&cx, directory.path(), true).unwrap();
+            let mut serial: Vec<_> = paths
+                .iter()
+                .map(|file| {
+                    let (bytes, sha256) = hash_file(&cx, &file.path).unwrap();
+                    Artifact {
+                        path: file.relative.clone(),
+                        bytes,
+                        sha256,
+                    }
+                })
+                .collect();
+            serial.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+            let parallel = inventory(&cx, directory.path(), true).unwrap();
+            assert_eq!(parallel, serial);
+            assert_eq!(
+                parallel
+                    .iter()
+                    .map(|file| file.path.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "a-first",
+                    "empty",
+                    "nested/FSFS-BUNDLE.json",
+                    "nested/middle",
+                    "z-last"
+                ]
+            );
+            assert_eq!(inventory(&cx, directory.path(), false).unwrap().len(), 6);
+        });
+    }
+
+    #[test]
+    fn inventory_rejects_structural_faults_before_hashing() {
+        run_test_with_cx(|cx| async move {
+            let directory = tempfile::tempdir().unwrap();
+            let artifact = directory.path().join("artifact");
+            let link = directory.path().join("link");
+            fs::write(&artifact, b"bytes").unwrap();
+            std::os::unix::fs::symlink(&artifact, &link).unwrap();
+            assert!(matches!(inventory(&cx, directory.path(), true),
+                Err(SearchError::IndexCorrupted { path, detail })
+                    if path == link && detail.contains("symlinks")));
+
+            let mut files = Vec::new();
+            assert!(matches!(
+                inventory_at(&cx, directory.path(), directory.path(), true, MAX_TREE_DEPTH + 1, &mut files),
+                Err(SearchError::IndexCorrupted { detail, .. }) if detail.contains("depth limit")
+            ));
+            assert!(files.is_empty());
+        });
+    }
+
+    fn inventory_work_items(count: usize) -> Vec<InventoryFile> {
+        (0..count)
+            .map(|index| InventoryFile {
+                path: PathBuf::from(format!("artifact-{index}")),
+                relative: format!("artifact-{index}"),
+                bytes: MIN_PARALLEL_INVENTORY_BYTES,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn inventory_parallel_results_and_failures_follow_input_order() {
+        run_test_with_cx(|cx| async move {
+            let paths = inventory_work_items(4);
+            let caller = std::thread::current().id();
+            let ran_on_worker = AtomicBool::new(false);
+            let values = map_inventory_files(&cx, &paths, |file, check| {
+                check()?;
+                if std::thread::current().id() != caller {
+                    ran_on_worker.store(true, Ordering::Relaxed);
+                }
+                if file.relative == "artifact-0" {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(file.relative.clone())
+            })
+            .unwrap();
+            assert_eq!(
+                values,
+                paths
+                    .iter()
+                    .map(|file| file.relative.clone())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                ran_on_worker.load(Ordering::Relaxed),
+                rayon::current_num_threads() > 1
+            );
+
+            let error = map_inventory_files::<()>(&cx, &paths, |file, _| {
+                if file.relative == "artifact-0" {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(invalid(&file.path, "hash failure"))
+            })
+            .unwrap_err();
+            assert!(
+                matches!(error, SearchError::IndexCorrupted { path, .. } if path == paths[0].path)
+            );
+        });
+    }
+
+    #[test]
+    fn inventory_cancel_joins_workers_and_keeps_the_context_reason() {
+        run_test_with_cx(|cx| async move {
+            let paths = inventory_work_items(4);
+            let running = AtomicUsize::new(0);
+            let (started, ready) = std::sync::mpsc::channel();
+            let error = std::thread::scope(|scope| {
+                let cx = &cx;
+                scope.spawn(move || {
+                    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                    cx.set_cancel_requested(true);
+                });
+                map_inventory_files::<()>(cx, &paths, |_, check| {
+                    running.fetch_add(1, Ordering::Relaxed);
+                    let _ = started.send(());
+                    let result = loop {
+                        if let Err(error) = check() {
+                            break Err(error);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    };
+                    running.fetch_sub(1, Ordering::Relaxed);
+                    result
+                })
+                .unwrap_err()
+            });
+            let expected = checkpoint(&cx).unwrap_err().to_string();
+            cx.set_cancel_requested(false);
+            assert_eq!(error.to_string(), expected);
+            assert!(matches!(error, SearchError::Cancelled { .. }));
+            assert_eq!(
+                running.load(Ordering::Relaxed),
+                0,
+                "all workers were joined"
+            );
+        });
+    }
+
+    #[test]
+    fn inventory_inside_a_single_rayon_worker_stays_serial() {
+        run_test_with_cx(|cx| async move {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            let paths = inventory_work_items(3);
+            pool.install(|| {
+                let caller = std::thread::current().id();
+                let values = map_inventory_files(&cx, &paths, |file, check| {
+                    check()?;
+                    assert_eq!(std::thread::current().id(), caller);
+                    Ok(file.relative.clone())
+                })
+                .unwrap();
+                assert_eq!(values.len(), paths.len());
+            });
+        });
+    }
+
+    #[test]
+    fn inventory_worker_panic_joins_other_jobs_before_unwinding() {
+        run_test_with_cx(|cx| async move {
+            let paths = inventory_work_items(2);
+            let finished = AtomicBool::new(false);
+            let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = map_inventory_files(&cx, &paths, |file, _| {
+                    if file.relative == "artifact-1" {
+                        panic!("inventory worker panic fixture");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    finished.store(true, Ordering::Release);
+                    Ok(())
+                });
+            }));
+            assert!(error.is_err());
+            assert!(finished.load(Ordering::Acquire));
         });
     }
 

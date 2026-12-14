@@ -1868,6 +1868,7 @@ dependencies = [
  "openssl",
  "pdf-extract",
  "proptest",
+ "rayon",
  "rustix 1.1.6",
  "same-file",
  "serde",
