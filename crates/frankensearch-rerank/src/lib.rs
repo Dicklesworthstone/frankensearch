@@ -322,8 +322,14 @@ mod native_loading {
             let cx = runtime.request_cx_with_budget(Budget::INFINITE);
             let started = Arc::new(AtomicBool::new(false));
             let retired = Arc::new(AtomicBool::new(false));
+            let inspector = runtime.task_inspector(Default::default());
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             runtime.block_on(async {
+                let before: Vec<_> = inspector
+                    .list_active_tasks()
+                    .into_iter()
+                    .map(|task| task.id)
+                    .collect();
                 let entered = Arc::clone(&started);
                 let retirement = Retired(Arc::clone(&retired));
                 let mut pending =
@@ -345,13 +351,36 @@ mod native_loading {
                     }
                 })
                 .await;
+                let admitted: Vec<_> = inspector
+                    .list_active_tasks()
+                    .into_iter()
+                    .filter(|task| !before.contains(&task.id))
+                    .collect();
+                assert_eq!(admitted.len(), 1, "one region-owned construction worker");
+                let admitted = &admitted[0];
                 cx.cancel_fast(asupersync::CancelKind::User);
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
                 poll_fn(|task| {
                     assert!(
                         pending.as_mut().poll(task).is_pending(),
                         "cancellation must retain the admitted construction worker"
                     );
-                    Poll::Ready(())
+                    let current = inspector
+                        .inspect_task(admitted.id)
+                        .expect("the paused constructor must remain owned by its region");
+                    assert!(!current.is_terminal(), "construction is still active");
+                    if current.poll_count > admitted.poll_count {
+                        // Prove this worker processed cancellation. Its first
+                        // Pending poll alone would also pass with soft dispatch.
+                        Poll::Ready(())
+                    } else {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "cancellation was not dispatched"
+                        );
+                        task.waker().wake_by_ref();
+                        Poll::Pending
+                    }
                 })
                 .await;
                 assert!(!retired.load(Ordering::Acquire));

@@ -7,9 +7,11 @@
 //! traversal, including zero-result requests.
 //!
 //! Graph kernels are synchronous and belong on the caller's blocking/CPU lane.
-//! Builders and pool query APIs place that work on a caller-owned pool and join
-//! the worker before delivery. Graph construction and traversal observe both
-//! caller cancellation and abandonment of their own job through checkpoints.
+//! Builders and pool query APIs place that work on a caller-owned pool and wait
+//! for the actual closure and its captures to retire before delivery. Graph
+//! construction and traversal observe both caller cancellation and abandonment
+//! of their own job through checkpoints. Dropped requests retain region ownership
+//! until their blocking work retires.
 //! Synchronous loading and structural admission are bracketed by checkpoints.
 //! No runtime, pool, fallback embedder or detached publication worker is created
 //! here.
@@ -587,7 +589,7 @@ fn checkpoint(cx: &Cx, phase: &str) -> SearchResult<()> {
 
 // Build and query jobs share the same ownership and cancellation protocol.
 // Keeping their labels separate preserves useful failure provenance without
-// allowing either path to acquire a different executor-fallback policy.
+// allowing either path to acquire a different pool-admission policy.
 #[derive(Clone, Copy)]
 struct NativeWorker {
     kind: &'static str,
@@ -656,38 +658,38 @@ impl NativeWorker {
         let awaiting = AwaitingNativeWorker(Arc::new(AtomicBool::new(false)));
         let abandoned = Arc::clone(&awaiting.0);
         let request = cx.clone();
-        let worker_cx = cx.clone().with_blocking_pool_handle(Some(pool));
+        let worker_cx = cx.clone().with_blocking_pool_handle(Some(pool.clone()));
         let mut worker = worker_cx
-            .spawn_blocking(move |child: Cx| {
+            .spawn_blocking_drained(move |child: Cx| {
                 self.checkpoint(&request, &child, &abandoned)?;
-                // Shutdown can race submission. Asupersync can recover rejected
-                // work on an executor task; never invoke native work there.
+                // Drained dispatch never falls back to the executor. Keep the
+                // required lane explicit at the native-work boundary.
                 if Cx::is_active() {
                     return Err(self.error(format!(
                         "native {} work cannot run on the async executor",
                         self.kind
                     )));
                 }
-                // Dropping the join aborts this child without cancelling the
-                // caller or unrelated pool jobs. Native kernels must observe
+                // Dropping the handle aborts this child while the runtime keeps
+                // ownership until actual work retires. Native kernels observe
                 // that child during traversal, not only at result delivery.
                 let result = work(&child);
                 self.checkpoint(&request, &child, &abandoned)?;
                 result
             })
             .map_err(|error| self.error(error))?;
-        // A direct caller cancellation must also abort the child: task joins
-        // themselves are uninterruptible. Keep ownership of the handle after
-        // interruption while running native kernels stop at their checkpoints.
-        let result =
-            with_cancellation(cx, self.delivery, async { Ok(worker.join(cx).await) }).await;
+        // A direct caller cancellation must also abort the child. Drained joins
+        // remain uninterruptible while running kernels finish their current
+        // stage and stop at their checkpoints.
+        let result = with_cancellation(cx, self.delivery, async { Ok(worker.join().await) }).await;
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                // Cancellation can win before the inner join is first polled,
-                // so its drop hook alone does not cover every admission race.
+                // Cancellation can win before the inner join is first polled.
+                // Explicit abort fences queued work; joining then waits for
+                // real closure/capture retirement, not just its async wrapper.
                 worker.abort();
-                let _ = worker.join(cx).await;
+                let _ = worker.join().await;
                 checkpoint(cx, self.delivery)?;
                 return Err(error);
             }
@@ -696,6 +698,10 @@ impl NativeWorker {
         // never own result-delivery callbacks or a live generation selection.
         checkpoint(cx, self.delivery)?;
         let result = result.map_err(|error| match error {
+            JoinError::Cancelled(_) if pool.is_shutdown() => self.error(format!(
+                "the caller-owned {} pool shut down during admission",
+                self.kind
+            )),
             JoinError::Cancelled(_) => self.cancelled(),
             _ => self.error(format!("native {} worker did not complete", self.kind)),
         })?;
@@ -738,9 +744,10 @@ mod tests {
     use frankensearch_core::generation::{ArtifactGenerationIdentityV1, QuantizationFormat};
     use frankensearch_core::traits::{IdentityBoundEmbedding, ModelCategory, SearchFuture};
     use frankensearch_index::{FsviV2IdentityBinding, VectorIndex};
-    use std::future::Future;
+    use std::future::{Future, poll_fn};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
 
     #[derive(Clone, Copy)]
     enum Reply {
@@ -944,6 +951,140 @@ mod tests {
                 assert_eq!(calls.load(Ordering::SeqCst), 0);
             }
         });
+    }
+
+    #[test]
+    fn worker_cancellation_waits_for_actual_work_and_capture_retirement() {
+        struct Retired(Arc<AtomicBool>);
+        impl Drop for Retired {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 1)
+            .build()
+            .unwrap();
+        let inspector = runtime.task_inspector(Default::default());
+        for worker in [NativeWorker::QUERY, NativeWorker::BUILD] {
+            for fail in [false, true] {
+                let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+                let started = Arc::new(AtomicBool::new(false));
+                let retired = Arc::new(AtomicBool::new(false));
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                runtime.block_on(async {
+                    let before: Vec<_> = inspector
+                        .list_active_tasks()
+                        .into_iter()
+                        .map(|task| task.id)
+                        .collect();
+                    let entered = Arc::clone(&started);
+                    let retirement = Retired(Arc::clone(&retired));
+                    let mut pending =
+                        Box::pin(
+                            worker.run(&cx, runtime.blocking_handle().unwrap(), move |_| {
+                                let _retirement = retirement;
+                                assert!(!Cx::is_active());
+                                entered.store(true, Ordering::Release);
+                                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                                if fail {
+                                    Err(worker.error("deliberate native work failure"))
+                                } else {
+                                    Ok(17)
+                                }
+                            }),
+                        );
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    poll_fn(|task| {
+                        assert!(pending.as_mut().poll(task).is_pending());
+                        if started.load(Ordering::Acquire) {
+                            Poll::Ready(())
+                        } else {
+                            assert!(Instant::now() < deadline, "native worker did not start");
+                            task.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    let admitted: Vec<_> = inspector
+                        .list_active_tasks()
+                        .into_iter()
+                        .filter(|task| !before.contains(&task.id))
+                        .collect();
+                    assert_eq!(admitted.len(), 1, "one region-owned native worker");
+                    let admitted = &admitted[0];
+                    cx.cancel_fast(asupersync::CancelKind::User);
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    poll_fn(|task| {
+                        assert!(
+                            pending.as_mut().poll(task).is_pending(),
+                            "cancellation must wait for native work and captures"
+                        );
+                        let current = inspector
+                            .inspect_task(admitted.id)
+                            .expect("the paused worker must remain owned by its region");
+                        assert!(
+                            !current.is_terminal(),
+                            "the blocking closure is still active"
+                        );
+                        if current.poll_count > admitted.poll_count {
+                            // A first Pending poll alone also passes with soft
+                            // dispatch before its wrapper processes cancellation.
+                            // This exact worker has now been dispatched again.
+                            Poll::Ready(())
+                        } else {
+                            assert!(Instant::now() < deadline, "cancellation was not dispatched");
+                            task.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    assert!(!retired.load(Ordering::Acquire));
+                    release_tx.send(()).unwrap();
+                    assert!(matches!(pending.await, Err(SearchError::Cancelled { .. })));
+                    assert!(retired.load(Ordering::Acquire));
+                });
+            }
+        }
+        assert!(runtime.shutdown_timeout(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn worker_pool_shutdown_during_admission_never_runs_native_work() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        for worker in [NativeWorker::QUERY, NativeWorker::BUILD] {
+            let pool = asupersync::runtime::blocking_pool::BlockingPool::new(0, 1);
+            let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+            let calls = Arc::new(AtomicUsize::new(0));
+            runtime.block_on(async {
+                let observed = Arc::clone(&calls);
+                let mut pending = Box::pin(worker.run(&cx, pool.handle(), move |_| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }));
+                // Accept the runtime child without yielding to its first poll.
+                // Shutdown therefore races the subsequent pool admission.
+                poll_fn(|task| {
+                    assert!(pending.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                pool.shutdown();
+                let error = pending.await.unwrap_err();
+                match error {
+                    SearchError::SubsystemError { subsystem, source } => {
+                        assert_eq!(subsystem, worker.subsystem);
+                        assert!(source.to_string().contains("shut down during admission"));
+                    }
+                    other => panic!("unexpected shutdown admission error: {other:?}"),
+                }
+            });
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(pool.shutdown_and_wait(Duration::from_secs(2)));
+        }
     }
 
     #[test]
