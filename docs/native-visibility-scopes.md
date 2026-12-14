@@ -4,8 +4,8 @@ With the `quill` feature, an admitted `Arc<NativeGenerationSnapshot>` can build
 a `NativeVisibilityScope`. The host supplies the document IDs the principal may
 read, an opaque revision identifying those rights and that membership, and a
 fallible provider of the current revision. The scope checks the revision before
-work and immediately before delivering results. A changed or unavailable
-revision fails the operation.
+work and immediately before delivering results or retained source. A changed or
+unavailable revision fails the operation.
 
 The public types are exported from `frankensearch::native_ann::builder`:
 
@@ -95,6 +95,70 @@ does not poll `Cx`. Provider error messages are replaced with a bounded
 unavailable-revision error. Cancellation from the caller's `Cx` remains a
 cancellation. Synchronous work cannot be preempted; construction and queries
 still need an appropriate execution lane.
+
+## Fetch readable source for display or RAG
+
+Search and source retrieval use the same revocable scope. After selecting a hit,
+pass its document ID to `source_windows` for borrowed fields, or to
+`source_windows_json` for a complete JSON array followed by a newline. Both
+methods check current rights before source lookup and again after preparing the
+whole response. A final rights failure also takes precedence over an invalid
+window or an oversized response, so neither method releases partial results or
+source diagnostics under stale rights.
+
+```rust,no_run
+use frankensearch::{Cx, SearchResult};
+use frankensearch::native_ann::NativeSourceWindow;
+use frankensearch::native_ann::builder::NativeVisibilityScope;
+
+async fn fetch_readable_excerpt(
+    scope: &NativeVisibilityScope,
+    cx: &Cx,
+    document_id: &str,
+    offset_bytes: usize,
+) -> SearchResult<Vec<u8>> {
+    let windows = [NativeSourceWindow::new(
+        document_id.to_owned(),
+        offset_bytes,
+        8 * 1024,
+        true, // Include the readable document's complete title and metadata.
+    )?];
+    scope.source_windows_json(cx, &windows, false).await
+}
+```
+
+The window contracts are exported from `frankensearch::native_ann`. Each request
+contains a literal `doc_id`, a byte offset, a content-byte limit, and an explicit
+metadata flag. `Found` results contain the UTF-8 content slice, its start and end
+byte offsets, the readable document's total content bytes, and the next offset
+when more content remains. The start must be a UTF-8 boundary within the body;
+the end rounds down to a boundary. The minimum four-byte window always allows
+progress through the next Unicode scalar. An offset at the end returns an empty
+slice without a next offset. Follow `next_offset_bytes` to request another
+independently authorized page.
+
+Input order and duplicate windows are preserved. An excluded, missing, or
+deleted ID returns the same `Unavailable { doc_id }` representation; its offset
+is never tested against hidden source. Titles and metadata are omitted unless
+`include_metadata` is true. When requested, they are complete fields from the
+readable document and follow the same whole-document authorization policy.
+
+Each call accepts 1–32 windows, each with a 4–65,536 byte content limit. IDs must
+be nonblank, NUL-free, at most 65,535 bytes each and at most 64 KiB in aggregate.
+The complete JSON array, including its newline, must fit 1 MiB. Repeated content,
+titles, metadata, JSON escaping, and pretty-print whitespace consume that limit.
+`source_windows` enforces the compact representation's cap before returning
+borrowed values; `source_windows_json` enforces the actual requested compact or
+pretty representation before its final rights check. A host adding a wire
+envelope must separately bound the complete envelope, for example with
+`NativeSourceWindow::encode_reply`.
+
+Fetches read the selected live source retained during scope construction. They
+do not reopen source paths, inspect excluded bodies, load a model, or follow a
+new generation head. Moving or replacing the original root pathname cannot
+replace those bytes. A returned window or JSON reply cannot be retracted after
+delivery; the host remains responsible for later caching, rendering, or use by
+a language model.
 
 ## Guarantees and boundaries
 

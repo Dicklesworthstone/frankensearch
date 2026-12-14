@@ -9,6 +9,10 @@ use crate::native_ann::builder::{
     NativeVisibilitySearch,
 };
 
+mod source_tests {
+    include!("visibility_source_tests.rs");
+}
+
 const REVISION: NativeVisibilityRevision = NativeVisibilityRevision::new([0x71; 32]);
 
 #[derive(Default)]

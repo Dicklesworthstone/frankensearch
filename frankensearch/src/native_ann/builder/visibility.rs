@@ -10,7 +10,8 @@
 //! current rights and the supplied membership. The revision provider must
 //! change its answer when those rights change and fail when it cannot establish
 //! current rights. A generation receipt alone does not authorize document IDs.
-//! Every query and delivered phase checks that this revision is still current.
+//! Every query, source fetch and delivered phase checks that this revision is
+//! still current.
 //!
 //! Given identical admitted topology, eligible source, retained vectors and query producers,
 //! excluded documents cannot change the lexical statistics or candidate scores
@@ -28,7 +29,8 @@ use frankensearch_core::with_cancellation;
 use frankensearch_quill::{QuillConfig, QuillIndex, QuillSearchSession};
 
 use crate::native_ann::{
-    NativeGenerationSnapshot, NativeProgressiveSearch, NativeSearchPhase, checkpoint, invalid,
+    NativeGenerationSnapshot, NativeProgressiveSearch, NativeSearchPhase, NativeSourceWindow,
+    NativeSourceWindowResult, checkpoint, invalid,
 };
 use crate::{
     Cx, Embedder, IndexableDocument, LexicalRead, LexicalWrite, Reranker, ScoredResult,
@@ -82,6 +84,7 @@ pub struct NativeVisibilityScope {
     snapshot: Arc<NativeGenerationSnapshot>,
     lexical: QuillSearchSession,
     allowed: Arc<BTreeSet<String>>,
+    documents: Arc<BTreeMap<String, IndexableDocument>>,
     text: Box<VisibilityText>,
     revision: NativeVisibilityRevision,
     provider: Arc<dyn NativeVisibilityRevisionProvider>,
@@ -151,21 +154,25 @@ impl NativeGenerationSnapshot {
             }
             let allowed = Arc::new(documents.keys().cloned().collect());
             let documents = Arc::new(documents);
+            let rerank_documents = Arc::clone(&documents);
             let text: Box<VisibilityText> = Box::new(move |id: &str| {
-                documents.get(id).map(|document| document.content.clone())
+                rerank_documents
+                    .get(id)
+                    .map(|document| document.content.clone())
             });
             let snapshot = Arc::new(self.with_exact_retrieval(cx)?);
-            Ok((snapshot, lexical, allowed, text))
+            Ok((snapshot, lexical, allowed, documents, text))
         }
         .await;
         // Revalidate even when construction failed: source diagnostics must not
         // take precedence over rights that changed during that construction.
         require_current(cx, revision, provider.as_ref()).await?;
-        let (snapshot, lexical, allowed, text) = prepared?;
+        let (snapshot, lexical, allowed, documents, text) = prepared?;
         Ok(NativeVisibilityScope {
             snapshot,
             lexical,
             allowed,
+            documents,
             text,
             revision,
             provider,
@@ -176,6 +183,85 @@ impl NativeGenerationSnapshot {
 impl NativeVisibilityScope {
     async fn require_current(&self, cx: &Cx) -> SearchResult<()> {
         require_current(cx, self.revision, self.provider.as_ref()).await
+    }
+
+    fn resolve_source_windows<'a>(
+        &'a self,
+        cx: &Cx,
+        windows: &'a [NativeSourceWindow],
+    ) -> SearchResult<Vec<NativeSourceWindowResult<'a>>> {
+        NativeSourceWindow::validate_many(windows)?;
+        let mut rows = Vec::with_capacity(windows.len());
+        for window in windows {
+            checkpoint(cx, "native_ann.visibility.source_window")?;
+            rows.push(window.resolve(self.documents.get(window.doc_id()))?);
+        }
+        Ok(rows)
+    }
+
+    /// Fetch bounded content windows from the retained eligible source.
+    ///
+    /// Each result borrows only the requested content slice and optional display
+    /// fields. Input order and duplicate requests are preserved. Excluded,
+    /// absent and deleted IDs all return `Unavailable`, without consulting
+    /// their source or validating their offsets against a hidden document.
+    /// No source pathname, model or mutable generation head is consulted.
+    ///
+    /// The shared [`NativeSourceWindow`] limits apply: at most 32 requests,
+    /// at most 64 KiB of content per window, and at most 1 MiB for the compact
+    /// JSON array including its newline. Complete titles and metadata are
+    /// included only when requested and consume that aggregate encoded limit.
+    /// A host adding its own wire envelope must bound that complete envelope
+    /// separately. Use [`Self::source_windows_json`] to receive already bounded
+    /// JSON bytes. Previously delivered source cannot be retracted.
+    ///
+    /// # Errors
+    /// Refuses stale or unavailable rights before any source lookup and after
+    /// preparing the complete response, including on lookup or encoding errors.
+    /// Also refuses cancellation, invalid window values or UTF-8 offsets, and
+    /// aggregate encoded-response overflow. No partial collection is returned.
+    pub async fn source_windows<'a>(
+        &'a self,
+        cx: &Cx,
+        windows: &'a [NativeSourceWindow],
+    ) -> SearchResult<Vec<NativeSourceWindowResult<'a>>> {
+        self.require_current(cx).await?;
+        let outcome = (|| {
+            let rows = self.resolve_source_windows(cx, windows)?;
+            // Bound metadata and repeated rows as well as body slices before
+            // returning borrowed values that a host could otherwise expand.
+            NativeSourceWindow::encode_reply(&rows, false)?;
+            Ok(rows)
+        })();
+        self.require_current(cx).await?;
+        outcome
+    }
+
+    /// Fetch retained eligible source as one bounded JSON array with a newline.
+    ///
+    /// This has the same selection, ordering, UTF-8 and metadata semantics as
+    /// [`Self::source_windows`]. The complete requested representation, including
+    /// pretty-print expansion when `pretty` is true, must fit the shared 1 MiB
+    /// response limit. Encoding completes before the final rights check; no
+    /// response bytes or rendering callbacks are released before that check.
+    ///
+    /// # Errors
+    /// Refuses stale or unavailable rights, cancellation, invalid windows or
+    /// encoding overflow as for [`Self::source_windows`]. Failures release no
+    /// partial response, and a final rights failure takes precedence over a
+    /// window or encoding failure.
+    pub async fn source_windows_json(
+        &self,
+        cx: &Cx,
+        windows: &[NativeSourceWindow],
+        pretty: bool,
+    ) -> SearchResult<Vec<u8>> {
+        self.require_current(cx).await?;
+        let outcome = self
+            .resolve_source_windows(cx, windows)
+            .and_then(|rows| NativeSourceWindow::encode_reply(&rows, pretty));
+        self.require_current(cx).await?;
+        outcome
     }
 
     fn prepare_results(&self, results: &mut [ScoredResult]) -> SearchResult<()> {
