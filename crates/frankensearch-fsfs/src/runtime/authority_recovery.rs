@@ -6,7 +6,8 @@
 //! builds an immutable successor from authenticated source and vectors without
 //! requiring the selected ANN image. The default reuses retained vector bits;
 //! explicit source repair reembeds bounded retained inputs with matching local
-//! producers when vector images are damaged too.
+//! producers when vector images are damaged too. Explicit quality completion
+//! admits retained source separately and rebuilds both tiers with full coverage.
 
 use std::fs;
 use std::future::Future;
@@ -21,18 +22,19 @@ use frankensearch::native_ann::builder::{
     NativeBuildPrecision, NativeBuildRetrieval, NativeBuiltExactGeneration, NativeIndexBuilder,
 };
 use frankensearch::native_ann::{
-    NativeGenerationPublication, NativeGenerationReceipt, NativeGenerationSource,
-    NativeGenerationTopology, NativeGenerationVectorSource, publish_native_generation,
-    recover_native_generation,
+    NativeGenerationPublication, NativeGenerationQualityCompletionSource, NativeGenerationReceipt,
+    NativeGenerationSource, NativeGenerationTopology, NativeGenerationVectorSource,
+    publish_native_generation, recover_native_generation,
 };
 use frankensearch_core::generation::{
     FrozenEmbeddingIdentityBundleV1, GenerationAuthorityActionV1, GenerationComponentRole,
-    QuantizationFormat,
+    GenerationManifest, QuantizationFormat,
 };
 use frankensearch_core::{Embedder, EmbedderTierTag, SearchError, SearchResult, with_cancellation};
 use frankensearch_index::generation_root::authority_publisher::{
     AUTHORITY_PUBLISHER_LOCK_BYTES_V1, WriterIdentityV1,
 };
+use frankensearch_index::generation_root::generation_reader::OpenedGenerationSourceV1;
 use frankensearch_index::generation_root::{GenerationRootAnchorLayout, QualifiedGenerationRoot};
 use frankensearch_index::native_hnsw::HnswParams;
 use frankensearch_index::vector_cohort::VectorCohortCoverage;
@@ -89,18 +91,62 @@ enum RepairSource {
         source: NativeGenerationSource,
         documents: Vec<IndexableDocument>,
     },
+    CompleteQuality {
+        source: NativeGenerationQualityCompletionSource,
+        documents: Vec<IndexableDocument>,
+    },
 }
 
 impl RepairSource {
-    const fn source(&self) -> &NativeGenerationSource {
+    fn facts(&self, cx: &Cx) -> SearchResult<RepairSourceFacts<'_>> {
         match self {
-            Self::Vectors(source) => source.source(),
-            Self::Documents { source, .. } => source,
+            Self::Vectors(source) => RepairSourceFacts::preserving(cx, source.source()),
+            Self::Documents { source, .. } => RepairSourceFacts::preserving(cx, source),
+            Self::CompleteQuality { source, .. } => Ok(RepairSourceFacts {
+                retained: source.retained_source(),
+                metadata: source.metadata(),
+                tier: EmbedderTierTag::Fast,
+                // This describes the explicitly requested successor, not the
+                // health or recoverable membership of the damaged predecessor.
+                coverage: VectorCohortCoverage::Complete,
+                quality_document_ids: None,
+            }),
         }
     }
 
     const fn vectors_reused(&self) -> bool {
         matches!(self, Self::Vectors(_))
+    }
+
+    const fn quality_completed(&self) -> bool {
+        matches!(self, Self::CompleteQuality { .. })
+    }
+}
+
+struct RepairSourceFacts<'a> {
+    retained: &'a Arc<OpenedGenerationSourceV1>,
+    metadata: &'a GenerationManifest,
+    tier: EmbedderTierTag,
+    coverage: VectorCohortCoverage,
+    quality_document_ids: Option<Vec<String>>,
+}
+
+impl<'a> RepairSourceFacts<'a> {
+    fn preserving(cx: &Cx, source: &'a NativeGenerationSource) -> SearchResult<Self> {
+        let (coverage, quality_document_ids) = match source.topology() {
+            NativeGenerationTopology::PartialQuality { .. } => (
+                VectorCohortCoverage::PartialQuality,
+                Some(source.partial_quality_document_ids(cx)?),
+            ),
+            _ => (VectorCohortCoverage::Complete, None),
+        };
+        Ok(Self {
+            retained: source.retained_source(),
+            metadata: source.metadata(),
+            tier: source.tier(),
+            coverage,
+            quality_document_ids,
+        })
     }
 }
 
@@ -359,6 +405,12 @@ impl FsfsRuntime {
                         "Vectors rebuilt from retained source with matching producers."
                     )?;
                 }
+                if prepared.source.quality_completed() {
+                    writeln!(
+                        writer,
+                        "Quality coverage completed for every retained document."
+                    )?;
+                }
                 writeln!(
                     writer,
                     "Selection receipt: {}",
@@ -414,13 +466,12 @@ impl FsfsRuntime {
             .as_ref()
             .map(repair_precision)
             .transpose()?;
-        let quality_ids = if matches!(
-            prepared.receipt.topology(),
-            NativeGenerationTopology::PartialQuality { .. }
-        ) {
-            Some(prepared.source.source().partial_quality_document_ids(cx)?)
-        } else {
-            None
+        let (source_checkpoint, quality_ids) = {
+            let facts = prepared.source.facts(cx)?;
+            (
+                facts.metadata.commit_range.clone(),
+                facts.quality_document_ids,
+            )
         };
         control
             .admit_work(cx, "authority_repair.primary_model")
@@ -453,13 +504,16 @@ impl FsfsRuntime {
         // before the builder freezes it. Recheck both together before staging.
         admit_repair_models(&prepared.receipt, primary.as_ref(), quality.as_deref())?;
         retained_search_checkpoint(cx)?;
-        let RepairSource::Documents { source, documents } = &mut prepared.source else {
-            return Err(repair_refused(
-                "source",
-                "retained source documents are required",
-            ));
+        let documents = match &mut prepared.source {
+            RepairSource::Documents { documents, .. }
+            | RepairSource::CompleteQuality { documents, .. } => documents,
+            RepairSource::Vectors(_) => {
+                return Err(repair_refused(
+                    "source",
+                    "retained source documents are required",
+                ));
+            }
         };
-        let source_checkpoint = source.metadata().commit_range.clone();
         let mut builder = NativeIndexBuilder::new(
             &prepared.work,
             new_generation(prepared.sequence)?,
@@ -771,7 +825,7 @@ fn prepare_repair(
     )
     .map_err(repair_error)?;
     // Recovery capabilities never admit the damaged derived images they
-    // replace. Both keep the exact source and originally observed authority.
+    // replace. Each keeps the exact source and originally observed authority.
     let source = if input.authority_repair_from_source {
         if receipt.documents > MAX_REPAIR_DOCUMENTS as u64 {
             return Err(repair_refused(
@@ -779,22 +833,38 @@ fn prepare_repair(
                 "retained source exceeds 100000 documents",
             ));
         }
-        let source = receipt.open_recovery_source_on_root(cx, &root, max_image_bytes)?;
-        // Refuse exhausted publication sequences before exporting any bodies.
-        source.authority().next_sequence().map_err(repair_error)?;
-        let documents = source.source_documents(
-            cx,
-            input
-                .authority_max_source_bytes
-                .unwrap_or(DEFAULT_SOURCE_BYTES),
-        )?;
+        let max_source_bytes = input
+            .authority_max_source_bytes
+            .unwrap_or(DEFAULT_SOURCE_BYTES);
+        let source = if input.complete_quality {
+            let source = open_quality_completion_source(cx, &root, &receipt, max_image_bytes)?;
+            // Refuse exhausted publication sequences before exporting bodies.
+            source.authority().next_sequence().map_err(repair_error)?;
+            let documents = source.source_documents(cx, max_source_bytes)?;
+            RepairSource::CompleteQuality { source, documents }
+        } else {
+            let source = receipt.open_recovery_source_on_root(cx, &root, max_image_bytes)?;
+            source.authority().next_sequence().map_err(repair_error)?;
+            let documents = source.source_documents(cx, max_source_bytes)?;
+            RepairSource::Documents { source, documents }
+        };
+        let documents = match &source {
+            RepairSource::Documents { documents, .. }
+            | RepairSource::CompleteQuality { documents, .. } => documents,
+            RepairSource::Vectors(_) => {
+                return Err(repair_refused(
+                    "source",
+                    "source repair requires retained documents",
+                ));
+            }
+        };
         if u64::try_from(documents.len()).unwrap_or(u64::MAX) != receipt.documents {
             return Err(repair_refused(
                 "source",
                 "retained source does not cover the selected generation",
             ));
         }
-        for document in &documents {
+        for document in documents {
             retained_search_checkpoint(cx)?;
             if document.content.len() > MAX_REPAIR_BATCH_INPUT_BYTES {
                 return Err(repair_refused(
@@ -803,13 +873,15 @@ fn prepare_repair(
                 ));
             }
         }
-        RepairSource::Documents { source, documents }
+        source
     } else {
         RepairSource::Vectors(receipt.open_recovery_vectors_on_root(cx, &root, max_image_bytes)?)
     };
     let authority_sequence = source
-        .source()
-        .authority()
+        .facts(cx)?
+        .retained
+        .head()
+        .authority
         .next_sequence()
         .map_err(repair_error)?;
     Ok(PreparedRepair {
@@ -823,6 +895,44 @@ fn prepare_repair(
         primary_policy,
         quality_policy,
     })
+}
+
+fn open_quality_completion_source(
+    cx: &Cx,
+    root: &QualifiedGenerationRoot,
+    receipt: &NativeGenerationReceipt,
+    max_image_bytes: usize,
+) -> SearchResult<NativeGenerationQualityCompletionSource> {
+    if receipt.quality_documents.is_none() || receipt.tier != EmbedderTierTag::Fast {
+        return Err(repair_refused(
+            "quality_completion",
+            "quality-completing source repair requires a partial-quality selection",
+        ));
+    }
+    let (opened, budget) =
+        receipt.open_recovery_source_images_on_root(cx, root, max_image_bytes)?;
+    let quality = receipt.quality_binding()?.ok_or_else(|| {
+        repair_refused(
+            "identity",
+            "partial-quality repair requires its quality identity",
+        )
+    })?;
+    let source = NativeGenerationQualityCompletionSource::admit(
+        cx,
+        opened,
+        &receipt.binding()?,
+        &quality,
+        budget,
+    );
+    retained_search_checkpoint(cx)?;
+    let source = source?;
+    if source.metadata().total_documents != receipt.documents {
+        return Err(repair_refused(
+            "source",
+            "retained source does not cover the selected generation",
+        ));
+    }
+    Ok(source)
 }
 
 fn repair_precision(
@@ -889,28 +999,24 @@ fn publish_repair(
     max_image_bytes: usize,
 ) -> SearchResult<serde_json::Value> {
     retained_search_checkpoint(cx)?;
-    let source = prepared.source.source();
-    let retained = source.retained_source();
-    let coverage = match source.topology() {
-        NativeGenerationTopology::PartialQuality { .. } => VectorCohortCoverage::PartialQuality,
-        _ => VectorCohortCoverage::Complete,
-    };
+    let source = prepared.source.facts(cx)?;
+    let retained = source.retained;
     if built.binding().generation().sequence != prepared.sequence
         || built.binding().frozen_identity() != &prepared.receipt.identity
         || built
             .quality_binding()
             .map(|binding| binding.frozen_identity())
             != prepared.receipt.quality_identity.as_ref()
-        || built.metadata().vector_artifacts[0].embedder_tier != source.tier()
-        || built.metadata().commit_range != source.metadata().commit_range
-        || built.metadata().total_documents != source.metadata().total_documents
-        || built.coverage() != coverage
+        || built.metadata().vector_artifacts[0].embedder_tier != source.tier
+        || built.metadata().commit_range != source.metadata.commit_range
+        || built.metadata().total_documents != source.metadata.total_documents
+        || built.coverage() != source.coverage
         || built.retrieval_configuration() != prepared.primary_policy
         || built.quality_retrieval_configuration() != prepared.quality_policy
     {
         return Err(repair_refused(
             "successor",
-            "repair must preserve source, coverage and producer identities in a newer generation with the requested retrieval policies",
+            "repair must preserve source and producer identities in a newer generation with the requested coverage and retrieval policies",
         ));
     }
     let identity = WriterIdentityV1::for_current_process().map_err(repair_error)?;
@@ -923,7 +1029,7 @@ fn publish_repair(
     let candidate = built
         .candidate(
             object_id,
-            Some(source.authority()),
+            Some(retained.head().authority),
             GenerationAuthorityActionV1::Repair,
             fence.finalize().into(),
         )
@@ -937,10 +1043,9 @@ fn publish_repair(
             "repair must preserve the complete authenticated document set and source checkpoint",
         ));
     }
-    if coverage == VectorCohortCoverage::PartialQuality {
-        let quality_ids = source.partial_quality_document_ids(cx)?;
+    if let Some(quality_ids) = &source.quality_document_ids {
         let preview = built.preview_candidate(cx, &candidate)?;
-        if preview.partial_quality_document_ids(cx)? != quality_ids {
+        if &preview.partial_quality_document_ids(cx)? != quality_ids {
             return Err(repair_refused(
                 "coverage",
                 "repair must preserve the exact authenticated quality subset",
@@ -1011,6 +1116,7 @@ fn publish_repair(
         "operation": "repair",
         "source": if vectors_reused { "authenticated_retained_vectors" } else { "authenticated_retained_source" },
         "vectors_reused": vectors_reused,
+        "quality_completed": prepared.source.quality_completed(),
         "model_inference": !vectors_reused && selected.documents != 0,
         "publication": "committed",
         "serving": "activated",
@@ -1024,7 +1130,7 @@ fn publish_repair(
         "authority": &selected.authority,
         "authority_sha256": sha256_digest_hex(Sha256::digest(&selected.authority)),
         "root_id": selected.root_id,
-        "source_checkpoint": &source.metadata().commit_range,
+        "source_checkpoint": &source.metadata.commit_range,
         "primary_retrieval": primary_retrieval,
         "quality_retrieval": quality_retrieval,
         "primary_hnsw_seed": primary_hnsw_seed,

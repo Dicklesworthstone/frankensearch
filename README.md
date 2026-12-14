@@ -893,7 +893,7 @@ fsfs repair --repair-from-source --authority-receipt ./damaged-current.json \
   --repair-retrieval exact --authority-max-source-bytes 16777216 --format json
 ```
 
-Source repair preserves the producer identities and stored precision, document
+By default, source repair preserves the producer identities and stored precision, document
 set, source checkpoint, topology, and exact partial-quality membership. It loads
 only the selected tiers, never acquires models, and requires inference to be
 enabled for those tiers. Source bytes, a 100,000-document limit, and a 16 MiB
@@ -902,6 +902,32 @@ identity drift, unauthenticated source, or partial coverage without an
 independent membership proof refuse repair without changing the authority.
 The report identifies `source: "authenticated_retained_source"` and
 `vectors_reused: false`; `model_inference` is true for a nonempty generation.
+
+To repair a damaged **partial-quality** generation and complete quality coverage
+for every retained document in the same publication, add `--complete-quality`:
+
+```bash
+fsfs repair --repair-from-source --complete-quality --no-fast-only \
+  --authority-receipt ./damaged-partial.json \
+  --authority-work-dir ./complete-repair-work \
+  --authority-output-receipt ./completed-current.json \
+  --repair-retrieval exact --authority-max-source-bytes 16777216 --format json
+```
+
+This explicit operation rebuilds both tiers from the authenticated retained
+source with their original matching installed producers and stored precision.
+It can complete an older partial generation whose source metadata lacks a quality
+membership witness, because the successor covers the whole document set; a
+present but malformed membership declaration still refuses repair. The document
+set, source checkpoint and captured publication authority remain fixed. The same
+source and inference limits apply, and neither damaged vectors nor an unavailable
+historical subset are used as proof of quality coverage. Completion requires a
+partial selection and cannot be combined with `--max-new-quality-documents`;
+that option belongs to incremental completion of healthy generations with
+`index --complete-quality`. Successful repair reports `quality_completed: true`,
+`topology_before: "partial_quality"`, `topology: "full_progressive"`, and the full
+`quality_documents` count. Existing readers retain their original partial view.
+
 `fsfs recover` remains the command for reconciling the exact saved publication
 attempt when the outcome or delivery was interrupted.
 

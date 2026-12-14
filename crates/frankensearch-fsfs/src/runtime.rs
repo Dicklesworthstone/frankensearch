@@ -31231,7 +31231,8 @@ Native repair: repair --authority-receipt CURRENT --authority-work-dir NEW_DIR -
                Quality HNSW with an exact primary requires its own seed. Exact tiers reject graph seeds.
                Reuses authenticated vector values and exact lexical bytes without model loading or source-body export.
                --repair-from-source explicitly reembeds bounded retained source when vectors are damaged, using matching installed models.
-               Source repair preserves producer identities, storage precision, topology and exact partial-quality membership; it never downloads models.
+               Source repair preserves producer identities and storage precision; by default it also preserves topology and exact partial-quality membership.
+               --repair-from-source --complete-quality explicitly rebuilds both tiers of a partial generation with full retained-document coverage; it never downloads models.
                --authority-max-source-bytes bounds source repair; 100000 documents and 16 MiB of content per document are also enforced before loading models.
                HNSW uses default graph parameters and must produce a new ANN object address; an unchanged graph is refused.
                Publishes a higher-sequence Repair generation against the exact current authority; stale receipts never rebase.

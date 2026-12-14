@@ -436,6 +436,9 @@ impl CliInput {
             return Ok(());
         }
         let quality_completion = self.command == CliCommand::Index && self.complete_quality;
+        let repair_quality_completion = self.command == CliCommand::Repair
+            && self.authority_repair_from_source
+            && self.complete_quality;
         let fast_completion = self.command == CliCommand::Index && self.complete_fast;
         let model_migration = self.command == CliCommand::Index && self.migrate_model;
         let retained_build = quality_completion || fast_completion || model_migration;
@@ -453,7 +456,7 @@ impl CliInput {
             || self.overrides.rerank.is_some()
             || self.overrides.ranking_priors.is_some()
             || (self.overrides.fast_only.is_some()
-                && !((retained_build || self.authority_check_models)
+                && !((retained_build || repair_quality_completion || self.authority_check_models)
                     && self.overrides.fast_only == Some(false)));
         let reason = if self.authority_check_models
             && (self.command != CliCommand::Doctor
@@ -779,7 +782,7 @@ impl CliInput {
             )
         } else if self.watch
             || self.full_reindex
-            || (self.complete_quality && !quality_completion)
+            || (self.complete_quality && !quality_completion && !repair_quality_completion)
             || (self.complete_fast && !fast_completion)
             || self.target_path.is_some()
             || (self.command != CliCommand::AppendBatch && self.input_file.is_some())
@@ -824,6 +827,8 @@ impl CliInput {
         let reason = if self.command != CliCommand::Repair {
             self.authority_repair_options_requested()
                 .then_some("repair source, retrieval and seed options require the repair command")
+        } else if self.complete_quality && !self.authority_repair_from_source {
+            Some("quality-completing repair requires explicit --repair-from-source")
         } else if !matches!(primary, Some("exact" | "hnsw")) {
             Some("repair requires explicit --repair-retrieval exact|hnsw")
         } else if !matches!(quality, Some("exact" | "hnsw")) {
@@ -1046,7 +1051,10 @@ impl CliInput {
             .index_dir
             .as_ref()
             .is_some_and(|root| !root.as_os_str().is_empty());
-        if self.command != CliCommand::Index
+        let source_repair = self.command == CliCommand::Repair
+            && self.authority_repair_from_source
+            && authority_selected;
+        if (self.command != CliCommand::Index && !source_repair)
             || self.complete_fast
             || store_selected == authority_selected
             || self.target_path.is_some()
@@ -1060,7 +1068,7 @@ impl CliInput {
             return Err(SearchError::InvalidConfig {
                 field: "cli.index.complete_quality".into(),
                 value: "--complete-quality".into(),
-                reason: "quality completion requires index --complete-quality with either --index-dir STORE or --authority-receipt PATH, without a source path, --full, --watch, discovery overrides or --upgrade-reuse; it uses the selected generation's retained inputs".into(),
+                reason: "quality completion requires index --complete-quality with either --index-dir STORE or --authority-receipt PATH, or repair --repair-from-source --complete-quality with --authority-receipt PATH; omit a source path, --full, --watch, discovery overrides and --upgrade-reuse because completion uses retained inputs".into(),
             });
         }
         Ok(())
@@ -3077,7 +3085,11 @@ mod tests {
             vec!["--repair-from-source", "--acquire-models"],
             vec!["--repair-from-source", "--online"],
             vec!["--repair-from-source", "--recover-source=other-source"],
-            vec!["--repair-from-source", "--complete-quality"],
+            vec![
+                "--repair-from-source",
+                "--complete-quality",
+                "--complete-fast",
+            ],
             vec!["--repair-from-source", "--complete-fast"],
             vec![
                 "--repair-from-source",
@@ -3112,6 +3124,56 @@ mod tests {
         let literal = parse_cli_args(["search", "--", "--repair-from-source=false"]).unwrap();
         assert_eq!(literal.query.as_deref(), Some("--repair-from-source=false"));
         assert!(!literal.authority_selection_requested());
+    }
+
+    #[test]
+    fn authority_source_repair_can_explicitly_complete_quality_with_installed_models() {
+        let mut arguments = authority_repair_arguments();
+        arguments.extend([
+            "--repair-from-source",
+            "--complete-quality",
+            "--no-fast-only",
+            "--authority-max-source-bytes=16777216",
+            "--offline",
+        ]);
+        let input = parse_cli_args(arguments).expect("explicit full quality source repair");
+        assert_eq!(input.command, CliCommand::Repair);
+        assert!(input.authority_repair_from_source && input.complete_quality);
+        assert_eq!(input.overrides.fast_only, Some(false));
+        assert!(input.installed_authority_models_only());
+        input.validate_authority_selection().unwrap();
+        input.validate_quality_completion().unwrap();
+
+        let mut missing_consent = input.clone();
+        missing_consent.authority_repair_from_source = false;
+        assert!(missing_consent.validate_authority_selection().is_err());
+        assert!(missing_consent.validate_quality_completion().is_err());
+        let mut wrong_command = input;
+        wrong_command.command = CliCommand::Recover;
+        assert!(wrong_command.validate_authority_selection().is_err());
+        assert!(wrong_command.validate_quality_completion().is_err());
+
+        for extra in [
+            "--max-new-quality-documents=1",
+            "--complete-fast",
+            "--migrate-model",
+            "--authority-current-receipt=history.json",
+            "--authority-source-high=9",
+            "--authority-allow-coverage-transition",
+            "--index-dir=other-store",
+            "--fast-only",
+            "--quality-only",
+            "--online",
+            "--acquire-models",
+            "--recover-source=other-source",
+            "--full",
+            "--watch",
+            "source-path",
+        ] {
+            let mut arguments = authority_repair_arguments();
+            arguments.extend(["--repair-from-source", "--complete-quality", extra]);
+            assert!(parse_cli_args(arguments.clone()).is_err(), "{arguments:?}");
+        }
     }
 
     #[test]
