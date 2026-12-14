@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::runtime::{
-    CliCommand, CliInput, read_indexed_document_text, set_test_quality_embedder,
-    test_quality_embedder_override,
+    CliCommand, CliInput, protect_vector_generations, read_indexed_document_text,
+    set_test_quality_embedder, test_quality_embedder_override,
 };
 
 struct RestoreQuality(Option<Arc<dyn Embedder>>);

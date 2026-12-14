@@ -1321,9 +1321,8 @@ impl FsfsRuntime {
         input.daemon = false;
         input.daemon_socket = None;
         let candidate = self.clone().with_cli_input(input);
-        if retained_reuse::copy_selected_generation(cx, &candidate, &store, build.path())?
-            != predecessor
-        {
+        let build = retained_reuse::ReprotectingBuild::copy(cx, &candidate, &store, build)?;
+        if build.predecessor() != &predecessor {
             return Err(complete_cli::complete_cli_error(
                 "delete_selection",
                 "selected predecessor changed while preparing deletion",
@@ -1401,11 +1400,7 @@ impl FsfsRuntime {
             total.saturating_add(entry.canonical_bytes)
         });
         sentinel.source_hash_hex = index_source_hash_hex(&manifests);
-        for reason in protect_vector_generations(build.path(), "complete-generation delete") {
-            if !sentinel.reason_codes.contains(&reason) {
-                sentinel.reason_codes.push(reason);
-            }
-        }
+        let build = build.protect(cx, "complete-generation delete", &mut sentinel)?;
         candidate.write_index_sentinel(build.path(), &sentinel)?;
         candidate_lease.fence("complete-generation delete candidate complete")?;
         // Drop clears the lease's owner record. It must precede sealing so no
@@ -1488,9 +1483,8 @@ impl FsfsRuntime {
         input.daemon = false;
         input.daemon_socket = None;
         let candidate = self.clone().with_cli_input(input);
-        let predecessor =
-            retained_reuse::copy_selected_generation(cx, &candidate, &store, build.path())?;
-        if predecessor != active {
+        let build = retained_reuse::ReprotectingBuild::copy(cx, &candidate, &store, build)?;
+        if build.predecessor() != &active {
             return Err(complete_cli::complete_cli_error(
                 "compact_selection",
                 "selected predecessor changed while preparing compaction",
@@ -1536,11 +1530,7 @@ impl FsfsRuntime {
         })?;
         "compact".clone_into(&mut sentinel.command);
         sentinel.generated_at_ms = pressure_timestamp_ms();
-        for reason in protect_vector_generations(build.path(), "complete-generation compact") {
-            if !sentinel.reason_codes.contains(&reason) {
-                sentinel.reason_codes.push(reason);
-            }
-        }
+        let build = build.protect(cx, "complete-generation compact", &mut sentinel)?;
         candidate.write_index_sentinel(build.path(), &sentinel)?;
         candidate_lease.fence("complete-generation compact candidate complete")?;
         drop(candidate_lease);
@@ -1562,14 +1552,10 @@ impl FsfsRuntime {
         .await?;
         drop(resources);
         let checkpoint =
-            retained_batch::retain_unchanged_inputs(cx, &candidate, &predecessor, build.path())?;
-        deferred_quality::carry_after_maintenance(
-            cx,
-            &candidate,
-            &predecessor,
-            build.path(),
-            || Ok(checkpoint),
-        )?;
+            retained_batch::retain_unchanged_inputs(cx, &candidate, &active, build.path())?;
+        deferred_quality::carry_after_maintenance(cx, &candidate, &active, build.path(), || {
+            Ok(checkpoint)
+        })?;
         let publication = build.publish(cx, |_, path| {
             Self::validate_search_generation_at_root(path, candidate_mode)
         })?;
@@ -3329,6 +3315,108 @@ mod retained_delete_tests {
                 assert!(!Path::new(&inside).exists());
                 assert!(!Path::new(&outside).exists());
             }
+        });
+    }
+
+    #[test]
+    fn mutation_defers_both_sidecars_and_restores_only_an_unchanged_tier() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let (runtime, _, root, predecessor) = fixture(&cx, parent.path(), false).await;
+            let before = file_bytes(predecessor.path());
+            let store = CompleteGenerationStore::open(&cx, &root).unwrap();
+
+            // A general-purpose copy has no obligation to regenerate symbols.
+            let ordinary = store.begin(&cx).unwrap();
+            retained_reuse::copy_selected_generation(&cx, &runtime, &store, ordinary.path())
+                .unwrap();
+            for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
+                let sidecar = FsviProtector::sidecar_path(Path::new(relative));
+                assert_eq!(
+                    fs::read(ordinary.path().join(&sidecar)).unwrap(),
+                    before[&sidecar]
+                );
+            }
+            drop(ordinary);
+
+            let build = retained_reuse::ReprotectingBuild::copy(
+                &cx,
+                &runtime,
+                &store,
+                store.begin(&cx).unwrap(),
+            )
+            .unwrap();
+            for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
+                assert!(!FsviProtector::sidecar_path(&build.path().join(relative)).exists());
+            }
+            let fast = build.path().join(FSFS_VECTOR_INDEX_FILE);
+            let quality = build.path().join(FSFS_VECTOR_QUALITY_INDEX_FILE);
+            // Same length as the sealed tier, different content. A size-only
+            // restoration would install stale repair symbols.
+            let mut changed = fs::read(&quality).unwrap();
+            changed[0] ^= 1;
+            fs::write(&quality, changed).unwrap();
+            // Force real, nonblocking protection failures on both tiers.
+            let writers = [&fast, &quality].map(|path| {
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .unwrap();
+                file.try_lock().unwrap();
+                file
+            });
+            let mut sentinel = FsfsRuntime::read_index_sentinel(build.path())
+                .unwrap()
+                .unwrap();
+            let _build = build.protect(&cx, "test", &mut sentinel).unwrap();
+            drop(writers);
+            for (tier, _) in FSFS_VECTOR_GENERATION_FILES {
+                assert!(
+                    sentinel
+                        .reason_codes
+                        .contains(&format!("vector.durability.protect_failed.{tier}"))
+                );
+            }
+            assert_eq!(
+                fsfs_fsvi_protector().unwrap().verify(&fast).unwrap(),
+                FsviVerifyResult::Intact
+            );
+            assert!(!FsviProtector::sidecar_path(&quality).exists());
+            assert_eq!(file_bytes(predecessor.path()), before);
+        });
+    }
+
+    #[test]
+    fn mutation_refuses_damaged_repair_symbols_during_fallback() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let (runtime, _, root, predecessor) = fixture(&cx, parent.path(), false).await;
+            let store = CompleteGenerationStore::open(&cx, &root).unwrap();
+            let build = retained_reuse::ReprotectingBuild::copy(
+                &cx,
+                &runtime,
+                &store,
+                store.begin(&cx).unwrap(),
+            )
+            .unwrap();
+            let sidecar =
+                FsviProtector::sidecar_path(&predecessor.path().join(FSFS_VECTOR_INDEX_FILE));
+            let mut bytes = fs::read(&sidecar).unwrap();
+            bytes[0] ^= 1;
+            fs::write(sidecar, bytes).unwrap();
+            let writer = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(build.path().join(FSFS_VECTOR_INDEX_FILE))
+                .unwrap();
+            writer.try_lock().unwrap();
+            let mut sentinel = FsfsRuntime::read_index_sentinel(build.path())
+                .unwrap()
+                .unwrap();
+            assert!(matches!(build.protect(&cx, "test", &mut sentinel),
+                Err(SearchError::InvalidConfig { reason, .. })
+                if reason.contains("differs from its sealed inventory")));
         });
     }
 

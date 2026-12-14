@@ -20,8 +20,8 @@ use super::{
     FSFS_VECTOR_QUALITY_INDEX_FILE, FsfsRuntime, IndexManifestEntry, IngestionClass,
     LEXICAL_CANONICALIZER, LexicalMutation, PipelineStorageConfig, SearchExecutionMode, Storage,
     VectorIndex, index_source_hash_hex, ingestion_class_label, pressure_timestamp_ms,
-    protect_vector_generations, reclaim_unpublished_lexical_garbage, retained_reuse,
-    retained_search_checkpoint, semantic_windows, validate_retained_catalog_path,
+    reclaim_unpublished_lexical_garbage, retained_reuse, retained_search_checkpoint,
+    semantic_windows, validate_retained_catalog_path,
 };
 use crate::generation_store::{
     CompleteGenerationStore, GenerationPublication, PublishedGeneration,
@@ -723,9 +723,8 @@ impl FsfsRuntime {
         input.daemon = false;
         input.daemon_socket = None;
         let candidate = self.clone().with_cli_input(input);
-        if retained_reuse::copy_selected_generation(cx, &candidate, &store, build.path())?
-            != predecessor
-        {
+        let build = retained_reuse::ReprotectingBuild::copy(cx, &candidate, &store, build)?;
+        if build.predecessor() != &predecessor {
             return Err(invalid(
                 "selected predecessor changed while copying the batch base",
             ));
@@ -1023,11 +1022,7 @@ impl FsfsRuntime {
             sum.saturating_add(entry.canonical_bytes)
         });
         sentinel.source_hash_hex = index_source_hash_hex(&manifests);
-        for reason in protect_vector_generations(build.path(), "retained batch") {
-            if !sentinel.reason_codes.contains(&reason) {
-                sentinel.reason_codes.push(reason);
-            }
-        }
+        let build = build.protect(cx, "retained batch", &mut sentinel)?;
         candidate.write_index_sentinel(build.path(), &sentinel)?;
         lease.fence("retained batch candidate complete")?;
         drop(lease);

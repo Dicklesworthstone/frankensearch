@@ -1249,6 +1249,16 @@ pub(super) fn copy_selected_generation(
     store: &CompleteGenerationStore,
     destination: &Path,
 ) -> SearchResult<PublishedGeneration> {
+    copy_selected_except(cx, runtime, store, destination, &[])
+}
+
+fn copy_selected_except(
+    cx: &Cx,
+    runtime: &FsfsRuntime,
+    store: &CompleteGenerationStore,
+    destination: &Path,
+    deferred: &[PathBuf],
+) -> SearchResult<PublishedGeneration> {
     retained_search_checkpoint(cx)?;
     let predecessor = store.active(cx)?.ok_or_else(|| {
         reuse_error("no complete generation has been published; index the store first")
@@ -1279,7 +1289,7 @@ pub(super) fn copy_selected_generation(
         ));
     }
     let mut stats = CopyStats::default();
-    copy_tree(cx, predecessor.path(), destination, 0, &mut stats)?;
+    copy_tree_except(cx, predecessor.path(), destination, 0, &mut stats, deferred)?;
     stats.confirm(cx, store, &predecessor, destination)?;
     sentinel.index_root = destination.display().to_string();
     runtime.write_index_sentinel(destination, &sentinel)?;
@@ -1294,6 +1304,105 @@ pub(super) fn copy_selected_generation(
         "copied complete generation for isolated mutation"
     );
     Ok(predecessor)
+}
+
+/// A mutation which will regenerate vector repair symbols. Keep the build
+/// private until protection has run, so a caller cannot seal the partial copy.
+pub(super) struct ReprotectingBuild<'a> {
+    build: GenerationBuild,
+    store: &'a CompleteGenerationStore,
+    predecessor: PublishedGeneration,
+}
+
+impl<'a> ReprotectingBuild<'a> {
+    pub(super) fn copy(
+        cx: &Cx,
+        runtime: &FsfsRuntime,
+        store: &'a CompleteGenerationStore,
+        build: GenerationBuild,
+    ) -> SearchResult<Self> {
+        let deferred = super::FSFS_VECTOR_GENERATION_FILES
+            .map(|(_, tier)| super::FsviProtector::sidecar_path(&build.path().join(tier)));
+        let predecessor = copy_selected_except(cx, runtime, store, build.path(), &deferred)?;
+        Ok(Self {
+            build,
+            store,
+            predecessor,
+        })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        self.build.path()
+    }
+
+    pub(super) fn predecessor(&self) -> &PublishedGeneration {
+        &self.predecessor
+    }
+
+    pub(super) fn protect(
+        self,
+        cx: &Cx,
+        reason: &str,
+        sentinel: &mut super::IndexSentinel,
+    ) -> SearchResult<GenerationBuild> {
+        retained_search_checkpoint(cx)?;
+        let failures = super::protect_vector_generations(self.path(), reason);
+        if !failures.is_empty() {
+            self.restore_missing_sidecars(cx)?;
+            for code in failures {
+                if !sentinel.reason_codes.contains(&code) {
+                    sentinel.reason_codes.push(code);
+                }
+            }
+        }
+        Ok(self.build)
+    }
+
+    /// Protection is best effort. A no-op compaction can leave a tier intact.
+    /// Only that exact sealed tier may inherit its original repair symbols:
+    /// repairing a changed tier with old symbols could undo a deletion.
+    fn restore_missing_sidecars(&self, cx: &Cx) -> SearchResult<()> {
+        let sealed = self.predecessor.sealed_artifacts()?;
+        let mut restored = CopyStats::default();
+        for (_, relative) in super::FSFS_VECTOR_GENERATION_FILES {
+            retained_search_checkpoint(cx)?;
+            let Some((bytes, digest)) = sealed.get(relative) else {
+                continue;
+            };
+            let sidecar = super::FsviProtector::sidecar_path(Path::new(relative));
+            let target = self.path().join(&sidecar);
+            let tier = self.path().join(relative);
+            if !sidecar
+                .to_str()
+                .is_some_and(|path| sealed.contains_key(path))
+                || super::complete_cli::complete_entry_exists(&target)?
+                || !super::complete_cli::complete_entry_exists(&tier)?
+            {
+                continue;
+            }
+            let file = open_regular(&tier)?;
+            if file.metadata()?.len() != *bytes {
+                continue;
+            }
+            let hash = stream_artifact(cx, &file, None, *bytes, &mut vec![0; 64 * 1024])?;
+            if frankensearch_storage::ContentHasher::to_hex(&hash) != *digest {
+                continue;
+            }
+            copy_file(
+                cx,
+                &self.predecessor.path().join(sidecar),
+                &target,
+                &mut restored,
+            )?;
+            if let Some(parent) = target.parent() {
+                File::open(parent)?.sync_all()?;
+            }
+        }
+        if restored.files != 0 {
+            restored.confirm(cx, self.store, &self.predecessor, self.path())?;
+        }
+        Ok(())
+    }
 }
 
 /// Must be called while the caller owns `store.begin()` and before opening any
@@ -1549,6 +1658,17 @@ fn copy_tree(
     depth: usize,
     stats: &mut CopyStats,
 ) -> SearchResult<()> {
+    copy_tree_except(cx, source, destination, depth, stats, &[])
+}
+
+fn copy_tree_except(
+    cx: &Cx,
+    source: &Path,
+    destination: &Path,
+    depth: usize,
+    stats: &mut CopyStats,
+    deferred: &[PathBuf],
+) -> SearchResult<()> {
     retained_search_checkpoint(cx)?;
     if depth > MAX_COPY_DEPTH || !fs::symlink_metadata(source)?.file_type().is_dir() {
         return Err(reuse_error(
@@ -1584,9 +1704,17 @@ fn copy_tree(
             continue;
         }
         let target = destination.join(&name);
+        // Keep charging the listing budget and rejecting special files even
+        // for the two exact repair paths a mutation will regenerate.
+        if deferred.contains(&target) {
+            if !file_type.is_file() {
+                return Err(reuse_error("vector sidecar is not a regular file"));
+            }
+            continue;
+        }
         if file_type.is_dir() {
             fs::create_dir(&target)?;
-            copy_tree(cx, &entry.path(), &target, depth + 1, stats)?;
+            copy_tree_except(cx, &entry.path(), &target, depth + 1, stats, deferred)?;
         } else {
             copy_file(cx, &entry.path(), &target, stats)?;
         }
@@ -1781,6 +1909,32 @@ mod copy_tests {
             matches!(result, Err(SearchError::InvalidConfig { field, reason, .. })
                 if field == "complete_generation.reuse" && reason.contains("entry limit"))
         );
+    }
+
+    #[test]
+    fn deferred_sidecars_are_exact_paths_and_still_consume_the_listing_budget() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let (source, destination) = inventory_fixture(
+                parent.path(),
+                &[
+                    "vector/index.fsvi.fec",
+                    "other/index.fsvi.fec",
+                    "vector/extra.fec",
+                ],
+            );
+            let deferred = [destination.join("vector/index.fsvi.fec")];
+            let mut stats = CopyStats::default();
+            copy_tree_except(&cx, &source, &destination, 0, &mut stats, &deferred).unwrap();
+            assert_eq!((stats.entries, stats.files), (5, 2));
+            assert!(!deferred[0].exists());
+            for relative in ["other/index.fsvi.fec", "vector/extra.fec"] {
+                assert_eq!(
+                    fs::read(destination.join(relative)).unwrap(),
+                    relative.as_bytes()
+                );
+            }
+        });
     }
 
     #[test]
