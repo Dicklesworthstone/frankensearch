@@ -17,7 +17,7 @@ use crate::config::DurabilityConfig;
 use crate::metrics::{DurabilityMetrics, DurabilityMetricsSnapshot};
 use crate::repair_trailer::{
     RepairSymbol, RepairTrailerHeader, deserialize_repair_trailer, validate_repair_trailer,
-    write_repair_trailer,
+    validate_repair_trailer_reader, write_repair_trailer,
 };
 
 /// Result produced after writing a durability sidecar.
@@ -573,18 +573,106 @@ impl FileProtector {
     /// Check whether a sidecar is bound to an externally verified source
     /// witness without reopening or hashing the source path.
     ///
-    /// This method deliberately makes no claim about any filesystem path: the
+    /// This method deliberately makes no claim about the source path: the
     /// caller must have computed `witness` from the current immutable source.
     /// A mismatch is never authority to repair or overwrite that source,
     /// because the sidecar itself may be stale. The complete trailer is
-    /// validated without making a second owned copy of its repair symbols.
+    /// streamed from one regular-file descriptor with bounded scratch space;
+    /// neither the complete sidecar nor its repair symbols are materialized.
+    /// Callers must keep the sidecar path stable until any subsequent reuse
+    /// has completed.
+    ///
+    /// # Errors
+    /// Returns an error for malformed, oversized, non-regular, symlink, or
+    /// concurrently changed sidecars, and for I/O failures.
     pub fn sidecar_matches_witness(
         &self,
         sidecar_path: &Path,
         witness: FileSourceWitness,
     ) -> SearchResult<bool> {
-        let trailer_bytes = self.read_sidecar_bounded(sidecar_path)?;
-        let header = validate_repair_trailer(&trailer_bytes)?;
+        self.sidecar_matches_witness_with_checkpoint(sidecar_path, witness, || Ok(()))
+    }
+
+    /// Check a source witness while allowing cancellation between bounded
+    /// sidecar reads. `checkpoint` is also called before opening the file and
+    /// before the final metadata checks; its errors propagate unchanged.
+    ///
+    /// The source and sidecar stability requirements are the same as for
+    /// [`Self::sidecar_matches_witness`]. This check never repairs or writes
+    /// either file and never invokes the codec.
+    ///
+    /// # Errors
+    /// Returns the errors from [`Self::sidecar_matches_witness`] or any error
+    /// returned by `checkpoint`.
+    pub fn sidecar_matches_witness_with_checkpoint(
+        &self,
+        sidecar_path: &Path,
+        witness: FileSourceWitness,
+        mut checkpoint: impl FnMut() -> SearchResult<()>,
+    ) -> SearchResult<bool> {
+        checkpoint()?;
+        let cap = sidecar_hard_cap(self.codec.config())?;
+        let selected = fs::symlink_metadata(sidecar_path)?;
+        if !selected.is_file() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "repair sidecar must be a regular file, not a symlink",
+            )
+            .into());
+        }
+        let mut options = fs::File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // A substituted symlink must not be followed, and a substituted
+            // FIFO must not block before descriptor metadata can reject it.
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = options.open(sidecar_path)?;
+        let admitted = file.metadata()?;
+        if !admitted.is_file() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "repair sidecar must be a regular file",
+            )
+            .into());
+        }
+        if !same_sidecar_snapshot(&admitted, &selected)? {
+            return Err(changed_sidecar_error(sidecar_path));
+        }
+        let len = admitted.len();
+        if len > cap {
+            return Err(SearchError::IndexCorrupted {
+                path: sidecar_path.to_path_buf(),
+                detail: format!(
+                    "repair sidecar is {len} bytes, exceeding the {cap}-byte durability limit"
+                ),
+            });
+        }
+        // The reader limits its body scan to the admitted length and probes
+        // at most one extra byte for growth. The metadata fence below also
+        // rejects replacement and changes to bytes already read.
+        let mut reader = &file;
+        let header = validate_repair_trailer_reader(&mut reader, len, &mut checkpoint)?;
+        checkpoint()?;
+        #[cfg(not(unix))]
+        if !frankensearch_core::fsvi::locked_file_is_selected(&file, sidecar_path)? {
+            // The core helper supplies Windows' full file ID. Length and
+            // timestamps alone cannot establish pathname identity there.
+            return Err(changed_sidecar_error(sidecar_path));
+        }
+        if !same_sidecar_snapshot(&admitted, &file.metadata()?)?
+            || !same_sidecar_snapshot(&admitted, &fs::symlink_metadata(sidecar_path)?)?
+        {
+            return Err(changed_sidecar_error(sidecar_path));
+        }
 
         // A zero hash identifies legacy V1 trailers and is not a trustworthy
         // full-file witness, even if a caller also supplies zero.
@@ -1484,6 +1572,40 @@ fn normalize_recovered_data(
     Ok(data)
 }
 
+fn changed_sidecar_error(path: &Path) -> SearchError {
+    SearchError::IndexCorrupted {
+        path: path.to_path_buf(),
+        detail: "repair sidecar changed while checking its source witness".to_owned(),
+    }
+}
+
+fn same_sidecar_snapshot(admitted: &fs::Metadata, current: &fs::Metadata) -> SearchResult<bool> {
+    if !current.is_file()
+        || admitted.len() != current.len()
+        || admitted.modified()? != current.modified()?
+    {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (
+            admitted.dev(),
+            admitted.ino(),
+            admitted.ctime(),
+            admitted.ctime_nsec(),
+        ) != (
+            current.dev(),
+            current.ino(),
+            current.ctime(),
+            current.ctime_nsec(),
+        ) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Configuration-derived hard upper bound on one repair sidecar's byte size
 /// (bd-x7l7): fixed trailer framing plus the configured maximum number of
 /// repair symbols at the configured symbol size. Everything above this cap is
@@ -2027,6 +2149,302 @@ mod tests {
     }
 
     #[test]
+    fn sidecar_witness_cancellation_is_read_only() {
+        let protector =
+            FileProtector::new(Arc::new(MockRepairCodec), test_config()).expect("protector");
+        let path = temp_path("sidecar-witness-cancellation");
+        let payload = vec![0x3d_u8; 192 * 1024];
+        std::fs::write(&path, &payload).unwrap();
+        let protected = protector.protect_file(&path).unwrap();
+        let sidecar = &protected.sidecar_path;
+        let witness = FileSourceWitness::from_bytes(&payload);
+        let trailer = std::fs::read(sidecar).unwrap();
+        let metrics = protector.metrics_snapshot();
+        let mut checkpoints = 0;
+        assert!(
+            protector
+                .sidecar_matches_witness_with_checkpoint(sidecar, witness, || {
+                    checkpoints += 1;
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert!(
+            checkpoints > 3,
+            "large sidecars require bounded read checkpoints"
+        );
+
+        for cancel_at in [1, checkpoints / 2, checkpoints] {
+            let mut visits = 0;
+            let error = protector
+                .sidecar_matches_witness_with_checkpoint(sidecar, witness, || {
+                    visits += 1;
+                    if visits == cancel_at {
+                        Err(frankensearch_core::SearchError::Cancelled {
+                            phase: "sidecar witness".to_owned(),
+                            reason: "test cancellation".to_owned(),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                })
+                .expect_err("cancellation must propagate");
+            assert!(matches!(
+                error,
+                frankensearch_core::SearchError::Cancelled { phase, reason }
+                    if phase == "sidecar witness" && reason == "test cancellation"
+            ));
+            assert_eq!(visits, cancel_at);
+            assert_eq!(std::fs::read(&path).unwrap(), payload);
+            assert_eq!(std::fs::read(sidecar).unwrap(), trailer);
+            assert_eq!(protector.metrics_snapshot(), metrics);
+        }
+    }
+
+    #[test]
+    fn sidecar_witness_rejects_oversized_descriptor_before_reading() {
+        let config = DurabilityConfig {
+            symbol_size: 256,
+            max_repair_symbols: 16,
+            ..DurabilityConfig::default()
+        };
+        let cap = super::sidecar_hard_cap(&config).unwrap();
+        let protector = FileProtector::new(Arc::new(MockRepairCodec), config).unwrap();
+        let sidecar = temp_path("sidecar-witness-oversized");
+        std::fs::File::create(&sidecar)
+            .unwrap()
+            .set_len(cap + 1)
+            .unwrap();
+        let metrics = protector.metrics_snapshot();
+        let mut checkpoints = 0;
+        let error = protector
+            .sidecar_matches_witness_with_checkpoint(&sidecar, FileSourceWitness::new(0, 1), || {
+                checkpoints += 1;
+                Ok(())
+            })
+            .expect_err("oversized descriptor must be refused before trailer parsing");
+        assert!(matches!(
+            error,
+            frankensearch_core::SearchError::IndexCorrupted { path, detail }
+                if path == sidecar.as_ref() && detail.contains("exceeding")
+        ));
+        assert_eq!(checkpoints, 1);
+        assert_eq!(std::fs::metadata(&sidecar).unwrap().len(), cap + 1);
+        assert_eq!(protector.metrics_snapshot(), metrics);
+    }
+
+    #[test]
+    fn sidecar_witness_refuses_nonregular_files_and_symlinks() {
+        let protector =
+            FileProtector::new(Arc::new(MockRepairCodec), test_config()).expect("protector");
+        let path = temp_path("sidecar-witness-file-types");
+        let payload = b"an immutable source with a valid sidecar";
+        std::fs::write(&path, payload).unwrap();
+        let protected = protector.protect_file(&path).unwrap();
+        let witness = FileSourceWitness::from_bytes(payload);
+        let metrics = protector.metrics_snapshot();
+        let directory = path.parent().unwrap();
+        assert!(matches!(
+            protector.sidecar_matches_witness(directory, witness),
+            Err(frankensearch_core::SearchError::Io(error))
+                if error.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        #[cfg(unix)]
+        {
+            let symlink = directory.join("linked.fec");
+            std::os::unix::fs::symlink(&protected.sidecar_path, &symlink).unwrap();
+            assert!(matches!(
+                protector.sidecar_matches_witness(&symlink, witness),
+                Err(frankensearch_core::SearchError::Io(error))
+                    if error.kind() == std::io::ErrorKind::InvalidInput
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let fifo = directory.join("pipe.fec");
+            rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RWUSR).unwrap();
+            // No writer is attached: a blocking open would hang before
+            // the descriptor's file type could be rejected.
+            assert!(matches!(
+                protector.sidecar_matches_witness(&fifo, witness),
+                Err(frankensearch_core::SearchError::Io(error))
+                    if error.kind() == std::io::ErrorKind::InvalidInput
+            ));
+        }
+        assert!(
+            protector
+                .sidecar_matches_witness(&protected.sidecar_path, witness)
+                .unwrap()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert_eq!(protector.metrics_snapshot(), metrics);
+    }
+
+    #[test]
+    fn sidecar_witness_rejects_growth_during_validation() {
+        let config = test_config();
+        let cap = super::sidecar_hard_cap(&config).unwrap();
+        let protector = FileProtector::new(Arc::new(MockRepairCodec), config).unwrap();
+        let path = temp_path("sidecar-witness-growing");
+        let payload = vec![0x5b_u8; 192 * 1024];
+        std::fs::write(&path, &payload).unwrap();
+        let protected = protector.protect_file(&path).unwrap();
+        let sidecar = &protected.sidecar_path;
+        let witness = FileSourceWitness::from_bytes(&payload);
+        let metrics = protector.metrics_snapshot();
+        let mut checkpoints = 0;
+        assert!(
+            protector
+                .sidecar_matches_witness_with_checkpoint(sidecar, witness, || {
+                    checkpoints += 1;
+                    Ok(())
+                })
+                .unwrap()
+        );
+        let mut visits = 0;
+        let mut grew = false;
+        let error = protector
+            .sidecar_matches_witness_with_checkpoint(sidecar, witness, || {
+                visits += 1;
+                if visits == checkpoints / 2 {
+                    std::fs::File::options()
+                        .write(true)
+                        .open(sidecar)?
+                        .set_len(cap + 1)?;
+                    grew = true;
+                }
+                Ok(())
+            })
+            .expect_err("a valid prefix must not hide growth beyond the admitted length");
+        assert!(grew);
+        assert!(matches!(
+            error,
+            frankensearch_core::SearchError::IndexCorrupted { .. }
+        ));
+        assert!(
+            visits <= checkpoints,
+            "growth must not extend the streaming read"
+        );
+        assert_eq!(std::fs::metadata(sidecar).unwrap().len(), cap + 1);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert_eq!(protector.metrics_snapshot(), metrics);
+    }
+
+    #[test]
+    fn sidecar_witness_rejects_replacement_during_validation() {
+        let protector =
+            FileProtector::new(Arc::new(MockRepairCodec), test_config()).expect("protector");
+        let path = temp_path("sidecar-witness-replacement");
+        let payload = vec![0x7b_u8; 192 * 1024];
+        std::fs::write(&path, &payload).unwrap();
+        let protected = protector.protect_file(&path).unwrap();
+        let sidecar = &protected.sidecar_path;
+        let witness = FileSourceWitness::from_bytes(&payload);
+        let trailer = std::fs::read(sidecar).unwrap();
+        let selected_before = path.with_extension("previous.fec");
+        let replacement = path.with_extension("replacement.fec");
+        std::fs::write(&replacement, &trailer).unwrap();
+        let modified = std::fs::metadata(sidecar).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let metrics = protector.metrics_snapshot();
+        let mut checkpoints = 0;
+        assert!(
+            protector
+                .sidecar_matches_witness_with_checkpoint(sidecar, witness, || {
+                    checkpoints += 1;
+                    Ok(())
+                })
+                .unwrap()
+        );
+        let mut visits = 0;
+        let mut replaced = false;
+        let error = protector
+            .sidecar_matches_witness_with_checkpoint(sidecar, witness, || {
+                visits += 1;
+                if visits == checkpoints / 2 {
+                    std::fs::rename(sidecar, &selected_before)?;
+                    std::fs::rename(&replacement, sidecar)?;
+                    replaced = true;
+                }
+                Ok(())
+            })
+            .expect_err("replacing the selected inode must invalidate the witness check");
+        assert!(replaced);
+        assert!(matches!(
+            error,
+            frankensearch_core::SearchError::IndexCorrupted { detail, .. }
+                if detail.contains("changed")
+        ));
+        assert_eq!(std::fs::read(sidecar).unwrap(), trailer);
+        assert_eq!(std::fs::read(&selected_before).unwrap(), trailer);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert_eq!(protector.metrics_snapshot(), metrics);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_witness_rejects_rewrite_even_when_mtime_is_restored() {
+        let protector =
+            FileProtector::new(Arc::new(MockRepairCodec), test_config()).expect("protector");
+        let path = temp_path("sidecar-witness-restored-mtime");
+        let payload = vec![0x3f_u8; 700];
+        std::fs::write(&path, &payload).unwrap();
+        let protected = protector.protect_file(&path).unwrap();
+        let sidecar = &protected.sidecar_path;
+        let witness = FileSourceWitness::from_bytes(&payload);
+        let mut rewritten = std::fs::read(sidecar).unwrap();
+        rewritten[26] ^= 1; // Different complete-source witness, still a valid trailer.
+        let crc_offset = rewritten.len() - 4;
+        let checksum = crc32fast::hash(&rewritten[..crc_offset]);
+        rewritten[crc_offset..].copy_from_slice(&checksum.to_le_bytes());
+        let modified = std::fs::metadata(sidecar).unwrap().modified().unwrap();
+        let metrics = protector.metrics_snapshot();
+        let mut checkpoints = 0;
+        assert!(
+            protector
+                .sidecar_matches_witness_with_checkpoint(sidecar, witness, || {
+                    checkpoints += 1;
+                    Ok(())
+                })
+                .unwrap()
+        );
+        let mut visits = 0;
+        let error = protector
+            .sidecar_matches_witness_with_checkpoint(sidecar, witness, || {
+                visits += 1;
+                if visits == checkpoints {
+                    // The old bytes have passed CRC validation. A same-size
+                    // rewrite must still be caught by the metadata fence.
+                    std::fs::write(sidecar, &rewritten)?;
+                    std::fs::File::options()
+                        .write(true)
+                        .open(sidecar)?
+                        .set_modified(modified)?;
+                }
+                Ok(())
+            })
+            .expect_err("restored mtime must not hide an in-place rewrite");
+        assert_eq!(visits, checkpoints);
+        assert!(matches!(
+            error,
+            frankensearch_core::SearchError::IndexCorrupted { detail, .. }
+                if detail.contains("changed")
+        ));
+        assert_eq!(
+            std::fs::metadata(sidecar).unwrap().modified().unwrap(),
+            modified
+        );
+        assert_eq!(std::fs::read(sidecar).unwrap(), rewritten);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert_eq!(protector.metrics_snapshot(), metrics);
+    }
+
+    #[test]
     fn sidecar_witness_rejects_malformed_payload_with_matching_header() {
         let protector =
             FileProtector::new(Arc::new(MockRepairCodec), test_config()).expect("protector");
@@ -2104,6 +2522,25 @@ mod tests {
                     std::fs::write(&protected.sidecar_path, legacy).unwrap();
                 }
                 let metrics = protector.metrics_snapshot();
+                let witness = FileSourceWitness::from_bytes(&payload);
+                assert_eq!(
+                    protector
+                        .sidecar_matches_witness(&protected.sidecar_path, witness)
+                        .unwrap(),
+                    version == 2,
+                    "legacy trailers lack a trustworthy complete-source hash"
+                );
+                for mismatch in [
+                    FileSourceWitness::new(witness.source_len + 1, witness.source_xxh3),
+                    FileSourceWitness::new(witness.source_len, witness.source_xxh3 ^ 1),
+                    FileSourceWitness::new(witness.source_len, 0),
+                ] {
+                    assert!(
+                        !protector
+                            .sidecar_matches_witness(&protected.sidecar_path, mismatch)
+                            .unwrap()
+                    );
+                }
                 let verified = protector
                     .verify_file(&path, &protected.sidecar_path)
                     .unwrap();

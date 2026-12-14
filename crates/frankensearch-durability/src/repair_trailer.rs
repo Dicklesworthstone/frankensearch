@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 
 use frankensearch_core::{SearchError, SearchResult};
@@ -12,6 +12,7 @@ const FIXED_HEADER_BYTES: usize = 4 + 2 + 4 + 4 + 8 + 4 + 8 + 4;
 const TRAILER_CRC_BYTES: usize = 4;
 pub(crate) const MIN_TRAILER_BYTES: usize = FIXED_HEADER_BYTES + TRAILER_CRC_BYTES;
 const LENGTH_PREFIX_BYTES: usize = 8;
+const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Header metadata stored before serialized repair symbols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +117,145 @@ pub fn validate_repair_trailer(bytes: &[u8]) -> SearchResult<RepairTrailerHeader
     visit_repair_trailer(bytes, |_, _| {})
 }
 
+/// Validate an admitted trailer length using a fixed-size read buffer.
+///
+/// Every payload byte participates in the CRC, including malformed records.
+/// Format errors are deferred until the checksum is checked, matching the
+/// borrowed validator's error precedence. I/O and checkpoint errors propagate
+/// immediately. Callers must pin the source and check its metadata for changes;
+/// this reader bounds consumption but cannot make a mutable file a snapshot.
+pub(crate) fn validate_repair_trailer_reader(
+    reader: &mut impl Read,
+    len: u64,
+    mut checkpoint: impl FnMut() -> SearchResult<()>,
+) -> SearchResult<RepairTrailerHeader> {
+    if len < 34 {
+        return Err(trailer_corruption("repair trailer too short"));
+    }
+    let payload_len = len - TRAILER_CRC_BYTES as u64;
+    let mut remaining = payload_len;
+    let mut input = BufReader::with_capacity(STREAM_BUFFER_BYTES, reader.take(len));
+    let mut checksum = crc32fast::Hasher::new();
+    let mut prefix = [0_u8; FIXED_HEADER_BYTES];
+    read_exact_with_checkpoint(&mut input, &mut prefix[..30], &mut checkpoint)?;
+    checksum.update(&prefix[..30]);
+    remaining -= 30;
+    let header_len = if read_u16_le(&prefix, 4)? == 2 && payload_len >= FIXED_HEADER_BYTES as u64 {
+        read_exact_with_checkpoint(&mut input, &mut prefix[30..], &mut checkpoint)?;
+        checksum.update(&prefix[30..]);
+        remaining -= (FIXED_HEADER_BYTES - 30) as u64;
+        FIXED_HEADER_BYTES
+    } else {
+        30
+    };
+    let mut validated =
+        parse_trailer_header(&prefix[..header_len], payload_len).map(|(header, _)| header);
+
+    if let Ok(header) = validated {
+        let mut symbol_count = 0_u64;
+        while remaining > 0 {
+            if remaining < LENGTH_PREFIX_BYTES as u64 {
+                validated = Err(trailer_corruption(
+                    "truncated repair symbol length prefix in trailer",
+                ));
+                break;
+            }
+            let mut symbol_prefix = [0_u8; LENGTH_PREFIX_BYTES];
+            read_exact_with_checkpoint(&mut input, &mut symbol_prefix, &mut checkpoint)?;
+            checksum.update(&symbol_prefix);
+            remaining -= LENGTH_PREFIX_BYTES as u64;
+            let symbol_len = u64::from(read_u32_le(&symbol_prefix, 4)?);
+            if symbol_len > remaining {
+                validated = Err(trailer_corruption(
+                    "repair symbol extends past trailer payload",
+                ));
+                break;
+            }
+            consume_payload(&mut input, symbol_len, &mut checksum, &mut checkpoint)?;
+            remaining -= symbol_len;
+            symbol_count += 1;
+        }
+        if validated.is_ok() {
+            validated = validate_symbol_count(header, symbol_count);
+        }
+    }
+
+    // Even an invalid header or prefix must not bypass checksum validation.
+    consume_payload(&mut input, remaining, &mut checksum, &mut checkpoint)?;
+    let mut crc_bytes = [0_u8; TRAILER_CRC_BYTES];
+    read_exact_with_checkpoint(&mut input, &mut crc_bytes, &mut checkpoint)?;
+    if checksum.finalize() != u32::from_le_bytes(crc_bytes) {
+        return Err(trailer_corruption("repair trailer crc mismatch"));
+    }
+
+    // The buffered reader was limited to `len`, so it cannot silently read
+    // ahead into bytes appended beyond the admitted trailer.
+    let reader = input.into_inner().into_inner();
+    let mut extra = [0_u8; 1];
+    loop {
+        checkpoint()?;
+        match reader.read(&mut extra) {
+            Ok(0) => break,
+            Ok(_) => return Err(trailer_corruption("repair trailer exceeds admitted length")),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    validated
+}
+
+fn read_exact_with_checkpoint(
+    reader: &mut impl Read,
+    mut bytes: &mut [u8],
+    checkpoint: &mut impl FnMut() -> SearchResult<()>,
+) -> SearchResult<()> {
+    while !bytes.is_empty() {
+        checkpoint()?;
+        match reader.read(bytes) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "repair trailer shortened during validation",
+                )
+                .into());
+            }
+            Ok(count) => bytes = &mut bytes[count..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn consume_payload(
+    reader: &mut impl BufRead,
+    mut remaining: u64,
+    checksum: &mut crc32fast::Hasher,
+    checkpoint: &mut impl FnMut() -> SearchResult<()>,
+) -> SearchResult<()> {
+    while remaining > 0 {
+        checkpoint()?;
+        let bytes = match reader.fill_buf() {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "repair trailer shortened during validation",
+                )
+                .into());
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let count = usize::try_from(remaining.min(bytes.len() as u64))
+            .map_err(|_| trailer_corruption("repair trailer payload overflows usize"))?;
+        checksum.update(&bytes[..count]);
+        reader.consume(count);
+        remaining -= count as u64;
+    }
+    Ok(())
+}
+
 fn visit_repair_trailer(
     bytes: &[u8],
     mut visit_symbol: impl FnMut(u32, &[u8]),
@@ -138,83 +278,10 @@ fn visit_repair_trailer(
         return Err(trailer_corruption("repair trailer crc mismatch"));
     }
 
-    if read_magic(payload, 0)? != REPAIR_TRAILER_MAGIC {
-        return Err(trailer_corruption("invalid repair trailer magic"));
-    }
-
-    let version = read_u16_le(payload, 4)?;
-    let (header, mut cursor) = match version {
-        1 => {
-            let h = RepairTrailerHeader {
-                symbol_size: read_u32_le(payload, 6)?,
-                k_source: read_u32_le(payload, 10)?,
-                source_len: read_u64_le(payload, 14)?,
-                source_crc32: read_u32_le(payload, 22)?,
-                source_xxh3: 0, // V1 has no xxh3
-                repair_symbol_count: read_u32_le(payload, 26)?,
-            };
-            (h, 30)
-        }
-        2 => {
-            if bytes.len() < MIN_TRAILER_BYTES {
-                return Err(trailer_corruption("repair trailer V2 too short"));
-            }
-            let h = RepairTrailerHeader {
-                symbol_size: read_u32_le(payload, 6)?,
-                k_source: read_u32_le(payload, 10)?,
-                source_len: read_u64_le(payload, 14)?,
-                source_crc32: read_u32_le(payload, 22)?,
-                source_xxh3: read_u64_le(payload, 26)?,
-                repair_symbol_count: read_u32_le(payload, 34)?,
-            };
-            (h, 38)
-        }
-        _ => return Err(trailer_corruption("unsupported repair trailer version")),
-    };
-
-    if header.symbol_size == 0 {
-        return Err(trailer_corruption(
-            "repair trailer symbol_size must be greater than zero",
-        ));
-    }
-    if header.k_source == 0 && header.source_len > 0 {
-        return Err(trailer_corruption(
-            "repair trailer k_source must be greater than zero for non-empty payloads",
-        ));
-    }
-
-    // Hostile-count hardening (bd-x7l7): every downstream decode allocation
-    // is driven by the declared counts, so they must prove internally
-    // consistent *before* any allocation happens. `k_source` must tile the
-    // source exactly, and because every repair symbol payload is exactly
-    // `symbol_size` bytes the complete payload size is fully determined by
-    // the header — any deviation means a forged or truncated sidecar.
-    if header.source_len > 0 {
-        let expected_k = header.source_len.div_ceil(u64::from(header.symbol_size));
-        if u64::from(header.k_source) != expected_k {
-            return Err(trailer_corruption(
-                "repair trailer k_source does not tile source_len",
-            ));
-        }
-    }
-    let per_symbol_bytes = u64::from(header.symbol_size)
-        .checked_add(LENGTH_PREFIX_BYTES as u64)
-        .ok_or_else(|| trailer_corruption("repair trailer symbol size overflows"))?;
-    let cursor_bytes = u64::try_from(cursor)
-        .map_err(|_| trailer_corruption("repair trailer cursor overflows u64"))?;
     let payload_bytes = u64::try_from(payload.len())
         .map_err(|_| trailer_corruption("repair trailer payload overflows u64"))?;
-    let expected_payload_len = u64::from(header.repair_symbol_count)
-        .checked_mul(per_symbol_bytes)
-        .and_then(|symbols_bytes| cursor_bytes.checked_add(symbols_bytes))
-        .ok_or_else(|| trailer_corruption("repair trailer declared size overflows"))?;
-    if expected_payload_len != payload_bytes {
-        return Err(trailer_corruption(
-            "repair trailer byte size is inconsistent with declared counts",
-        ));
-    }
-
-    let mut symbol_count = 0_usize;
+    let (header, mut cursor) = parse_trailer_header(payload, payload_bytes)?;
+    let mut symbol_count = 0_u64;
     while cursor < payload.len() {
         if payload.len() - cursor < LENGTH_PREFIX_BYTES {
             return Err(trailer_corruption(
@@ -247,9 +314,94 @@ fn visit_repair_trailer(
         cursor = end;
     }
 
-    let expected = usize::try_from(header.repair_symbol_count)
-        .map_err(|_| trailer_corruption("invalid repair_symbol_count"))?;
-    if symbol_count != expected {
+    validate_symbol_count(header, symbol_count)
+}
+
+fn parse_trailer_header(
+    payload: &[u8],
+    payload_bytes: u64,
+) -> SearchResult<(RepairTrailerHeader, usize)> {
+    if read_magic(payload, 0)? != REPAIR_TRAILER_MAGIC {
+        return Err(trailer_corruption("invalid repair trailer magic"));
+    }
+
+    let version = read_u16_le(payload, 4)?;
+    let (header, cursor) = match version {
+        1 => {
+            let h = RepairTrailerHeader {
+                symbol_size: read_u32_le(payload, 6)?,
+                k_source: read_u32_le(payload, 10)?,
+                source_len: read_u64_le(payload, 14)?,
+                source_crc32: read_u32_le(payload, 22)?,
+                source_xxh3: 0, // V1 has no xxh3
+                repair_symbol_count: read_u32_le(payload, 26)?,
+            };
+            (h, 30)
+        }
+        2 => {
+            if payload_bytes < FIXED_HEADER_BYTES as u64 {
+                return Err(trailer_corruption("repair trailer V2 too short"));
+            }
+            let h = RepairTrailerHeader {
+                symbol_size: read_u32_le(payload, 6)?,
+                k_source: read_u32_le(payload, 10)?,
+                source_len: read_u64_le(payload, 14)?,
+                source_crc32: read_u32_le(payload, 22)?,
+                source_xxh3: read_u64_le(payload, 26)?,
+                repair_symbol_count: read_u32_le(payload, 34)?,
+            };
+            (h, 38)
+        }
+        _ => return Err(trailer_corruption("unsupported repair trailer version")),
+    };
+
+    if header.symbol_size == 0 {
+        return Err(trailer_corruption(
+            "repair trailer symbol_size must be greater than zero",
+        ));
+    }
+    if header.k_source == 0 && header.source_len > 0 {
+        return Err(trailer_corruption(
+            "repair trailer k_source must be greater than zero for non-empty payloads",
+        ));
+    }
+
+    // Hostile-count hardening (bd-x7l7): every downstream decode allocation
+    // is driven by the declared counts, so they must prove internally
+    // consistent *before* any allocation happens. `k_source` must tile the
+    // source exactly, and the aggregate repair payload must match the declared
+    // symbol size/count. Individual record bounds are checked by each walker.
+    if header.source_len > 0 {
+        let expected_k = header.source_len.div_ceil(u64::from(header.symbol_size));
+        if u64::from(header.k_source) != expected_k {
+            return Err(trailer_corruption(
+                "repair trailer k_source does not tile source_len",
+            ));
+        }
+    }
+    let per_symbol_bytes = u64::from(header.symbol_size)
+        .checked_add(LENGTH_PREFIX_BYTES as u64)
+        .ok_or_else(|| trailer_corruption("repair trailer symbol size overflows"))?;
+    let cursor_bytes = u64::try_from(cursor)
+        .map_err(|_| trailer_corruption("repair trailer cursor overflows u64"))?;
+    let expected_payload_len = u64::from(header.repair_symbol_count)
+        .checked_mul(per_symbol_bytes)
+        .and_then(|symbols_bytes| cursor_bytes.checked_add(symbols_bytes))
+        .ok_or_else(|| trailer_corruption("repair trailer declared size overflows"))?;
+    if expected_payload_len != payload_bytes {
+        return Err(trailer_corruption(
+            "repair trailer byte size is inconsistent with declared counts",
+        ));
+    }
+
+    Ok((header, cursor))
+}
+
+fn validate_symbol_count(
+    header: RepairTrailerHeader,
+    symbol_count: u64,
+) -> SearchResult<RepairTrailerHeader> {
+    if symbol_count != u64::from(header.repair_symbol_count) {
         return Err(trailer_corruption(
             "repair_symbol_count does not match payload",
         ));
@@ -315,13 +467,14 @@ fn trailer_corruption(detail: &str) -> SearchError {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Write};
+    use std::io::{self, Read, Write};
 
     use frankensearch_core::SearchError;
 
     use super::{
-        RepairSymbol, RepairTrailerHeader, deserialize_repair_trailer, serialize_repair_trailer,
-        validate_repair_trailer, visit_repair_trailer, write_repair_trailer,
+        RepairSymbol, RepairTrailerHeader, STREAM_BUFFER_BYTES, deserialize_repair_trailer,
+        serialize_repair_trailer, validate_repair_trailer, validate_repair_trailer_reader,
+        visit_repair_trailer, write_repair_trailer,
     };
 
     #[test]
@@ -396,6 +549,218 @@ mod tests {
         }
     }
 
+    fn validate_streamed(bytes: &[u8]) -> frankensearch_core::SearchResult<RepairTrailerHeader> {
+        let mut reader = bytes;
+        validate_repair_trailer_reader(&mut reader, bytes.len() as u64, || Ok(()))
+    }
+
+    #[test]
+    fn streaming_reader_accepts_legacy_and_variable_layouts_through_interrupted_short_reads() {
+        struct ShortReader<'a> {
+            bytes: &'a [u8],
+            chunk: usize,
+            interrupt: bool,
+        }
+
+        impl Read for ShortReader<'_> {
+            fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+                self.interrupt = !self.interrupt;
+                if self.interrupt {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let count = target.len().min(self.chunk).min(self.bytes.len());
+                target[..count].copy_from_slice(&self.bytes[..count]);
+                self.bytes = &self.bytes[count..];
+                Ok(count)
+            }
+        }
+
+        let (header, _, _) = trailer_fixture(2);
+        let uneven = serialize_repair_trailer(
+            &header,
+            &[
+                RepairSymbol {
+                    esi: 11,
+                    data: Vec::new(),
+                },
+                RepairSymbol {
+                    esi: 12,
+                    data: vec![4; 8],
+                },
+            ],
+        )
+        .unwrap();
+        let mut fixtures = vec![trailer_fixture(1).2, trailer_fixture(2).2, uneven];
+        for (symbol_size, source_len, k_source) in [
+            (1, 0, 0),
+            (u32::MAX, u64::from(u32::MAX).pow(2), u32::MAX),
+        ] {
+            fixtures.push(
+                serialize_repair_trailer(
+                    &RepairTrailerHeader {
+                        symbol_size,
+                        k_source,
+                        source_len,
+                        source_crc32: 0,
+                        source_xxh3: 1,
+                        repair_symbol_count: 0,
+                    },
+                    &[],
+                )
+                .unwrap(),
+            );
+        }
+        for bytes in fixtures {
+            let expected = validate_repair_trailer(&bytes).unwrap();
+            for chunk in [1, 3, 7, 31, 64] {
+                let mut reader = ShortReader {
+                    bytes: &bytes,
+                    chunk,
+                    interrupt: false,
+                };
+                assert_eq!(
+                    validate_repair_trailer_reader(&mut reader, bytes.len() as u64, || Ok(()))
+                        .unwrap(),
+                    expected
+                );
+                assert!(reader.bytes.is_empty());
+            }
+        }
+    }
+
+    fn large_trailer_fixture() -> (RepairTrailerHeader, Vec<u8>) {
+        let symbol_size = u32::try_from(STREAM_BUFFER_BYTES * 3 + 17).unwrap();
+        let header = RepairTrailerHeader {
+            symbol_size,
+            k_source: 1,
+            source_len: 1,
+            source_crc32: 3,
+            source_xxh3: 7,
+            repair_symbol_count: 1,
+        };
+        let bytes = serialize_repair_trailer(
+            &header,
+            &[RepairSymbol {
+                esi: 1,
+                data: vec![0xAB; usize::try_from(symbol_size).unwrap()],
+            }],
+        )
+        .unwrap();
+        (header, bytes)
+    }
+
+    struct ObservedReader<'a> {
+        bytes: &'a [u8],
+        consumed: &'a std::cell::Cell<usize>,
+        max_request: usize,
+    }
+
+    impl Read for ObservedReader<'_> {
+        fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+            self.max_request = self.max_request.max(target.len());
+            let count = target.len().min(self.bytes.len());
+            target[..count].copy_from_slice(&self.bytes[..count]);
+            self.bytes = &self.bytes[count..];
+            self.consumed.set(self.consumed.get() + count);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn streaming_reader_bounds_reads_and_checks_large_symbol_tails() {
+        let (header, mut bytes) = large_trailer_fixture();
+        let consumed = std::cell::Cell::new(0);
+        let mut reader = ObservedReader {
+            bytes: &bytes,
+            consumed: &consumed,
+            max_request: 0,
+        };
+        assert_eq!(
+            validate_repair_trailer_reader(&mut reader, bytes.len() as u64, || Ok(())).unwrap(),
+            header
+        );
+        assert_eq!(consumed.get(), bytes.len());
+        assert!(reader.max_request <= STREAM_BUFFER_BYTES);
+
+        let tail = bytes.len() - 5;
+        bytes[tail] ^= 1;
+        assert_matching_validation_error(&bytes, "crc mismatch");
+    }
+
+    #[test]
+    fn streaming_reader_checkpoints_cancel_before_consuming_the_payload() {
+        let (_, bytes) = large_trailer_fixture();
+        let consumed = std::cell::Cell::new(0);
+        let mut reader = ObservedReader {
+            bytes: &bytes,
+            consumed: &consumed,
+            max_request: 0,
+        };
+        let error = validate_repair_trailer_reader(&mut reader, bytes.len() as u64, || {
+            if consumed.get() >= STREAM_BUFFER_BYTES {
+                return Err(SearchError::Cancelled {
+                    phase: "repair-witness".to_owned(),
+                    reason: "injected cancellation".to_owned(),
+                });
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(error, SearchError::Cancelled { .. }));
+        assert_eq!(consumed.get(), STREAM_BUFFER_BYTES);
+        assert!(!reader.bytes.is_empty());
+    }
+
+    #[test]
+    fn streaming_reader_rejects_length_changes_and_propagates_io_failures() {
+        struct FailingReader<'a> {
+            bytes: &'a [u8],
+            remaining: usize,
+        }
+
+        impl Read for FailingReader<'_> {
+            fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+                if self.remaining == 0 {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected"));
+                }
+                let count = target.len().min(self.remaining).min(self.bytes.len());
+                target[..count].copy_from_slice(&self.bytes[..count]);
+                self.bytes = &self.bytes[count..];
+                self.remaining -= count;
+                Ok(count)
+            }
+        }
+
+        let (_, _, bytes) = trailer_fixture(2);
+        for remaining in [0, 7, 38, 48, 62, 65] {
+            let error = validate_repair_trailer_reader(
+                &mut FailingReader {
+                    bytes: &bytes,
+                    remaining,
+                },
+                bytes.len() as u64,
+                || Ok(()),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                SearchError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied
+            ));
+        }
+        let len = bytes.len() as u64;
+        let mut appended = bytes.clone();
+        appended.push(0);
+        let error =
+            validate_repair_trailer_reader(&mut appended.as_slice(), len, || Ok(())).unwrap_err();
+        assert!(error.to_string().contains("exceeds admitted length"));
+        let error = validate_repair_trailer_reader(&mut bytes.as_slice(), len + 1, || Ok(()))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SearchError::Io(error) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+    }
+
     fn refresh_trailer_crc(bytes: &mut [u8]) {
         let payload_len = bytes.len() - 4;
         let checksum = crc32fast::hash(&bytes[..payload_len]);
@@ -433,6 +798,8 @@ mod tests {
 
     fn assert_matching_validation_error(bytes: &[u8], expected_detail: &str) {
         let borrowed = validate_repair_trailer(bytes).expect_err("validation must reject");
+        let streamed = validate_streamed(bytes).expect_err("stream validation must reject");
+        assert_eq!(streamed.to_string(), borrowed.to_string());
         let owned = deserialize_repair_trailer(bytes).expect_err("deserialization must reject");
         match (borrowed, owned) {
             (
