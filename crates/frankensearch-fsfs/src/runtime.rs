@@ -3376,6 +3376,16 @@ const FSFS_VECTOR_GENERATION_FILES: [(&str, &str); 2] = [
 /// Every writer handle on the file must be dropped first: the protector takes
 /// the reader side of the FSVI map lock.
 fn protect_vector_generations(index_root: &Path, reason: &str) -> Vec<String> {
+    protect_vector_generations_except(index_root, reason, &[])
+}
+
+/// Skip only tiers whose candidate bytes and copied repair symbols were
+/// authenticated by the retained-generation build guard.
+fn protect_vector_generations_except(
+    index_root: &Path,
+    reason: &str,
+    authenticated_tiers: &[&str],
+) -> Vec<String> {
     let mut reason_codes = Vec::new();
     let protector = match fsfs_fsvi_protector() {
         Ok(protector) => protector,
@@ -3386,6 +3396,9 @@ fn protect_vector_generations(index_root: &Path, reason: &str) -> Vec<String> {
         }
     };
     for (tier, rel) in FSFS_VECTOR_GENERATION_FILES {
+        if authenticated_tiers.contains(&rel) {
+            continue;
+        }
         let path = index_root.join(rel);
         if !path.exists() {
             continue;

@@ -3349,7 +3349,7 @@ mod retained_delete_tests {
     }
 
     #[test]
-    fn mutation_defers_both_sidecars_and_restores_only_an_unchanged_tier() {
+    fn mutation_reuses_unchanged_symbols_without_encoding_under_a_writer_lock() {
         run_test_with_cx(|cx| async move {
             let parent = tempfile::tempdir().unwrap();
             let (runtime, _, root, predecessor) = fixture(&cx, parent.path(), false).await;
@@ -3390,7 +3390,8 @@ mod retained_delete_tests {
             let mut changed = fs::read(&quality).unwrap();
             changed[0] ^= 1;
             fs::write(&quality, changed).unwrap();
-            // Force real, nonblocking protection failures on both tiers.
+            // Encoding either tier would fail on its real nonblocking map
+            // lock. Only the changed tier needs the encoder now.
             let writers = [&fast, &quality].map(|path| {
                 let file = fs::OpenOptions::new()
                     .read(true)
@@ -3405,24 +3406,151 @@ mod retained_delete_tests {
                 .unwrap();
             let _build = build.protect(&cx, "test", &mut sentinel).unwrap();
             drop(writers);
-            for (tier, _) in FSFS_VECTOR_GENERATION_FILES {
-                assert!(
-                    sentinel
-                        .reason_codes
-                        .contains(&format!("vector.durability.protect_failed.{tier}"))
-                );
-            }
+            assert!(
+                !sentinel
+                    .reason_codes
+                    .contains(&"vector.durability.protect_failed.fast".to_owned())
+            );
+            assert!(
+                sentinel
+                    .reason_codes
+                    .contains(&"vector.durability.protect_failed.quality".to_owned())
+            );
             assert_eq!(
                 fsfs_fsvi_protector().unwrap().verify(&fast).unwrap(),
                 FsviVerifyResult::Intact
             );
             assert!(!FsviProtector::sidecar_path(&quality).exists());
+            let fast_sidecar = FsviProtector::sidecar_path(Path::new(FSFS_VECTOR_INDEX_FILE));
+            assert_eq!(
+                fs::read(FsviProtector::sidecar_path(&fast)).unwrap(),
+                before[&fast_sidecar]
+            );
             assert_eq!(file_bytes(predecessor.path()), before);
         });
     }
 
     #[test]
-    fn mutation_refuses_damaged_repair_symbols_during_fallback() {
+    fn mutation_reuse_hints_do_not_authorize_changed_vector_symbols() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let (runtime, _, root, predecessor) = fixture(&cx, parent.path(), false).await;
+            let before = file_bytes(predecessor.path());
+            let store = CompleteGenerationStore::open(&cx, &root).unwrap();
+            let mut build = retained_reuse::ReprotectingBuild::copy(
+                &cx,
+                &runtime,
+                &store,
+                store.begin(&cx).unwrap(),
+                None,
+            )
+            .unwrap();
+            let quality = build.path().join(FSFS_VECTOR_QUALITY_INDEX_FILE);
+            let original_length = fs::metadata(&quality).unwrap().len();
+            {
+                let mut index = FsfsRuntime::open_vector_index_for_mutation(&quality).unwrap();
+                let id = index.doc_id_at(0).unwrap().to_owned();
+                index.append(&id, &[0.0, 1.0, 0.0]).unwrap();
+                index.compact().unwrap();
+            }
+            assert_eq!(fs::metadata(&quality).unwrap().len(), original_length);
+            assert_ne!(
+                fs::read(&quality).unwrap(),
+                before[Path::new(FSFS_VECTOR_QUALITY_INDEX_FILE)]
+            );
+            // A false-positive metadata hint must still perform the full
+            // candidate digest check before it may inherit repair symbols.
+            build
+                .refresh_copy_hint_for_test(FSFS_VECTOR_QUALITY_INDEX_FILE)
+                .unwrap();
+            let mut sentinel = FsfsRuntime::read_index_sentinel(build.path())
+                .unwrap()
+                .unwrap();
+            let build = build.protect(&cx, "test", &mut sentinel).unwrap();
+            for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
+                assert_eq!(
+                    fsfs_fsvi_protector()
+                        .unwrap()
+                        .verify(&build.path().join(relative))
+                        .unwrap(),
+                    FsviVerifyResult::Intact
+                );
+            }
+            let quality_sidecar =
+                FsviProtector::sidecar_path(Path::new(FSFS_VECTOR_QUALITY_INDEX_FILE));
+            assert_ne!(
+                fs::read(build.path().join(&quality_sidecar)).unwrap(),
+                before[&quality_sidecar]
+            );
+            assert!(
+                !sentinel
+                    .reason_codes
+                    .iter()
+                    .any(|code| code.starts_with("vector.durability.protect_failed."))
+            );
+            assert_eq!(file_bytes(predecessor.path()), before);
+        });
+    }
+
+    #[test]
+    fn mutation_encodes_tiers_without_sealed_predecessor_symbols() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let (runtime, _, root, predecessor) = fixture(&cx, parent.path(), false).await;
+            let before = file_bytes(predecessor.path());
+            let store = CompleteGenerationStore::open(&cx, &root).unwrap();
+            let unprotected = store.begin(&cx).unwrap();
+            retained_reuse::copy_selected_generation(&cx, &runtime, &store, unprotected.path())
+                .unwrap();
+            for (tier, relative) in FSFS_VECTOR_GENERATION_FILES {
+                fs::rename(
+                    FsviProtector::sidecar_path(&unprotected.path().join(relative)),
+                    parent.path().join(format!("saved-{tier}.fec")),
+                )
+                .unwrap();
+            }
+            let GenerationPublication::Durable(unprotected) = unprotected
+                .publish(&cx, |_, path| {
+                    FsfsRuntime::validate_search_generation_at_root(path, SearchExecutionMode::Full)
+                })
+                .unwrap()
+            else {
+                panic!("unprotected fixture publication must be durable");
+            };
+            let build = retained_reuse::ReprotectingBuild::copy(
+                &cx,
+                &runtime,
+                &store,
+                store.begin(&cx).unwrap(),
+                None,
+            )
+            .unwrap();
+            let mut sentinel = FsfsRuntime::read_index_sentinel(build.path())
+                .unwrap()
+                .unwrap();
+            let build = build.protect(&cx, "test", &mut sentinel).unwrap();
+            for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
+                assert_eq!(
+                    fsfs_fsvi_protector()
+                        .unwrap()
+                        .verify(&build.path().join(relative))
+                        .unwrap(),
+                    FsviVerifyResult::Intact
+                );
+                assert!(!FsviProtector::sidecar_path(&unprotected.path().join(relative)).exists());
+            }
+            assert!(
+                !sentinel
+                    .reason_codes
+                    .iter()
+                    .any(|code| code.starts_with("vector.durability.protect_failed."))
+            );
+            assert_eq!(file_bytes(predecessor.path()), before);
+        });
+    }
+
+    #[test]
+    fn mutation_refuses_damaged_repair_symbols_before_publication() {
         run_test_with_cx(|cx| async move {
             let parent = tempfile::tempdir().unwrap();
             let (runtime, _, root, predecessor) = fixture(&cx, parent.path(), false).await;
@@ -3440,18 +3568,18 @@ mod retained_delete_tests {
             let mut bytes = fs::read(&sidecar).unwrap();
             bytes[0] ^= 1;
             fs::write(sidecar, bytes).unwrap();
-            let writer = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(build.path().join(FSFS_VECTOR_INDEX_FILE))
-                .unwrap();
-            writer.try_lock().unwrap();
+            let selected =
+                fs::read(root.join(crate::generation_store::COMPLETE_GENERATION_POINTER)).unwrap();
             let mut sentinel = FsfsRuntime::read_index_sentinel(build.path())
                 .unwrap()
                 .unwrap();
             assert!(matches!(build.protect(&cx, "test", &mut sentinel),
                 Err(SearchError::InvalidConfig { reason, .. })
                 if reason.contains("differs from its sealed inventory")));
+            assert_eq!(
+                fs::read(root.join(crate::generation_store::COMPLETE_GENERATION_POINTER)).unwrap(),
+                selected
+            );
         });
     }
 

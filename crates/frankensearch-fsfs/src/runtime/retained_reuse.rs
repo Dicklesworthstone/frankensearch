@@ -1337,12 +1337,47 @@ fn copy_selected_except(
     Ok(predecessor)
 }
 
-/// A mutation which will regenerate vector repair symbols. Keep the build
-/// private until protection has run, so a caller cannot seal the partial copy.
+/// A cheap hint that a private vector copy has not been rewritten. This only
+/// schedules a full digest comparison; matching metadata never authorizes
+/// repair-symbol reuse by itself, including on coarse-timestamp filesystems.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopiedVectorHint {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    modified_seconds: i64,
+    modified_nanos: i64,
+    changed_seconds: i64,
+    changed_nanos: i64,
+}
+
+#[cfg(unix)]
+impl CopiedVectorHint {
+    fn of(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            bytes: metadata.len(),
+            modified_seconds: metadata.mtime(),
+            modified_nanos: metadata.mtime_nsec(),
+            changed_seconds: metadata.ctime(),
+            changed_nanos: metadata.ctime_nsec(),
+        }
+    }
+}
+
+/// A mutation which will regenerate or authenticate vector repair symbols.
+/// Keep the build private until protection has run, so a caller cannot seal
+/// the partial copy.
 pub(super) struct ReprotectingBuild<'a> {
     build: GenerationBuild,
     store: &'a CompleteGenerationStore,
     predecessor: PublishedGeneration,
+    #[cfg(unix)]
+    copied_vectors: BTreeMap<&'static str, CopiedVectorHint>,
 }
 
 impl<'a> ReprotectingBuild<'a> {
@@ -1357,10 +1392,27 @@ impl<'a> ReprotectingBuild<'a> {
             .map(|(_, tier)| super::FsviProtector::sidecar_path(&build.path().join(tier)));
         let predecessor =
             copy_selected_except(cx, runtime, store, build.path(), &deferred, membership)?;
+        #[cfg(unix)]
+        let copied_vectors = {
+            let mut hints = BTreeMap::new();
+            for (_, relative) in super::FSFS_VECTOR_GENERATION_FILES {
+                retained_search_checkpoint(cx)?;
+                match open_regular(&build.path().join(relative)) {
+                    Ok(file) => {
+                        hints.insert(relative, CopiedVectorHint::of(&file.metadata()?));
+                    }
+                    Err(SearchError::Io(error)) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            hints
+        };
         Ok(Self {
             build,
             store,
             predecessor,
+            #[cfg(unix)]
+            copied_vectors,
         })
     }
 
@@ -1372,6 +1424,32 @@ impl<'a> ReprotectingBuild<'a> {
         &self.predecessor
     }
 
+    fn may_be_unchanged(&self, relative: &str, metadata: &fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            self.copied_vectors
+                .get(relative)
+                .is_some_and(|hint| *hint == CopiedVectorHint::of(metadata))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (relative, metadata);
+            false
+        }
+    }
+
+    /// Simulate colliding metadata without making it an integrity authority.
+    #[cfg(all(test, unix, not(feature = "embedded-models")))]
+    pub(super) fn refresh_copy_hint_for_test(
+        &mut self,
+        relative: &'static str,
+    ) -> SearchResult<()> {
+        let file = open_regular(&self.path().join(relative))?;
+        self.copied_vectors
+            .insert(relative, CopiedVectorHint::of(&file.metadata()?));
+        Ok(())
+    }
+
     pub(super) fn protect(
         self,
         cx: &Cx,
@@ -1379,43 +1457,68 @@ impl<'a> ReprotectingBuild<'a> {
         sentinel: &mut super::IndexSentinel,
     ) -> SearchResult<GenerationBuild> {
         retained_search_checkpoint(cx)?;
-        let failures = super::protect_vector_generations(self.path(), reason);
+        // Unchanged tiers already have authenticated repair symbols. Reuse
+        // those before invoking the encoder, rather than re-encoding the whole
+        // file after a no-op compaction or an unrelated membership change.
+        // Rewritten tiers skip this pre-hash, avoiding an extra full read on
+        // ordinary same-size updates. Hints are only a scheduling decision.
+        let reused = self.restore_missing_sidecars(cx, true)?;
+        let failures = super::protect_vector_generations_except(self.path(), reason, &reused);
         if !failures.is_empty() {
-            self.restore_missing_sidecars(cx)?;
+            self.restore_missing_sidecars(cx, false)?;
             for code in failures {
                 if !sentinel.reason_codes.contains(&code) {
                     sentinel.reason_codes.push(code);
                 }
             }
         }
+        retained_search_checkpoint(cx)?;
         Ok(self.build)
     }
 
     /// Protection is best effort. A no-op compaction can leave a tier intact.
     /// Only that exact sealed tier may inherit its original repair symbols:
     /// repairing a changed tier with old symbols could undo a deletion.
-    fn restore_missing_sidecars(&self, cx: &Cx) -> SearchResult<()> {
+    fn restore_missing_sidecars(
+        &self,
+        cx: &Cx,
+        require_copy_hint: bool,
+    ) -> SearchResult<Vec<&'static str>> {
+        let mut candidates = Vec::new();
+        for (_, relative) in super::FSFS_VECTOR_GENERATION_FILES {
+            retained_search_checkpoint(cx)?;
+            let tier = self.path().join(relative);
+            if !super::complete_cli::complete_entry_exists(&tier)? {
+                continue;
+            }
+            let file = open_regular(&tier)?;
+            let metadata = file.metadata()?;
+            if !require_copy_hint || self.may_be_unchanged(relative, &metadata) {
+                candidates.push((relative, file, metadata.len()));
+            }
+        }
+        if candidates.is_empty() {
+            // The usual upsert rewrites both tiers. Do not even parse another
+            // copy of the sealed inventory when no tier could reuse symbols.
+            return Ok(Vec::new());
+        }
         let sealed = self.predecessor.sealed_artifacts()?;
         let mut restored = CopyStats::default();
         let mut batch = CopyBatch::new(&mut restored);
-        for (_, relative) in super::FSFS_VECTOR_GENERATION_FILES {
+        let mut reused = Vec::new();
+        for (relative, file, candidate_bytes) in candidates {
             retained_search_checkpoint(cx)?;
             let Some((bytes, digest)) = sealed.get(relative) else {
                 continue;
             };
             let sidecar = super::FsviProtector::sidecar_path(Path::new(relative));
             let target = self.path().join(&sidecar);
-            let tier = self.path().join(relative);
             if !sidecar
                 .to_str()
                 .is_some_and(|path| sealed.contains_key(path))
                 || super::complete_cli::complete_entry_exists(&target)?
-                || !super::complete_cli::complete_entry_exists(&tier)?
+                || candidate_bytes != *bytes
             {
-                continue;
-            }
-            let file = open_regular(&tier)?;
-            if file.metadata()?.len() != *bytes {
                 continue;
             }
             let hash = stream_artifact(cx, &file, None, *bytes, &mut vec![0; 64 * 1024])?;
@@ -1423,6 +1526,7 @@ impl<'a> ReprotectingBuild<'a> {
                 continue;
             }
             batch.copy_file(cx, &self.predecessor.path().join(sidecar), &target)?;
+            reused.push(relative);
             if let Some(parent) = target.parent() {
                 File::open(parent)?.sync_all()?;
             }
@@ -1431,7 +1535,8 @@ impl<'a> ReprotectingBuild<'a> {
         if restored.files != 0 {
             restored.confirm(cx, self.store, &self.predecessor, self.path())?;
         }
-        Ok(())
+        retained_search_checkpoint(cx)?;
+        Ok(reused)
     }
 }
 
