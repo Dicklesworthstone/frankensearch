@@ -394,7 +394,7 @@ fn rerank_options_require_explicit_local_model_and_accept_every_query_tier() {
     }
     assert!(query::Rerank::new(Arc::new(Scorer::default()), 0).is_err());
     assert!(query::Rerank::new(Arc::new(Scorer::default()), 1001).is_err());
-    #[cfg(not(any(feature = "native", feature = "rerank")))]
+    #[cfg(not(any(feature = "native", feature = "rerank", feature = "native-runtime")))]
     assert!(
         matches!(query::Rerank::load(&Cx::for_testing(), Path::new("absent"), 2, None),
         Err(error) if error.to_string().contains("not compiled"))

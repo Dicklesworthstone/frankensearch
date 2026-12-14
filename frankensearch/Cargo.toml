@@ -50,6 +50,9 @@ hybrid = ["semantic", "lexical"]
 # Explicit native-quality executable/library profile; does not enable ONNX.
 # Features are additive: adding hybrid/full/fastembed still links those backends.
 hybrid-native = ["model2vec", "quill", "native"]
+# Host-owned inference and change feeds. Does not activate the fast model,
+# the ambient parallel encoder, a file watcher or an ONNX runtime.
+native-runtime = ["quill", "dep:frankensearch-rerank", "frankensearch-rerank/native-runtime", "frankensearch-fusion/rerank"]
 persistent = ["hybrid", "storage"]
 durable = ["persistent", "durability"]
 full = ["durable", "rerank", "ann", "download", "graph", "api"]

@@ -87,7 +87,12 @@ pub struct Rerank {
 }
 
 impl Rerank {
-    #[cfg(any(feature = "native", feature = "rerank", test))]
+    #[cfg(any(
+        feature = "native",
+        feature = "rerank",
+        feature = "native-runtime",
+        test
+    ))]
     pub(super) fn new(model: Arc<dyn Reranker>, window: usize) -> Result<Self> {
         if window == 0 || window > 1_000 {
             return Err(bad("rerank window must be between 1 and 1000"));
@@ -105,7 +110,7 @@ impl Rerank {
             phase: "native_cli.rerank.load".to_owned(),
             reason: "reranker loading cancelled".to_owned(),
         })?;
-        #[cfg(any(feature = "native", feature = "rerank"))]
+        #[cfg(any(feature = "native", feature = "rerank", feature = "native-runtime"))]
         {
             let pool =
                 pool.ok_or_else(|| bad("native reranking requires the caller's blocking pool"))?;
@@ -116,7 +121,7 @@ impl Rerank {
             })?;
             Self::new(Arc::new(model), window)
         }
-        #[cfg(not(any(feature = "native", feature = "rerank")))]
+        #[cfg(not(any(feature = "native", feature = "rerank", feature = "native-runtime")))]
         {
             let _ = (directory, window, pool);
             Err(bad(

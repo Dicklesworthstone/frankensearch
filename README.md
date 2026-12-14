@@ -820,7 +820,19 @@ does not accept `--index-dir` or source/discovery flags.
 
 To switch the models of an intact native authority, install the intended
 models and set `indexing.fast_model` and `indexing.quality_model` for its
-existing tiers. Authorize the change explicitly with the current receipt:
+existing tiers. To preview the change, run
+
+```bash
+fsfs doctor --authority-receipt ./current.json --authority-check-models --no-fast-only --format json
+```
+
+This offline check compares every installed producer with its retained input
+contract without embedding the corpus. If migration is possible, the response
+includes `data.model_check.argv_template`. Replace its three path placeholders
+and keep `--authority-migration-sha256` to reject a change of authority or
+model between inspection and execution. Ordinary doctor skips model loading.
+
+You can also authorize the installed models directly with the current receipt.
 
 ```bash
 fsfs index --migrate-model --authority-receipt ./current.json \
@@ -1360,6 +1372,33 @@ Important implications:
 
 This is useful if you need to embed search inside existing non-Tokio runtimes or
 strictly controlled execution environments.
+
+### Native inference from a change feed
+
+For a host with its own change log and CPU pool, enable `native-runtime` with
+default features disabled. This selects Quill, native MiniLM embeddings and
+MS MARCO reranking without ONNX, a file watcher or a FrankenTorch session.
+Rayon remains a transitive dependency. The two drivers run their kernels on
+the host worker. Use `with_blocking_pool` on both drivers and pass the same
+pool to the builder and the live index. A runtime producer has a distinct
+identity, so moving an existing index to it requires explicit migration.
+
+Start a `NativeLiveHybridIndex` at the offset of a complete source snapshot.
+Pass a finite page of `Result<NativeChange, SearchError>` values to
+`NativeChangeBatch::collect` and call `apply_changes` with the exact
+predecessor, a fresh directory and a new nonce. Offsets must be consecutive.
+An upsert replaces every source field. For repeated IDs the last edit wins.
+The returned snapshot's generation sequence is the last consumed offset.
+The host owns durable checkpointing. Keep the prior files while older readers
+are pinned, and persist the successor before acknowledging durable delivery.
+
+The [consumer test](frankensearch/tests/native_runtime_feed.rs) applies a
+delete and insertion, checks a replay refusal, compares both model heads
+with fixed references, then reranks the updated documents on one worker.
+Set `MINILM_FIXTURE_DIR` to the registered native MiniLM F32 bundle and
+`FRANKENSEARCH_RERANK_MODEL_DIR` to the registered MS MARCO safetensors
+and tokenizer directory. Run `bash scripts/check_native_runtime.sh` from
+the checkout. No models are downloaded by the test.
 
 ## Design Principles
 

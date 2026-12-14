@@ -223,7 +223,7 @@ pub use frankensearch_lexical as lexical_tantivy;
 /// Native Quill lexical backend.
 pub use frankensearch_quill as quill;
 
-#[cfg(any(feature = "native", feature = "rerank"))]
+#[cfg(any(feature = "native", feature = "rerank", feature = "native-runtime"))]
 /// Native cross-encoder reranking and optional `FastEmbed` backend.
 pub use frankensearch_rerank as rerank;
 
@@ -375,8 +375,9 @@ pub use frankensearch_fusion::{
     FederatedFusion, FederatedHit, FederatedResponse, FederatedSearcher, FederatedShardError,
     GenerationActivationV1, GenerationCandidateV1, GenerationPublicationErrorV1,
     GenerationPublicationResultV1, GenerationPublisherV1, GenerationReconciliationResultV1,
-    NoopDaemonClient, PinnedDaemonVerifierV1, RrfConfig, SearchExecutionMode, SyncLexicalSearch, SyncSearchIterator,
-    SyncTwoTierSearcher, TwoTierSearcher, blend_two_tier, candidate_count, rrf_fuse,
+    NoopDaemonClient, PinnedDaemonVerifierV1, RrfConfig, SearchExecutionMode, SyncLexicalSearch,
+    SyncSearchIterator, SyncTwoTierSearcher, TwoTierSearcher, blend_two_tier, candidate_count,
+    rrf_fuse,
 };
 
 #[cfg(feature = "graph")]
@@ -419,14 +420,8 @@ pub use frankensearch_fusion::QuillSyncLexicalSearch;
 
 // ─── Feature-gated reranker re-exports ──────────────────────────────────────
 
-#[cfg(any(feature = "native", feature = "rerank"))]
-pub use frankensearch_rerank::rerank_step;
-
-#[cfg(any(feature = "native", feature = "rerank"))]
-pub use frankensearch_rerank::NativeReranker;
-
-#[cfg(any(feature = "native", feature = "rerank"))]
-pub use frankensearch_rerank::{NativeEmbedder, NativeEmbeddingModel};
+#[cfg(any(feature = "native", feature = "rerank", feature = "native-runtime"))]
+pub use frankensearch_rerank::{NativeEmbedder, NativeEmbeddingModel, NativeReranker, rerank_step};
 
 #[cfg(feature = "fastembed-reranker")]
 pub use frankensearch_rerank::FastEmbedReranker;
@@ -626,7 +621,7 @@ mod tests {
         });
     }
 
-    #[cfg(any(feature = "native", feature = "rerank"))]
+    #[cfg(any(feature = "native", feature = "rerank", feature = "native-runtime"))]
     #[test]
     fn native_facade_loaders_reject_missing_models() {
         let dir = tempfile::tempdir().expect("empty model directory");

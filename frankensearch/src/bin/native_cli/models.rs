@@ -35,7 +35,7 @@ impl QualityBackend {
         }
     }
 
-    #[cfg(any(feature = "native", feature = "rerank"))]
+    #[cfg(any(feature = "native", feature = "rerank", feature = "native-runtime"))]
     fn native_profile(self) -> Option<frankensearch::NativeEmbeddingModel> {
         use frankensearch::NativeEmbeddingModel;
         match self {
@@ -108,7 +108,11 @@ impl QualityOptions {
             }
             QualityBackend::Onnx => {}
             _ => {
-                if !cfg!(any(feature = "native", feature = "rerank")) {
+                if !cfg!(any(
+                    feature = "native",
+                    feature = "rerank",
+                    feature = "native-runtime"
+                )) {
                     return Err(bad(
                         "native quality is not compiled in; build with --features hybrid-native",
                     ));
@@ -200,7 +204,7 @@ fn load_quality(
         return EmbedderStack::auto_detect_quality_with_options(root, &policy)?
             .ok_or_else(|| bad("the required local ONNX quality model is unavailable; no native or hash substitution is permitted"));
     }
-    #[cfg(any(feature = "native", feature = "rerank"))]
+    #[cfg(any(feature = "native", feature = "rerank", feature = "native-runtime"))]
     {
         let profile = backend
             .native_profile()
@@ -214,7 +218,7 @@ fn load_quality(
             frankensearch::NativeEmbedder::load_model(directory, profile)?.with_blocking_pool(pool);
         Ok(Arc::new(model))
     }
-    #[cfg(not(any(feature = "native", feature = "rerank")))]
+    #[cfg(not(any(feature = "native", feature = "rerank", feature = "native-runtime")))]
     {
         let _ = (options, pool);
         Err(bad(
@@ -363,7 +367,11 @@ mod tests {
         let error = load(&Cx::for_testing(), Some(root.path()), true, &options, None)
             .err()
             .expect("no native pool or feature");
-        let expected = if cfg!(any(feature = "native", feature = "rerank")) {
+        let expected = if cfg!(any(
+            feature = "native",
+            feature = "rerank",
+            feature = "native-runtime"
+        )) {
             "blocking pool"
         } else {
             "not compiled in"
@@ -421,7 +429,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(feature = "native", feature = "rerank"))]
+    #[cfg(any(feature = "native", feature = "rerank", feature = "native-runtime"))]
     #[test]
     fn native_backend_variants_select_their_exact_registered_constructors() {
         use frankensearch::NativeEmbeddingModel;
@@ -444,7 +452,7 @@ mod tests {
 #[cfg(all(
     test,
     feature = "model2vec",
-    any(feature = "native", feature = "rerank")
+    any(feature = "native", feature = "rerank", feature = "native-runtime")
 ))]
 mod real_model_tests {
     use super::super::{Options, Selection, execute, filter, query, serve};
