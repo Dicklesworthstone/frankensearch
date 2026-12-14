@@ -64,8 +64,8 @@ use frankensearch_index::VectorIndex;
 use frankensearch_quill::{
     BlueGreenEngine, CURRENT_FILE_NAME, CurrentPointer, DEFAULT_SCHEMA, FSLX_FORMAT_VERSION,
     KeeperError, KeeperSnapshot, QuillConfig, QuillIndex, QuillIndexError, QuillSearchIndex,
-    ResolvedCurrent, SegmentStats, SegmentStatsProvider, SnippetConfig, publish_current,
-    resolve_current,
+    QuillSearchSession, ResolvedCurrent, SegmentStats, SegmentStatsProvider, SnippetConfig,
+    publish_current, resolve_current,
 };
 use frankensearch_storage::{
     ClaimOutcome, ClaimedEmbeddingWrite, EmbeddingVectorSink, IngestRequest, IngestResult,
@@ -17153,6 +17153,7 @@ impl FsfsRuntime {
                             reranker.as_deref(),
                             &plan.rerank_stage,
                             &resources.index_root,
+                            resources.lexical_index.as_ref(),
                             &normalized_query,
                             fused_refined,
                         )
@@ -26226,12 +26227,14 @@ impl FsfsRuntime {
     /// with `query.stage.rerank.timeout`; cancellation propagates. Running
     /// blocking work retains its owner until it finishes, without publishing
     /// late scores.
+    #[allow(clippy::too_many_arguments)]
     async fn apply_rerank_stage(
         &self,
         cx: &Cx,
         reranker: Option<&dyn Reranker>,
         stage: &StageDirective,
         index_root: &Path,
+        lexical: Option<&QuillSearchIndex>,
         query: &str,
         fused: Vec<FusedCandidate>,
     ) -> SearchResult<RerankStageOutcome> {
@@ -26271,7 +26274,7 @@ impl FsfsRuntime {
         let score_result = with_cancellation(cx, "rerank", async {
             let work = async {
                 let documents = self
-                    .rerank_documents(cx, index_root, query, &fused[..depth])
+                    .rerank_documents(cx, index_root, lexical, query, &fused[..depth])
                     .await?;
                 if documents.is_empty() {
                     return Ok(None);
@@ -26443,6 +26446,7 @@ impl FsfsRuntime {
         &self,
         cx: &Cx,
         index_root: &Path,
+        lexical: Option<&QuillSearchIndex>,
         query: &str,
         candidates: &[FusedCandidate],
     ) -> SearchResult<Vec<RerankDocument>> {
@@ -26463,18 +26467,29 @@ impl FsfsRuntime {
             Err(error) if error.kind() == ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         };
-        let layout = Self::resolve_lexical_engine(index_root)?;
-        let indexed_lexical = match (layout.engine(), layout.engine_dir()) {
-            (Some(BlueGreenEngine::Quill), Some(path)) => {
-                Some(QuillSearchIndex::open(cx, path, self.quill_search_config(index_root)).await?)
+        // Reuse the reader that supplied this query's lexical evidence. Pin
+        // once before handing work to the host so identity lookup, body reads
+        // and passage selection cannot observe different publications.
+        let indexed_lexical = if let Some(index) = lexical {
+            Some(index.pin_search(cx)?)
+        } else {
+            let layout = Self::resolve_lexical_engine(index_root)?;
+            match (layout.engine(), layout.engine_dir()) {
+                (Some(BlueGreenEngine::Quill), Some(path)) => {
+                    let index =
+                        QuillSearchIndex::open(cx, path, self.quill_search_config(index_root))
+                            .await?;
+                    Some(index.pin_search(cx)?)
+                }
+                _ if retained_generation => {
+                    return Err(SearchError::RerankFailed {
+                        model: FSFS_RERANKER_MODEL_ID.to_owned(),
+                        source: "retained generation has no Quill stored content for reranking"
+                            .into(),
+                    });
+                }
+                _ => None,
             }
-            _ if retained_generation => {
-                return Err(SearchError::RerankFailed {
-                    model: FSFS_RERANKER_MODEL_ID.to_owned(),
-                    source: "retained generation has no Quill stored content for reranking".into(),
-                });
-            }
-            _ => None,
         };
         let worker_cx = cx.clone();
         #[cfg(feature = "rerank")]
@@ -27838,6 +27853,7 @@ impl FsfsRuntime {
                 reranker.as_deref(),
                 &rerank_stage,
                 &resources.index_root,
+                resources.lexical_index.as_ref(),
                 &normalized_query,
                 fused,
             )
@@ -31865,6 +31881,14 @@ fn read_indexed_document_text(
     index: &QuillSearchIndex,
     doc_id: &str,
 ) -> SearchResult<String> {
+    read_pinned_indexed_document_text(cx, &index.pin_search(cx)?, doc_id)
+}
+
+fn read_pinned_indexed_document_text(
+    cx: &Cx,
+    index: &QuillSearchSession,
+    doc_id: &str,
+) -> SearchResult<String> {
     let unavailable = |reason: &str| SearchError::RerankFailed {
         model: FSFS_RERANKER_MODEL_ID.to_owned(),
         source: format!("indexed rerank document {doc_id:?}: {reason}").into(),
@@ -31891,7 +31915,7 @@ fn read_indexed_document_text(
         ));
     }
     let bytes = index
-        .stored_field_value(field_id("content")?, hit.global_docid)?
+        .stored_field_value_bounded(field_id("content")?, hit.global_docid, usize::MAX)?
         .ok_or_else(|| unavailable("canonical stored body is unavailable"))?;
     let text = String::from_utf8(bytes)
         .map_err(|_| unavailable("canonical stored body is not valid UTF-8"))?;
@@ -31903,11 +31927,11 @@ fn read_indexed_document_text(
 
 fn read_indexed_rerank_document_text(
     cx: &Cx,
-    index: &QuillSearchIndex,
+    index: &QuillSearchSession,
     doc_id: &str,
     query: &str,
 ) -> SearchResult<String> {
-    let text = read_indexed_document_text(cx, index, doc_id)?;
+    let text = read_pinned_indexed_document_text(cx, index, doc_id)?;
     // Small bodies already fit the model input. Preserve their punctuation
     // and full text, including fenced code that embedding canonicalization
     // would have collapsed. Empty queries deterministically use the prefix.
@@ -48447,6 +48471,7 @@ mod tests {
                     Some(retained.as_ref()),
                     &stage,
                     temp.path(),
+                    None,
                     "recover network",
                     rerank_deadline_documents(temp.path()),
                 )
@@ -48521,7 +48546,13 @@ mod tests {
                             .unwrap()
                             .with_blocking_pool(scheduler.blocking_handle().unwrap());
                         let documents = available
-                            .rerank_documents(&cx, temp.path(), "recover network", &scored.fused)
+                            .rerank_documents(
+                                &cx,
+                                temp.path(),
+                                None,
+                                "recover network",
+                                &scored.fused,
+                            )
                             .await
                             .unwrap();
                         let changed = frankensearch_core::Reranker::rerank(
@@ -48716,8 +48747,29 @@ mod tests {
                 in_both_sources: false,
             };
             let ordered = [candidate(originals[1].0), candidate(originals[0].0)];
+            let lexical_path = generation.path().join("lexical");
+            let admitted = QuillSearchIndex::open(&cx, &lexical_path, QuillConfig::default())
+                .await
+                .unwrap();
+            // Keep the admitted mappings intact while making a fresh engine
+            // open impossible. No pinned segment is modified in place.
+            let parked = temp.path().join("admitted-lexical");
+            fs::rename(&lexical_path, &parked).unwrap();
+            let unavailable = runtime
+                .rerank_documents(&cx, generation.path(), None, "retry recovery", &ordered)
+                .await
+                .expect_err(
+                    "a sealed generation without lexical resources cannot read live sources",
+                );
+            assert!(matches!(unavailable, SearchError::RerankFailed { .. }));
             let documents = runtime
-                .rerank_documents(&cx, generation.path(), "retry recovery", &ordered)
+                .rerank_documents(
+                    &cx,
+                    generation.path(),
+                    Some(&admitted),
+                    "retry recovery",
+                    &ordered,
+                )
                 .await
                 .expect("hydrate reranking from sealed lexical bodies");
             assert_eq!(documents.len(), 2);
@@ -48725,10 +48777,42 @@ mod tests {
                 assert_eq!(actual.doc_id, expected.0);
                 assert_eq!(actual.text, expected.1);
             }
+            // A different engine at the original pathname must not change
+            // membership, bodies or query passages for this admitted reader.
+            let replacement_path = temp.path().join("replacement-lexical");
+            let replacement = create_test_quill(&cx, &replacement_path).await;
+            for name in [
+                originals[0].0,
+                originals[1].0,
+                "deep.pdf",
+                "live-only.md",
+                "empty-body.md",
+            ] {
+                replacement
+                    .index_document(
+                        &cx,
+                        &IndexableDocument::new(name, "Replacement body from another publication."),
+                    )
+                    .await
+                    .unwrap();
+            }
+            replacement.commit(&cx).await.unwrap();
+            drop(replacement);
+            fs::rename(&replacement_path, &lexical_path).unwrap();
+            let fresh = runtime
+                .rerank_documents(&cx, generation.path(), None, "retry recovery", &ordered)
+                .await
+                .unwrap();
+            assert!(
+                fresh.iter().all(|document| {
+                    document.text == "Replacement body from another publication."
+                })
+            );
             let deep_documents = runtime
                 .rerank_documents(
                     &cx,
                     generation.path(),
+                    Some(&admitted),
                     "recovery backoff jitter",
                     &[candidate("deep.pdf")],
                 )
@@ -48748,6 +48832,7 @@ mod tests {
                     .rerank_documents(
                         &cx,
                         generation.path(),
+                        Some(&admitted),
                         "retry recovery",
                         &[candidate(missing)],
                     )
@@ -48755,6 +48840,22 @@ mod tests {
                     .expect_err("missing retained body must never fall back to live text");
                 assert!(matches!(error, SearchError::RerankFailed { .. }), "{error}");
             }
+            let cancelled = Cx::for_request();
+            cancelled.cancel_fast(asupersync::CancelKind::User);
+            assert!(matches!(
+                runtime
+                    .rerank_documents(
+                        &cancelled,
+                        generation.path(),
+                        Some(&admitted),
+                        "retry recovery",
+                        &ordered,
+                    )
+                    .await,
+                Err(SearchError::Cancelled { .. }),
+            ));
+            fs::rename(&lexical_path, &replacement_path).unwrap();
+            fs::rename(&parked, &lexical_path).unwrap();
             assert_eq!(store.active(&cx).unwrap(), Some(generation));
         });
     }
@@ -48902,12 +49003,17 @@ mod tests {
                 timeout_ms: 10_000,
                 reason_code: "query.stage.rerank.enabled",
             };
+            let admitted =
+                QuillSearchIndex::open(&cx, index_root.join("lexical"), QuillConfig::default())
+                    .await
+                    .unwrap();
             let outcome = runtime
                 .apply_rerank_stage(
                     &cx,
                     Some(&reranker),
                     &stage,
                     &index_root,
+                    Some(&admitted),
                     "recovery backoff jitter",
                     vec![candidate("short.md"), candidate("deep.pdf")],
                 )
@@ -48982,6 +49088,7 @@ mod tests {
                     Some(model.as_ref()),
                     &stage,
                     temp.path(),
+                    None,
                     "How do I recover from a network failure?",
                     fused.clone(),
                 )
@@ -49029,6 +49136,7 @@ mod tests {
                     Some(model.as_ref()),
                     &stage,
                     temp.path(),
+                    None,
                     "recover network",
                     fused,
                 )
@@ -49085,6 +49193,7 @@ mod tests {
                     Some(model.as_ref()),
                     &stage,
                     temp.path(),
+                    None,
                     "How do I recover from a network failure?",
                     fused.clone(),
                 ));
@@ -49130,6 +49239,7 @@ mod tests {
                         Some(model.as_ref()),
                         &stage,
                         temp.path(),
+                        None,
                         "How do I recover from a network failure?",
                         fused.clone(),
                     )
@@ -49167,6 +49277,7 @@ mod tests {
                     Some(model.as_ref()),
                     &stage,
                     temp.path(),
+                    None,
                     "How do I recover from a network failure?",
                     fused,
                 )
@@ -49272,6 +49383,7 @@ mod tests {
                         Some(model.as_ref()),
                         &stage,
                         temp.path(),
+                        None,
                         "How do I recover from a network failure?",
                         delayed.clone(),
                     )
@@ -49313,6 +49425,7 @@ mod tests {
                         Some(model.as_ref()),
                         &stage,
                         temp.path(),
+                        None,
                         "How do I recover from a network failure?",
                         fused,
                     )
@@ -49688,6 +49801,7 @@ mod tests {
                         Some(&provider),
                         &stage,
                         temp.path(),
+                        None,
                         "recover failed requests",
                         fused.clone(),
                     )
@@ -49743,6 +49857,7 @@ mod tests {
                         Some(&provider),
                         &stage,
                         temp.path(),
+                        None,
                         "retry",
                         candidates.clone(),
                     )
@@ -49780,6 +49895,7 @@ mod tests {
                         Some(&provider),
                         &stage,
                         temp.path(),
+                        None,
                         "recover failed requests",
                         fused.clone(),
                     )
@@ -49840,6 +49956,7 @@ mod tests {
                         Some(&provider),
                         &stage,
                         temp.path(),
+                        None,
                         "recover failed requests",
                         fused,
                     )
