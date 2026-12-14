@@ -80,6 +80,29 @@ pub fn serialize_repair_trailer(
 pub fn deserialize_repair_trailer(
     bytes: &[u8],
 ) -> SearchResult<(RepairTrailerHeader, Vec<RepairSymbol>)> {
+    let mut symbols = Vec::new();
+    let header = visit_repair_trailer(bytes, |esi, data| {
+        symbols.push(RepairSymbol {
+            esi,
+            data: data.to_vec(),
+        });
+    })?;
+    Ok((header, symbols))
+}
+
+/// Validate the complete trailer without allocating or copying symbol payloads.
+///
+/// Witness checks need only the header, but must still reject every malformed
+/// layout that the owning deserializer rejects. Both use the same borrowed
+/// walker; only deserialization materializes `RepairSymbol` values.
+pub(crate) fn validate_repair_trailer(bytes: &[u8]) -> SearchResult<RepairTrailerHeader> {
+    visit_repair_trailer(bytes, |_, _| {})
+}
+
+fn visit_repair_trailer(
+    bytes: &[u8],
+    mut visit_symbol: impl FnMut(u32, &[u8]),
+) -> SearchResult<RepairTrailerHeader> {
     // Check for minimum V1 length (30 + 4 = 34 bytes)
     // V2 length is 38 + 4 = 42 bytes
     if bytes.len() < 34 {
@@ -174,7 +197,7 @@ pub fn deserialize_repair_trailer(
         ));
     }
 
-    let mut symbols = Vec::new();
+    let mut symbol_count = 0_usize;
     while cursor < payload.len() {
         if payload.len() - cursor < LENGTH_PREFIX_BYTES {
             return Err(trailer_corruption(
@@ -202,22 +225,20 @@ pub fn deserialize_repair_trailer(
             ));
         }
 
-        symbols.push(RepairSymbol {
-            esi,
-            data: payload[cursor..end].to_vec(),
-        });
+        visit_symbol(esi, &payload[cursor..end]);
+        symbol_count += 1;
         cursor = end;
     }
 
     let expected = usize::try_from(header.repair_symbol_count)
         .map_err(|_| trailer_corruption("invalid repair_symbol_count"))?;
-    if symbols.len() != expected {
+    if symbol_count != expected {
         return Err(trailer_corruption(
             "repair_symbol_count does not match payload",
         ));
     }
 
-    Ok((header, symbols))
+    Ok(header)
 }
 
 fn read_magic(bytes: &[u8], offset: usize) -> SearchResult<[u8; 4]> {
@@ -279,7 +300,212 @@ fn trailer_corruption(detail: &str) -> SearchError {
 mod tests {
     use super::{
         RepairSymbol, RepairTrailerHeader, deserialize_repair_trailer, serialize_repair_trailer,
+        validate_repair_trailer, visit_repair_trailer,
     };
+
+    fn refresh_trailer_crc(bytes: &mut [u8]) {
+        let payload_len = bytes.len() - 4;
+        let checksum = crc32fast::hash(&bytes[..payload_len]);
+        bytes[payload_len..].copy_from_slice(&checksum.to_le_bytes());
+    }
+
+    fn trailer_fixture(version: u16) -> (RepairTrailerHeader, Vec<RepairSymbol>, Vec<u8>) {
+        let mut header = RepairTrailerHeader {
+            symbol_size: 4,
+            k_source: 2,
+            source_len: 7,
+            source_crc32: 0xABCD_EF01,
+            source_xxh3: 0x0123_4567_89AB_CDEF,
+            repair_symbol_count: 2,
+        };
+        let symbols = vec![
+            RepairSymbol {
+                esi: 11,
+                data: vec![1, 2, 3, 0],
+            },
+            RepairSymbol {
+                esi: 12,
+                data: vec![4, 5, 6, 7],
+            },
+        ];
+        let mut encoded = serialize_repair_trailer(&header, &symbols).unwrap();
+        if version == 1 {
+            encoded[4..6].copy_from_slice(&version.to_le_bytes());
+            encoded.drain(26..34);
+            refresh_trailer_crc(&mut encoded);
+            header.source_xxh3 = 0;
+        }
+        (header, symbols, encoded)
+    }
+
+    fn assert_matching_validation_error(bytes: &[u8], expected_detail: &str) {
+        let borrowed = validate_repair_trailer(bytes).expect_err("validation must reject");
+        let owned = deserialize_repair_trailer(bytes).expect_err("deserialization must reject");
+        match (borrowed, owned) {
+            (
+                frankensearch_core::SearchError::IndexCorrupted {
+                    path: borrowed_path,
+                    detail: borrowed_detail,
+                },
+                frankensearch_core::SearchError::IndexCorrupted {
+                    path: owned_path,
+                    detail: owned_detail,
+                },
+            ) => {
+                assert_eq!(borrowed_path, owned_path);
+                assert_eq!(borrowed_detail, owned_detail);
+                assert!(
+                    borrowed_detail.contains(expected_detail),
+                    "expected {expected_detail:?}, got {borrowed_detail:?}"
+                );
+            }
+            (borrowed, owned) => panic!("unexpected errors: {borrowed:?}, {owned:?}"),
+        }
+    }
+
+    #[test]
+    fn borrowed_trailer_walk_visits_original_payload_slices() {
+        for version in [1, 2] {
+            let (header, symbols, encoded) = trailer_fixture(version);
+            let mut cursor = if version == 1 { 30 } else { 38 };
+            let mut visited = 0;
+            let checked = visit_repair_trailer(&encoded, |esi, data| {
+                let expected = &symbols[visited];
+                assert_eq!(esi, expected.esi);
+                assert_eq!(data, expected.data.as_slice());
+                let end = cursor + 8 + data.len();
+                assert!(
+                    std::ptr::eq(data, &encoded[cursor + 8..end]),
+                    "validation must borrow the serialized payload, not copy it"
+                );
+                cursor = end;
+                visited += 1;
+            })
+            .unwrap();
+            assert_eq!(checked, header);
+            assert_eq!(visited, symbols.len());
+            assert_eq!(validate_repair_trailer(&encoded).unwrap(), header);
+            assert_eq!(
+                deserialize_repair_trailer(&encoded).unwrap(),
+                (header, symbols)
+            );
+        }
+    }
+
+    #[test]
+    fn borrowed_trailer_validation_preserves_corruption_errors() {
+        for version in [1, 2] {
+            let (_, _, encoded) = trailer_fixture(version);
+            let header_len = if version == 1 { 30 } else { 38 };
+            let count_offset = header_len - 4;
+            for (offset, value, detail) in [
+                (6, 0, "symbol_size"),
+                (10, 0, "k_source"),
+                (10, 1, "does not tile"),
+                (10, u32::MAX, "does not tile"),
+                (count_offset, 1, "byte size"),
+                (count_offset, u32::MAX, "byte size"),
+                (header_len + 4, u32::MAX, "repair symbol"),
+                (header_len + 4, 15, "length prefix"),
+                (header_len + 4, 16, "repair_symbol_count"),
+                (header_len + 16, 0, "length prefix"),
+                (header_len + 16, 5, "past trailer"),
+            ] {
+                let mut malformed = encoded.clone();
+                malformed[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                refresh_trailer_crc(&mut malformed);
+                assert_matching_validation_error(&malformed, detail);
+            }
+            let mut bad_magic = encoded.clone();
+            bad_magic[0] ^= 1;
+            refresh_trailer_crc(&mut bad_magic);
+            assert_matching_validation_error(&bad_magic, "magic");
+
+            let mut future = encoded.clone();
+            future[4..6].copy_from_slice(&99_u16.to_le_bytes());
+            refresh_trailer_crc(&mut future);
+            assert_matching_validation_error(&future, "version");
+
+            let mut huge_source = encoded.clone();
+            huge_source[14..22].copy_from_slice(&u64::MAX.to_le_bytes());
+            refresh_trailer_crc(&mut huge_source);
+            assert_matching_validation_error(&huge_source, "does not tile");
+
+            let mut bad_crc = encoded;
+            bad_crc[header_len + 8] ^= 1;
+            assert_matching_validation_error(&bad_crc, "crc mismatch");
+        }
+    }
+
+    #[test]
+    fn borrowed_trailer_validation_checks_every_truncation_boundary() {
+        for version in [1, 2] {
+            let (_, _, encoded) = trailer_fixture(version);
+            for end in 0..encoded.len() {
+                assert_matching_validation_error(&encoded[..end], "");
+            }
+            // Recompute the checksum so truncation cannot hide behind a CRC
+            // failure: header, length-prefix and payload admission still run.
+            for end in 0..encoded.len() - 4 {
+                let mut truncated = encoded[..end].to_vec();
+                let checksum = crc32fast::hash(&truncated);
+                truncated.extend_from_slice(&checksum.to_le_bytes());
+                assert_matching_validation_error(&truncated, "");
+            }
+            let mut trailing = encoded[..encoded.len() - 4].to_vec();
+            trailing.extend_from_slice(&[0; 5]);
+            refresh_trailer_crc(&mut trailing);
+            assert_matching_validation_error(&trailing, "byte size");
+        }
+    }
+
+    #[test]
+    fn borrowed_trailer_validation_accepts_empty_and_large_source_boundaries() {
+        for (symbol_size, source_len, k_source) in [
+            (1, 0, 0),
+            (4, 7, 2),
+            (u32::MAX, u64::from(u32::MAX).pow(2), u32::MAX),
+        ] {
+            let header = RepairTrailerHeader {
+                symbol_size,
+                k_source,
+                source_len,
+                source_crc32: 0,
+                source_xxh3: 1,
+                repair_symbol_count: 0,
+            };
+            let encoded = serialize_repair_trailer(&header, &[]).unwrap();
+            assert_eq!(validate_repair_trailer(&encoded).unwrap(), header);
+            assert_eq!(
+                deserialize_repair_trailer(&encoded).unwrap(),
+                (header, Vec::new())
+            );
+        }
+    }
+
+    #[test]
+    fn borrowed_trailer_validation_preserves_variable_length_layouts() {
+        let (header, _, _) = trailer_fixture(2);
+        let symbols = vec![
+            RepairSymbol {
+                esi: 11,
+                data: Vec::new(),
+            },
+            RepairSymbol {
+                esi: 12,
+                data: vec![4; 8],
+            },
+        ];
+        // Existing admission constrains the aggregate declared byte size and
+        // every prefix's bounds/count. Keep its treatment of uneven payload
+        // lengths identical in the validation and recovery paths.
+        let encoded = serialize_repair_trailer(&header, &symbols).unwrap();
+        assert_eq!(validate_repair_trailer(&encoded).unwrap(), header);
+        assert_eq!(
+            deserialize_repair_trailer(&encoded).unwrap(),
+            (header, symbols)
+        );
+    }
 
     #[test]
     fn trailer_roundtrip() {

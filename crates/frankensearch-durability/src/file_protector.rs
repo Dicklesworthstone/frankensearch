@@ -17,6 +17,7 @@ use crate::config::DurabilityConfig;
 use crate::metrics::{DurabilityMetrics, DurabilityMetricsSnapshot};
 use crate::repair_trailer::{
     RepairSymbol, RepairTrailerHeader, deserialize_repair_trailer, serialize_repair_trailer,
+    validate_repair_trailer,
 };
 
 /// Result produced after writing a durability sidecar.
@@ -569,15 +570,15 @@ impl FileProtector {
     /// This method deliberately makes no claim about any filesystem path: the
     /// caller must have computed `witness` from the current immutable source.
     /// A mismatch is never authority to repair or overwrite that source,
-    /// because the sidecar itself may be stale.
+    /// because the sidecar itself may be stale. The complete trailer is
+    /// validated without making a second owned copy of its repair symbols.
     pub fn sidecar_matches_witness(
         &self,
         sidecar_path: &Path,
         witness: FileSourceWitness,
     ) -> SearchResult<bool> {
         let trailer_bytes = self.read_sidecar_bounded(sidecar_path)?;
-        let decoded = deserialize_repair_trailer(&trailer_bytes)?;
-        let header = &decoded.0;
+        let header = validate_repair_trailer(&trailer_bytes)?;
 
         // A zero hash identifies legacy V1 trailers and is not a trustworthy
         // full-file witness, even if a caller also supplies zero.
@@ -1938,6 +1939,46 @@ mod tests {
                 .expect("verify current path")
                 .healthy
         );
+    }
+
+    #[test]
+    fn sidecar_witness_rejects_malformed_payload_with_matching_header() {
+        let protector =
+            FileProtector::new(Arc::new(MockRepairCodec), test_config()).expect("protector");
+        let path = temp_path("source-witness-symbol-layout");
+        let payload = vec![19_u8; 700];
+        std::fs::write(&path, &payload).expect("write payload");
+        let witness = FileSourceWitness::from_bytes(&payload);
+        let protected = protector.protect_file(&path).expect("protect source");
+        let trailer = std::fs::read(&protected.sidecar_path).expect("read sidecar");
+        let metrics = protector.metrics_snapshot();
+        assert!(
+            protector
+                .sidecar_matches_witness(&protected.sidecar_path, witness)
+                .expect("intact trailer matches")
+        );
+
+        for symbol_len in [0, u32::MAX] {
+            let mut malformed = trailer.clone();
+            // Leave the full-file hash, source length and declared symbol
+            // count intact. A fresh CRC must not hide invalid symbol framing.
+            malformed[42..46].copy_from_slice(&symbol_len.to_le_bytes());
+            let payload_len = malformed.len() - 4;
+            let checksum = crc32fast::hash(&malformed[..payload_len]);
+            malformed[payload_len..].copy_from_slice(&checksum.to_le_bytes());
+            std::fs::write(&protected.sidecar_path, &malformed).expect("write malformed sidecar");
+
+            assert!(matches!(
+                protector.sidecar_matches_witness(&protected.sidecar_path, witness),
+                Err(frankensearch_core::SearchError::IndexCorrupted { .. })
+            ));
+            assert_eq!(std::fs::read(&path).expect("read source"), payload);
+            assert_eq!(
+                std::fs::read(&protected.sidecar_path).expect("read sidecar"),
+                malformed
+            );
+            assert_eq!(protector.metrics_snapshot(), metrics);
+        }
     }
 
     #[test]
