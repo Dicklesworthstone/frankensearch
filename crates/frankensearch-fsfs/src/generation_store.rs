@@ -14,7 +14,8 @@
 //! This is a cooperative, trusted-directory protocol, not protection against a
 //! hostile process replacing directory ancestors or mutating files outside the
 //! publication-lease protocol. Synchronous filesystem work belongs on a caller's
-//! blocking lane. No new runtime or detached worker is created here.
+//! blocking lane. Parallel reads join before returning; no new runtime or
+//! detached task is created here.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -23,14 +24,15 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use asupersync::Cx;
 use frankensearch_core::{
     GenerationAuthorityErrorV1, GenerationRootSecurityProfileV1, SearchError, SearchResult,
 };
 use frankensearch_storage::ContentHasher;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1640,9 +1642,9 @@ fn inventory_at(
 }
 
 /// Run bounded read-only work, returning values (or the first failure) in walk
-/// order. Only the calling task polls its `Cx`: Rayon workers receive a narrow
-/// stop check, never another task's context or cancellation acknowledgement.
-/// The in-place scope joins every worker before returning, including on cancel.
+/// order. Joined Rayon workers are subwork of the calling task and share its
+/// `Cx` checkpoints, including the checks between read chunks. The parallel
+/// iterator joins every worker before returning, including on cancel or panic.
 fn map_inventory_files<T: Send>(
     cx: &Cx,
     paths: &[InventoryFile],
@@ -1652,94 +1654,59 @@ fn map_inventory_files<T: Send>(
     let total_bytes = paths
         .iter()
         .fold(0_u64, |total, file| total.saturating_add(file.bytes));
-    // Do not occupy a Rayon worker while waiting for work on its own pool.
-    // Small bundles also avoid initializing the global pool in a one-shot CLI.
-    let parallel = paths.len() > 1
-        && total_bytes >= MIN_PARALLEL_INVENTORY_BYTES
-        && rayon::current_thread_index().is_none();
-    let workers = if parallel {
+    // Small bundles avoid initializing the global pool in a one-shot CLI.
+    let workers = if paths.len() > 1 && total_bytes >= MIN_PARALLEL_INVENTORY_BYTES {
         rayon::current_num_threads()
             .min(MAX_INVENTORY_WORKERS)
             .min(paths.len())
     } else {
         1
     };
+    let check = || checkpoint(cx);
     if workers < 2 {
-        let check = || checkpoint(cx);
-        let result = paths
+        let values = paths
             .iter()
             .map(|file| {
                 check()?;
                 map(file, &check)
             })
-            .collect();
+            .collect::<SearchResult<Vec<_>>>()?;
         check()?;
-        return result;
+        return Ok(values);
     }
 
-    let stopped = AtomicBool::new(false);
     let next = AtomicUsize::new(0);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let mut results = rayon::in_place_scope(|scope| {
-        for _ in 0..workers {
-            let sender = sender.clone();
-            let (stopped, next, map) = (&stopped, &next, &map);
-            scope.spawn(move |_| {
-                let check = || {
-                    if stopped.load(Ordering::Acquire) {
-                        Err(SearchError::Cancelled {
-                            phase: "fsfs.complete_generation".to_owned(),
-                            reason: "generation inventory cancelled".to_owned(),
-                        })
-                    } else {
-                        Ok(())
-                    }
+    // A joined iterator can run inside an existing Rayon pool without blocking
+    // a worker on a supervisor channel. Keep at most `workers` files open while
+    // dynamically balancing differently sized artifacts across those slots.
+    let batches: Vec<_> = (0..workers)
+        .into_par_iter()
+        .map(|_| {
+            let mut completed = Vec::new();
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(file) = paths.get(index) else {
+                    break;
                 };
-                let mut completed = Vec::new();
-                while !stopped.load(Ordering::Acquire) {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(file) = paths.get(index) else {
-                        break;
-                    };
-                    completed.push((index, map(file, &check)));
+                let result = check().and_then(|()| map(file, &check));
+                let cancelled = matches!(&result, Err(SearchError::Cancelled { .. }));
+                completed.push((index, result));
+                if cancelled {
+                    break;
                 }
-                // A disconnected supervisor is already unwinding. The scope
-                // still joins this job; no result or worker escapes its owner.
-                let _ = sender.send(completed);
-            });
-        }
-        drop(sender);
-
-        let mut cancellation = None;
-        let mut completed = Vec::with_capacity(paths.len());
-        let mut remaining = workers;
-        while remaining > 0 {
-            if cancellation.is_none()
-                && let Err(error) = checkpoint(cx)
-            {
-                stopped.store(true, Ordering::Release);
-                cancellation = Some(error);
             }
-            match receiver.recv_timeout(Duration::from_millis(10)) {
-                Ok(batch) => {
-                    completed.extend(batch);
-                    remaining -= 1;
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                // A worker panicked. Let the scope join it and propagate the
-                // panic rather than waiting forever for its completion batch.
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        if let Some(error) = cancellation {
-            Err(error)
-        } else {
-            checkpoint(cx)?;
-            Ok(completed)
-        }
-    })?;
+            completed
+        })
+        .collect();
+    let mut results: Vec<_> = batches.into_iter().flatten().collect();
     results.sort_unstable_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
+    // A later cancellation must not hide an earlier artifact's read failure.
+    let values = results
+        .into_iter()
+        .map(|(_, result)| result)
+        .collect::<SearchResult<Vec<_>>>()?;
+    check()?;
+    Ok(values)
 }
 
 #[cfg(all(test, unix))]
@@ -2415,6 +2382,9 @@ fn invalid(path: &Path, detail: &str) -> SearchError {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
     use super::*;
     use asupersync::test_utils::run_test_with_cx;
 
@@ -3146,6 +3116,114 @@ mod tests {
                 0,
                 "all workers were joined"
             );
+        });
+    }
+
+    #[test]
+    fn inventory_inside_a_rayon_pool_verifies_files_concurrently() {
+        run_test_with_cx(|cx| async move {
+            for threads in [2, 4] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let paths = inventory_work_items(8);
+                let entered = std::sync::Mutex::new(0);
+                let ready = std::sync::Condvar::new();
+                let values = pool
+                    .install(|| {
+                        map_inventory_files(&cx, &paths, |file, check| {
+                            check()?;
+                            if matches!(file.relative.as_str(), "artifact-0" | "artifact-1") {
+                                let mut count = entered.lock().unwrap();
+                                *count += 1;
+                                ready.notify_all();
+                                let (count, _) = ready
+                                    .wait_timeout_while(count, Duration::from_secs(5), |count| {
+                                        *count < 2
+                                    })
+                                    .unwrap();
+                                assert_eq!(
+                                    *count, 2,
+                                    "a second file must start before the first finishes"
+                                );
+                            }
+                            Ok(file.relative.clone())
+                        })
+                    })
+                    .unwrap();
+                assert_eq!(
+                    values,
+                    paths
+                        .iter()
+                        .map(|file| file.relative.clone())
+                        .collect::<Vec<_>>()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn inventory_read_failure_precedes_late_cancellation() {
+        run_test_with_cx(|cx| async move {
+            for (threads, bytes) in [
+                (4, 0),
+                (1, MIN_PARALLEL_INVENTORY_BYTES),
+                (4, MIN_PARALLEL_INVENTORY_BYTES),
+            ] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let mut paths = inventory_work_items(4);
+                for file in &mut paths {
+                    file.bytes = bytes;
+                }
+                let result = pool.install(|| {
+                    map_inventory_files::<()>(&cx, &paths, |file, check| {
+                        check()?;
+                        if file.relative == "artifact-0" {
+                            let failure = invalid(&file.path, "earliest verification failure");
+                            cx.set_cancel_requested(true);
+                            return Err(failure);
+                        }
+                        Ok(())
+                    })
+                });
+                cx.set_cancel_requested(false);
+                assert!(matches!(result,
+                    Err(SearchError::IndexCorrupted { path, detail })
+                        if path == paths[0].path && detail == "earliest verification failure"));
+            }
+        });
+    }
+
+    #[test]
+    fn inventory_success_still_checks_cancellation_after_joining() {
+        run_test_with_cx(|cx| async move {
+            for threads in [1, 4] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let paths = inventory_work_items(4);
+                let completed = AtomicUsize::new(0);
+                let result = pool.install(|| {
+                    map_inventory_files(&cx, &paths, |_, check| {
+                        check()?;
+                        if completed.fetch_add(1, Ordering::Relaxed) + 1 == paths.len() {
+                            cx.set_cancel_requested(true);
+                        }
+                        Ok(())
+                    })
+                });
+                let expected = checkpoint(&cx).unwrap_err().to_string();
+                cx.set_cancel_requested(false);
+                assert_eq!(completed.load(Ordering::Relaxed), paths.len());
+                let error = result.unwrap_err();
+                assert!(matches!(error, SearchError::Cancelled { .. }));
+                assert_eq!(error.to_string(), expected);
+            }
         });
     }
 
