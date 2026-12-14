@@ -1,8 +1,9 @@
 //! Recover one atomic change page using the engine-neutral durability codec.
 //!
 //! A sender supplies a trusted receipt separately from the lossy symbol stream.
-//! The SHA-256 commitment binds the entire ordered page, predecessor and
-//! successor. It detects substitution but does not authenticate the sender.
+//! The version-2 SHA-256 commitment binds the entire ordered page, source offsets,
+//! and both artifact identities independently. It detects substitution but does
+//! not authenticate the sender. Version-1 receipts are not reinterpreted.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -31,6 +32,8 @@ pub struct NativeChangeReceipt {
     version: u32,
     predecessor: ArtifactGenerationIdentityV1,
     successor: ArtifactGenerationIdentityV1,
+    after: u64,
+    through: u64,
     source_len: u64,
     symbol_size: u32,
     source_symbols: u32,
@@ -48,23 +51,17 @@ impl NativeChangeBatch {
     /// Retain the receipt and distribute source and repair symbols separately.
     ///
     /// # Errors
-    /// Refuses an incorrect predecessor, invalid nonce, cancellation or
+    /// Refuses an invalid/non-newer artifact identity, reused nonce, cancellation or
     /// an encoded page larger than the codec's configured block budget.
     pub fn protect(
         &self,
         cx: &Cx,
         codec: &CodecFacade,
         predecessor: ArtifactGenerationIdentityV1,
-        nonce: [u8; 16],
+        successor: ArtifactGenerationIdentityV1,
     ) -> SearchResult<(NativeChangeReceipt, EncodedPayload)> {
         checkpoint(cx, "native_ann.feed.protect")?;
-        predecessor.validate()?;
-        if predecessor.sequence != self.after || nonce == predecessor.nonce {
-            return Err(refused(
-                "the page needs its exact predecessor and a fresh nonce",
-            ));
-        }
-        let successor = ArtifactGenerationIdentityV1::new(self.through, nonce)?;
+        Self::validate_successor(predecessor, successor)?;
         let mut bytes = Vec::new();
         for event in &self.events {
             checkpoint(cx, "native_ann.feed.serialize")?;
@@ -81,9 +78,11 @@ impl NativeChangeBatch {
         let encoded = codec.encode(&bytes)?;
         checkpoint(cx, "native_ann.feed.encoded")?;
         let mut receipt = NativeChangeReceipt {
-            version: 1,
+            version: 2,
             predecessor,
             successor,
+            after: self.after,
+            through: self.through,
             source_len: encoded.source_len,
             symbol_size: encoded.symbol_size,
             source_symbols: encoded.k_source,
@@ -110,13 +109,27 @@ impl NativeChangeReceipt {
         self.successor
     }
 
+    /// Source offset immediately before this page, independent of artifact sequence.
+    #[must_use]
+    pub const fn after(&self) -> u64 {
+        self.after
+    }
+
+    /// Source checkpoint established only after the complete page is installed.
+    #[must_use]
+    pub const fn through(&self) -> u64 {
+        self.through
+    }
+
     fn digest(&self, bytes: &[u8]) -> [u8; 32] {
         let mut hash = Sha256::new();
-        hash.update(b"frankensearch.native-change-page.v1");
+        hash.update(b"frankensearch.native-change-page.v2");
         for id in [self.predecessor, self.successor] {
             hash.update(id.sequence.to_be_bytes());
             hash.update(id.nonce);
         }
+        hash.update(self.after.to_be_bytes());
+        hash.update(self.through.to_be_bytes());
         hash.update(self.source_len.to_be_bytes());
         hash.update(self.symbol_size.to_be_bytes());
         hash.update(self.source_symbols.to_be_bytes());
@@ -126,15 +139,10 @@ impl NativeChangeReceipt {
     }
 
     fn validate(&self, codec: &CodecFacade, limits: NativeChangeLimits) -> SearchResult<()> {
-        self.predecessor.validate()?;
-        self.successor.validate()?;
-        let span = self
-            .successor
-            .sequence
-            .saturating_sub(self.predecessor.sequence);
+        NativeChangeBatch::validate_successor(self.predecessor, self.successor)?;
+        let span = self.through.saturating_sub(self.after);
         let config = codec.config();
-        if self.version != 1
-            || self.predecessor.nonce == self.successor.nonce
+        if self.version != 2
             || span == 0
             || span > u64::try_from(limits.max_events).unwrap_or(u64::MAX)
             || self.symbol_size != config.symbol_size
@@ -211,8 +219,8 @@ impl NativeChangeReceipt {
         let events = data
             .split(|&byte| byte == b'\n')
             .map(|line| serde_json::from_slice(line).map_err(|_| refused("invalid source event")));
-        let page = NativeChangeBatch::collect(cx, self.predecessor.sequence, events, limits)?;
-        if page.through() != self.successor.sequence {
+        let page = NativeChangeBatch::collect(cx, self.after, events, limits)?;
+        if page.through() != self.through {
             return Err(refused("incomplete source page"));
         }
         Ok(page)
@@ -259,21 +267,17 @@ impl NativeChangeReceipt {
         limits: NativeChangeLimits,
         pool: BlockingPoolHandle,
     ) -> SearchResult<NativeHybridCandidate> {
-        if live.snapshot(cx).await?.generation() != self.predecessor {
-            return Err(refused("source generation changed before repair"));
+        let base = live.snapshot(cx).await?;
+        if base.generation() != self.predecessor || base.source_offset() != Some(self.after) {
+            return Err(refused(
+                "artifact generation or source checkpoint changed before repair",
+            ));
         }
         let page = self
             .recover_on_pool(cx, codec, symbols, limits, pool.clone())
             .await?;
-        Box::pin(live.prepare_changes(
-            cx,
-            self.predecessor,
-            directory,
-            self.successor.nonce,
-            page,
-            pool,
-        ))
-        .await
+        Box::pin(live.prepare_changes(cx, self.predecessor, directory, self.successor, page, pool))
+            .await
     }
 
     /// Reconstruct, build and install this page on one ordinary live cohort.
@@ -325,8 +329,11 @@ impl NativeChangeReceipt {
         max_documents_per_shard: usize,
         pool: BlockingPoolHandle,
     ) -> SearchResult<NativeShardedCandidate> {
-        if live.snapshot(cx).await?.generation() != self.predecessor {
-            return Err(refused("source generation changed before repair"));
+        let base = live.snapshot(cx).await?;
+        if base.generation() != self.predecessor || base.source_offset() != Some(self.after) {
+            return Err(refused(
+                "artifact generation or source checkpoint changed before repair",
+            ));
         }
         if max_documents_per_shard == 0 {
             return Err(refused("partition size must be positive"));
@@ -338,7 +345,7 @@ impl NativeChangeReceipt {
             cx,
             self.predecessor,
             directory,
-            self.successor.nonce,
+            self.successor,
             page,
             max_documents_per_shard,
             pool,
@@ -376,5 +383,90 @@ impl NativeChangeReceipt {
         ))
         .await?;
         live.install(cx, &candidate).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use frankensearch_durability::{DefaultSymbolCodec, DurabilityConfig, DurabilityMetrics};
+
+    use super::super::NativeChange;
+    use super::*;
+
+    #[test]
+    fn receipt_binds_independent_source_offsets_and_artifact_identities() {
+        let cx = Cx::for_testing();
+        let codec = CodecFacade::new(
+            Arc::new(DefaultSymbolCodec),
+            DurabilityConfig {
+                symbol_size: 256,
+                ..Default::default()
+            },
+            Arc::new(DurabilityMetrics::default()),
+        )
+        .unwrap();
+        let limits = NativeChangeLimits {
+            max_events: 1,
+            ..Default::default()
+        };
+        let page = NativeChangeBatch::collect(
+            &cx,
+            20,
+            [Ok(NativeChange::Delete {
+                sequence: 21,
+                id: "a".into(),
+            })],
+            limits,
+        )
+        .unwrap();
+        let predecessor = ArtifactGenerationIdentityV1::new(7, [0x81; 16]).unwrap();
+        let successor = ArtifactGenerationIdentityV1::new(101, [0x82; 16]).unwrap();
+        let (receipt, wire) = page.protect(&cx, &codec, predecessor, successor).unwrap();
+        assert_eq!(receipt.version, 2);
+        assert_eq!(receipt.after(), 20);
+        assert_eq!(receipt.through(), 21);
+        let recovered = receipt
+            .recover(&cx, &codec, wire.source_symbols.clone(), limits)
+            .unwrap();
+        assert_eq!(recovered.after(), 20);
+        assert_eq!(recovered.through(), 21);
+        // A one-event budget is unrelated to the 94-generation artifact gap.
+        assert_eq!(receipt.successor(), successor);
+        let mut old_version = receipt.clone();
+        old_version.version = 1;
+        let mut changed_predecessor = receipt.clone();
+        changed_predecessor.predecessor.sequence = 8;
+        let mut changed_successor = receipt.clone();
+        changed_successor.successor.sequence = 102;
+        let mut changed_nonce = receipt.clone();
+        changed_nonce.successor.nonce = [0x83; 16];
+        let mut shifted_offsets = receipt.clone();
+        shifted_offsets.after = 19;
+        shifted_offsets.through = 20;
+        for changed in [
+            old_version,
+            changed_predecessor,
+            changed_successor,
+            changed_nonce,
+            shifted_offsets,
+        ] {
+            assert!(
+                changed
+                    .recover(&cx, &codec, wire.source_symbols.clone(), limits)
+                    .is_err()
+            );
+        }
+        assert!(page.protect(&cx, &codec, predecessor, predecessor).is_err());
+        assert!(
+            page.protect(
+                &cx,
+                &codec,
+                predecessor,
+                ArtifactGenerationIdentityV1::new(6, [0x84; 16]).unwrap(),
+            )
+            .is_err()
+        );
     }
 }

@@ -118,7 +118,8 @@ fn native_runtime_change_feed_parity() {
             check_logit(DOCS.len() + index, scores[0].raw_logit, expected);
         }
 
-        let initial = ArtifactGenerationIdentityV1::new(20, [1; 16]).unwrap();
+        let initial = ArtifactGenerationIdentityV1::new(100, [1; 16]).unwrap();
+        let successor = ArtifactGenerationIdentityV1::new(101, [2; 16]).unwrap();
         let builder = NativeIndexBuilder::new(root.path().join("base"), initial, embedder.clone())
             .unwrap()
             .with_blocking_pool(pool.clone())
@@ -126,10 +127,14 @@ fn native_runtime_change_feed_parity() {
                 IndexableDocument::new("removed", "retired document"),
                 IndexableDocument::new(DOCS[1].0, DOCS[1].1),
             ]);
-        let live =
-            NativeLiveHybridIndex::new(&cx, Box::pin(builder.build_hybrid(&cx)).await.unwrap())
-                .unwrap();
+        let live = NativeLiveHybridIndex::new_with_source_offset(
+            &cx,
+            Box::pin(builder.build_hybrid(&cx)).await.unwrap(),
+            20,
+        )
+        .unwrap();
         let old = live.snapshot(&cx).await.unwrap();
+        assert_eq!(old.source_offset(), Some(20));
         let limits = NativeChangeLimits {
             max_batch_documents: 1,
             ..Default::default()
@@ -157,7 +162,7 @@ fn native_runtime_change_feed_parity() {
                 &cx,
                 initial,
                 root.path().join("next"),
-                [2; 16],
+                successor,
                 page(20).unwrap(),
                 pool.clone(),
             )
@@ -165,6 +170,8 @@ fn native_runtime_change_feed_parity() {
             .unwrap();
         assert_eq!(live.snapshot(&cx).await.unwrap().generation(), initial);
         assert!(candidate.index().vectors().document(DOCS[0].0).is_some());
+        assert_eq!(candidate.source_offset(), Some(22));
+        assert_eq!(live.snapshot(&cx).await.unwrap().source_offset(), Some(20));
         // A durable host can seal this complete candidate before it advances
         // its live source offset. Use its one worker for sealing too.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -183,7 +190,9 @@ fn native_runtime_change_feed_parity() {
         };
         assert_eq!(live.snapshot(&cx).await.unwrap().generation(), initial);
         let installed = live.install(&cx, &candidate).await.unwrap();
-        assert_eq!(installed.generation().sequence, 22);
+        assert_eq!(installed.generation(), successor);
+        assert_eq!(installed.source_offset(), Some(22));
+        assert_eq!(old.source_offset(), Some(20));
         assert!(old.index().vectors().document("removed").is_some());
         assert!(installed.index().vectors().document("removed").is_none());
         assert!(
@@ -191,7 +200,7 @@ fn native_runtime_change_feed_parity() {
                 &cx,
                 initial,
                 root.path().join("replay"),
-                [3; 16],
+                ArtifactGenerationIdentityV1::new(102, [3; 16]).unwrap(),
                 page(20).unwrap(),
                 pool.clone()
             )
@@ -229,20 +238,22 @@ fn native_runtime_change_feed_parity() {
                     IndexableDocument::new("removed", "retired document"),
                     IndexableDocument::new(DOCS[1].0, DOCS[1].1),
                 ]);
-        let sharded = NativeLiveShardedHybridIndex::new(
+        let sharded = NativeLiveShardedHybridIndex::new_with_source_offset(
             &cx,
             Box::pin(partitioned.build_sharded_hybrid(&cx, 1))
                 .await
                 .unwrap(),
+            20,
         )
         .unwrap();
         let pinned = sharded.snapshot(&cx).await.unwrap();
+        assert_eq!(pinned.source_offset(), Some(20));
         assert_eq!(pinned.index().vectors().partitions().len(), 2);
         let candidate = Box::pin(sharded.prepare_changes(
             &cx,
             initial,
             root.path().join("sharded-next"),
-            [2; 16],
+            successor,
             page(20).unwrap(),
             1,
             pool.clone(),
@@ -252,6 +263,8 @@ fn native_runtime_change_feed_parity() {
         assert_eq!(sharded.snapshot(&cx).await.unwrap().generation(), initial);
         let next = sharded.install(&cx, &candidate).await.unwrap();
         assert_eq!(next.generation(), installed.generation());
+        assert_eq!(next.source_offset(), Some(22));
+        assert_eq!(pinned.source_offset(), Some(20));
         assert!(pinned.index().vectors().document("removed").is_some());
         assert!(next.index().vectors().document("removed").is_none());
         assert_eq!(
@@ -283,7 +296,7 @@ fn native_runtime_change_feed_parity() {
                 &cx,
                 initial,
                 root.path().join("sharded-replay"),
-                [3; 16],
+                ArtifactGenerationIdentityV1::new(102, [3; 16]).unwrap(),
                 page(20).unwrap(),
                 1,
                 pool,

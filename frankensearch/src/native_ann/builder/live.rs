@@ -58,12 +58,14 @@ pub struct NativeLiveHybridIndex {
 #[derive(Clone)]
 pub struct NativeHybridSnapshot {
     index: Arc<NativeBuiltHybridIndex>,
+    source_offset: Option<u64>,
 }
 
 impl fmt::Debug for NativeHybridSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NativeHybridSnapshot")
             .field("generation", &self.generation())
+            .field("source_offset", &self.source_offset)
             .field("documents", &self.index.vectors().documents().len())
             .finish_non_exhaustive()
     }
@@ -115,6 +117,9 @@ pub struct NativeLiveHybridQualityCompletion {
 impl NativeLiveHybridIndex {
     /// Install an already-built or explicitly reopened complete initial cohort.
     /// No inference, file writes, runtime creation or generation discovery occurs.
+    /// This constructor does not bind a source-feed checkpoint. Use
+    /// [`Self::new_with_source_offset`] to bootstrap or restore a feed from the
+    /// host's trusted source checkpoint; artifact sequences are independent.
     ///
     /// # Errors
     /// Returns cancellation before creating the live handle.
@@ -123,6 +128,31 @@ impl NativeLiveHybridIndex {
         Ok(Self {
             current: RwLock::new(NativeHybridSnapshot {
                 index: Arc::new(initial),
+                source_offset: None,
+            }),
+        })
+    }
+
+    /// Bind an initial cohort to its host-authorized source-feed checkpoint.
+    ///
+    /// The host must establish that this complete source snapshot includes all
+    /// events through `source_offset`. On reopen, restore the checkpoint saved
+    /// with the trusted generation receipt. It is never inferred from artifact
+    /// generation numbers or an untrusted directory. This is a process-local
+    /// binding, not durable publication or source acknowledgement.
+    ///
+    /// # Errors
+    /// Returns cancellation before creating the live handle.
+    pub fn new_with_source_offset(
+        cx: &Cx,
+        initial: NativeBuiltHybridIndex,
+        source_offset: u64,
+    ) -> SearchResult<Self> {
+        checkpoint(cx, "native_ann.live.new")?;
+        Ok(Self {
+            current: RwLock::new(NativeHybridSnapshot {
+                index: Arc::new(initial),
+                source_offset: Some(source_offset),
             }),
         })
     }
@@ -240,12 +270,25 @@ impl NativeHybridSnapshot {
             .generation
     }
 
+    /// Last source-feed offset established for this exact cohort.
+    ///
+    /// `None` means the host has not bound a checkpoint, or a general source
+    /// edit/selected replacement invalidated it. Artifact-only quality and model
+    /// changes preserve a bound offset. Persist this separately from the artifact
+    /// identity when durably selecting a feed candidate.
+    #[must_use]
+    pub const fn source_offset(&self) -> Option<u64> {
+        self.source_offset
+    }
+
     /// Stage incremental source edits against this exact predecessor.
     ///
     /// No live selection lock is held and no inference or filesystem write starts.
     /// This source-update path preserves every model and required tier. Use
     /// [`Self::begin_model_migration`] for an explicit whole-cohort model or
-    /// topology change without replacing the live handle.
+    /// topology change without replacing the live handle. A general source
+    /// update clears the feed checkpoint, including an update with no edits;
+    /// only an admitted feed page may advance a retained source offset.
     ///
     /// # Errors
     /// Has the generation, provider, membership and cancellation errors of
@@ -326,6 +369,31 @@ impl NativeHybridSnapshot {
         .await?;
         NativeHybridCandidate::new(cx, self.clone(), next)
     }
+
+    /// Reopen a host-selected successor and bind its independently trusted offset.
+    ///
+    /// The caller's authority must bind `source_offset` to the same complete
+    /// generation selected by `expected`; a hybrid seal alone does not attest to
+    /// source-log coverage. The ordinary selected-reopen checks and exact live
+    /// predecessor fence remain in force. Use [`Self::prepare_selected`] when
+    /// no trusted checkpoint accompanies the selected generation.
+    ///
+    /// # Errors
+    /// Propagates the complete selected-reopen and successor-admission errors.
+    pub async fn prepare_selected_with_source_offset(
+        &self,
+        cx: &Cx,
+        directory: impl AsRef<Path> + Send,
+        expected: &GenerationComponentReceiptV1,
+        limits: NativeHybridReopenLimits,
+        source_offset: u64,
+    ) -> SearchResult<NativeHybridCandidate> {
+        let mut candidate = self
+            .prepare_selected(cx, directory, expected, limits)
+            .await?;
+        candidate.next.source_offset = Some(source_offset);
+        Ok(candidate)
+    }
 }
 
 impl NativeHybridCandidate {
@@ -368,8 +436,15 @@ impl NativeHybridCandidate {
             base,
             next: NativeHybridSnapshot {
                 index: Arc::new(next),
+                source_offset: None,
             },
         })
+    }
+
+    /// Source checkpoint to persist with this candidate's trusted generation receipt.
+    #[must_use]
+    pub const fn source_offset(&self) -> Option<u64> {
+        self.next.source_offset
     }
 
     /// Inspect, query or seal the completed candidate without selecting it.
@@ -523,10 +598,12 @@ impl NativeLiveHybridQualityCompletion {
     pub async fn build(self, cx: &Cx) -> SearchResult<NativeHybridCandidate> {
         let next = Box::pin(self.completion.build_hybrid(cx)).await?;
         checkpoint(cx, "native_ann.live.quality_completion_ready")?;
+        let source_offset = self.base.source_offset;
         Ok(NativeHybridCandidate {
             base: self.base,
             next: NativeHybridSnapshot {
                 index: Arc::new(next),
+                source_offset,
             },
         })
     }
@@ -713,7 +790,7 @@ mod tests {
         let quality = Provider::new("live-quality", 3);
         let initial = build(cx, &root.join("initial"), 1, &fast, Some(&quality)).await;
         (
-            NativeLiveHybridIndex::new(cx, initial).unwrap(),
+            NativeLiveHybridIndex::new_with_source_offset(cx, initial, 1).unwrap(),
             fast,
             quality,
         )
@@ -838,7 +915,12 @@ mod tests {
         )
         .unwrap();
         let (receipt, wire) = page
-            .protect(&cx, &codec, generation(1), [0x73; 16])
+            .protect(
+                &cx,
+                &codec,
+                generation(1),
+                ArtifactGenerationIdentityV1::new(30, [0x73; 16]).unwrap(),
+            )
             .unwrap();
         assert!(wire.k_source > 5);
         let receipt: NativeChangeReceipt =
@@ -846,8 +928,10 @@ mod tests {
         assert_eq!(receipt.predecessor(), generation(1));
         assert_eq!(
             receipt.successor(),
-            ArtifactGenerationIdentityV1::new(3, [0x73; 16]).unwrap()
+            ArtifactGenerationIdentityV1::new(30, [0x73; 16]).unwrap()
         );
+        assert_eq!(receipt.after(), 1);
+        assert_eq!(receipt.through(), 3);
         let mut lossy = wire.source_symbols[2..].to_vec();
         lossy.extend(wire.repair_symbols.clone());
         lossy.reverse();
@@ -856,7 +940,7 @@ mod tests {
         // The receiving process has a different metadata map and insertion order.
         assert_eq!(
             recovered
-                .protect(&cx, &codec, generation(1), [0x73; 16])
+                .protect(&cx, &codec, generation(1), receipt.successor())
                 .unwrap()
                 .0,
             receipt
@@ -914,6 +998,7 @@ mod tests {
             assert_eq!(installed.generation(), receipt.successor());
             assert_eq!(installed.generation(), repaired.generation());
             for snapshot in [&installed, &repaired] {
+                assert_eq!(snapshot.source_offset(), Some(3));
                 let docs = snapshot.index().vectors();
                 assert!(docs.document("b").is_none());
                 assert_eq!(docs.document("d").unwrap().metadata["payload"], payload);
@@ -977,7 +1062,7 @@ mod tests {
                     &cx,
                     expected,
                     dir.path().join(name),
-                    [0x72; 16],
+                    ArtifactGenerationIdentityV1::new(50, [0x72; 16]).unwrap(),
                     page(),
                     pool.clone(),
                 )
@@ -989,7 +1074,7 @@ mod tests {
                 &cx,
                 old.generation(),
                 dir.path().join("next"),
-                [0x72; 16],
+                ArtifactGenerationIdentityV1::new(50, [0x72; 16]).unwrap(),
                 page(),
                 pool.clone(),
             ))
@@ -1007,7 +1092,10 @@ mod tests {
                 &live.snapshot(&cx).await.unwrap().index
             ));
             let installed = live.install(&cx, &candidate).await.unwrap();
-            assert_eq!(installed.generation().sequence, 5);
+            assert_eq!(installed.generation().sequence, 50);
+            assert_eq!(old.source_offset(), Some(1));
+            assert_eq!(candidate.source_offset(), Some(5));
+            assert_eq!(installed.source_offset(), Some(5));
             assert_eq!(fast.documents.load(Ordering::SeqCst), 4);
             assert_eq!(quality.documents.load(Ordering::SeqCst), 4);
             assert!(old.index().vectors().document("b").is_some());
@@ -1042,7 +1130,7 @@ mod tests {
                     &cx,
                     installed.generation(),
                     dir.path().join("bad"),
-                    [0x74; 16],
+                    ArtifactGenerationIdentityV1::new(51, [0x74; 16]).unwrap(),
                     page,
                     pool
                 )
@@ -1075,7 +1163,7 @@ mod tests {
                 &cx,
                 base.generation(),
                 dir.path().join("prepared"),
-                [0x72; 16],
+                ArtifactGenerationIdentityV1::new(30, [0x72; 16]).unwrap(),
                 batch(vec![
                     Ok(NativeChange::Delete {
                         sequence: 2,
@@ -1099,7 +1187,7 @@ mod tests {
                     &cx,
                     base.generation(),
                     dir.path().join("winner"),
-                    [0x73; 16],
+                    ArtifactGenerationIdentityV1::new(20, [0x73; 16]).unwrap(),
                     batch(vec![Ok(NativeChange::Delete {
                         sequence: 2,
                         id: "a".into(),
@@ -1116,6 +1204,148 @@ mod tests {
             assert!(winner.index().vectors().document("a").is_none());
             assert!(winner.index().vectors().document("b").is_some());
             assert!(base.index().vectors().document("a").is_some());
+        });
+    }
+
+    #[test]
+    fn feed_checkpoint_survives_quality_and_model_changes_but_not_general_edits() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 1)
+            .build()
+            .unwrap();
+        let pool = runtime.blocking_handle().unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let fast = Provider::new("checkpoint-fast", 2);
+            let quality = Provider::new("checkpoint-quality", 3);
+            let initial = Box::pin(build(&cx, &root.path().join("initial"), 20, &fast, None)).await;
+            let live = NativeLiveHybridIndex::new_with_source_offset(&cx, initial, 20).unwrap();
+            let original = live.snapshot(&cx).await.unwrap();
+            let completion = Box::pin(
+                original
+                    .begin_quality_completion(
+                        &cx,
+                        root.path().join("quality"),
+                        generation(21),
+                        quality,
+                    )
+                    .unwrap()
+                    .with_blocking_pool(pool.clone())
+                    .build(&cx),
+            )
+            .await
+            .unwrap();
+            assert_eq!(completion.source_offset(), Some(20));
+            let completed = live.install(&cx, &completion).await.unwrap();
+            let migration = Box::pin(
+                completed
+                    .begin_model_migration(
+                        &cx,
+                        root.path().join("models"),
+                        generation(22),
+                        Provider::new("replacement-fast", 2),
+                        Some(Provider::new("replacement-quality", 3)),
+                    )
+                    .unwrap()
+                    .build(&cx),
+            )
+            .await
+            .unwrap();
+            assert_eq!(migration.source_offset(), Some(20));
+            let upgraded = live.install(&cx, &migration).await.unwrap();
+            assert_eq!(upgraded.generation().sequence, 22);
+            assert_eq!(upgraded.source_offset(), Some(20));
+            let page = || {
+                NativeChangeBatch::collect(
+                    &cx,
+                    20,
+                    [Ok(NativeChange::Upsert {
+                        sequence: 21,
+                        document: IndexableDocument::new("d", "arrival vertical"),
+                    })],
+                    NativeChangeLimits::default(),
+                )
+                .unwrap()
+            };
+            let next = ArtifactGenerationIdentityV1::new(40, [0x75; 16]).unwrap();
+            let stale = Box::pin(live.prepare_changes(
+                &cx,
+                completed.generation(),
+                root.path().join("stale"),
+                next,
+                page(),
+                pool.clone(),
+            ))
+            .await
+            .unwrap_err();
+            assert_refusal(&stale, "native_ann.feed.predecessor");
+            assert!(!root.path().join("stale").exists());
+            let installed = Box::pin(live.apply_changes(
+                &cx,
+                upgraded.generation(),
+                root.path().join("feed"),
+                next,
+                page(),
+                pool.clone(),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(installed.generation(), next);
+            assert_eq!(installed.source_offset(), Some(21));
+            assert_eq!(original.source_offset(), Some(20));
+            assert!(installed.index().vectors().document("d").is_some());
+            assert!(original.index().vectors().document("d").is_none());
+            let replay = Box::pin(live.prepare_changes(
+                &cx,
+                installed.generation(),
+                root.path().join("replay"),
+                ArtifactGenerationIdentityV1::new(41, [0x76; 16]).unwrap(),
+                page(),
+                pool.clone(),
+            ))
+            .await
+            .unwrap_err();
+            assert_refusal(&replay, "native_ann.feed.source_offset");
+            assert!(!root.path().join("replay").exists());
+            let edited = Box::pin(
+                installed
+                    .begin_update(&cx, root.path().join("manual"), generation(41))
+                    .unwrap()
+                    .upsert_document(IndexableDocument::new("e", "manual horizontal"))
+                    .build(&cx),
+            )
+            .await
+            .unwrap();
+            assert_eq!(edited.source_offset(), None);
+            let edited = live.install(&cx, &edited).await.unwrap();
+            assert_eq!(edited.source_offset(), None);
+            let after_edit = NativeChangeBatch::collect(
+                &cx,
+                21,
+                [Ok(NativeChange::Delete {
+                    sequence: 22,
+                    id: "d".into(),
+                })],
+                NativeChangeLimits::default(),
+            )
+            .unwrap();
+            let error = Box::pin(live.prepare_changes(
+                &cx,
+                edited.generation(),
+                root.path().join("unbound"),
+                ArtifactGenerationIdentityV1::new(42, [0x77; 16]).unwrap(),
+                after_edit,
+                pool,
+            ))
+            .await
+            .unwrap_err();
+            assert_refusal(&error, "native_ann.feed.source_offset");
+            assert!(!root.path().join("unbound").exists());
+            assert_eq!(
+                live.snapshot(&cx).await.unwrap().generation(),
+                edited.generation()
+            );
         });
     }
 
@@ -1605,10 +1835,17 @@ mod tests {
                 &live.snapshot(&cx).await.unwrap().index,
                 &base.index
             ));
-            let reopened = base
+            let unbound = base
                 .prepare_selected(&cx, &next_path, &receipt, limits)
                 .await
                 .unwrap();
+            assert_eq!(unbound.source_offset(), None);
+            drop(unbound);
+            let reopened = base
+                .prepare_selected_with_source_offset(&cx, &next_path, &receipt, limits, 77)
+                .await
+                .unwrap();
+            assert_eq!(reopened.source_offset(), Some(77));
             assert_eq!(
                 (
                     fast.documents.load(Ordering::SeqCst),
@@ -1619,6 +1856,7 @@ mod tests {
             assert_eq!(fast.queries.load(Ordering::SeqCst), 0);
             assert_eq!(quality.queries.load(Ordering::SeqCst), 0);
             let installed = live.install(&cx, &reopened).await.unwrap();
+            assert_eq!(installed.source_offset(), Some(77));
             let page = live.search_refined(&cx, "newterm", 1).await.unwrap();
             assert_eq!(page.results[0].doc_id, "a");
             assert!(Arc::ptr_eq(&page.snapshot.index, &installed.index));

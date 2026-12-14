@@ -68,12 +68,14 @@ pub struct NativeLiveShardedHybridIndex {
 #[derive(Clone)]
 pub struct NativeShardedSnapshot {
     index: Arc<NativeBuiltShardedHybridIndex>,
+    source_offset: Option<u64>,
 }
 
 impl fmt::Debug for NativeShardedSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NativeShardedSnapshot")
             .field("generation", &self.generation())
+            .field("source_offset", &self.source_offset)
             .field("partitions", &self.index.vectors().partitions().len())
             .field("documents", &self.index.vectors().document_count())
             .finish_non_exhaustive()
@@ -122,7 +124,9 @@ pub struct NativeLiveShardedQualityCompletion {
 
 impl NativeLiveShardedHybridIndex {
     /// Select an already built or explicitly reopened complete initial cohort.
-    /// No discovery, inference, file writes or background work occurs.
+    /// No discovery, inference, file writes or background work occurs. This does
+    /// not bind a source checkpoint; use [`Self::new_with_source_offset`] for an
+    /// explicitly authorized feed bootstrap or restore.
     ///
     /// # Errors
     /// Returns cancellation before the live handle exists.
@@ -131,6 +135,30 @@ impl NativeLiveShardedHybridIndex {
         Ok(Self {
             current: RwLock::new(NativeShardedSnapshot {
                 index: Arc::new(initial),
+                source_offset: None,
+            }),
+        })
+    }
+
+    /// Bind the complete partition inventory to a host-authorized feed checkpoint.
+    ///
+    /// The host must establish that every source event through `source_offset`
+    /// is reflected by this cohort. On reopen, restore the offset saved with the
+    /// trusted generation receipt. Artifact sequences do not imply source-log
+    /// coverage. This process-local binding neither publishes nor acknowledges.
+    ///
+    /// # Errors
+    /// Returns cancellation before the live handle exists.
+    pub fn new_with_source_offset(
+        cx: &Cx,
+        initial: NativeBuiltShardedHybridIndex,
+        source_offset: u64,
+    ) -> SearchResult<Self> {
+        checkpoint(cx, "native_ann.sharded_live.new")?;
+        Ok(Self {
+            current: RwLock::new(NativeShardedSnapshot {
+                index: Arc::new(initial),
+                source_offset: Some(source_offset),
             }),
         })
     }
@@ -152,9 +180,12 @@ impl NativeLiveShardedHybridIndex {
     /// Build one contiguous event page across all successor partitions and the
     /// global lexical index, leaving this handle's source offset selected.
     ///
-    /// Bootstrap at the complete source snapshot's high-water mark. As in the
-    /// ordinary live feed, the generation sequence is the last consumed source
-    /// offset. Supply its exact predecessor, a fresh directory and a new nonce.
+    /// Bootstrap with [`Self::new_with_source_offset`] at the complete source
+    /// snapshot's high-water mark. Supply the exact predecessor artifact identity,
+    /// a strictly newer successor with a fresh nonce, and a fresh directory.
+    /// Artifact sequences are independent of source offsets: completion and model
+    /// migration preserve the retained offset while advancing artifact generation.
+    /// The page must follow that offset exactly; general source edits clear it.
     /// The positive partition size may change. Source ID and content determine
     /// vector reuse across the new boundaries, and the last edit for each ID wins.
     /// The caller's pool performs source merging and vector/graph finalization.
@@ -176,7 +207,7 @@ impl NativeLiveShardedHybridIndex {
         cx: &Cx,
         expected: ArtifactGenerationIdentityV1,
         directory: impl AsRef<Path>,
-        nonce: [u8; 16],
+        successor: ArtifactGenerationIdentityV1,
         batch: NativeChangeBatch,
         max_documents_per_shard: usize,
         pool: BlockingPoolHandle,
@@ -189,7 +220,9 @@ impl NativeLiveShardedHybridIndex {
                 "the page must follow this exact selected source generation",
             ));
         }
-        let next = batch.successor(expected, nonce)?;
+        batch.check_source_offset(base.source_offset())?;
+        NativeChangeBatch::validate_successor(expected, successor)?;
+        let source_offset = batch.through();
         if max_documents_per_shard == 0 {
             return Err(super::rejected(
                 "partition_size",
@@ -200,12 +233,16 @@ impl NativeLiveShardedHybridIndex {
         let original = base.clone();
         let builder = NativeWorker::BUILD
             .run(cx, pool.clone(), move |worker| {
-                let update = original.index().begin_update(worker, directory, next)?;
+                let update = original
+                    .index()
+                    .begin_update(worker, directory, successor)?;
                 batch.prepare_update(worker, update, pool)
             })
             .await?;
         let built = Box::pin(builder.build_sharded_hybrid(cx, max_documents_per_shard)).await?;
-        NativeShardedCandidate::new(cx, base, built)
+        let mut candidate = NativeShardedCandidate::new(cx, base, built)?;
+        candidate.next.source_offset = Some(source_offset);
+        Ok(candidate)
     }
 
     /// Prepare and install a complete event page on this process-local handle.
@@ -223,7 +260,7 @@ impl NativeLiveShardedHybridIndex {
         cx: &Cx,
         expected: ArtifactGenerationIdentityV1,
         directory: impl AsRef<Path>,
-        nonce: [u8; 16],
+        successor: ArtifactGenerationIdentityV1,
         batch: NativeChangeBatch,
         max_documents_per_shard: usize,
         pool: BlockingPoolHandle,
@@ -232,7 +269,7 @@ impl NativeLiveShardedHybridIndex {
             cx,
             expected,
             directory,
-            nonce,
+            successor,
             batch,
             max_documents_per_shard,
             pool,
@@ -337,12 +374,23 @@ impl NativeShardedSnapshot {
         self.index.vectors().generation()
     }
 
+    /// Source-feed checkpoint established for this exact complete inventory.
+    ///
+    /// Quality completion and model migration retain it; general source edits and
+    /// selected replacements clear it. Persist it independently from the artifact
+    /// identity when the host durably selects a feed candidate.
+    #[must_use]
+    pub const fn source_offset(&self) -> Option<u64> {
+        self.source_offset
+    }
+
     /// Stage source edits against this exact predecessor without locking selection.
     ///
     /// Uses the existing sharded update admission, including every partition's
     /// original producer, membership and inherited storage policy. Use the
     /// explicit [`Self::begin_model_migration`] operation to change models or
-    /// tier topology while keeping this live handle.
+    /// tier topology while keeping this live handle. General source updates clear
+    /// the feed checkpoint even when their edit set is empty.
     ///
     /// # Errors
     /// Propagates generation, producer, membership, policy and cancellation errors.
@@ -432,6 +480,30 @@ impl NativeShardedSnapshot {
         .await?;
         NativeShardedCandidate::new(cx, self.clone(), next)
     }
+
+    /// Reopen a host-selected generation with its independently trusted checkpoint.
+    ///
+    /// The host authority must bind `source_offset` to the complete generation
+    /// selected by `expected`; a hybrid seal alone does not attest to source-log
+    /// coverage. Admission and the exact predecessor installation fence are the
+    /// same as [`Self::prepare_selected`], which clears an unspecified checkpoint.
+    ///
+    /// # Errors
+    /// Propagates complete selected-reopen and successor-admission errors.
+    pub async fn prepare_selected_with_source_offset(
+        &self,
+        cx: &Cx,
+        directory: impl AsRef<Path> + Send,
+        expected: &GenerationComponentReceiptV1,
+        limits: NativeShardedHybridReopenLimits,
+        source_offset: u64,
+    ) -> SearchResult<NativeShardedCandidate> {
+        let mut candidate = self
+            .prepare_selected(cx, directory, expected, limits)
+            .await?;
+        candidate.next.source_offset = Some(source_offset);
+        Ok(candidate)
+    }
 }
 
 impl NativeShardedCandidate {
@@ -463,8 +535,15 @@ impl NativeShardedCandidate {
             base,
             next: NativeShardedSnapshot {
                 index: Arc::new(next),
+                source_offset: None,
             },
         })
+    }
+
+    /// Source checkpoint to persist with this candidate's trusted generation receipt.
+    #[must_use]
+    pub const fn source_offset(&self) -> Option<u64> {
+        self.next.source_offset
     }
 
     /// Query or seal the complete candidate without selecting it.
@@ -663,10 +742,12 @@ impl NativeLiveShardedQualityCompletion {
         )
         .await?;
         checkpoint(cx, "native_ann.sharded_live.quality_completion_ready")?;
+        let source_offset = self.base.source_offset;
         Ok(NativeShardedCandidate {
             base: self.base,
             next: NativeShardedSnapshot {
                 index: Arc::new(next),
+                source_offset,
             },
         })
     }

@@ -1387,19 +1387,32 @@ constructors remain available with `with_blocking_pool`. Pass the same pool
 to the builder and the live index. A runtime producer has a distinct
 identity, so moving an existing index to it requires explicit migration.
 
-Start a `NativeLiveHybridIndex` at the offset of a complete source snapshot.
+Bootstrap with `NativeLiveHybridIndex::new_with_source_offset`, supplying the
+host's trusted checkpoint for the complete source snapshot. Source offsets and
+artifact generations are independent: a quality-tier completion or model
+migration can advance the artifact generation without consuming source events.
+The ordinary `new` constructor has no feed checkpoint. Restore a saved offset
+explicitly when reopening; never infer it from an artifact generation number.
+
 Pass a finite page of `Result<NativeChange, SearchError>` values to
-`NativeChangeBatch::collect` and call `prepare_changes` with the exact
-predecessor, a fresh directory and a new nonce. Offsets must be consecutive.
-An upsert replaces every source field. For repeated IDs the last edit wins.
-The candidate's generation sequence is the last consumed offset, while the
-live selection remains at its predecessor. Seal the candidate and publish it
-through the host's durable authority before calling `install` and acknowledging
-durable delivery. The host must serialize publication with installation, or
-reconcile a refused installation before serving or acknowledging the published
-generation. Installation refuses a candidate whose exact predecessor lost a
-concurrent update race. Keep the prior files while older readers are pinned.
-For process-local use, `apply_changes` prepares and immediately installs without
+`NativeChangeBatch::collect` and call `prepare_changes` with the exact artifact
+predecessor, a fresh directory and a full successor generation identity with
+a greater sequence and a fresh nonce. The page must start immediately after
+the retained source offset. An upsert replaces every source field; for repeated
+IDs the last edit wins. For example, artifact generation 100 at source offset 20
+can become generation 101 after a quality upgrade and then consume event 21
+into generation 102. Source-preserving upgrades retain the checkpoint; arbitrary
+document edits clear it, requiring an explicit trusted source checkpoint before
+feed ingestion resumes.
+
+Preparation leaves the live selection and its source offset unchanged. Seal
+the candidate and durably publish both its generation and source checkpoint
+through the host's authority before calling `install` and acknowledging delivery.
+The host must serialize publication with installation, or reconcile a refused
+installation before serving or acknowledging the published generation.
+Installation refuses a candidate whose exact predecessor lost a concurrent
+update race. Keep the prior files while older readers are pinned. For
+process-local use, `apply_changes` prepares and immediately installs without
 writing a durable checkpoint.
 
 `NativeLiveShardedHybridIndex` exposes the same preparation and application
@@ -1423,14 +1436,17 @@ and tokenizer directory. Run `bash scripts/check_native_runtime.sh` from
 the checkout. No models are downloaded by the test.
 
 For lossy transport, enable `native-runtime,durability`. On a CPU worker,
-call `NativeChangeBatch::protect` with a `CodecFacade`, predecessor and fresh
-nonce. Keep each encoded page within one codec block (64 KiB by default).
-Authenticate the returned `NativeChangeReceipt` separately. Send the source
+call `NativeChangeBatch::protect` with a `CodecFacade` and the explicit predecessor
+and successor artifact identities. Keep each encoded page within one codec block
+(64 KiB by default). Version 2 receipts bind both artifact identities and the
+page's independent source offsets; version 1 receipts are refused. Authenticate
+the returned `NativeChangeReceipt` separately. Send the source
 and RaptorQ repair symbols in any order. The receiver calls `receipt.prepare`
 or `receipt.prepare_sharded` with its own limits and pool, then seals, publishes
 and installs the candidate as above. The `apply` and `apply_sharded` convenience
-operations install immediately. Recovery checks the predecessor, reconstructs the
-page, verifies its SHA-256 digest and repeats admission before indexing.
+operations install immediately. Recovery checks the artifact predecessor and
+retained source offset, reconstructs the page, verifies its SHA-256 digest and
+repeats admission before indexing.
 Insufficient independent symbols, conflicting duplicates and damaged pages
 leave the current generation selected. Retry with additional intact symbols.
 

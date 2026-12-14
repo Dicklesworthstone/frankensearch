@@ -170,32 +170,57 @@ impl NativeChangeBatch {
         })
     }
 
+    /// Source offset immediately before this page.
+    #[must_use]
+    pub const fn after(&self) -> u64 {
+        self.after
+    }
+
     /// Last admitted offset. This alone is not an acknowledgement.
     #[must_use]
     pub const fn through(&self) -> u64 {
         self.through
     }
 
-    pub(in crate::native_ann::builder) fn successor(
+    pub(in crate::native_ann::builder) fn check_source_offset(
         &self,
-        expected: ArtifactGenerationIdentityV1,
-        nonce: [u8; 16],
-    ) -> SearchResult<ArtifactGenerationIdentityV1> {
-        if self.after != expected.sequence {
+        source_offset: Option<u64>,
+    ) -> SearchResult<()> {
+        if source_offset != Some(self.after) {
             return Err(invalid(
-                "feed.predecessor",
-                "stale",
-                "the page must follow this exact selected source generation",
+                "feed.source_offset",
+                if source_offset.is_some() {
+                    "stale"
+                } else {
+                    "unbound"
+                },
+                "the page must follow an explicitly bound source checkpoint",
             ));
         }
-        if nonce == expected.nonce {
+        Ok(())
+    }
+
+    pub(in crate::native_ann::builder) fn validate_successor(
+        expected: ArtifactGenerationIdentityV1,
+        successor: ArtifactGenerationIdentityV1,
+    ) -> SearchResult<()> {
+        expected.validate()?;
+        successor.validate()?;
+        if successor.sequence <= expected.sequence {
+            return Err(invalid(
+                "feed.generation",
+                "not-newer",
+                "the successor artifact generation must be strictly newer",
+            ));
+        }
+        if successor.nonce == expected.nonce {
             return Err(invalid(
                 "feed.nonce",
                 "reused",
                 "supply a fresh generation nonce",
             ));
         }
-        ArtifactGenerationIdentityV1::new(self.through, nonce)
+        Ok(())
     }
 
     // Both ordinary and sharded consumers merge the admitted source edits on
@@ -226,10 +251,13 @@ impl NativeLiveHybridIndex {
     /// source offset. The caller may inspect and seal the candidate, durably
     /// publish it through its existing authority, then install and acknowledge it.
     ///
-    /// In this process-local protocol, the generation sequence **is** the last
-    /// consumed offset. Bootstrap at the source snapshot's high-water mark and
-    /// use this method for all subsequent source writes. Supply the exact
-    /// predecessor identity, a fresh successor nonce and a new work directory.
+    /// Bootstrap with [`Self::new_with_source_offset`] at the source snapshot's
+    /// high-water mark and use this method for subsequent source writes. Supply
+    /// the exact predecessor artifact identity, a strictly newer successor with
+    /// a fresh nonce and a new work directory. Artifact generation sequences and
+    /// source offsets are independent: quality completion and model migration
+    /// may advance the former while preserving the latter. The page must follow
+    /// the retained source offset exactly. General source edits clear that offset.
     /// Readers holding old snapshots keep their original reranking inputs.
     /// Preparation returns the exact predecessor pin needed by `install`.
     /// An intervening update makes installation fail, even if this candidate
@@ -251,7 +279,7 @@ impl NativeLiveHybridIndex {
         cx: &Cx,
         expected: ArtifactGenerationIdentityV1,
         directory: impl AsRef<Path>,
-        nonce: [u8; 16],
+        successor: ArtifactGenerationIdentityV1,
         batch: NativeChangeBatch,
         pool: BlockingPoolHandle,
     ) -> SearchResult<NativeHybridCandidate> {
@@ -263,17 +291,23 @@ impl NativeLiveHybridIndex {
                 "the page must follow this exact selected source generation",
             ));
         }
-        let next = batch.successor(expected, nonce)?;
+        batch.check_source_offset(base.source_offset())?;
+        NativeChangeBatch::validate_successor(expected, successor)?;
+        let source_offset = batch.through();
         let directory = directory.as_ref().to_owned();
         let original = base.clone();
         let builder = NativeWorker::BUILD
             .run(cx, pool.clone(), move |worker| {
-                let update = original.index().begin_update(worker, directory, next)?;
+                let update = original
+                    .index()
+                    .begin_update(worker, directory, successor)?;
                 batch.prepare_update(worker, update, pool)
             })
             .await?;
         let built = Box::pin(builder.build_hybrid(cx)).await?;
-        NativeHybridCandidate::new(cx, base, built)
+        let mut candidate = NativeHybridCandidate::new(cx, base, built)?;
+        candidate.next.source_offset = Some(source_offset);
+        Ok(candidate)
     }
 
     /// Prepare and immediately install one page in this process.
@@ -290,12 +324,12 @@ impl NativeLiveHybridIndex {
         cx: &Cx,
         expected: ArtifactGenerationIdentityV1,
         directory: impl AsRef<Path>,
-        nonce: [u8; 16],
+        successor: ArtifactGenerationIdentityV1,
         batch: NativeChangeBatch,
         pool: BlockingPoolHandle,
     ) -> SearchResult<NativeHybridSnapshot> {
         let candidate =
-            Box::pin(self.prepare_changes(cx, expected, directory, nonce, batch, pool)).await?;
+            Box::pin(self.prepare_changes(cx, expected, directory, successor, batch, pool)).await?;
         self.install(cx, &candidate).await
     }
 }

@@ -185,7 +185,7 @@ async fn fixture(
     let quality = Provider::new("sharded-live-quality", 3);
     let index = build(cx, &root.join("initial"), 1, &fast, Some(&quality), ann).await;
     (
-        NativeLiveShardedHybridIndex::new(cx, index).unwrap(),
+        NativeLiveShardedHybridIndex::new_with_source_offset(cx, index, 1).unwrap(),
         fast,
         quality,
     )
@@ -286,7 +286,7 @@ fn sharded_change_feed_prepares_a_complete_repartition_before_advancing_the_offs
                 &cx,
                 expected,
                 root.path().join(name),
-                nonce,
+                ArtifactGenerationIdentityV1::new(50, nonce).unwrap(),
                 page(),
                 size,
                 pool.clone(),
@@ -327,8 +327,11 @@ fn sharded_change_feed_prepares_a_complete_repartition_before_advancing_the_offs
         let installed = live.install(&cx, &candidate).await.unwrap();
         assert_eq!(
             installed.generation(),
-            ArtifactGenerationIdentityV1::new(5, [0x64; 16]).unwrap()
+            ArtifactGenerationIdentityV1::new(50, [0x64; 16]).unwrap()
         );
+        assert_eq!(old.source_offset(), Some(1));
+        assert_eq!(candidate.source_offset(), Some(5));
+        assert_eq!(installed.source_offset(), Some(5));
         assert_eq!(
             installed.index().vectors().document("a").unwrap().metadata["version"],
             "new"
@@ -385,7 +388,7 @@ fn sharded_change_feed_refuses_late_failure_stale_preparation_and_stopped_worker
                 &cx,
                 old.generation(),
                 root.path().join("failed"),
-                [0x63; 16],
+                ArtifactGenerationIdentityV1::new(2, [0x63; 16]).unwrap(),
                 failing,
                 1,
                 pool.clone(),
@@ -405,7 +408,7 @@ fn sharded_change_feed_refuses_late_failure_stale_preparation_and_stopped_worker
             &cx,
             old.generation(),
             root.path().join("stale"),
-            [0x64; 16],
+            ArtifactGenerationIdentityV1::new(30, [0x64; 16]).unwrap(),
             batch(vec![
                 Ok(NativeChange::Delete {
                     sequence: 2,
@@ -425,7 +428,7 @@ fn sharded_change_feed_refuses_late_failure_stale_preparation_and_stopped_worker
             &cx,
             old.generation(),
             root.path().join("winner"),
-            [0x65; 16],
+            ArtifactGenerationIdentityV1::new(20, [0x65; 16]).unwrap(),
             batch(vec![Ok(NativeChange::Delete {
                 sequence: 2,
                 id: "a".into(),
@@ -459,7 +462,7 @@ fn sharded_change_feed_refuses_late_failure_stale_preparation_and_stopped_worker
                 &cx,
                 winner.generation(),
                 root.path().join("stopped"),
-                [0x66; 16],
+                ArtifactGenerationIdentityV1::new(21, [0x66; 16]).unwrap(),
                 next,
                 1,
                 stopped.handle(),
@@ -472,6 +475,147 @@ fn sharded_change_feed_refuses_late_failure_stale_preparation_and_stopped_worker
             &winner.index,
             &live.snapshot(&cx).await.unwrap().index
         ));
+    });
+}
+
+#[test]
+fn sharded_feed_checkpoint_survives_completion_migration_and_repartitioning() {
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .blocking_threads(0, 1)
+        .build()
+        .unwrap();
+    let pool = runtime.blocking_handle().unwrap();
+    let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+    runtime.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let fast = Provider::new("checkpoint-sharded-fast", 2);
+        let initial = Box::pin(build(
+            &cx,
+            &root.path().join("initial"),
+            20,
+            &fast,
+            None,
+            false,
+        ))
+        .await;
+        let live = NativeLiveShardedHybridIndex::new_with_source_offset(&cx, initial, 20).unwrap();
+        let original = live.snapshot(&cx).await.unwrap();
+        let completion = Box::pin(
+            original
+                .begin_quality_completion(
+                    &cx,
+                    root.path().join("quality"),
+                    generation(21),
+                    Provider::new("checkpoint-sharded-quality", 3),
+                )
+                .unwrap()
+                .with_blocking_pool(pool.clone())
+                .build(&cx, 3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(completion.source_offset(), Some(20));
+        let completed = live.install(&cx, &completion).await.unwrap();
+        let migration = Box::pin(
+            completed
+                .begin_model_migration(
+                    &cx,
+                    root.path().join("models"),
+                    generation(22),
+                    Provider::new("replacement-sharded-fast", 2),
+                    Some(Provider::new("replacement-sharded-quality", 3)),
+                )
+                .unwrap()
+                .build(&cx, 1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(migration.source_offset(), Some(20));
+        let upgraded = live.install(&cx, &migration).await.unwrap();
+        assert_eq!(upgraded.generation().sequence, 22);
+        assert_eq!(upgraded.source_offset(), Some(20));
+        assert_eq!(upgraded.index().vectors().partitions().len(), 4);
+        let page = || {
+            NativeChangeBatch::collect(
+                &cx,
+                20,
+                [Ok(NativeChange::Delete {
+                    sequence: 21,
+                    id: "b".into(),
+                })],
+                NativeChangeLimits::default(),
+            )
+            .unwrap()
+        };
+        let next = ArtifactGenerationIdentityV1::new(40, [0x67; 16]).unwrap();
+        let installed = Box::pin(live.apply_changes(
+            &cx,
+            upgraded.generation(),
+            root.path().join("feed"),
+            next,
+            page(),
+            2,
+            pool.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(installed.generation(), next);
+        assert_eq!(installed.source_offset(), Some(21));
+        assert!(installed.index().vectors().document("b").is_none());
+        assert_eq!(original.source_offset(), Some(20));
+        assert!(original.index().vectors().document("b").is_some());
+        assert_refusal(
+            Box::pin(live.prepare_changes(
+                &cx,
+                installed.generation(),
+                root.path().join("replay"),
+                ArtifactGenerationIdentityV1::new(41, [0x68; 16]).unwrap(),
+                page(),
+                2,
+                pool.clone(),
+            ))
+            .await
+            .unwrap_err(),
+            "native_ann.feed.source_offset",
+        );
+        assert!(!root.path().join("replay").exists());
+        // Even a general update with no source edits has no feed attestation.
+        let edited = Box::pin(
+            installed
+                .begin_update(&cx, root.path().join("manual"), generation(41))
+                .unwrap()
+                .build(&cx, 3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(edited.source_offset(), None);
+        let edited = live.install(&cx, &edited).await.unwrap();
+        let after_edit = NativeChangeBatch::collect(
+            &cx,
+            21,
+            [Ok(NativeChange::Delete {
+                sequence: 22,
+                id: "a".into(),
+            })],
+            NativeChangeLimits::default(),
+        )
+        .unwrap();
+        assert_refusal(
+            Box::pin(live.prepare_changes(
+                &cx,
+                edited.generation(),
+                root.path().join("unbound"),
+                ArtifactGenerationIdentityV1::new(42, [0x69; 16]).unwrap(),
+                after_edit,
+                2,
+                pool,
+            ))
+            .await
+            .unwrap_err(),
+            "native_ann.feed.source_offset",
+        );
+        assert!(!root.path().join("unbound").exists());
+        assert_eq!(live.snapshot(&cx).await.unwrap().source_offset(), None);
     });
 }
 
@@ -517,7 +661,12 @@ fn sharded_change_feed_repairs_before_preparation_and_converges_across_partition
     )
     .unwrap();
     let (receipt, wire) = page
-        .protect(&cx, &codec, generation(1), [0x63; 16])
+        .protect(
+            &cx,
+            &codec,
+            generation(1),
+            ArtifactGenerationIdentityV1::new(30, [0x63; 16]).unwrap(),
+        )
         .unwrap();
     assert!(wire.k_source > 5);
     let mut lossy = wire.source_symbols[2..].to_vec();
@@ -582,6 +731,10 @@ fn sharded_change_feed_repairs_before_preparation_and_converges_across_partition
         .unwrap();
         assert_eq!(repaired.generation(), receipt.successor());
         assert_eq!(repaired.generation(), installed.generation());
+        assert_eq!(repaired.source_offset(), Some(3));
+        assert_eq!(installed.source_offset(), Some(3));
+        assert_eq!(receipt.after(), 1);
+        assert_eq!(receipt.through(), 3);
         assert_eq!(repaired.index().vectors().partitions().len(), 2);
         assert_eq!(installed.index().vectors().partitions().len(), 4);
         let a_docs = installed
@@ -1309,13 +1462,15 @@ fn selected_activation_retains_models_and_rejects_stale_replay_after_repartition
             );
             let limits = NativeShardedHybridReopenLimits::default();
             let selected = old
-                .prepare_selected(&cx, &path, &receipt, limits)
+                .prepare_selected_with_source_offset(&cx, &path, &receipt, limits, 77)
                 .await
                 .unwrap();
             let late = old
                 .prepare_selected(&cx, &path, &receipt, limits)
                 .await
                 .unwrap();
+            assert_eq!(selected.source_offset(), Some(77));
+            assert_eq!(late.source_offset(), None);
             assert_eq!(selected.index().vectors().partitions().len(), 4);
             for partition in selected.index().vectors().partitions() {
                 let original = &old.index().vectors().partitions()[0];
@@ -1342,6 +1497,7 @@ fn selected_activation_retains_models_and_rejects_stale_replay_after_repartition
                 &old.index
             ));
             let current = live.install(&cx, &selected).await.unwrap();
+            assert_eq!(current.source_offset(), Some(77));
             assert_refusal(
                 live.install(&cx, &late).await.unwrap_err(),
                 "native_ann.sharded_live.expected_current",
@@ -1372,9 +1528,11 @@ fn selected_activation_retains_models_and_rejects_stale_replay_after_repartition
             )
             .await
             .unwrap();
-            let restarted = NativeLiveShardedHybridIndex::new(&cx, restarted).unwrap();
+            let restarted =
+                NativeLiveShardedHybridIndex::new_with_source_offset(&cx, restarted, 77).unwrap();
             let page = restarted.search_quality(&cx, "arrival", 4).await.unwrap();
             assert_eq!(page.snapshot.generation(), current.generation());
+            assert_eq!(page.snapshot.source_offset(), Some(77));
             assert_rows(&page.snapshot, &page.results);
             assert_eq!(image(&path), before);
         }

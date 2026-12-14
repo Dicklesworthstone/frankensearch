@@ -427,10 +427,12 @@ impl TargetModels {
             }
         }
         checkpoint(cx, "native_ann.live.migration.ready")?;
+        let source_offset = base.source_offset;
         Ok(NativeHybridCandidate {
             base,
             next: NativeHybridSnapshot {
                 index: Arc::new(next),
+                source_offset,
             },
         })
     }

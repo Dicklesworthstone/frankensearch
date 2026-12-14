@@ -467,10 +467,12 @@ impl TargetModels {
             }
         }
         checkpoint(cx, "native_ann.sharded_live.migration.ready")?;
+        let source_offset = base.source_offset;
         Ok(NativeShardedCandidate {
             base,
             next: NativeShardedSnapshot {
                 index: Arc::new(next),
+                source_offset,
             },
         })
     }
