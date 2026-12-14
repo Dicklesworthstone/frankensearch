@@ -6,6 +6,13 @@
 //! `[0, 1]`. An optional `FastEmbed` backend is available behind
 //! `fastembed-reranker`.
 //!
+//! `native-runtime` exposes the same native drivers using a single caller
+//! thread for synchronous calls and a caller-owned blocking pool for async
+//! calls. Quantization, attention, and projection stay on that worker. This
+//! profile takes precedence over `native` if Cargo unifies both features.
+//! The tokenizer and vector index still depend on Rayon, but the drivers in
+//! this profile do not initialize it or dispatch work to it.
+//!
 //! [`rerank_step_sync_with_combine_and_admission`] runs the same pipeline with a
 //! [`frankensearch_core::traits::SyncRerank`] model on the caller's thread. Its
 //! explicit capability context checks cancellation without an async executor.
@@ -30,16 +37,16 @@ pub use pipeline::{
 #[cfg(feature = "fastembed-reranker")]
 pub use fastembed_reranker::FastEmbedReranker;
 
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", feature = "native-runtime"))]
 pub mod native;
 
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", feature = "native-runtime"))]
 pub mod native_embedder;
 
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", feature = "native-runtime"))]
 pub use native::NativeReranker;
 
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", feature = "native-runtime"))]
 pub use native_embedder::{NativeEmbedder, NativeEmbeddingModel};
 
 /// Default model directory name for the cross-encoder reranker.

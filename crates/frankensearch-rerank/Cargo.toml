@@ -20,6 +20,15 @@ native = [
     "dep:wide",
     "dep:rayon",
 ]
+# Use the host's worker for the entire forward, including matrix products.
+# If both native profiles are enabled the runtime-owned execution policy wins.
+native-runtime = [
+    "dep:bytemuck",
+    "dep:frankensearch-embed",
+    "dep:frankensearch-index",
+    "dep:wide",
+    "dep:ndarray",
+]
 
 [dependencies]
 frankensearch-core = { workspace = true }
@@ -36,6 +45,8 @@ fastembed = { workspace = true, optional = true }
 ft-api = { workspace = true, optional = true }
 ft-autograd = { workspace = true, optional = true }
 ft-core = { workspace = true, optional = true }
+# Safe views over the same single-threaded matrixmultiply SGEMM as frankentorch.
+ndarray = { version = "0.17.2", default-features = false, features = ["std"], optional = true }
 # SIMD-vectorized exp for the attention softmax fast path (native reranker only).
 wide = { workspace = true, optional = true }
 # Row-parallel attention softmax (native reranker only; intra-forward, never
@@ -45,6 +56,8 @@ rayon = { workspace = true, optional = true }
 [dev-dependencies]
 # test-internals: asupersync::test_utils for #[cfg(test)] (workspace dep is default-features=false)
 asupersync = { workspace = true, features = ["test-internals"] }
+# Fresh-process test asserts the global pool is still uninitialized after inference.
+rayon = { workspace = true }
 tempfile = "3"
 criterion = { workspace = true }
 

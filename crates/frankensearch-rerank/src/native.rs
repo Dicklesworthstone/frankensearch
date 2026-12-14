@@ -16,8 +16,9 @@
 //! identical here (no `padding_idx`). `LayerNorm` hits frankentorch's f32 fused no-grad
 //! fast path.
 //!
-//! The only reranker backend (ort/ONNX was removed in bd-1nl13.6); feature-gated
-//! behind `native`.
+//! With `native-runtime`, tensor gathering, normalization, quantization, and
+//! matrix kernels stay on the admitted host worker. The same fused encoder
+//! and registered model checks serve both execution policies.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -28,14 +29,24 @@ use std::sync::{Arc, Mutex};
 use asupersync::Cx;
 use asupersync::runtime::blocking_pool::BlockingPoolHandle;
 use asupersync::sync::{LockError, Mutex as AsyncMutex, OwnedMutexGuard};
+#[cfg(not(feature = "native-runtime"))]
 use ft_api::{FrankenTorchSession, quantize_per_output_channel_i8};
+#[cfg(not(feature = "native-runtime"))]
 use ft_autograd::TensorNodeId;
+#[cfg(not(feature = "native-runtime"))]
 use ft_core::{DType, Device, ExecutionMode, TensorMeta};
 use tokenizers::Tokenizer;
 use wide::f32x8;
 
 use frankensearch_core::error::{SearchError, SearchResult};
 use frankensearch_core::traits::{RerankDocument, RerankScore, SyncRerank};
+
+#[cfg(feature = "native-runtime")]
+mod runtime;
+#[cfg(feature = "native-runtime")]
+pub(crate) use runtime::build_model;
+#[cfg(feature = "native-runtime")]
+use runtime::quantize_per_output_channel_i8;
 
 /// Observation of the existing public certificate execution, never another engine.
 #[cfg(test)]
@@ -186,6 +197,7 @@ const RERANKER_LAYERS: usize = 6;
 const NH: usize = 12;
 const HD: usize = H / NH; // 32
 const INTER: usize = 4 * H; // 1536 — FFN intermediate width
+#[cfg(not(feature = "native-runtime"))]
 const EPS: f64 = 1.0e-12;
 const EPS_F32: f32 = 1.0e-12;
 const ATTN_SCALE_F32: f32 = 0.176_776_69;
@@ -208,8 +220,12 @@ const MAX_BATCH_TOKENS: usize = 2048;
 const FUSED_ATTN_MAX_SEQ: usize = DEFAULT_MAX_LENGTH;
 const MODEL_NAME: &str = "ms-marco-minilm-l-6-v2";
 /// Bump when the registered tokenizer, numerical, or scoring policy changes.
+#[cfg(not(feature = "native-runtime"))]
 const REGISTERED_RERANKER_EXECUTION_REVISION: &str =
     "frankentorch-ms-marco-minilm-int8-f32-longest-first-cls-sigmoid-v1";
+#[cfg(feature = "native-runtime")]
+const REGISTERED_RERANKER_EXECUTION_REVISION: &str =
+    "runtime-ms-marco-minilm-int8-f32-longest-first-cls-sigmoid-v1";
 pub(crate) const SAFETENSORS_PRIMARY: &str = "model_f32.safetensors";
 pub(crate) const SAFETENSORS_FALLBACK: &str = "model.safetensors";
 pub(crate) const TOKENIZER_JSON: &str = "tokenizer.json";
@@ -586,14 +602,15 @@ fn fast_softmax_inplace(data: &mut [f32], rows: usize, n: usize, scale: f32) {
     }
     // Parallelize only when there is enough work to amortise the fan-out and a
     // pool is actually available; otherwise stay serial (small seq / 1 thread).
+    #[cfg(not(feature = "native-runtime"))]
     if rows >= 8 && rows * n >= 8192 && rayon::current_num_threads() > 1 {
         use rayon::prelude::*;
         data.par_chunks_exact_mut(n)
             .for_each(|row| softmax_row_fused(row, scale));
-    } else {
-        data.chunks_exact_mut(n)
-            .for_each(|row| softmax_row_fused(row, scale));
+        return;
     }
+    data.chunks_exact_mut(n)
+        .for_each(|row| softmax_row_fused(row, scale));
 }
 
 /// Exact-form GELU `0.5·x·(1 + erf(x/√2))` for one f32x8 lane group, with `erf`
@@ -671,14 +688,15 @@ fn fast_gelu_inplace(data: &mut [f32]) {
             i += 1;
         }
     };
+    #[cfg(not(feature = "native-runtime"))]
     if data.len() >= 8192 && rayon::current_num_threads() > 1 {
         use rayon::prelude::*;
         // Elementwise, so any chunking is correct; keep chunks a multiple of 8 so
         // only the final chunk has a scalar tail.
         data.par_chunks_mut(2048).for_each(process);
-    } else {
-        process(data);
+        return;
     }
+    process(data);
 }
 
 #[inline]
@@ -782,6 +800,34 @@ impl AttnScratch {
     }
 }
 
+fn attention_product(
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    inner: usize,
+    cols: usize,
+) {
+    #[cfg(feature = "native-runtime")]
+    for head in 0..NH {
+        runtime::matmul(
+            &a[head * rows * inner..(head + 1) * rows * inner],
+            &b[head * inner * cols..(head + 1) * inner * cols],
+            &mut out[head * rows * cols..(head + 1) * rows * cols],
+            rows,
+            inner,
+            cols,
+        );
+    }
+    #[cfg(not(feature = "native-runtime"))]
+    {
+        let lhs = TensorMeta::from_shape(vec![NH, rows, inner], DType::F32, Device::Cpu);
+        let rhs = TensorMeta::from_shape(vec![NH, inner, cols], DType::F32, Device::Cpu);
+        ft_api::bmm_tensor_contiguous_f32_into(a, b, &lhs, &rhs, out)
+            .expect("attention bmm: shapes are internally consistent");
+    }
+}
+
 /// Multi-head self-attention for one document, writing the `[s_len, H]` context into
 /// `out`. `qkv` is the fused QKV linear output `[s_len, 3H]` (Q at column 0, K at
 /// column H, V at column 2H).
@@ -846,20 +892,14 @@ fn fused_attention(
         }
     }
     // scores[NH, S, S] = Q @ Kᵀ, then in-place fused-scale softmax over the last dim.
-    let qm = TensorMeta::from_shape(vec![NH, s_len, HD], DType::F32, Device::Cpu);
-    let km = TensorMeta::from_shape(vec![NH, HD, s_len], DType::F32, Device::Cpu);
-    ft_api::bmm_tensor_contiguous_f32_into(q_hm, kt, &qm, &km, scores)
-        .expect("attn QKᵀ bmm: shapes are internally consistent");
+    attention_product(q_hm, kt, scores, s_len, HD, s_len);
     #[cfg(test)]
     certificate_trace::detailed("attention.scores", &[NH, s_len, s_len], scores);
     fast_softmax_inplace(scores, NH * s_len, s_len, scale);
     #[cfg(test)]
     certificate_trace::detailed("attention.softmax", &[NH, s_len, s_len], scores);
     // ctx_hm[NH, S, HD] = scores @ V.
-    let sm = TensorMeta::from_shape(vec![NH, s_len, s_len], DType::F32, Device::Cpu);
-    let vm = TensorMeta::from_shape(vec![NH, s_len, HD], DType::F32, Device::Cpu);
-    ft_api::bmm_tensor_contiguous_f32_into(scores, v_hm, &sm, &vm, ctx_hm)
-        .expect("attn ·V bmm: shapes are internally consistent");
+    attention_product(scores, v_hm, ctx_hm, s_len, s_len, HD);
     // Transpose the head-major context back to token-major [S, H] into `out`.
     for h in 0..NH {
         for i in 0..s_len {
@@ -941,29 +981,38 @@ struct QLinear {
 /// Activation quantization is the same public frankentorch per-row operation:
 /// its weight and activation helpers use identical max/scale/ties-even rules.
 /// Keep the original dequantization order, including the separate bias add.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", feature = "native-runtime"))]
 #[allow(clippy::cast_precision_loss)] // Same i32 -> f32 conversion as the incumbent kernel.
 fn linear_int8_exact_dots(x: &[f32], m: usize, q: &QLinear) -> Vec<f32> {
-    use rayon::prelude::*;
-
     let (activations, scales) = quantize_per_output_channel_i8(x, m, q.in_);
     let mut output = vec![0.0; m * q.out];
+    let row = |((output_row, activation_row), &activation_scale): ((&mut [f32], &[i8]), &f32)| {
+        for ((value, weights), (&weight_scale, &bias)) in output_row
+            .iter_mut()
+            .zip(q.w_i8.chunks_exact(q.in_))
+            .zip(q.w_scales.iter().zip(q.bias.iter()))
+        {
+            let sum = frankensearch_index::simd::dot_i8_i8(weights, activation_row);
+            let mut dequantized = sum as f32 * activation_scale * weight_scale;
+            dequantized += bias;
+            *value = dequantized;
+        }
+    };
+    #[cfg(not(feature = "native-runtime"))]
+    {
+        use rayon::prelude::*;
+        output
+            .par_chunks_mut(q.out)
+            .zip(activations.par_chunks(q.in_))
+            .zip(scales.par_iter())
+            .for_each(row);
+    }
+    #[cfg(feature = "native-runtime")]
     output
-        .par_chunks_mut(q.out)
-        .zip(activations.par_chunks(q.in_))
-        .zip(scales.par_iter())
-        .for_each(|((output_row, activation_row), &activation_scale)| {
-            for ((value, weights), (&weight_scale, &bias)) in output_row
-                .iter_mut()
-                .zip(q.w_i8.chunks_exact(q.in_))
-                .zip(q.w_scales.iter().zip(q.bias.iter()))
-            {
-                let sum = frankensearch_index::simd::dot_i8_i8(weights, activation_row);
-                let mut dequantized = sum as f32 * activation_scale * weight_scale;
-                dequantized += bias;
-                *value = dequantized;
-            }
-        });
+        .chunks_exact_mut(q.out)
+        .zip(activations.chunks_exact(q.in_))
+        .zip(scales.iter())
+        .for_each(row);
     output
 }
 
@@ -1004,7 +1053,11 @@ impl LinearWeights {
         match precision {
             LinearPrecision::Int8 => {
                 let (w_i8, w_scales) = quantize_per_output_channel_i8(values, out, in_);
+                #[cfg(feature = "native-runtime")]
+                let packed = false;
+                #[cfg(not(feature = "native-runtime"))]
                 let packed = cfg!(target_arch = "aarch64") && out % 4 == 0 && in_ % 16 == 0;
+                #[cfg(not(feature = "native-runtime"))]
                 let w_i8 = if packed {
                     ft_api::pack_int8_weights_nr4(&w_i8, out, in_)
                 } else {
@@ -1042,8 +1095,17 @@ impl LinearWeights {
                 if m.checked_mul(q.in_) != Some(x.len()) {
                     return Err(rerank_err("linear.int8", "input dimensions disagree"));
                 }
-                #[cfg(target_arch = "x86_64")]
-                if !q.packed
+                #[cfg(feature = "native-runtime")]
+                {
+                    if q.packed || q.in_ > 131_071 {
+                        return Err(rerank_err("linear.int8", "unsupported runtime int8 layout"));
+                    }
+                    Ok(linear_int8_exact_dots(x, m, q))
+                }
+                #[cfg(not(feature = "native-runtime"))]
+                {
+                    #[cfg(target_arch = "x86_64")]
+                    if !q.packed
                     // Even all -128 products fit i32 below this bound. The
                     // registered BERT linears use widths 384 and 1536.
                     && q.in_ <= 131_071
@@ -1051,30 +1113,31 @@ impl LinearWeights {
                     && !(std::is_x86_feature_detected!("avx512vnni")
                         && std::is_x86_feature_detected!("avx512bw")
                         && std::is_x86_feature_detected!("avx512f"))
-                {
-                    return Ok(linear_int8_exact_dots(x, m, q));
+                    {
+                        return Ok(linear_int8_exact_dots(x, m, q));
+                    }
+                    Ok(if q.packed {
+                        ft_api::linear_int8_dynamic_prepacked_f32(
+                            x,
+                            m,
+                            q.in_,
+                            &q.w_i8,
+                            &q.w_scales,
+                            q.out,
+                            Some(&q.bias),
+                        )
+                    } else {
+                        ft_api::linear_int8_dynamic_f32(
+                            x,
+                            m,
+                            q.in_,
+                            &q.w_i8,
+                            &q.w_scales,
+                            q.out,
+                            Some(&q.bias),
+                        )
+                    })
                 }
-                Ok(if q.packed {
-                    ft_api::linear_int8_dynamic_prepacked_f32(
-                        x,
-                        m,
-                        q.in_,
-                        &q.w_i8,
-                        &q.w_scales,
-                        q.out,
-                        Some(&q.bias),
-                    )
-                } else {
-                    ft_api::linear_int8_dynamic_f32(
-                        x,
-                        m,
-                        q.in_,
-                        &q.w_i8,
-                        &q.w_scales,
-                        q.out,
-                        Some(&q.bias),
-                    )
-                })
             }
             Self::F32 {
                 transposed,
@@ -1085,10 +1148,20 @@ impl LinearWeights {
                 if m.checked_mul(*in_) != Some(x.len()) {
                     return Err(rerank_err("linear.f32", "input dimensions disagree"));
                 }
-                let input = TensorMeta::from_shape(vec![1, m, *in_], DType::F32, Device::Cpu);
-                let weights = TensorMeta::from_shape(vec![1, *in_, *out], DType::F32, Device::Cpu);
-                let mut y = ft_api::bmm_tensor_contiguous_f32(x, transposed, &input, &weights)
-                    .map_err(|e| rerank_err("linear.f32", e))?;
+                #[cfg(feature = "native-runtime")]
+                let mut y = {
+                    let mut y = vec![0.0; m * *out];
+                    runtime::matmul(x, transposed, &mut y, m, *in_, *out);
+                    y
+                };
+                #[cfg(not(feature = "native-runtime"))]
+                let mut y = {
+                    let input = TensorMeta::from_shape(vec![1, m, *in_], DType::F32, Device::Cpu);
+                    let weights =
+                        TensorMeta::from_shape(vec![1, *in_, *out], DType::F32, Device::Cpu);
+                    ft_api::bmm_tensor_contiguous_f32(x, transposed, &input, &weights)
+                        .map_err(|e| rerank_err("linear.f32", e))?
+                };
                 for row in y.chunks_exact_mut(*out) {
                     for (value, offset) in row.iter_mut().zip(bias.iter()) {
                         *value += offset;
@@ -1103,16 +1176,17 @@ impl LinearWeights {
 /// Owns the frankentorch session and the loaded weight tensors. Mutated during the
 /// forward pass, so it lives behind a `Mutex` in `NativeReranker`.
 pub(crate) struct Model {
+    #[cfg(not(feature = "native-runtime"))]
     s: FrankenTorchSession,
     /// f32 leaf nodes for the non-Linear parameters (`word/position/token_type`
     /// embeddings and every `LayerNorm` weight/bias) — these stay in f32.
+    #[cfg(not(feature = "native-runtime"))]
     w: HashMap<String, TensorNodeId>,
     /// Precision-selected Linear weights (attention QKV/output, FFN, pooler,
     /// classifier), keyed by the layer prefix (the weight name minus `.weight`).
     qw: HashMap<String, LinearWeights>,
-    /// Raw f32 values for the `LayerNorm` weight/bias parameters (same data as the
-    /// `w` leaves, shared via `Arc`), so the tape-free fused-layer path can call the
-    /// `add_layer_norm` kernel directly without round-tripping through the session.
+    /// Raw `LayerNorm` parameters. The tape-free runtime profile also retains
+    /// the original token, type and position embedding buffers here.
     raw_params: HashMap<String, Arc<Vec<f32>>>,
     /// Contiguous encoder-layer count attested by the loaded weight set.
     encoder_layers: usize,
@@ -1122,6 +1196,7 @@ pub(crate) struct Model {
     /// unbounded across many rerank calls (a single long-doc forward can allocate
     /// ~25 MB attention tensors per layer; without truncation they would
     /// accumulate for the life of the process).
+    #[cfg(not(feature = "native-runtime"))]
     weights_boundary: usize,
 }
 
@@ -1130,6 +1205,7 @@ impl Model {
         self.encoder_layers
     }
 
+    #[cfg(not(feature = "native-runtime"))]
     fn g(&self, name: &str) -> SearchResult<TensorNodeId> {
         self.w
             .get(name)
@@ -1147,8 +1223,7 @@ impl Model {
         q.forward(x, m)
     }
 
-    /// `layer_norm(a + b)` on raw f32 buffers (no tape node) — the tape-free
-    /// counterpart of [`Self::add_ln`].
+    /// `layer_norm(a + b)` on raw f32 buffers.
     fn add_ln_raw(&self, a: &[f32], b: &[f32], m: usize, prefix: &str) -> SearchResult<Vec<f32>> {
         let w = self
             .raw_params
@@ -1158,6 +1233,9 @@ impl Model {
             .raw_params
             .get(&format!("{prefix}.bias"))
             .ok_or_else(|| rerank_err("add_ln_raw", format!("missing {prefix}.bias")))?;
+        #[cfg(feature = "native-runtime")]
+        return runtime::add_layer_norm(a, b, w, bias, m);
+        #[cfg(not(feature = "native-runtime"))]
         Ok(ft_api::add_layer_norm_forward_f32(
             a,
             b,
@@ -1283,6 +1361,41 @@ impl Model {
         self.add_ln_raw(&emb_cls, &ffn, n_docs, &format!("{p}.output.LayerNorm"))
     }
 
+    /// Runs the shared raw encoder up to each document's final CLS vector.
+    fn rerank_hidden(
+        &self,
+        mut emb: Vec<f32>,
+        offsets: &[usize],
+        lens: &[usize],
+        total: usize,
+    ) -> SearchResult<Vec<f32>> {
+        let mut scratch = AttnScratch::default();
+        let last = self.encoder_layers - 1;
+        for i in 0..last {
+            emb = self.encoder_layer_raw(
+                &emb,
+                total,
+                offsets,
+                lens,
+                &format!("bert.encoder.layer.{i}"),
+                ATTN_SCALE_F32,
+                &mut scratch,
+            )?;
+        }
+        self.encoder_layer_cls(
+            &emb,
+            offsets,
+            lens,
+            total,
+            &format!("bert.encoder.layer.{last}"),
+            ATTN_SCALE_F32,
+            &mut scratch,
+        )
+    }
+}
+
+#[cfg(not(feature = "native-runtime"))]
+impl Model {
     /// `y = x @ Wᵀ + b` for a matrix node, using the loaded linear precision.
     /// Reranking retains dynamic int8 activation quantization and static int8
     /// weight quantization. Either path returns a detached f32 node.
@@ -1556,7 +1669,9 @@ impl Model {
         self.s.truncate_autograd_graph(self.weights_boundary);
         Ok(logit)
     }
+}
 
+impl Model {
     /// Batched (multi-document) forward — the throughput lever. Returns one raw
     /// logit per document, in input order.
     ///
@@ -1568,9 +1683,7 @@ impl Model {
     /// — that weight-reuse is what lifts the int8 GEMM toward peak and beats a
     /// per-document runtime on multi-doc rerank throughput. Self-attention is the
     /// only op that must stay within a document, so it runs per-doc on each
-    /// document's contiguous token slice via the shared [`Self::attn_block`] — so
-    /// every document gets byte-identical computation to [`Self::forward`] and the
-    /// batched logits are parity-exact, not approximate.
+    /// document's contiguous token slice via the shared fused encoder.
     ///
     /// The caller chunks the batch so `Σlenₙ` stays bounded (attention
     /// intermediates for the whole chunk co-exist on the tape until the final
@@ -1596,16 +1709,40 @@ impl Model {
         let mut pos_flat = Vec::with_capacity(total);
         let mut typ_flat = Vec::with_capacity(total);
         for (ids, typ) in batch {
+            if ids.is_empty() || ids.len() != typ.len() {
+                return Err(rerank_err("forward_batch", "empty or mismatched token ids"));
+            }
             for (i, (&id, &t)) in ids.iter().zip(typ.iter()).enumerate() {
                 ids_flat.push(id);
                 pos_flat.push(index_to_i64(i, "forward_batch.position")?);
                 typ_flat.push(t);
             }
         }
+        let vals = self.classify(&ids_flat, &pos_flat, &typ_flat, &offsets, &lens)?;
+        if vals.len() != n_docs {
+            return Err(rerank_err(
+                "classifier",
+                format!("expected {n_docs} logits, got {}", vals.len()),
+            ));
+        }
+        Ok(vals)
+    }
+
+    #[cfg(not(feature = "native-runtime"))]
+    fn classify(
+        &mut self,
+        ids_flat: &[i64],
+        pos_flat: &[i64],
+        typ_flat: &[i64],
+        offsets: &[usize],
+        lens: &[usize],
+    ) -> SearchResult<Vec<f32>> {
+        let total = ids_flat.len();
+        let n_docs = lens.len();
         // Embeddings → [total, H].
-        let id_t = self.idx(&ids_flat)?;
-        let pos_t = self.idx(&pos_flat)?;
-        let typ_t = self.idx(&typ_flat)?;
+        let id_t = self.idx(ids_flat)?;
+        let pos_t = self.idx(pos_flat)?;
+        let typ_t = self.idx(typ_flat)?;
         let we = self.g("bert.embeddings.word_embeddings.weight")?;
         let pe = self.g("bert.embeddings.position_embeddings.weight")?;
         let te = self.g("bert.embeddings.token_type_embeddings.weight")?;
@@ -1643,33 +1780,11 @@ impl Model {
             // One attention scratch reused across every layer (and document) of this
             // chunk's forward, so the head-major repacks + the two bmm outputs are
             // allocated once instead of per attention call.
-            let mut scratch = AttnScratch::default();
-            let mut emb_vals = self
+            let emb_vals = self
                 .s
                 .tensor_values_f32(emb)
                 .map_err(|e| rerank_err("batch.emb_extract", e))?;
-            for i in 0..self.encoder_layers - 1 {
-                let p = format!("bert.encoder.layer.{i}");
-                emb_vals = self.encoder_layer_raw(
-                    &emb_vals,
-                    total,
-                    &offsets,
-                    &lens,
-                    &p,
-                    scale,
-                    &mut scratch,
-                )?;
-            }
-            let p_last = format!("bert.encoder.layer.{}", self.encoder_layers - 1);
-            let cls_vals = self.encoder_layer_cls(
-                &emb_vals,
-                &offsets,
-                &lens,
-                total,
-                &p_last,
-                scale,
-                &mut scratch,
-            )?;
+            let cls_vals = self.rerank_hidden(emb_vals, offsets, lens, total)?;
             emb = self
                 .s
                 .tensor_variable_f32(cls_vals, vec![n_docs, H], false)
@@ -1742,12 +1857,6 @@ impl Model {
             .tensor_values_f32(logit_t)
             .map_err(|e| rerank_err("classifier.values", e))?;
         self.s.truncate_autograd_graph(self.weights_boundary);
-        if vals.len() != n_docs {
-            return Err(rerank_err(
-                "classifier",
-                format!("expected {n_docs} logits, got {}", vals.len()),
-            ));
-        }
         Ok(vals)
     }
 
@@ -1795,9 +1904,36 @@ impl Model {
             certificate_trace::ids("embedding.position_ids", &pos_flat);
             certificate_trace::ids("embedding.type_ids", &typ_flat);
         }
-        let id_t = self.idx(&ids_flat)?;
-        let pos_t = self.idx(&pos_flat)?;
-        let typ_t = self.idx(&typ_flat)?;
+        let mut emb_vals = self.input_embeddings(&ids_flat, &pos_flat, &typ_flat)?;
+
+        let scale = ATTN_SCALE_F32;
+        let mut scratch = AttnScratch::default();
+        for i in 0..self.encoder_layers {
+            let p = format!("bert.encoder.layer.{i}");
+            #[cfg(test)]
+            certificate_trace::detail(true);
+            emb_vals =
+                self.encoder_layer_raw(&emb_vals, total, &offsets, &lens, &p, scale, &mut scratch)?;
+            #[cfg(test)]
+            certificate_trace::floats(&format!("{p}.output"), &[total, H], &emb_vals);
+        }
+        #[cfg(test)]
+        certificate_trace::detail(false);
+        #[cfg(not(feature = "native-runtime"))]
+        self.s.truncate_autograd_graph(self.weights_boundary);
+        Ok(Self::mean_pool(&emb_vals, &offsets, &lens))
+    }
+
+    #[cfg(not(feature = "native-runtime"))]
+    fn input_embeddings(
+        &mut self,
+        ids: &[i64],
+        positions: &[i64],
+        types: &[i64],
+    ) -> SearchResult<Vec<f32>> {
+        let id_t = self.idx(ids)?;
+        let pos_t = self.idx(positions)?;
+        let typ_t = self.idx(types)?;
         let we = self.g("bert.embeddings.word_embeddings.weight")?;
         let pe = self.g("bert.embeddings.position_embeddings.weight")?;
         let te = self.g("bert.embeddings.token_type_embeddings.weight")?;
@@ -1819,17 +1955,14 @@ impl Model {
             .map_err(|e| rerank_err("embed.add", e))?;
         let emb = self.add_ln(emb_wp, e_typ, "bert.embeddings.LayerNorm")?;
 
-        // Encoder: every attested layer on raw f32 buffers (mean-pooling needs every token's
-        // final hidden state, so no CLS-only last layer). Same kernels as the reranker.
-        let scale = ATTN_SCALE_F32;
-        let mut scratch = AttnScratch::default();
-        let mut emb_vals = self
+        let emb_vals = self
             .s
             .tensor_values_f32(emb)
             .map_err(|e| rerank_err("embed.extract", e))?;
         #[cfg(test)]
         {
             if certificate_trace::active() {
+                let total = ids.len();
                 for (label, node) in [
                     ("embedding.word", e_word),
                     ("embedding.position", e_pos),
@@ -1845,22 +1978,13 @@ impl Model {
                 certificate_trace::floats("embedding.normalized", &[total, H], &emb_vals);
             }
         }
-        for i in 0..self.encoder_layers {
-            let p = format!("bert.encoder.layer.{i}");
-            #[cfg(test)]
-            certificate_trace::detail(true);
-            emb_vals =
-                self.encoder_layer_raw(&emb_vals, total, &offsets, &lens, &p, scale, &mut scratch)?;
-            #[cfg(test)]
-            certificate_trace::floats(&format!("{p}.output"), &[total, H], &emb_vals);
-        }
-        #[cfg(test)]
-        certificate_trace::detail(false);
-        self.s.truncate_autograd_graph(self.weights_boundary);
+        Ok(emb_vals)
+    }
 
+    fn mean_pool(emb_vals: &[f32], offsets: &[usize], lens: &[usize]) -> Vec<Vec<f32>> {
         // Mean-pool each input's token rows → [H], then L2-normalize to a unit vector.
-        let mut out = Vec::with_capacity(n_docs);
-        for (&off, &len) in offsets.iter().zip(&lens) {
+        let mut out = Vec::with_capacity(lens.len());
+        for (&off, &len) in offsets.iter().zip(lens) {
             let mut acc = vec![0.0f32; H];
             if len > 0 {
                 let doc = &emb_vals[off * H..(off + len) * H];
@@ -1888,7 +2012,7 @@ impl Model {
             certificate_trace::floats("embedding.output", &[H], &acc);
             out.push(acc);
         }
-        Ok(out)
+        out
     }
 }
 
@@ -1899,16 +2023,12 @@ impl Model {
 /// pool with [`Self::with_blocking_pool`]. Synchronous use needs no runtime.
 #[derive(Clone)]
 pub struct NativeReranker {
-    /// A single frankentorch session behind a `Mutex`. Documents are reranked in
-    /// a SEQUENTIAL loop, and each forward parallelizes internally across cores
-    /// (the int8 Linear kernel + the f32 attention `bmm` / `softmax` /
-    /// `layer_norm` ops use ambient rayon). Because there is no doc-level
-    /// `par_iter`, nothing nests rayon while holding the lock, so the
-    /// nested-rayon + `Mutex` deadlock is impossible by construction. Per-forward
-    /// parallelism makes the common few-doc rerank fast (each forward uses all
-    /// cores); a batched forward is the deferred next step for large-N throughput.
+    /// Clones share weight storage and admission. Only the standard native
+    /// profile parallelizes kernels within a forward.
     inner: Arc<Mutex<Model>>,
     tokenizer: Arc<Tokenizer>,
+    #[cfg(feature = "native-runtime")]
+    padding: Option<tokenizers::PaddingParams>,
     admission: Arc<AsyncMutex<()>>,
     blocking_pool: Option<BlockingPoolHandle>,
     max_length: usize,
@@ -1970,10 +2090,7 @@ impl NativeReranker {
             });
         }
 
-        // Parse + quantize the weights once and build a single session. Documents
-        // are reranked sequentially; each forward parallelizes internally across
-        // cores. No pool is needed (and one session keeps the f32 embedding table
-        // resident only once, ~47 MB instead of per-slot copies).
+        // Parse and quantize just once. Clones share the ~47 MB embedding table.
         let shared = parse_weights(&weights_path, LinearPrecision::Int8)?;
         Self::from_artifacts(dir, &weights_path, tokenizer, shared)
     }
@@ -1985,18 +2102,34 @@ impl NativeReranker {
     /// same bytes. A receipt for another path or a later file replacement cannot
     /// authorize different inference inputs. An unregistered preferred weight
     /// file is an ambiguous installation and is rejected, even with a valid receipt.
+    /// The `native-runtime` profile needs only these two pinned inputs. The
+    /// optional ONNX graph and its configuration are never consulted.
     ///
     /// # Errors
     ///
     /// Returns the registered verifier's typed error for unavailable or changed
     /// artifacts, or `ModelLoadFailed` for ambiguous layouts or invalid model data.
     pub fn load_registered(model_dir: impl AsRef<Path>) -> SearchResult<Self> {
-        use frankensearch_embed::model_manifest::{ModelManifest, verify_dir_cached};
+        use frankensearch_embed::model_manifest::ModelManifest;
 
         let dir = model_dir.as_ref();
         reject_unregistered_reranker_weights(dir)?;
         let manifest = ModelManifest::ms_marco_reranker();
-        verify_dir_cached(&manifest, dir)?;
+        #[cfg(not(feature = "native-runtime"))]
+        frankensearch_embed::model_manifest::verify_dir_cached(&manifest, dir)?;
+        #[cfg(feature = "native-runtime")]
+        {
+            // Validate the registry entry and then authenticate the exact
+            // byte buffers consumed below. No ONNX installation is required.
+            manifest.validate()?;
+            if !manifest.is_production_ready() {
+                return Err(SearchError::InvalidConfig {
+                    field: "reranker.manifest".to_owned(),
+                    value: manifest.id.clone(),
+                    reason: "native reranking requires pinned artifacts".to_owned(),
+                });
+            }
+        }
         let read_artifact = |name: &str| {
             let file = manifest
                 .files
@@ -2065,6 +2198,12 @@ impl NativeReranker {
                 .into(),
             });
         }
+        #[cfg(feature = "native-runtime")]
+        let padding = {
+            let padding = tokenizer.get_padding().cloned();
+            tokenizer.with_padding(None);
+            padding
+        };
         let linear_int8 = shared.qw.len();
         let f32_params = shared.f32_params.len();
         let model = build_model(shared)?;
@@ -2075,12 +2214,15 @@ impl NativeReranker {
             f32_params,
             max_length = DEFAULT_MAX_LENGTH,
             model_dir = %dir.display(),
-            "native frankentorch reranker loaded (int8 linear, parallel forward)"
+            runtime_owned = cfg!(feature = "native-runtime"),
+            "native reranker loaded (int8 linear)"
         );
 
         Ok(Self {
             inner: Arc::new(Mutex::new(model)),
             tokenizer: Arc::new(tokenizer),
+            #[cfg(feature = "native-runtime")]
+            padding,
             admission: Arc::new(AsyncMutex::new(())),
             blocking_pool: None,
             max_length: DEFAULT_MAX_LENGTH,
@@ -2422,6 +2564,14 @@ fn parse_weight_bytes(
             format!("{p}.attention.self.qkv"),
             LinearWeights::from_f32(&stacked, bias, out, in_, precision)?,
         );
+        // Only the tape path for oversized documents needs separate Q/K/V.
+        // Avoid transposing or quantizing all three a second time on the
+        // bounded runtime path, where the maximum sequence is always fused.
+        #[cfg(feature = "native-runtime")]
+        for part in parts {
+            raw.remove(&format!("{p}.attention.self.{part}.weight"));
+            raw.remove(&format!("{p}.attention.self.{part}.bias"));
+        }
     }
 
     // Second pass, part two: remove and prepare each Linear weight together
@@ -2439,7 +2589,7 @@ fn parse_weight_bytes(
         let prefix = name.strip_suffix(".weight").expect("ends_with .weight");
         let out = *shape.first().unwrap_or(&0);
         let in_ = *shape.get(1).unwrap_or(&0);
-        if out == 0 || in_ == 0 || vals.len() != out * in_ {
+        if out == 0 || in_ == 0 || out.checked_mul(in_) != Some(vals.len()) {
             return Err(SearchError::ModelLoadFailed {
                 path: path.to_path_buf(),
                 source: format!(
@@ -2485,6 +2635,7 @@ fn parse_weight_bytes(
 /// Build a session by consuming parsed weights. Large embedding tables transfer
 /// directly into the session; only the small `LayerNorm` values are duplicated
 /// because the tape-free path also needs their raw buffers.
+#[cfg(not(feature = "native-runtime"))]
 pub(crate) fn build_model(shared: SharedWeights) -> SearchResult<Model> {
     let SharedWeights {
         qw,
@@ -2548,10 +2699,7 @@ impl NativeReranker {
         // chunk is a single `forward_batch` over the concatenated tokens, so the
         // int8 Linear weights are reused across all the chunk's documents' tokens
         // (the throughput win). Chunks are bounded by `MAX_BATCH_TOKENS` to keep
-        // the tape memory-bounded. There is NO doc-level `par_iter` — the session
-        // `Mutex` is locked once and the forward parallelizes internally — so the
-        // nested-rayon + `Mutex` deadlock still cannot occur. Output order (and
-        // `original_rank`) follows the input and the logits are deterministic.
+        // working set bounded. Output order and original rank follow the input.
         let mut encoded: Vec<(Vec<i64>, Vec<i64>)> = Vec::with_capacity(documents.len());
         for doc in documents {
             checkpoint()?;
@@ -2566,6 +2714,14 @@ impl NativeReranker {
             // `take(max_length)` matches the old `if ids.len() > max { truncate both }`.
             let ids = crate::ids_to_truncated_i64(encoding.get_ids(), self.max_length);
             let typ = crate::ids_to_truncated_i64(encoding.get_type_ids(), self.max_length);
+            #[cfg(feature = "native-runtime")]
+            let (ids, typ) = {
+                let (mut ids, mut typ) = (ids, typ);
+                if let Some(padding) = &self.padding {
+                    runtime::pad_ids(&mut ids, &mut typ, padding, self.max_length);
+                }
+                (ids, typ)
+            };
             encoded.push((ids, typ));
         }
 
@@ -3351,7 +3507,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "native"))]
     fn exact_int8_dot_linear_matches_frankentorch_bits() {
         for k in [1, 7, 8, 31, 32, 33, 384, 1536] {
             for m in [0, 1, 3] {
@@ -3444,7 +3600,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "native"))]
     #[ignore = "same-invocation native linear cost diagnosis; run explicitly with --nocapture"]
     fn exact_int8_dot_linear_paired_cost_control() {
         use std::hint::black_box;
@@ -3676,9 +3832,15 @@ mod tests {
             batch.push((ids, typ));
         }
         let mut model = reranker.inner.lock().expect("lock");
+        #[cfg(not(feature = "native-runtime"))]
         let per_doc: Vec<f32> = batch
             .iter()
             .map(|(ids, typ)| model.forward(ids, typ).expect("forward"))
+            .collect();
+        #[cfg(feature = "native-runtime")]
+        let per_doc: Vec<f32> = batch
+            .iter()
+            .map(|document| model.forward_batch(std::slice::from_ref(document)).unwrap()[0])
             .collect();
         let batched = model.forward_batch(&batch).expect("forward_batch");
         drop(model);

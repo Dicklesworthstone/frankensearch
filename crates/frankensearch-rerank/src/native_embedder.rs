@@ -10,7 +10,9 @@
 //! is no ONNX Runtime, there is no AVX-static-init hazard: the int8 GEMM dispatches
 //! NEON (aarch64 SDOT / NR=4 packing) or x86 SIMD at runtime.
 //!
-//! Feature-gated behind `native`.
+//! Enabled by `native` or `native-runtime`. The latter runs even the model
+//! admission probe and matrix products on the calling thread. Async inference
+//! uses the single admitted worker in the host's blocking pool.
 //! `NativeEmbeddingModel::AllMiniLmL6V2F32` explicitly retains F32 Linear weights
 //! for higher numerical fidelity. It has its own producer identity; it is not
 //! substituted for the default int8 producer or an existing index's producer.
@@ -109,13 +111,26 @@ impl NativeEmbeddingModel {
     }
 
     fn manifest(self) -> SearchResult<ModelArtifactManifestV1> {
-        match self {
+        let manifest = match self {
             Self::AllMiniLmL6V2 => ModelArtifactManifestV1::minilm_native_frankentorch(),
             Self::AllMiniLmL6V2F32 => ModelArtifactManifestV1::minilm_native_frankentorch_f32(),
             Self::ParaphraseMultilingualMiniLmL12V2 => {
                 ModelArtifactManifestV1::multilingual_minilm_native_frankentorch()
             }
-        }
+        }?;
+        // Keep the mathematical space and golden corpus. Bind the actual
+        // execution policy before verification and freezing so cached
+        // artifacts cannot confer the standard producer's identity.
+        #[cfg(feature = "native-runtime")]
+        let manifest = {
+            let mut manifest = manifest;
+            "frankensearch-runtime-minilm".clone_into(&mut manifest.execution.backend);
+            "frankensearch-rerank-runtime-encoder-v1"
+                .clone_into(&mut manifest.execution.implementation_revision);
+            manifest.validate()?;
+            manifest
+        };
+        Ok(manifest)
     }
 }
 
@@ -126,9 +141,7 @@ impl NativeEmbeddingModel {
 /// [`Self::with_blocking_pool`]; synchronous [`SyncEmbed`] use needs no runtime.
 #[derive(Clone)]
 pub struct NativeEmbedder {
-    /// One frankentorch session behind a `Mutex` (each forward parallelizes internally
-    /// across cores; calls are serialized, so no nested-rayon-under-lock hazard) — same
-    /// pattern as [`crate::native::NativeReranker`].
+    /// Clones share weight storage and serialize inference as in the reranker.
     inner: Arc<Mutex<Model>>,
     tokenizer: Arc<Tokenizer>,
     admission: Arc<AsyncMutex<()>>,
@@ -1159,6 +1172,45 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "native-runtime")]
+    fn runtime_producer_keeps_the_golden_corpus_but_requires_new_admission() {
+        for (profile, original) in [
+            (
+                NativeEmbeddingModel::AllMiniLmL6V2,
+                ModelArtifactManifestV1::minilm_native_frankentorch(),
+            ),
+            (
+                NativeEmbeddingModel::AllMiniLmL6V2F32,
+                ModelArtifactManifestV1::minilm_native_frankentorch_f32(),
+            ),
+            (
+                NativeEmbeddingModel::ParaphraseMultilingualMiniLmL12V2,
+                ModelArtifactManifestV1::multilingual_minilm_native_frankentorch(),
+            ),
+        ] {
+            let original = original
+                .unwrap()
+                .declared_identity_bundle(QuantizationFormat::F32, "in-memory-f32-v1")
+                .unwrap();
+            let runtime = profile
+                .manifest()
+                .unwrap()
+                .declared_identity_bundle(QuantizationFormat::F32, "in-memory-f32-v1")
+                .unwrap();
+            assert_eq!(runtime.space, original.space);
+            assert_eq!(
+                runtime.producer.golden_vectors,
+                original.producer.golden_vectors
+            );
+            assert_ne!(
+                runtime.producer.provenance_manifest_fingerprint,
+                original.producer.provenance_manifest_fingerprint
+            );
+            assert!(original.verify_exact_producer_with(&runtime).is_err());
+        }
+    }
+
+    #[test]
     fn multilingual_identity_is_distinct_from_same_dimension_minilm() {
         let baseline = ModelArtifactManifestV1::minilm_native_frankentorch()
             .expect("registered native MiniLM manifest")
@@ -1330,7 +1382,8 @@ mod tests {
     #[ignore = "requires a verified all-MiniLM-L6-v2 model dir via MINILM_FIXTURE_DIR"]
     fn conformance_certificate_matches_fixture() {
         let dir = resolve_minilm_fixture_dir();
-        let manifest = ModelArtifactManifestV1::minilm_native_frankentorch()
+        let manifest = NativeEmbeddingModel::AllMiniLmL6V2
+            .manifest()
             .expect("registered native MiniLM manifest");
         let expected_identity = manifest
             .declared_identity_bundle(QuantizationFormat::F32, "in-memory-f32-v1")

@@ -2053,6 +2053,7 @@ dependencies = [
  "frankentorch-api",
  "frankentorch-autograd",
  "frankentorch-core",
+ "ndarray",
  "rayon",
  "serde",
  "serde_json",
