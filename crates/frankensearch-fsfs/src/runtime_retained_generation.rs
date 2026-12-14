@@ -1282,7 +1282,9 @@ impl FsfsRuntime {
     /// The selected bundle stays immutable and searchable for the entire
     /// operation. Both vector tiers, lexical membership, the local storage
     /// catalog and paired manifests change before publication. No source file
-    /// is removed; a later source rebuild can index it again.
+    /// is removed; a later source rebuild can index it again. Without pending
+    /// WAL rows, vector payloads stay in place and explicit compaction reclaims
+    /// the tombstoned records.
     ///
     /// A missing match returns no publication. Otherwise the caller must inspect
     /// the publication outcome before reporting confirmed durability.
@@ -1419,11 +1421,12 @@ impl FsfsRuntime {
                     .filter(|row| target_sources.contains(semantic_windows::source_id(row)))
                     .collect::<Vec<_>>();
                 index.soft_delete_batch(&rows.iter().map(String::as_str).collect::<Vec<_>>())?;
-                // Freeze the candidate without a pending WAL. These ordinary
-                // rewrites also invalidate old repair symbols before fresh
-                // protection, so repair cannot resurrect a deleted document.
+                // Absorb pending WAL rows before sealing, but leave ordinary
+                // deletes as flag changes in the private copy. Vacuuming here
+                // would rewrite every surviving vector for each deletion.
+                // Both flag writes and WAL compaction invalidate old repair
+                // symbols; fresh protection below covers the tombstones too.
                 index.compact()?;
-                index.vacuum()?;
             }
         }
         retained_search_checkpoint(cx)?;
@@ -4161,11 +4164,18 @@ mod retained_delete_tests {
             for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
                 assert_eq!(live_ids(next.path(), relative), expected);
                 assert_eq!(live_ids(predecessor.path(), relative).len(), 3);
+                let path = next.path().join(relative);
+                let index = VectorIndex::open_read_only(&path).unwrap();
+                assert_eq!(index.record_count(), 3);
+                assert_eq!(index.tombstone_count(), 1);
+                assert_eq!(index.wal_record_count(), 0);
+                let original = &before[Path::new(relative)];
+                let actual = fs::read(&path).unwrap();
+                assert_eq!(actual.len(), original.len());
                 assert_eq!(
-                    VectorIndex::open_read_only(&next.path().join(relative))
-                        .unwrap()
-                        .wal_record_count(),
-                    0
+                    actual.iter().zip(original).filter(|(a, b)| a != b).count(),
+                    1,
+                    "only the tombstone flag changes; vector payloads stay put"
                 );
                 assert_eq!(
                     fsfs_fsvi_protector()
@@ -4304,6 +4314,15 @@ mod retained_delete_tests {
             };
             for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
                 assert!(live_ids(empty.path(), relative).is_empty());
+                let path = empty.path().join(relative);
+                let index = VectorIndex::open_read_only(&path).unwrap();
+                assert_eq!(index.record_count(), 3);
+                assert_eq!(index.tombstone_count(), 3);
+                assert_eq!(index.wal_record_count(), 0);
+                assert_eq!(
+                    fsfs_fsvi_protector().unwrap().verify(&path).unwrap(),
+                    FsviVerifyResult::Intact
+                );
             }
             let mut reader = runtime.open_retained_search(&cx, &root).await.unwrap();
             assert!(
@@ -4316,6 +4335,132 @@ mod retained_delete_tests {
                     .hits
                     .is_empty()
             );
+        });
+    }
+
+    #[test]
+    fn retained_delete_preserves_tombstones_until_explicit_compaction() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let (runtime, _, root, predecessor) = fixture(&cx, parent.path(), false).await;
+            let before = file_bytes(predecessor.path());
+            let (publication, count) = deletion(&runtime, &["beta.md"], false)
+                .delete_retained_generation(&cx, &root)
+                .await
+                .unwrap();
+            assert_eq!(count, 1);
+            let Some(GenerationPublication::Durable(deleted)) = publication else {
+                panic!("deletion must publish its private tombstoned generation"); // ubs:ignore — cfg(test) assertion.
+            };
+            let expected = BTreeSet::from(["alpha.md".to_owned(), "beta-notes.md".to_owned()]);
+            let protector = fsfs_fsvi_protector().unwrap();
+            for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
+                let path = deleted.path().join(relative);
+                let index = VectorIndex::open_read_only(&path).unwrap();
+                assert_eq!(index.record_count(), 3);
+                assert_eq!(index.tombstone_count(), 1);
+                assert_eq!(index.wal_record_count(), 0);
+                assert_eq!(live_ids(deleted.path(), relative), expected);
+                assert_eq!(protector.verify(&path).unwrap(), FsviVerifyResult::Intact);
+                assert!(
+                    !protector
+                        .sidecar_matches_source(
+                            &path,
+                            &FsviProtector::sidecar_path(&predecessor.path().join(relative)),
+                        )
+                        .unwrap(),
+                    "the old sidecar must not match the newly tombstoned source"
+                );
+            }
+
+            let mut retained_deleted = runtime.open_retained_search(&cx, &root).await.unwrap();
+            let deleted_bytes = file_bytes(deleted.path());
+            let (publication, stats) = runtime
+                .compact_retained_generation(&cx, &root)
+                .await
+                .unwrap();
+            let Some(GenerationPublication::Durable(compacted)) = publication else {
+                panic!("explicit compaction must reclaim retained tombstones"); // ubs:ignore — cfg(test) assertion.
+            };
+            assert_ne!(compacted.id(), deleted.id());
+            assert_eq!(stats["tombstones_removed"], 1);
+            assert_eq!(stats["quality"]["tombstones_removed"], 1);
+            for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
+                let path = compacted.path().join(relative);
+                let index = VectorIndex::open_read_only(&path).unwrap();
+                assert_eq!(index.record_count(), 2);
+                assert_eq!(index.tombstone_count(), 0);
+                assert_eq!(index.wal_record_count(), 0);
+                assert_eq!(live_ids(compacted.path(), relative), expected);
+                assert!(fs::read(&path).unwrap().len() < before[Path::new(relative)].len());
+                assert_eq!(protector.verify(&path).unwrap(), FsviVerifyResult::Intact);
+            }
+            assert_eq!(
+                FsfsRuntime::read_matching_manifest_generation(compacted.path()).unwrap(),
+                FsfsRuntime::read_matching_manifest_generation(deleted.path()).unwrap()
+            );
+            let mut current = runtime.open_retained_search(&cx, &root).await.unwrap();
+            for reader in [&mut retained_deleted, &mut current] {
+                let hits = reader
+                    .search(&cx, "sharedtoken", 10)
+                    .await
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .hits;
+                assert_eq!(
+                    hits.iter().map(|hit| hit.path.clone()).collect::<BTreeSet<_>>(),
+                    expected
+                );
+            }
+            assert_eq!(retained_deleted.generation(), &deleted);
+            assert_eq!(file_bytes(predecessor.path()), before);
+            assert_eq!(file_bytes(deleted.path()), deleted_bytes);
+        });
+    }
+
+    #[test]
+    fn retained_delete_compacts_pending_wals_before_protection() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let (runtime, _, root, predecessor) = fixture(&cx, parent.path(), true).await;
+            let before = file_bytes(predecessor.path());
+            let mut pending_ids = HashSet::new();
+            for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
+                let index =
+                    VectorIndex::open_read_only(&predecessor.path().join(relative)).unwrap();
+                assert_eq!(index.wal_record_count(), 1);
+                pending_ids.extend(index.wal_records().map(|(id, _)| id.to_owned()));
+            }
+            // Keep both WAL rows live so deletion must absorb them before sealing.
+            let target = ["alpha.md", "beta.md", "beta-notes.md"]
+                .into_iter()
+                .find(|id| !pending_ids.contains(*id))
+                .unwrap();
+            let (publication, count) = deletion(&runtime, &[target], false)
+                .delete_retained_generation(&cx, &root)
+                .await
+                .unwrap();
+            assert_eq!(count, 1);
+            let Some(GenerationPublication::Durable(deleted)) = publication else {
+                panic!("WAL deletion must publish durably"); // ubs:ignore — cfg(test) assertion.
+            };
+            for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
+                let path = deleted.path().join(relative);
+                let index = VectorIndex::open_read_only(&path).unwrap();
+                assert_eq!(index.wal_record_count(), 0);
+                assert!(!frankensearch_index::wal_path_for(&path).exists());
+                assert_eq!(index.record_count(), 2);
+                assert_eq!(index.tombstone_count(), 0);
+                let mut expected = live_ids(predecessor.path(), relative);
+                expected.remove(target);
+                assert_eq!(live_ids(deleted.path(), relative), expected);
+                assert_eq!(
+                    fsfs_fsvi_protector().unwrap().verify(&path).unwrap(),
+                    FsviVerifyResult::Intact
+                );
+            }
+            assert_eq!(file_bytes(predecessor.path()), before);
         });
     }
 
