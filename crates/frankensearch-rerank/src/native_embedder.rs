@@ -199,11 +199,50 @@ impl NativeEmbedder {
         Self::load_from_manifest(model_dir.as_ref(), profile, &profile.manifest()?)
     }
 
+    /// Load, verify and qualify a native producer on the host's blocking pool.
+    ///
+    /// Artifact verification, tokenizer and weight construction, and the exact
+    /// golden-vector probe execute on one worker. The returned driver retains
+    /// this pool for async inference. Cancellation is observed between stages
+    /// and probe batches, and before a model can be delivered. A synchronous
+    /// stage already running finishes before its next checkpoint. Cancellation
+    /// waits for admitted construction to retire. Dropping a queued load prevents
+    /// its model work from starting; its runtime region retains ownership until
+    /// the pool retires it. Keep the host pool alive until its work drains.
+    ///
+    /// # Errors
+    /// Preserves the errors from [`Self::load_model`]. Refuses cancellation,
+    /// a stopped pool or unavailable runtime worker admission.
+    pub async fn load_model_on_pool(
+        cx: &Cx,
+        model_dir: impl AsRef<Path>,
+        profile: NativeEmbeddingModel,
+        pool: BlockingPoolHandle,
+    ) -> SearchResult<Self> {
+        let directory = model_dir.as_ref().to_owned();
+        let inference_pool = pool.clone();
+        crate::native_loading::run(cx, pool, move |checkpoint| {
+            Self::load_from_manifest_checked(&directory, profile, &profile.manifest()?, checkpoint)
+                .map(|model| model.with_blocking_pool(inference_pool))
+        })
+        .await
+    }
+
     fn load_from_manifest(
         dir: &Path,
         profile: NativeEmbeddingModel,
         manifest: &ModelArtifactManifestV1,
     ) -> SearchResult<Self> {
+        Self::load_from_manifest_checked(dir, profile, manifest, || Ok(()))
+    }
+
+    fn load_from_manifest_checked(
+        dir: &Path,
+        profile: NativeEmbeddingModel,
+        manifest: &ModelArtifactManifestV1,
+        checkpoint: impl Fn() -> SearchResult<()>,
+    ) -> SearchResult<Self> {
+        checkpoint()?;
         let model_name = profile.model_name();
         let download_manifest = match profile {
             NativeEmbeddingModel::AllMiniLmL6V2 | NativeEmbeddingModel::AllMiniLmL6V2F32 => {
@@ -214,6 +253,7 @@ impl NativeEmbedder {
             }
         };
         let verified = manifest.verify_dir_cached(&download_manifest, dir)?;
+        checkpoint()?;
         let identity = verified.identity_bundle(QuantizationFormat::F32, "in-memory-f32-v1")?;
         if identity.space.dimension != IDENTITY_DIMENSION {
             return Err(SearchError::ModelLoadFailed {
@@ -279,6 +319,7 @@ impl NativeEmbedder {
         // to its real tokens only; the encoder runs per-document over those, so no
         // padding is needed for either the single or the batched path.
         tokenizer.with_padding(None);
+        checkpoint()?;
 
         let weights_path = dir.join(SAFETENSORS_FALLBACK);
         if !weights_path.is_file() {
@@ -291,7 +332,9 @@ impl NativeEmbedder {
         }
 
         let shared = parse_weights(&weights_path, profile.linear_precision())?;
+        checkpoint()?;
         let model = build_model(shared)?;
+        checkpoint()?;
         if model.encoder_layers() != profile.encoder_layers() {
             return Err(SearchError::ModelLoadFailed {
                 path: weights_path,
@@ -317,14 +360,12 @@ impl NativeEmbedder {
         // Verified artifacts alone cannot attest the executing kernels. Exercise
         // the same public batch path before any caller can obtain this identity.
         let texts = &frankensearch_embed::model_manifest::MODEL_CONFORMANCE_TEXTS_V1;
-        let probe =
-            embedder
-                .embed_batch_sync(texts)
-                .map_err(|error| SearchError::ModelLoadFailed {
-                    path: dir.to_path_buf(),
-                    source: format!("failed to run native producer conformance probe: {error}")
-                        .into(),
-                })?;
+        let probe = embedder
+            .embed_batch_checked(texts, &checkpoint)
+            .map_err(|error| SearchError::ModelLoadFailed {
+                path: dir.to_path_buf(),
+                source: format!("failed to run native producer conformance probe: {error}").into(),
+            })?;
         embedder
             .identity
             .producer
@@ -353,6 +394,8 @@ impl NativeEmbedder {
                     .into(),
                 }
             })?;
+
+        checkpoint()?;
 
         tracing::info!(
             model = model_name,

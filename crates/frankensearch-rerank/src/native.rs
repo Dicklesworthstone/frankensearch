@@ -2110,9 +2110,44 @@ impl NativeReranker {
     /// Returns the registered verifier's typed error for unavailable or changed
     /// artifacts, or `ModelLoadFailed` for ambiguous layouts or invalid model data.
     pub fn load_registered(model_dir: impl AsRef<Path>) -> SearchResult<Self> {
+        Self::load_registered_checked(model_dir.as_ref(), || Ok(()))
+    }
+
+    /// Load and verify the pinned producer on the host's blocking pool.
+    ///
+    /// File reads, hashing, tokenization setup and weight conversion run on one
+    /// worker. The returned driver uses the same pool for async inference.
+    /// Cancellation is observed between construction stages and before delivery.
+    /// A synchronous stage already running finishes before its next checkpoint.
+    /// Cancellation waits for admitted construction to retire. Dropping a queued
+    /// load prevents its model work from starting; its runtime region retains
+    /// ownership until the pool retires it. Keep the host pool alive until its
+    /// work drains.
+    ///
+    /// # Errors
+    /// Preserves the errors from [`Self::load_registered`]. Refuses cancellation,
+    /// a stopped pool or unavailable runtime worker admission.
+    pub async fn load_registered_on_pool(
+        cx: &Cx,
+        model_dir: impl AsRef<Path>,
+        pool: BlockingPoolHandle,
+    ) -> SearchResult<Self> {
+        let directory = model_dir.as_ref().to_owned();
+        let inference_pool = pool.clone();
+        crate::native_loading::run(cx, pool, move |checkpoint| {
+            Self::load_registered_checked(&directory, checkpoint)
+                .map(|model| model.with_blocking_pool(inference_pool))
+        })
+        .await
+    }
+
+    fn load_registered_checked(
+        dir: &Path,
+        checkpoint: impl Fn() -> SearchResult<()>,
+    ) -> SearchResult<Self> {
         use frankensearch_embed::model_manifest::ModelManifest;
 
-        let dir = model_dir.as_ref();
+        checkpoint()?;
         reject_unregistered_reranker_weights(dir)?;
         let manifest = ModelManifest::ms_marco_reranker();
         #[cfg(not(feature = "native-runtime"))]
@@ -2131,6 +2166,7 @@ impl NativeReranker {
             }
         }
         let read_artifact = |name: &str| {
+            checkpoint()?;
             let file = manifest
                 .files
                 .iter()
@@ -2140,7 +2176,9 @@ impl NativeReranker {
                     value: name.to_owned(),
                     reason: "registered reranker input is missing from its manifest".to_owned(),
                 })?;
-            read_registered_reranker_artifact(dir, file)
+            let bytes = read_registered_reranker_artifact(dir, file)?;
+            checkpoint()?;
+            Ok::<_, SearchError>(bytes)
         };
         let tokenizer_bytes = read_artifact(TOKENIZER_JSON)?;
         let tokenizer = Tokenizer::from_bytes(&tokenizer_bytes).map_err(|error| {
@@ -2150,11 +2188,15 @@ impl NativeReranker {
             }
         })?;
         drop(tokenizer_bytes);
+        checkpoint()?;
         let weights = read_artifact(SAFETENSORS_FALLBACK)?;
         let weights_path = dir.join(SAFETENSORS_FALLBACK);
         let shared = parse_weight_bytes(&weights_path, weights, LinearPrecision::Int8)?;
+        checkpoint()?;
         reject_unregistered_reranker_weights(dir)?;
-        Self::from_artifacts(dir, &weights_path, tokenizer, shared)
+        let model = Self::from_artifacts(dir, &weights_path, tokenizer, shared)?;
+        checkpoint()?;
+        Ok(model)
     }
 
     /// Fingerprint of the registered artifacts and the native scoring policy.
@@ -2684,6 +2726,65 @@ fn rerank_checkpoint(cx: &Cx) -> SearchResult<()> {
     })
 }
 
+/// Retain only the next forward's token pairs and one lookahead pair. The
+/// greedy partition and input order match the eager reranker. A pair larger
+/// than the budget still runs alone. Empty or mismatched pairs cannot reach
+/// the model, and each forward must return exactly one logit per pair.
+/// Caller-owned text and the final logits are outside this token-storage bound.
+fn rerank_native_batches(
+    documents: &[RerankDocument],
+    checkpoint: impl Fn() -> SearchResult<()>,
+    mut tokenize: impl FnMut(&RerankDocument) -> SearchResult<(Vec<i64>, Vec<i64>)>,
+    mut forward: impl FnMut(&[(Vec<i64>, Vec<i64>)]) -> SearchResult<Vec<f32>>,
+) -> SearchResult<Vec<f32>> {
+    checkpoint()?;
+    let mut logits = Vec::with_capacity(documents.len());
+    {
+        let mut flush = |batch: &mut Vec<(Vec<i64>, Vec<i64>)>| -> SearchResult<()> {
+            checkpoint()?;
+            let scores = forward(batch)?;
+            checkpoint()?;
+            if scores.len() != batch.len() {
+                return Err(rerank_err(
+                    "classifier",
+                    format!("expected {} logits, got {}", batch.len(), scores.len()),
+                ));
+            }
+            logits.extend(scores);
+            batch.clear();
+            Ok(())
+        };
+        let mut batch = Vec::new();
+        let mut tokens = 0_usize;
+        for document in documents {
+            checkpoint()?;
+            let (ids, types) = tokenize(document)?;
+            checkpoint()?;
+            if ids.is_empty() || ids.len() != types.len() {
+                return Err(rerank_err("forward_batch", "empty or mismatched token ids"));
+            }
+            let width = ids.len();
+            if !batch.is_empty()
+                && tokens
+                    .checked_add(width)
+                    .is_none_or(|total| total > MAX_BATCH_TOKENS)
+            {
+                flush(&mut batch)?;
+                tokens = 0;
+            }
+            // The checked admission above either proved this sum fits the
+            // budget or flushed the previous group, leaving only this pair.
+            tokens += width;
+            batch.push((ids, types));
+        }
+        if !batch.is_empty() {
+            flush(&mut batch)?;
+        }
+    }
+    checkpoint()?;
+    Ok(logits)
+}
+
 impl NativeReranker {
     fn rerank_checked(
         &self,
@@ -2695,58 +2796,47 @@ impl NativeReranker {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
-        // Tokenize every (query, doc) pair, then rerank in BATCHED chunks: each
-        // chunk is a single `forward_batch` over the concatenated tokens, so the
-        // int8 Linear weights are reused across all the chunk's documents' tokens
-        // (the throughput win). Chunks are bounded by `MAX_BATCH_TOKENS` to keep
-        // working set bounded. Output order and original rank follow the input.
-        let mut encoded: Vec<(Vec<i64>, Vec<i64>)> = Vec::with_capacity(documents.len());
-        for doc in documents {
-            checkpoint()?;
-            let encoding = self
-                .tokenizer
-                .encode((query, doc.text.as_str()), true)
-                .map_err(|e| rerank_err("tokenize", e))?;
-            // Truncate to `max_length` before the i64 conversion + collect (see
-            // `crate::ids_to_truncated_i64`): for documents that tokenize past the cap
-            // this materializes only `max_length` ids per side instead of the whole
-            // sequence. `ids` and `typ` share the encoding length, so per-side
-            // `take(max_length)` matches the old `if ids.len() > max { truncate both }`.
-            let ids = crate::ids_to_truncated_i64(encoding.get_ids(), self.max_length);
-            let typ = crate::ids_to_truncated_i64(encoding.get_type_ids(), self.max_length);
-            #[cfg(feature = "native-runtime")]
-            let (ids, typ) = {
-                let (mut ids, mut typ) = (ids, typ);
-                if let Some(padding) = &self.padding {
-                    runtime::pad_ids(&mut ids, &mut typ, padding, self.max_length);
+        // Acquire on the first prepared group and retain model admission for
+        // the request. Later tokenization cannot accumulate an entire corpus
+        // before its first forward or conceal a failed/cancelled early group.
+        let mut model: Option<std::sync::MutexGuard<'_, Model>> = None;
+        let logits = rerank_native_batches(
+            documents,
+            &checkpoint,
+            |doc| {
+                let encoding = self
+                    .tokenizer
+                    .encode((query, doc.text.as_str()), true)
+                    .map_err(|e| rerank_err("tokenize", e))?;
+                // Bound the materialized i64 ids before applying any native
+                // serial padding. Both profiles preserve their tokenizer policy.
+                let ids = crate::ids_to_truncated_i64(encoding.get_ids(), self.max_length);
+                let typ = crate::ids_to_truncated_i64(encoding.get_type_ids(), self.max_length);
+                #[cfg(feature = "native-runtime")]
+                let (ids, typ) = {
+                    let (mut ids, mut typ) = (ids, typ);
+                    if let Some(padding) = &self.padding {
+                        runtime::pad_ids(&mut ids, &mut typ, padding, self.max_length);
+                    }
+                    (ids, typ)
+                };
+                Ok((ids, typ))
+            },
+            |batch| {
+                if model.is_none() {
+                    model = Some(self.inner.lock().map_err(|error| {
+                        rerank_err("lock", format!("reranker mutex poisoned: {error}"))
+                    })?);
                 }
-                (ids, typ)
-            };
-            encoded.push((ids, typ));
-        }
-
-        let mut model = self
-            .inner
-            .lock()
-            .map_err(|e| rerank_err("lock", format!("reranker mutex poisoned: {e}")))?;
-        let mut logits: Vec<f32> = Vec::with_capacity(documents.len());
-        let mut chunk_start = 0usize;
-        while chunk_start < encoded.len() {
-            checkpoint()?;
-            // Grow the chunk until adding the next doc would exceed the token
-            // budget; always take at least one doc (a single over-budget doc runs
-            // alone).
-            let mut chunk_end = chunk_start + 1;
-            let mut chunk_tokens = encoded[chunk_start].0.len();
-            while chunk_end < encoded.len()
-                && chunk_tokens + encoded[chunk_end].0.len() <= MAX_BATCH_TOKENS
-            {
-                chunk_tokens += encoded[chunk_end].0.len();
-                chunk_end += 1;
-            }
-            logits.extend(model.forward_batch(&encoded[chunk_start..chunk_end])?);
-            chunk_start = chunk_end;
-        }
+                // A synchronous caller can hold this mutex while the async
+                // request is cancelled. Recheck after acquiring admission.
+                checkpoint()?;
+                model
+                    .as_mut()
+                    .expect("model guard acquired above")
+                    .forward_batch(batch)
+            },
+        )?;
         drop(model);
 
         checkpoint()?;
@@ -3973,5 +4063,261 @@ mod tests {
         let err = NativeReranker::load("/private/tmp/definitely-not-a-model-dir-xyz");
         assert!(err.is_err(), "loading a missing dir must error, not panic");
         eprintln!("[native_reranker] missing-dir load error OK: {err:?}");
+    }
+
+    fn rerank_token_fixture(document: &RerankDocument) -> SearchResult<(Vec<i64>, Vec<i64>)> {
+        let marker = i64::from(document.doc_id.parse::<u16>().unwrap());
+        let length = document.text.parse::<usize>().unwrap();
+        Ok((vec![marker; length], vec![marker + 100; length]))
+    }
+
+    fn rerank_fixture_logits(batch: &[(Vec<i64>, Vec<i64>)]) -> Vec<f32> {
+        batch
+            .iter()
+            .map(|(ids, types)| {
+                assert!(ids.iter().all(|id| *id == ids[0]));
+                assert_eq!(types.len(), ids.len());
+                assert!(types.iter().all(|id| *id == ids[0] + 100));
+                f32::from(u16::try_from(ids[0]).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rerank_streaming_preserves_greedy_chunk_boundaries_and_pair_order() {
+        // Exact fits, an over-budget singleton, and a short final group. These
+        // explicit groups are the eager reranker's independent expected order.
+        assert_eq!(MAX_BATCH_TOKENS, 2048);
+        let lengths = [2048, 1, 2047, 2049, 1024, 1024, 1];
+        let docs: Vec<_> = lengths
+            .iter()
+            .enumerate()
+            .map(|(index, length)| doc(&index.to_string(), &length.to_string()))
+            .collect();
+        let mut observed = Vec::new();
+        let output = rerank_native_batches(
+            &docs,
+            || Ok(()),
+            rerank_token_fixture,
+            |batch| {
+                observed.push(batch.iter().map(|(ids, _)| ids.len()).collect::<Vec<_>>());
+                Ok(rerank_fixture_logits(batch))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            observed,
+            [
+                vec![2048],
+                vec![1, 2047],
+                vec![2049],
+                vec![1024, 1024],
+                vec![1]
+            ]
+        );
+        assert_eq!(output, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn rerank_streaming_forwards_before_tokenizing_the_whole_request() {
+        use std::cell::Cell;
+
+        let docs: Vec<_> = (0..64)
+            .map(|index| doc(&index.to_string(), "512"))
+            .collect();
+        let encoded = Cell::new(0_usize);
+        let consumed = Cell::new(0_usize);
+        let mut forwards = 0;
+        let mut first_forward = None;
+        let output = rerank_native_batches(
+            &docs,
+            || Ok(()),
+            |document| {
+                encoded.set(encoded.get() + 1);
+                assert!(encoded.get() - consumed.get() <= 5);
+                rerank_token_fixture(document)
+            },
+            |batch| {
+                first_forward.get_or_insert(encoded.get());
+                forwards += 1;
+                assert_eq!(batch.len(), 4);
+                assert_eq!(batch.iter().map(|(ids, _)| ids.len()).sum::<usize>(), 2048);
+                consumed.set(consumed.get() + batch.len());
+                Ok(rerank_fixture_logits(batch))
+            },
+        )
+        .unwrap();
+        assert_eq!(first_forward, Some(5));
+        assert_eq!((encoded.get(), consumed.get(), forwards), (64, 64, 16));
+        assert_eq!(output, (0_u16..64).map(f32::from).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn rerank_streaming_stops_on_first_tokenizer_or_model_failure() {
+        use std::cell::Cell;
+
+        let docs: Vec<_> = (0..20)
+            .map(|index| doc(&index.to_string(), "512"))
+            .collect();
+        for tokenizer_failure in [true, false] {
+            let encoded = Cell::new(0_usize);
+            let forwards = Cell::new(0_usize);
+            let result = rerank_native_batches(
+                &docs,
+                || Ok(()),
+                |document| {
+                    encoded.set(encoded.get() + 1);
+                    if tokenizer_failure && document.doc_id == "5" {
+                        return Err(rerank_err("test", "tokenizer failure sentinel"));
+                    }
+                    rerank_token_fixture(document)
+                },
+                |batch| {
+                    forwards.set(forwards.get() + 1);
+                    if !tokenizer_failure {
+                        return Err(rerank_err("test", "model failure sentinel"));
+                    }
+                    Ok(rerank_fixture_logits(batch))
+                },
+            );
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(if tokenizer_failure {
+                "tokenizer failure sentinel"
+            } else {
+                "model failure sentinel"
+            }));
+            assert_eq!(forwards.get(), 1);
+            assert_eq!(encoded.get(), if tokenizer_failure { 6 } else { 5 });
+        }
+    }
+
+    #[test]
+    fn rerank_streaming_refuses_malformed_pairs_and_per_chunk_logit_counts() {
+        use std::cell::Cell;
+
+        let docs: Vec<_> = (0..12)
+            .map(|index| doc(&index.to_string(), "512"))
+            .collect();
+        for malformed in 0..4 {
+            let encoded = Cell::new(0_usize);
+            let forwards = Cell::new(0_usize);
+            let result = rerank_native_batches(
+                &docs,
+                || Ok(()),
+                |document| {
+                    encoded.set(encoded.get() + 1);
+                    let (ids, mut types) = rerank_token_fixture(document)?;
+                    if malformed == 0 {
+                        return Ok((Vec::new(), Vec::new()));
+                    }
+                    if malformed == 1 {
+                        types.pop();
+                    }
+                    Ok((ids, types))
+                },
+                |batch| {
+                    forwards.set(forwards.get() + 1);
+                    let mut scores = rerank_fixture_logits(batch);
+                    if malformed == 2 {
+                        scores.pop();
+                    } else {
+                        scores.push(99.0);
+                    }
+                    Ok(scores)
+                },
+            );
+            assert!(matches!(result, Err(SearchError::RerankFailed { .. })));
+            assert_eq!(encoded.get(), if malformed < 2 { 1 } else { 5 });
+            assert_eq!(forwards.get(), usize::from(malformed >= 2));
+        }
+    }
+
+    #[test]
+    fn rerank_streaming_observes_cancellation_at_each_work_boundary() {
+        use std::cell::Cell;
+
+        let docs: Vec<_> = (0..6).map(|index| doc(&index.to_string(), "512")).collect();
+        for (cancel_at, expected_encoded, expected_forwards) in
+            [(0, 0, 0), (1, 5, 0), (2, 5, 1), (3, 6, 2)]
+        {
+            let cancelled = Cell::new(cancel_at == 0);
+            let encoded = Cell::new(0_usize);
+            let forwards = Cell::new(0_usize);
+            let result = rerank_native_batches(
+                &docs,
+                || {
+                    if cancelled.get() {
+                        Err(SearchError::Cancelled {
+                            phase: "native.rerank.test".to_owned(),
+                            reason: "cancelled at a work boundary".to_owned(),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                },
+                |document| {
+                    encoded.set(encoded.get() + 1);
+                    if cancel_at == 1 && document.doc_id == "4" {
+                        cancelled.set(true);
+                    }
+                    rerank_token_fixture(document)
+                },
+                |batch| {
+                    forwards.set(forwards.get() + 1);
+                    if cancel_at == 2 || (cancel_at == 3 && forwards.get() == 2) {
+                        cancelled.set(true);
+                    }
+                    Ok(rerank_fixture_logits(batch))
+                },
+            );
+            assert!(matches!(result, Err(SearchError::Cancelled { .. })));
+            assert_eq!(encoded.get(), expected_encoded);
+            assert_eq!(forwards.get(), expected_forwards);
+        }
+        let empty = rerank_native_batches(
+            &[],
+            || Ok(()),
+            |_| panic!("an empty request cannot tokenize"),
+            |_| panic!("an empty request cannot infer"),
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires verified FRANKENSEARCH_RERANK_MODEL_DIR; run optimized"]
+    fn rerank_streaming_preserves_registered_logits_across_chunk_boundaries() {
+        let reranker = verified_async_fixture();
+        let query = CASES[0].0;
+        let docs: Vec<_> = (0..96)
+            .map(|index| doc(&index.to_string(), CASES[index % 2].1))
+            .collect();
+        let total_tokens: usize = docs
+            .iter()
+            .map(|document| {
+                reranker
+                    .tokenizer
+                    .encode((query, document.text.as_str()), true)
+                    .unwrap()
+                    .get_ids()
+                    .len()
+            })
+            .sum();
+        assert!(
+            total_tokens > MAX_BATCH_TOKENS,
+            "fixture must require multiple forwards"
+        );
+        let scores = reranker.rerank_sync(query, &docs).unwrap();
+        assert_eq!(scores.len(), docs.len());
+        for (rank, (score, document)) in scores.iter().zip(&docs).enumerate() {
+            assert_eq!(score.original_rank, rank);
+            assert_eq!(score.doc_id, document.doc_id);
+            let expected = CASES[rank % 2].2;
+            let actual = f64::from(score.raw_logit.unwrap());
+            assert!(
+                (actual - expected).abs() < PARITY_TOL,
+                "logit divergence at {rank}"
+            );
+        }
     }
 }
