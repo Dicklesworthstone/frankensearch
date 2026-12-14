@@ -2393,7 +2393,8 @@ impl QuillScaleoutRoute {
 pub struct QuillScaleoutWitness {
     /// Process-monotonic sequence number uniquely identifying this accumulation run.
     pub run_seq: u64,
-    /// Width of the Rayon thread pool that executed this batch.
+    /// Width of the Rayon pool that executed this batch, or one for a
+    /// deterministic durable writer running outside Rayon.
     pub pool_threads: usize,
     /// Shard tasks that entered execution during this batch.
     pub started_shards: usize,
@@ -2551,9 +2552,15 @@ struct ParallelBatchObservation {
 
 impl Default for ParallelBatchObservation {
     fn default() -> Self {
+        Self::with_pool_threads(rayon::current_num_threads())
+    }
+}
+
+impl ParallelBatchObservation {
+    fn with_pool_threads(pool_threads: usize) -> Self {
         Self {
             run_seq: PARALLEL_INGEST_RUN_SEQ.fetch_add(1, Ordering::Relaxed),
-            pool_threads: rayon::current_num_threads(),
+            pool_threads,
             started_shards: AtomicUsize::new(0),
             completed_shards: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
@@ -5692,6 +5699,9 @@ struct PublicationReadPauseControl {
 #[derive(Clone)]
 struct QuillReader {
     config: QuillConfig,
+    // Local to this handle and the sessions it pins. Neither the published
+    // snapshot nor the configuration of other handles changes.
+    serial_queries: bool,
     schema: SchemaDescriptor,
     parser: Option<DefaultQueryParser>,
     published_snapshot: Arc<SnapshotPublisher>,
@@ -6011,6 +6021,14 @@ pub struct QuillSearchSession {
 }
 
 impl QuillSearchSession {
+    /// Run ranked and unscored searches on this session's calling thread.
+    /// Existing sessions and the originating reader keep their own policy.
+    #[must_use]
+    pub fn with_serial_queries(mut self) -> Self {
+        self.reader.serial_queries = true;
+        self
+    }
+
     /// Search this session's publication with canonical stored metadata.
     ///
     /// # Errors
@@ -6279,6 +6297,14 @@ pub struct QuillSnapshotIndex {
 }
 
 impl QuillSnapshotIndex {
+    /// Keep sealed-segment scoring and document collection on the calling
+    /// thread for this reader and every session subsequently pinned from it.
+    #[must_use]
+    pub fn with_serial_queries(mut self) -> Self {
+        self.reader.serial_queries = true;
+        self
+    }
+
     /// Bind the production query engine to an admitted retained-byte snapshot.
     ///
     /// # Errors
@@ -6315,6 +6341,7 @@ impl QuillSnapshotIndex {
         Ok(Self {
             reader: QuillReader {
                 config,
+                serial_queries: false,
                 schema,
                 parser,
                 published_snapshot,
@@ -7316,6 +7343,7 @@ impl QuillWriterState {
         Ok(Self {
             reader: QuillReader {
                 config,
+                serial_queries: false,
                 schema,
                 parser,
                 published_snapshot,
@@ -9192,12 +9220,14 @@ impl QuillWriterState {
     ) -> Result<Option<ParallelIngestReceipt>, QuillIndexError> {
         let documents = admission.documents;
         let shard_count = self.shards.len();
+        // Reading Rayon's capacity outside a worker initializes its global
+        // pool. Neither of these routes can use it, even for a large batch.
+        if !replacement_ids.is_empty() || self.shard_router.is_deterministic() {
+            return Ok(None);
+        }
         let verified_pool_capacity = rayon::current_num_threads();
         let plan = plan_parallel_ingest(documents.len(), shard_count, verified_pool_capacity)?;
-        if !replacement_ids.is_empty()
-            || self.shard_router.is_deterministic()
-            || plan.route == ParallelIngestRoute::Serial
-        {
+        if plan.route == ParallelIngestRoute::Serial {
             return Ok(None);
         }
 
@@ -9572,7 +9602,17 @@ impl QuillWriterState {
             // active-delta, retry-required, empty-batch and admission refusals
             // all used to return before any observation existed and so emitted
             // nothing at all.
-            let observation = ParallelBatchObservation::default();
+            // A deterministic durable writer has a single shard. Its only
+            // possible parallel route is restricted to in-memory backends.
+            // Do not construct a global worker pool just to record telemetry.
+            let observation = if self.shard_router.is_deterministic()
+                && matches!(&self.backend, IndexBackend::Durable(_))
+                && rayon::current_thread_index().is_none()
+            {
+                ParallelBatchObservation::with_pool_threads(1)
+            } else {
+                ParallelBatchObservation::default()
+            };
             let _observation_recorder = ParallelObservationRecorder {
                 span: ingest_span.clone(),
                 observation: &observation,
@@ -13262,7 +13302,7 @@ impl QuillReader {
         if let Some(profile) = profile {
             profile.bind_fanout_eligibility(fanout_eligible)?;
         }
-        let fan_out = fanout_eligible && !metering;
+        let fan_out = fanout_eligible && !metering && !self.serial_queries;
         #[cfg(feature = "pruning-conformance")]
         let fan_out = fan_out
             && pruning_trace.is_none_or(|trace| trace.cancellation_arm_generation().is_none());
@@ -13704,7 +13744,9 @@ impl QuillReader {
             .iter()
             .map(|segment| u64::from(segment.doc_count()))
             .sum();
-        let fan_out = sealed_segment_fanout(keeper.segments().len(), sealed_docs) && !metering;
+        let fan_out = sealed_segment_fanout(keeper.segments().len(), sealed_docs)
+            && !metering
+            && !self.serial_queries;
         self.collect_docids_sealed(
             cx,
             &checkpoint,
@@ -14413,6 +14455,7 @@ impl PreparsedQuillIndex {
         Ok(Self {
             reader: QuillReader {
                 config,
+                serial_queries: false,
                 schema,
                 parser: None,
                 published_snapshot,
@@ -14499,6 +14542,15 @@ impl PreparsedQuillIndex {
 }
 
 impl QuillSearchIndex {
+    /// Keep ranked searches and document collection on the calling thread.
+    /// Pins and clones inherit this choice. Refreshing the snapshot preserves
+    /// it, and previously cloned handles retain their own execution policy.
+    #[must_use]
+    pub fn with_serial_queries(mut self) -> Self {
+        self.reader.serial_queries = true;
+        self
+    }
+
     /// Pin one proven-readable publication for related searches and hydration.
     ///
     /// A later refresh changes this handle, never the returned session. No
@@ -14587,6 +14639,7 @@ impl QuillSearchIndex {
         Ok(Self {
             reader: QuillReader {
                 config,
+                serial_queries: false,
                 schema,
                 parser,
                 published_snapshot,
@@ -26687,6 +26740,30 @@ mod tests {
                         );
                     }
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn serial_queries_are_local_to_the_selected_session() {
+        run_with_cx(|cx| async move {
+            let index =
+                segment_fanout_fixture_index(&cx, SEGMENT_COUNT_FANOUT_THRESHOLD, 8, 42).await;
+            let adaptive = index.pin_search(&cx).unwrap();
+            let serial = adaptive.clone().with_serial_queries();
+            assert!(!adaptive.reader.serial_queries);
+            assert!(serial.reader.serial_queries);
+            assert!(!index.pin_search(&cx).unwrap().reader.serial_queries);
+            assert!(Arc::ptr_eq(&adaptive.snapshot, &serial.snapshot));
+            for query in ["alpha OR beta", "rare", "*"] {
+                assert_eq!(
+                    serial.search_paginated(&cx, query, 7, 1, true).unwrap(),
+                    adaptive.search_paginated(&cx, query, 7, 1, true).unwrap(),
+                );
+                assert_eq!(
+                    serial.collect_docids(&cx, query).unwrap(),
+                    adaptive.collect_docids(&cx, query).unwrap(),
+                );
             }
         });
     }

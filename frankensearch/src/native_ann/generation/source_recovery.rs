@@ -1096,9 +1096,12 @@ fn admit_source_components_with_coverage(
     }
     let reader = QuillSnapshotIndex::new(cx, lexical, QuillConfig::default());
     checkpoint(cx, "native_ann.generation.recovery_reader")?;
+    let lexical = reader.map_err(|_| refused("source-recovery", "lexical-reader-failed"))?;
+    #[cfg(feature = "native-runtime")]
+    let lexical = lexical.with_serial_queries();
     Ok(SourceComponents {
         metadata,
-        lexical: reader.map_err(|_| refused("source-recovery", "lexical-reader-failed"))?,
+        lexical,
         partial_quality_document_ids,
     })
 }

@@ -452,6 +452,16 @@ impl LexicalRead for FencedQuillRead {
         Box::pin(async move {
             checkpoint(cx, "native_ann.quill.before_candidates")?;
             self.check_current()?;
+            // Scope the execution policy to this read. The writer may be
+            // shared with callers using Quill's ordinary adaptive searches.
+            #[cfg(feature = "native-runtime")]
+            let response = self
+                .index
+                .pin_search(cx)?
+                .with_serial_queries()
+                .search_candidates(cx, text, limit)
+                .await;
+            #[cfg(not(feature = "native-runtime"))]
             let response = self.index.search_candidates(cx, text, limit).await;
             checkpoint(cx, "native_ann.quill.after_candidates")?;
             let batch = response?;

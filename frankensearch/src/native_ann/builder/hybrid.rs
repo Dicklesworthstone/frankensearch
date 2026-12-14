@@ -137,6 +137,8 @@ impl NativeBuiltHybridIndex {
         lexical: QuillSearchIndex,
         lexical_seal: LexicalSeal,
     ) -> SearchResult<Self> {
+        #[cfg(feature = "native-runtime")]
+        let lexical = lexical.with_serial_queries();
         if LexicalRead::doc_count(&lexical)? != vectors.documents.len()
             || lexical.keeper_generation() != lexical_seal.generation()
         {

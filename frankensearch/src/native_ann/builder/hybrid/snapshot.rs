@@ -108,6 +108,8 @@ impl LexicalSeal {
         .await;
         checkpoint(cx, "native_ann.lexical_snapshot.opened")?;
         let lexical = response?;
+        #[cfg(feature = "native-runtime")]
+        let lexical = lexical.with_serial_queries();
         self.verify(cx, &directory, limits, false)?;
         if lexical.keeper_generation() != self.generation
             || LexicalRead::doc_count(&lexical)? != documents.len()

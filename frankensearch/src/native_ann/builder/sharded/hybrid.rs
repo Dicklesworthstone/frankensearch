@@ -261,6 +261,8 @@ impl NativeBuiltShardedHybridIndex {
         lexical_seal: LexicalSeal,
     ) -> SearchResult<Self> {
         checkpoint(cx, "native_ann.sharded_hybrid.admission")?;
+        #[cfg(feature = "native-runtime")]
+        let lexical = lexical.with_serial_queries();
         if usize::try_from(lexical.doc_count()?).ok() != Some(vectors.document_count())
             || lexical.keeper_generation() != lexical_seal.generation()
         {

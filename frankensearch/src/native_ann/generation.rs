@@ -3642,6 +3642,8 @@ pub(super) fn admit_components_with_coverage(
     let lexical_result = QuillSnapshotIndex::new(cx, lexical, config);
     checkpoint(cx, "native_ann.generation.ready")?;
     let lexical = lexical_result.map_err(|_| refused("lexical", "invalid-search-configuration"))?;
+    #[cfg(feature = "native-runtime")]
+    let lexical = lexical.with_serial_queries();
     Ok(CompositeReaders {
         vector: Arc::new(vector),
         quality,
