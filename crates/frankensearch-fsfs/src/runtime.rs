@@ -7481,6 +7481,43 @@ impl Drop for SearchBlockingPool {
     }
 }
 
+/// Selected-reader receipt authority stays bound to one admitted generation.
+/// Cloning its runtime for a candidate or a different root cannot reuse it.
+#[derive(Debug, Clone)]
+struct SelectedQuillReceiptCache {
+    generation_root: PathBuf,
+    directory: PathBuf,
+}
+
+impl SelectedQuillReceiptCache {
+    #[cfg(target_os = "linux")]
+    fn prepare_directory(&self) -> Option<PathBuf> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        let create_directory = |path: &Path| {
+            match fs::DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(_) => return None,
+            }
+            // Do not follow a cache symlink or change existing permissions.
+            let metadata = fs::symlink_metadata(path).ok()?;
+            (metadata.is_dir()
+                && metadata.mode() & 0o022 == 0
+                && metadata.uid() == rustix::process::geteuid().as_raw())
+            .then_some(metadata)
+        };
+        create_directory(self.directory.parent()?)?;
+        let metadata = create_directory(&self.directory)?;
+        (metadata.mode() & 0o777 == 0o700).then(|| self.directory.clone())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn prepare_directory(&self) -> Option<PathBuf> {
+        None
+    }
+}
+
 /// Shared runtime entrypoint used by interface adapters.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -7490,6 +7527,9 @@ pub struct FsfsRuntime {
     /// CLI follow-up state lives beside the selected immutable generation.
     /// Retained library readers still disable persistence explicitly.
     complete_explain_target: Option<CompleteExplainTarget>,
+    /// Only explicitly opted-in selected readers receive this authority.
+    /// Historical reads clear it; writers and candidate admission start empty.
+    selected_quill_receipts: Option<SelectedQuillReceiptCache>,
     reranker: Arc<std::sync::OnceLock<RerankerSlot>>,
     /// A running worker retains this permit after its caller times out;
     /// a cancelled queued job releases it when the pool discards that job.
@@ -7614,6 +7654,7 @@ impl FsfsRuntime {
             config,
             cli_input: CliInput::default(),
             complete_explain_target: None,
+            selected_quill_receipts: None,
             reranker: Arc::new(std::sync::OnceLock::new()),
             reranker_load_gate: Arc::new(asupersync::sync::Mutex::new(())),
             quality_load_gate: Arc::new(asupersync::sync::Mutex::new(
@@ -26425,7 +26466,7 @@ impl FsfsRuntime {
         let layout = Self::resolve_lexical_engine(index_root)?;
         let indexed_lexical = match (layout.engine(), layout.engine_dir()) {
             (Some(BlueGreenEngine::Quill), Some(path)) => {
-                Some(QuillSearchIndex::open(cx, path, QuillConfig::default()).await?)
+                Some(QuillSearchIndex::open(cx, path, self.quill_search_config(index_root)).await?)
             }
             _ if retained_generation => {
                 return Err(SearchError::RerankFailed {
@@ -27103,6 +27144,20 @@ impl FsfsRuntime {
         .await
     }
 
+    fn quill_search_config(&self, index_root: &Path) -> QuillConfig {
+        QuillConfig {
+            read_open_receipt_directory: self
+                .selected_quill_receipts
+                .as_ref()
+                .filter(|cache| {
+                    self.config.storage.generation_digest_receipts
+                        && cache.generation_root == index_root
+                })
+                .and_then(SelectedQuillReceiptCache::prepare_directory),
+            ..QuillConfig::default()
+        }
+    }
+
     async fn prepare_search_execution_resources_at_root_with_modes(
         &self,
         cx: &Cx,
@@ -27125,7 +27180,7 @@ impl FsfsRuntime {
 
         let lexical_index = match (lexical_layout.engine(), lexical_path.as_deref()) {
             (Some(BlueGreenEngine::Quill), Some(path)) => {
-                Some(QuillSearchIndex::open(cx, path, QuillConfig::default()).await?)
+                Some(QuillSearchIndex::open(cx, path, self.quill_search_config(index_root)).await?)
             }
             _ => None,
         };

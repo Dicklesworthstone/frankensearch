@@ -252,7 +252,7 @@ impl RetainedLiveSearchSession {
             // There is no retry loop under sustained publication.
             let replacement = self
                 .runtime
-                .open_retained_search(cx, self.store.root())
+                .open_retained_search_from_store(cx, &self.store)
                 .await?;
             checkpoint(cx)?;
             self.reader = Some(replacement);

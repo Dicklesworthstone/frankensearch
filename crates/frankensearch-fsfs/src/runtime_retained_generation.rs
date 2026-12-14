@@ -97,7 +97,8 @@ impl RetainedSearchReader {
         &self.generation
     }
 
-    /// Execute one query against the pinned generation without persistent writes.
+    /// Execute one query without writing into the pinned generation.
+    /// Explicitly enabled advisory receipts may be written outside its bundle.
     ///
     /// The returned payloads preserve the ordinary Initial/Refined/failure phase
     /// semantics. This is direct retrieval, not CLI daemon forwarding or query
@@ -266,7 +267,7 @@ impl LiveRetainedSearchReader {
         let replacement = self
             .reader
             .runtime
-            .open_retained_search_generation(cx, generation)
+            .open_retained_search_generation(cx, generation, Some(&self.store))
             .await;
         retained_search_checkpoint(cx)?;
         // Admission may yield while the store pathname is replaced. Check
@@ -531,7 +532,9 @@ impl FsfsRuntime {
         let generation = store
             .active_for_live_reader(cx, &root_directory, None)?
             .ok_or_else(|| missing_retained_selection(store.root()))?;
-        let reader = self.open_retained_search_generation(cx, generation).await;
+        let reader = self
+            .open_retained_search_generation(cx, generation, Some(&store))
+            .await;
         retained_search_checkpoint(cx)?;
         validate_live_store_root(store.root(), &root_directory)?;
         Ok(LiveRetainedSearchReader {
@@ -562,6 +565,21 @@ impl FsfsRuntime {
         store_root: &Path,
     ) -> SearchResult<RetainedSearchReader> {
         self.open_retained_search_selection(cx, store_root, RetainedSelection::Current)
+            .await
+    }
+
+    /// Keep an adapter's explicit store profile through engine admission.
+    pub(crate) async fn open_retained_search_from_store(
+        &self,
+        cx: &Cx,
+        store: &crate::generation_store::CompleteGenerationStore,
+    ) -> SearchResult<RetainedSearchReader> {
+        retained_search_checkpoint(cx)?;
+        self.validate_retained_reader_config()?;
+        let generation = store
+            .active(cx)?
+            .ok_or_else(|| missing_retained_selection(store.root()))?;
+        self.open_retained_search_generation(cx, generation, Some(store))
             .await
     }
 
@@ -607,7 +625,12 @@ impl FsfsRuntime {
             matches!(selection, RetainedSelection::Current),
         )?;
         let generation = selection.open(cx, &store)?;
-        self.open_retained_search_generation(cx, generation).await
+        self.open_retained_search_generation(
+            cx,
+            generation,
+            matches!(selection, RetainedSelection::Current).then_some(&store),
+        )
+        .await
     }
 
     fn open_retained_search_store(
@@ -649,9 +672,24 @@ impl FsfsRuntime {
         &self,
         cx: &Cx,
         generation: crate::generation_store::PublishedGeneration,
+        selected_store: Option<&crate::generation_store::CompleteGenerationStore>,
     ) -> SearchResult<RetainedSearchReader> {
+        retained_search_checkpoint(cx)?;
         let mut runtime = self.clone();
         runtime.cli_input.index_dir = Some(generation.path().to_path_buf());
+        // Quill's local receipts may persist advisory state. Only an opted-in
+        // selected read with write authority may enable them, and a historical
+        // open must clear a binding inherited from a retained runtime clone.
+        runtime.selected_quill_receipts = selected_store
+            .filter(|store| {
+                self.config.storage.generation_digest_receipts
+                    && store.security_profile()
+                        == frankensearch_core::GenerationRootSecurityProfileV1::CooperativeLocal
+            })
+            .map(|store| SelectedQuillReceiptCache {
+                generation_root: generation.path().to_path_buf(),
+                directory: store.root().join("digest-receipts").join("quill"),
+            });
         // Retained readers never start a daemon or write a socket/cache under
         // an immutable generation, even when their caller originated in a CLI.
         runtime.cli_input.daemon = false;
@@ -1711,6 +1749,186 @@ impl FsfsRuntime {
         // The topology admission normally ensures a vector tier is present.
         // Refuse the optimization if that invariant changed during the probe.
         Ok((!payload.is_null()).then_some(payload))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod retained_quill_receipt_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use asupersync::test_utils::run_test_with_cx;
+    use frankensearch_core::{GenerationRootSecurityProfileV1, IndexableDocument, LexicalWrite};
+
+    use super::*;
+    use crate::adapters::live_search::LiveSearchConfig;
+    use crate::adapters::live_search_session::LiveSearchRefreshConfig;
+    use crate::adapters::retained_live_search::RetainedLiveSearchSession;
+    use crate::generation_store::{
+        CompleteGenerationStore, GenerationPublication, PublishedGeneration,
+    };
+
+    fn reader_runtime(receipts: bool) -> FsfsRuntime {
+        let mut config = FsfsConfig::default();
+        config.storage.generation_digest_receipts = receipts;
+        config.storage.db_path = "{index_dir}/catalog.sqlite".to_owned();
+        config.indexing.offline = true;
+        config.pressure.degradation_override = DegradationOverrideMode::ForceLexicalOnly;
+        config.search.rerank = false;
+        FsfsRuntime::new(config)
+    }
+
+    async fn fixture(cx: &Cx, root: &Path) -> PublishedGeneration {
+        let store = CompleteGenerationStore::create(cx, root).unwrap();
+        let build = store.begin(cx).unwrap();
+        let index = QuillIndex::create(
+            cx,
+            &build.path().join("lexical"),
+            QuillConfig {
+                deterministic_ingest: true,
+                ..QuillConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        LexicalWrite::index_documents(
+            &index,
+            cx,
+            &[IndexableDocument::new("alpha.txt", "alpha receipt fixture")],
+        )
+        .await
+        .unwrap();
+        LexicalWrite::commit(&index, cx).await.unwrap();
+        drop(index);
+        let GenerationPublication::Durable(generation) = build.publish(cx, |_, _| Ok(())).unwrap()
+        else {
+            panic!("fixture publication must be durable");
+        };
+        generation
+    }
+
+    async fn assert_search(cx: &Cx, reader: &mut RetainedSearchReader) {
+        let payloads = reader.search(cx, "alpha", 10).await.unwrap();
+        assert!(
+            payloads
+                .iter()
+                .any(|payload| { payload.hits.iter().any(|hit| hit.doc_id == "alpha.txt") })
+        );
+    }
+
+    #[test]
+    fn selected_quill_receipts_preserve_history_and_read_only_adapters() {
+        run_test_with_cx(|cx| async move {
+            let root = tempfile::tempdir().unwrap();
+            let generation = fixture(&cx, root.path()).await;
+            let directory = root.path().join("digest-receipts").join("quill");
+            let mut strict = reader_runtime(false)
+                .open_retained_search(&cx, root.path())
+                .await
+                .unwrap();
+            assert_search(&cx, &mut strict).await;
+            assert!(strict.runtime.selected_quill_receipts.is_none());
+            assert!(!directory.parent().unwrap().exists());
+
+            let runtime = reader_runtime(true);
+            let mut historical = runtime
+                .open_historical_search(
+                    &cx,
+                    root.path(),
+                    generation.id(),
+                    generation.manifest_sha256(),
+                )
+                .await
+                .unwrap();
+            assert_search(&cx, &mut historical).await;
+            assert!(historical.runtime.selected_quill_receipts.is_none());
+            assert!(!directory.parent().unwrap().exists());
+
+            let read_only = CompleteGenerationStore::open_with_profile(
+                &cx,
+                root.path(),
+                GenerationRootSecurityProfileV1::ReadOnlyUnanchored,
+            )
+            .unwrap();
+            let mut session = RetainedLiveSearchSession::new(
+                runtime.clone(),
+                read_only,
+                "alpha",
+                LiveSearchConfig::default(),
+                LiveSearchRefreshConfig::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                session
+                    .poll_with_sink(&cx, Instant::now(), &mut |_| Ok(()))
+                    .await
+                    .unwrap(),
+                1,
+            );
+            assert_eq!(session.tracker().results()[0].hit.doc_id, "alpha.txt");
+            assert!(
+                !directory.parent().unwrap().exists(),
+                "the actual adapter must preserve its supplied read-only store",
+            );
+
+            let mut selected = runtime
+                .open_retained_search(&cx, root.path())
+                .await
+                .unwrap();
+            assert_search(&cx, &mut selected).await;
+            assert_eq!(
+                selected
+                    .runtime
+                    .quill_search_config(generation.path())
+                    .read_open_receipt_directory,
+                Some(directory.clone()),
+            );
+            assert_eq!(
+                fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+                0o700,
+            );
+            assert!(
+                selected
+                    .runtime
+                    .quill_search_config(&root.path().join("candidate"))
+                    .read_open_receipt_directory
+                    .is_none(),
+            );
+            let historical = selected
+                .runtime
+                .open_historical_search(
+                    &cx,
+                    root.path(),
+                    generation.id(),
+                    generation.manifest_sha256(),
+                )
+                .await
+                .unwrap();
+            assert!(historical.runtime.selected_quill_receipts.is_none());
+
+            // Unusable advisory storage is a strict-open fallback, never a
+            // reason to change permissions or make a valid generation unreadable.
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut fallback = runtime
+                .open_retained_search(&cx, root.path())
+                .await
+                .unwrap();
+            assert_search(&cx, &mut fallback).await;
+            assert!(
+                fallback
+                    .runtime
+                    .quill_search_config(generation.path())
+                    .read_open_receipt_directory
+                    .is_none(),
+            );
+            assert_eq!(
+                fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+                0o755,
+            );
+            CompleteGenerationStore::open(&cx, root.path())
+                .unwrap()
+                .open_retained(&cx, generation.id(), generation.manifest_sha256())
+                .unwrap();
+        });
     }
 }
 

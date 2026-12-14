@@ -275,6 +275,17 @@ the previously selected generation searchable.
   search remains read-only. One bounded `selected.v1` receipt slot is outside
   all sealed bundles; publication can evict it and cause a harmless cache miss. A pure
   read-only store handle may consume an existing receipt but never writes one.
+  Selected search also enables Quill's existing local read-open receipts in
+  `<store>/digest-receipts/quill`, avoiding another full lexical-segment read
+  after bundle admission. Quill retains its stricter policy: supported local
+  Linux storage, an owner-private `0700` cache directory, files unchanged for
+  at least 60 seconds, and expiry one hour after verification using the boot
+  clock. Receipt hits do not renew verification time. Missing or unusable cache
+  state falls back to full prefix verification; section checks remain active.
+  This engine cache is bound to the admitted generation and only enabled for
+  cooperative selected readers. Explicit historical reads, supplied read-only
+  store handles, candidate validation, recovery and maintenance keep strict
+  Quill admission. Existing cache permissions are never changed automatically.
   Media damage or a block-level restore preserving inode metadata can go
   unnoticed during the window; use the strict default when that guarantee is
   required. This setting does not change the indexing contract or require a

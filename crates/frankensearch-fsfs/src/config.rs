@@ -1136,6 +1136,8 @@ pub struct StorageConfig {
     pub index_dir: String,
     pub db_path: String,
     /// Reuse stamp-matching selected-generation digests for at most seven days.
+    /// Selected Quill readers also use the engine's stricter Linux-local
+    /// receipt policy: stable files, a private cache, and a one-hour lifetime.
     /// Trusted local storage only: metadata-preserving faults can go unseen.
     /// Enables best-effort receipt writes outside sealed generation bundles.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
