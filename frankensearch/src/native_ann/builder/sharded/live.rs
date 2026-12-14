@@ -8,7 +8,7 @@
 //! This is not durable publication, a rollback floor, or disk retention. Keep
 //! mapped Quill files immutable and present while any snapshot lives. Sealing
 //! and externally selecting a receipt remain the caller's responsibility. The
-//! library creates no runtime or tasks; blocking work stays on the caller's lane.
+//! caller owns the runtime and any blocking pool used by change-feed preparation.
 //!
 //! ```ignore
 //! use frankensearch::native_ann::builder::sharded::live::NativeLiveShardedHybridIndex;
@@ -33,16 +33,18 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+use asupersync::runtime::blocking_pool::BlockingPoolHandle;
 use asupersync::sync::{RwLock, RwLockError};
 use frankensearch_core::generation::{ArtifactGenerationIdentityV1, GenerationComponentReceiptV1};
 
+use super::super::live::NativeChangeBatch;
 use super::super::{
     NativeBuildPrecision, NativeBuildRetrieval, NativeIndexQualityCompletion, NativeIndexUpdate,
 };
 use super::{
     NativeBuiltShardedHybridIndex, NativeBuiltShardedIndex, NativeShardedHybridReopenLimits,
 };
-use crate::native_ann::{NativeShardedResult, checkpoint, invalid};
+use crate::native_ann::{NativeShardedResult, NativeWorker, checkpoint, invalid};
 use crate::{Cx, IndexableDocument, SearchError, SearchResult};
 
 mod migration;
@@ -145,6 +147,98 @@ impl NativeLiveShardedHybridIndex {
         let snapshot = (*current).clone();
         drop(current);
         Ok(snapshot)
+    }
+
+    /// Build one contiguous event page across all successor partitions and the
+    /// global lexical index, leaving this handle's source offset selected.
+    ///
+    /// Bootstrap at the complete source snapshot's high-water mark. As in the
+    /// ordinary live feed, the generation sequence is the last consumed source
+    /// offset. Supply its exact predecessor, a fresh directory and a new nonce.
+    /// The positive partition size may change. Source ID and content determine
+    /// vector reuse across the new boundaries, and the last edit for each ID wins.
+    /// The caller's pool performs source merging and vector/graph finalization.
+    /// Bind asynchronous native producers to the same pool for inference.
+    ///
+    /// The returned candidate can be inspected, sealed and durably published
+    /// before [`Self::install`] advances this handle. The host must serialize
+    /// publication with installation or reconcile an installation race before
+    /// serving or acknowledging a newly published generation. A concurrent
+    /// source update makes this candidate stale through its exact predecessor pin.
+    ///
+    /// # Errors
+    /// Refuses stale selection, replay, invalid partition or page limits, stopped
+    /// pools, source/producer drift, required-tier failures and cancellation.
+    /// Failed private output files may remain. No successful prefix is selected.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_changes(
+        &self,
+        cx: &Cx,
+        expected: ArtifactGenerationIdentityV1,
+        directory: impl AsRef<Path>,
+        nonce: [u8; 16],
+        batch: NativeChangeBatch,
+        max_documents_per_shard: usize,
+        pool: BlockingPoolHandle,
+    ) -> SearchResult<NativeShardedCandidate> {
+        let base = self.snapshot(cx).await?;
+        if expected != base.generation() {
+            return Err(invalid(
+                "feed.predecessor",
+                "stale",
+                "the page must follow this exact selected source generation",
+            ));
+        }
+        let next = batch.successor(expected, nonce)?;
+        if max_documents_per_shard == 0 {
+            return Err(super::rejected(
+                "partition_size",
+                "partition size must be positive",
+            ));
+        }
+        let directory = directory.as_ref().to_owned();
+        let original = base.clone();
+        let builder = NativeWorker::BUILD
+            .run(cx, pool.clone(), move |worker| {
+                let update = original.index().begin_update(worker, directory, next)?;
+                batch.prepare_update(worker, update, pool)
+            })
+            .await?;
+        let built = Box::pin(builder.build_sharded_hybrid(cx, max_documents_per_shard)).await?;
+        NativeShardedCandidate::new(cx, base, built)
+    }
+
+    /// Prepare and install a complete event page on this process-local handle.
+    ///
+    /// For durable publication before installation, use [`Self::prepare_changes`]
+    /// and finish with [`Self::install`]. No disk authority or durable source
+    /// acknowledgement is written by this convenience operation.
+    ///
+    /// # Errors
+    /// Propagates preparation and installation errors. A late failure in any
+    /// partition or global lexical build leaves the selected cohort unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_changes(
+        &self,
+        cx: &Cx,
+        expected: ArtifactGenerationIdentityV1,
+        directory: impl AsRef<Path>,
+        nonce: [u8; 16],
+        batch: NativeChangeBatch,
+        max_documents_per_shard: usize,
+        pool: BlockingPoolHandle,
+    ) -> SearchResult<NativeShardedSnapshot> {
+        let candidate = Box::pin(self.prepare_changes(
+            cx,
+            expected,
+            directory,
+            nonce,
+            batch,
+            max_documents_per_shard,
+            pool,
+        ))
+        .await?;
+        self.install(cx, &candidate).await
     }
 
     /// Install the complete candidate only if its exact predecessor is current.

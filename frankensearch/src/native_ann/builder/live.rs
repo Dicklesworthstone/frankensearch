@@ -894,7 +894,7 @@ mod tests {
                 assert_eq!(fast.documents.load(Ordering::SeqCst), 3);
                 assert_eq!(quality.documents.load(Ordering::SeqCst), 3);
             }
-            let installed = Box::pin(receipt.apply(
+            let candidate = Box::pin(receipt.prepare(
                 &cx,
                 &a,
                 left.path().join("next"),
@@ -905,6 +905,11 @@ mod tests {
             ))
             .await
             .unwrap();
+            assert_eq!(a.snapshot(&cx).await.unwrap().generation(), generation(1));
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            candidate.index().seal_for_reopen(&cx).unwrap();
+            assert_eq!(a.snapshot(&cx).await.unwrap().generation(), generation(1));
+            let installed = a.install(&cx, &candidate).await.unwrap();
             let repaired = Box::pin(receive(lossy)).await.unwrap();
             assert_eq!(installed.generation(), receipt.successor());
             assert_eq!(installed.generation(), repaired.generation());
@@ -980,7 +985,28 @@ mod tests {
             let foreign = ArtifactGenerationIdentityV1::new(1, [0x73; 16]).unwrap();
             assert!(apply("foreign", foreign).await.is_err());
             assert!(!dir.path().join("foreign").exists());
-            let installed = apply("next", old.generation()).await.unwrap();
+            let candidate = Box::pin(live.prepare_changes(
+                &cx,
+                old.generation(),
+                dir.path().join("next"),
+                [0x72; 16],
+                page(),
+                pool.clone(),
+            ))
+            .await
+            .unwrap();
+            assert!(Arc::ptr_eq(
+                &old.index,
+                &live.snapshot(&cx).await.unwrap().index
+            ));
+            assert!(candidate.index().vectors().document("b").is_none());
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            candidate.index().seal_for_reopen(&cx).unwrap();
+            assert!(Arc::ptr_eq(
+                &old.index,
+                &live.snapshot(&cx).await.unwrap().index
+            ));
+            let installed = live.install(&cx, &candidate).await.unwrap();
             assert_eq!(installed.generation().sequence, 5);
             assert_eq!(fast.documents.load(Ordering::SeqCst), 4);
             assert_eq!(quality.documents.load(Ordering::SeqCst), 4);
@@ -1027,6 +1053,69 @@ mod tests {
                 &installed.index,
                 &live.snapshot(&cx).await.unwrap().index
             ));
+        });
+    }
+
+    #[test]
+    fn prepared_event_page_cannot_overwrite_a_concurrent_source_update() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 1)
+            .build()
+            .unwrap();
+        let pool = runtime.blocking_handle().unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (live, _, _) = Box::pin(fixture(&cx, dir.path())).await;
+            let base = live.snapshot(&cx).await.unwrap();
+            let batch = |events| {
+                NativeChangeBatch::collect(&cx, 1, events, NativeChangeLimits::default()).unwrap()
+            };
+            let candidate = Box::pin(live.prepare_changes(
+                &cx,
+                base.generation(),
+                dir.path().join("prepared"),
+                [0x72; 16],
+                batch(vec![
+                    Ok(NativeChange::Delete {
+                        sequence: 2,
+                        id: "b".into(),
+                    }),
+                    Ok(NativeChange::Delete {
+                        sequence: 3,
+                        id: "c".into(),
+                    }),
+                ]),
+                pool.clone(),
+            ))
+            .await
+            .unwrap();
+            assert!(Arc::ptr_eq(
+                &base.index,
+                &live.snapshot(&cx).await.unwrap().index
+            ));
+            let winner = live
+                .apply_changes(
+                    &cx,
+                    base.generation(),
+                    dir.path().join("winner"),
+                    [0x73; 16],
+                    batch(vec![Ok(NativeChange::Delete {
+                        sequence: 2,
+                        id: "a".into(),
+                    })]),
+                    pool,
+                )
+                .await
+                .unwrap();
+            assert!(live.install(&cx, &candidate).await.is_err());
+            assert!(Arc::ptr_eq(
+                &winner.index,
+                &live.snapshot(&cx).await.unwrap().index
+            ));
+            assert!(winner.index().vectors().document("a").is_none());
+            assert!(winner.index().vectors().document("b").is_some());
+            assert!(base.index().vectors().document("a").is_some());
         });
     }
 

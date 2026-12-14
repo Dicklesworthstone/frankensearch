@@ -13,7 +13,13 @@ use frankensearch_durability::{CodecFacade, DecodedPayload, EncodedPayload};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{NativeChangeBatch, NativeChangeLimits, NativeHybridSnapshot, NativeLiveHybridIndex};
+use super::{
+    NativeChangeBatch, NativeChangeLimits, NativeHybridCandidate, NativeHybridSnapshot,
+    NativeLiveHybridIndex,
+};
+use crate::native_ann::builder::sharded::live::{
+    NativeLiveShardedHybridIndex, NativeShardedCandidate, NativeShardedSnapshot,
+};
 use crate::native_ann::{NativeWorker, checkpoint, invalid};
 use crate::{Cx, SearchError, SearchResult};
 
@@ -149,7 +155,8 @@ impl NativeChangeReceipt {
 
     /// Decode and re-admit a page without touching the index. Use this on a
     /// caller-owned CPU worker for offline recovery or forwarding. For a live
-    /// receiver, [`Self::apply`] also checks the predecessor and uses its pool.
+    /// receiver, [`Self::prepare`] or [`Self::prepare_sharded`] also checks the
+    /// predecessor and uses its pool before returning an installable candidate.
     ///
     /// # Errors
     /// Returns an error on cancellation, malformed or insufficient symbols,
@@ -211,15 +218,72 @@ impl NativeChangeReceipt {
         Ok(page)
     }
 
-    /// Reconstruct the source on the host pool and apply it to exactly the
-    /// generation named by this receipt. Only the live index can perform the
-    /// final compare-and-install. Multiple receivers can consume different
-    /// symbol subsets and converge to the same source offset and nonce.
+    async fn recover_on_pool(
+        &self,
+        cx: &Cx,
+        codec: CodecFacade,
+        symbols: Vec<(u32, Vec<u8>)>,
+        limits: NativeChangeLimits,
+        pool: BlockingPoolHandle,
+    ) -> SearchResult<NativeChangeBatch> {
+        let receipt = self.clone();
+        NativeWorker::BUILD
+            .run(cx, pool, move |worker| {
+                receipt.recover(worker, &codec, symbols, limits)
+            })
+            .await
+    }
+
+    /// Reconstruct and build the complete page on the host pool without
+    /// advancing the live source offset. The caller may seal and durably
+    /// publish the returned candidate before installing and acknowledging it.
+    ///
+    /// The exact predecessor, input limits and receipt digest are checked
+    /// before inference. Installation still compares the predecessor pin.
+    /// Serialize durable publication and live installation under the host's
+    /// existing protocol, or reconcile a lost installation race before serving
+    /// or acknowledging a durable selection.
     ///
     /// # Errors
     /// Rejects stale receipts, conflicting duplicates, malformed or insufficient
     /// symbols and digest mismatches before inference. The ordinary feed limits,
     /// producer admission, concurrency and cancellation checks remain in force.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare(
+        &self,
+        cx: &Cx,
+        live: &NativeLiveHybridIndex,
+        directory: impl AsRef<Path>,
+        codec: CodecFacade,
+        symbols: Vec<(u32, Vec<u8>)>,
+        limits: NativeChangeLimits,
+        pool: BlockingPoolHandle,
+    ) -> SearchResult<NativeHybridCandidate> {
+        if live.snapshot(cx).await?.generation() != self.predecessor {
+            return Err(refused("source generation changed before repair"));
+        }
+        let page = self
+            .recover_on_pool(cx, codec, symbols, limits, pool.clone())
+            .await?;
+        Box::pin(live.prepare_changes(
+            cx,
+            self.predecessor,
+            directory,
+            self.successor.nonce,
+            page,
+            pool,
+        ))
+        .await
+    }
+
+    /// Reconstruct, build and install this page on one ordinary live cohort.
+    ///
+    /// Different receivers can consume different symbol subsets and converge
+    /// to the same source offset and nonce. Use [`Self::prepare`] when durable
+    /// publication must precede live installation and source acknowledgement.
+    ///
+    /// # Errors
+    /// Propagates repair, build and exact-predecessor installation failures.
     #[allow(clippy::too_many_arguments)]
     pub async fn apply(
         &self,
@@ -231,23 +295,86 @@ impl NativeChangeReceipt {
         limits: NativeChangeLimits,
         pool: BlockingPoolHandle,
     ) -> SearchResult<NativeHybridSnapshot> {
+        let candidate =
+            Box::pin(self.prepare(cx, live, directory, codec, symbols, limits, pool)).await?;
+        live.install(cx, &candidate).await
+    }
+
+    /// Reconstruct one source page and prepare every successor partition plus
+    /// the global lexical cohort. The shard size may differ between receivers.
+    /// Every receiver still consumes the same complete source records, offset
+    /// and generation nonce, and nothing is selected during preparation.
+    ///
+    /// As with [`Self::prepare`], the host owns durable publication, installation
+    /// fencing and acknowledgement. The returned candidate retains the exact
+    /// predecessor needed to refuse an intervening source update.
+    ///
+    /// # Errors
+    /// Refuses stale or invalid receipts, malformed or insufficient symbols,
+    /// incompatible limits, invalid shard size, failed required tiers and
+    /// cancellation. Private files may remain after a failed build.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_sharded(
+        &self,
+        cx: &Cx,
+        live: &NativeLiveShardedHybridIndex,
+        directory: impl AsRef<Path>,
+        codec: CodecFacade,
+        symbols: Vec<(u32, Vec<u8>)>,
+        limits: NativeChangeLimits,
+        max_documents_per_shard: usize,
+        pool: BlockingPoolHandle,
+    ) -> SearchResult<NativeShardedCandidate> {
         if live.snapshot(cx).await?.generation() != self.predecessor {
             return Err(refused("source generation changed before repair"));
         }
-        let receipt = self.clone();
-        let page = NativeWorker::BUILD
-            .run(cx, pool.clone(), move |worker| {
-                receipt.recover(worker, &codec, symbols, limits)
-            })
+        if max_documents_per_shard == 0 {
+            return Err(refused("partition size must be positive"));
+        }
+        let page = self
+            .recover_on_pool(cx, codec, symbols, limits, pool.clone())
             .await?;
-        live.apply_changes(
+        Box::pin(live.prepare_changes(
             cx,
             self.predecessor,
             directory,
             self.successor.nonce,
             page,
+            max_documents_per_shard,
             pool,
-        )
+        ))
         .await
+    }
+
+    /// Reconstruct and install a complete partitioned page in this process.
+    /// Use [`Self::prepare_sharded`] when the host must durably publish first.
+    ///
+    /// # Errors
+    /// Propagates repair, all-partition build and exact-predecessor installation
+    /// failures. No successful shard prefix advances the live source offset.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_sharded(
+        &self,
+        cx: &Cx,
+        live: &NativeLiveShardedHybridIndex,
+        directory: impl AsRef<Path>,
+        codec: CodecFacade,
+        symbols: Vec<(u32, Vec<u8>)>,
+        limits: NativeChangeLimits,
+        max_documents_per_shard: usize,
+        pool: BlockingPoolHandle,
+    ) -> SearchResult<NativeShardedSnapshot> {
+        let candidate = Box::pin(self.prepare_sharded(
+            cx,
+            live,
+            directory,
+            codec,
+            symbols,
+            limits,
+            max_documents_per_shard,
+            pool,
+        ))
+        .await?;
+        live.install(cx, &candidate).await
     }
 }

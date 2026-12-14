@@ -1379,22 +1379,44 @@ For a host with its own change log and CPU pool, enable `native-runtime` with
 default features disabled. This selects Quill, native MiniLM embeddings and
 MS MARCO reranking without ONNX, a file watcher or a FrankenTorch session.
 Rayon remains a transitive dependency. The two drivers run their kernels on
-the host worker. Use `with_blocking_pool` on both drivers and pass the same
-pool to the builder and the live index. A runtime producer has a distinct
+the host worker. Construct them with `NativeEmbedder::load_model_on_pool` and
+`NativeReranker::load_registered_on_pool` to run model verification, parsing,
+quantization and conformance probes on the supplied blocking pool. Both async
+constructors bind subsequent inference to that pool. Existing synchronous
+constructors remain available with `with_blocking_pool`. Pass the same pool
+to the builder and the live index. A runtime producer has a distinct
 identity, so moving an existing index to it requires explicit migration.
 
 Start a `NativeLiveHybridIndex` at the offset of a complete source snapshot.
 Pass a finite page of `Result<NativeChange, SearchError>` values to
-`NativeChangeBatch::collect` and call `apply_changes` with the exact
+`NativeChangeBatch::collect` and call `prepare_changes` with the exact
 predecessor, a fresh directory and a new nonce. Offsets must be consecutive.
 An upsert replaces every source field. For repeated IDs the last edit wins.
-The returned snapshot's generation sequence is the last consumed offset.
-The host owns durable checkpointing. Keep the prior files while older readers
-are pinned, and persist the successor before acknowledging durable delivery.
+The candidate's generation sequence is the last consumed offset, while the
+live selection remains at its predecessor. Seal the candidate and publish it
+through the host's durable authority before calling `install` and acknowledging
+durable delivery. The host must serialize publication with installation, or
+reconcile a refused installation before serving or acknowledging the published
+generation. Installation refuses a candidate whose exact predecessor lost a
+concurrent update race. Keep the prior files while older readers are pinned.
+For process-local use, `apply_changes` prepares and immediately installs without
+writing a durable checkpoint.
+
+`NativeLiveShardedHybridIndex` exposes the same preparation and application
+operations with an additional maximum document count per shard. Changing that
+count repartitions the complete successor, preserving vector reuse by source
+identity and content and rebuilding its global lexical index. Old snapshots
+retain their original source records and shard coordinates through reranking.
+Native reranking tokenizes one bounded inference batch plus one lookahead pair
+at a time; it no longer retains tokenized pairs for the entire candidate list.
+This bounds pending token IDs, not caller-owned document text or tokenizer
+scratch space for an individual input.
 
 The [consumer test](frankensearch/tests/native_runtime_feed.rs) applies a
-delete and insertion, checks a replay refusal, compares both model heads
-with fixed references, then reranks the updated documents on one worker.
+delete and insertion to ordinary and sharded indexes, checks preparation before
+installation and replay refusal, compares both model heads with fixed references,
+then reranks the updated documents on one worker. On Linux and macOS it also
+seals the prepared ordinary candidate before installation.
 Set `MINILM_FIXTURE_DIR` to the registered native MiniLM F32 bundle and
 `FRANKENSEARCH_RERANK_MODEL_DIR` to the registered MS MARCO safetensors
 and tokenizer directory. Run `bash scripts/check_native_runtime.sh` from
@@ -1404,8 +1426,10 @@ For lossy transport, enable `native-runtime,durability`. On a CPU worker,
 call `NativeChangeBatch::protect` with a `CodecFacade`, predecessor and fresh
 nonce. Keep each encoded page within one codec block (64 KiB by default).
 Authenticate the returned `NativeChangeReceipt` separately. Send the source
-and RaptorQ repair symbols in any order. The receiver calls `receipt.apply`
-with its own limits and pool. It checks the predecessor, reconstructs the
+and RaptorQ repair symbols in any order. The receiver calls `receipt.prepare`
+or `receipt.prepare_sharded` with its own limits and pool, then seals, publishes
+and installs the candidate as above. The `apply` and `apply_sharded` convenience
+operations install immediately. Recovery checks the predecessor, reconstructs the
 page, verifies its SHA-256 digest and repeats admission before indexing.
 Insufficient independent symbols, conflicting duplicates and damaged pages
 leave the current generation selected. Retry with additional intact symbols.

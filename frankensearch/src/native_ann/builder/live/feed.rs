@@ -8,6 +8,7 @@ use asupersync::runtime::blocking_pool::BlockingPoolHandle;
 use frankensearch_core::generation::ArtifactGenerationIdentityV1;
 
 use super::{NativeHybridCandidate, NativeHybridSnapshot, NativeLiveHybridIndex};
+use crate::native_ann::builder::{NativeIndexBuilder, NativeIndexUpdate};
 use crate::native_ann::{NativeWorker, checkpoint, invalid};
 use crate::{Cx, IndexableDocument, SearchResult};
 
@@ -174,38 +175,13 @@ impl NativeChangeBatch {
     pub const fn through(&self) -> u64 {
         self.through
     }
-}
 
-impl NativeLiveHybridIndex {
-    /// Consume one event page using the host's bounded pool and atomically
-    /// select the resulting complete source, vector and Quill cohort.
-    ///
-    /// In this process-local protocol, the generation sequence **is** the last
-    /// consumed offset. Bootstrap at the source snapshot's high-water mark and
-    /// use this method for all subsequent source writes. Supply the exact
-    /// predecessor identity, a fresh successor nonce and a new work directory.
-    /// Readers holding old snapshots keep their original reranking inputs.
-    ///
-    /// Use the same pool when constructing the asynchronous native producers.
-    /// The source merge and vector finalization run on caller-owned workers.
-    /// Model inference is incremental. Quill and vector artifacts are still
-    /// sealed for the full successor. No worker can install a candidate.
-    ///
-    /// # Errors
-    /// Propagates stale selection, cancellation, stopped pool, source, required
-    /// model or build failures. On error do not acknowledge the page. Private
-    /// output files may remain. This does not publish a disk authority.
-    pub async fn apply_changes(
+    pub(in crate::native_ann::builder) fn successor(
         &self,
-        cx: &Cx,
         expected: ArtifactGenerationIdentityV1,
-        directory: impl AsRef<Path>,
         nonce: [u8; 16],
-        batch: NativeChangeBatch,
-        pool: BlockingPoolHandle,
-    ) -> SearchResult<NativeHybridSnapshot> {
-        let base = self.snapshot(cx).await?;
-        if expected != base.generation() || batch.after != expected.sequence {
+    ) -> SearchResult<ArtifactGenerationIdentityV1> {
+        if self.after != expected.sequence {
             return Err(invalid(
                 "feed.predecessor",
                 "stale",
@@ -219,29 +195,107 @@ impl NativeLiveHybridIndex {
                 "supply a fresh generation nonce",
             ));
         }
-        let next = ArtifactGenerationIdentityV1::new(batch.through, nonce)?;
+        ArtifactGenerationIdentityV1::new(self.through, nonce)
+    }
+
+    // Both ordinary and sharded consumers merge the admitted source edits on
+    // the supplied worker, before any asynchronous model request is started.
+    pub(in crate::native_ann::builder) fn prepare_update(
+        self,
+        cx: &Cx,
+        update: NativeIndexUpdate,
+        pool: BlockingPoolHandle,
+    ) -> SearchResult<NativeIndexBuilder> {
+        let mut update = update
+            .with_blocking_pool(pool)
+            .with_batch_size(self.limits.max_batch_documents)?
+            .with_max_batch_input_bytes(self.limits.max_batch_input_bytes)?;
+        for event in self.events {
+            checkpoint(cx, "native_ann.feed.merge")?;
+            update = match event {
+                NativeChange::Upsert { document, .. } => update.upsert_document(document),
+                NativeChange::Delete { id, .. } => update.delete_document(id),
+            };
+        }
+        update.prepare(cx)
+    }
+}
+
+impl NativeLiveHybridIndex {
+    /// Build one event page as a complete candidate while retaining the selected
+    /// source offset. The caller may inspect and seal the candidate, durably
+    /// publish it through its existing authority, then install and acknowledge it.
+    ///
+    /// In this process-local protocol, the generation sequence **is** the last
+    /// consumed offset. Bootstrap at the source snapshot's high-water mark and
+    /// use this method for all subsequent source writes. Supply the exact
+    /// predecessor identity, a fresh successor nonce and a new work directory.
+    /// Readers holding old snapshots keep their original reranking inputs.
+    /// Preparation returns the exact predecessor pin needed by `install`.
+    /// An intervening update makes installation fail, even if this candidate
+    /// has a greater sequence. The host must serialize its durable publication
+    /// with installation or reconcile a lost installation race before serving
+    /// or acknowledging that durable selection.
+    ///
+    /// Use the same pool when constructing the asynchronous native producers.
+    /// The source merge and vector finalization run on caller-owned workers.
+    /// Model inference is incremental. Quill and vector artifacts are still
+    /// sealed for the full successor. No worker can install a candidate.
+    ///
+    /// # Errors
+    /// Propagates stale selection, cancellation, stopped pool, source, required
+    /// model or build failures. On error do not acknowledge the page. Private
+    /// output files may remain. Preparation never advances the live selection.
+    pub async fn prepare_changes(
+        &self,
+        cx: &Cx,
+        expected: ArtifactGenerationIdentityV1,
+        directory: impl AsRef<Path>,
+        nonce: [u8; 16],
+        batch: NativeChangeBatch,
+        pool: BlockingPoolHandle,
+    ) -> SearchResult<NativeHybridCandidate> {
+        let base = self.snapshot(cx).await?;
+        if expected != base.generation() {
+            return Err(invalid(
+                "feed.predecessor",
+                "stale",
+                "the page must follow this exact selected source generation",
+            ));
+        }
+        let next = batch.successor(expected, nonce)?;
         let directory = directory.as_ref().to_owned();
         let original = base.clone();
         let builder = NativeWorker::BUILD
             .run(cx, pool.clone(), move |worker| {
-                let mut update = original
-                    .index()
-                    .begin_update(worker, directory, next)?
-                    .with_blocking_pool(pool)
-                    .with_batch_size(batch.limits.max_batch_documents)?
-                    .with_max_batch_input_bytes(batch.limits.max_batch_input_bytes)?;
-                for event in batch.events {
-                    checkpoint(worker, "native_ann.feed.merge")?;
-                    update = match event {
-                        NativeChange::Upsert { document, .. } => update.upsert_document(document),
-                        NativeChange::Delete { id, .. } => update.delete_document(id),
-                    };
-                }
-                update.prepare(worker)
+                let update = original.index().begin_update(worker, directory, next)?;
+                batch.prepare_update(worker, update, pool)
             })
             .await?;
         let built = Box::pin(builder.build_hybrid(cx)).await?;
-        let candidate = NativeHybridCandidate::new(cx, base, built)?;
+        NativeHybridCandidate::new(cx, base, built)
+    }
+
+    /// Prepare and immediately install one page in this process.
+    ///
+    /// Use [`Self::prepare_changes`] when durable publication must precede live
+    /// installation. This convenience operation returns the selected snapshot
+    /// without publishing a disk authority or acknowledging a durable source.
+    ///
+    /// # Errors
+    /// Propagates preparation or exact-predecessor installation failure. Every
+    /// error leaves the live selection unchanged by this operation.
+    pub async fn apply_changes(
+        &self,
+        cx: &Cx,
+        expected: ArtifactGenerationIdentityV1,
+        directory: impl AsRef<Path>,
+        nonce: [u8; 16],
+        batch: NativeChangeBatch,
+        pool: BlockingPoolHandle,
+    ) -> SearchResult<NativeHybridSnapshot> {
+        let candidate =
+            Box::pin(self.prepare_changes(cx, expected, directory, nonce, batch, pool)).await?;
         self.install(cx, &candidate).await
     }
 }

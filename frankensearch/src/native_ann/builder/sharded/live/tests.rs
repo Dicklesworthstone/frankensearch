@@ -15,6 +15,7 @@ use frankensearch_index::native_hnsw::HnswParams;
 
 use crate::native_ann::NativeShardedSearchPhase;
 use crate::native_ann::builder::NativeIndexBuilder;
+use crate::native_ann::builder::live::{NativeChange, NativeChangeBatch, NativeChangeLimits};
 use crate::{Embedder, ModelCategory, SearchFuture};
 
 // Identified deterministic providers exercise real source/FSVI/graph/Quill
@@ -207,6 +208,414 @@ fn image(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     files
+}
+
+#[test]
+fn sharded_change_feed_prepares_a_complete_repartition_before_advancing_the_offset() {
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .blocking_threads(0, 1)
+        .build()
+        .unwrap();
+    let pool = runtime.blocking_handle().unwrap();
+    let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+    runtime.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let (live, fast, quality) = Box::pin(fixture(&cx, root.path(), true)).await;
+        let old = live.snapshot(&cx).await.unwrap();
+        let before = image(old.index().vectors().directory());
+        let limits = NativeChangeLimits {
+            max_batch_documents: 1,
+            ..Default::default()
+        };
+        let page = || {
+            NativeChangeBatch::collect(
+                &cx,
+                1,
+                [
+                    Ok(NativeChange::Delete {
+                        sequence: 2,
+                        id: "b".into(),
+                    }),
+                    Ok(NativeChange::Upsert {
+                        sequence: 3,
+                        document: IndexableDocument::new("aa", "superseded"),
+                    }),
+                    Ok(NativeChange::Upsert {
+                        sequence: 4,
+                        document: IndexableDocument::new("aa", "arrival vertical"),
+                    }),
+                    Ok(NativeChange::Upsert {
+                        sequence: 5,
+                        document: IndexableDocument::new("a", "horizontal")
+                            .with_metadata("version", "new"),
+                    }),
+                ],
+                limits,
+            )
+            .unwrap()
+        };
+        assert!(
+            NativeChangeBatch::collect(
+                &cx,
+                1,
+                [Ok(NativeChange::Delete {
+                    sequence: 3,
+                    id: "b".into()
+                }),],
+                limits
+            )
+            .is_err()
+        );
+        assert!(
+            NativeChangeBatch::collect(
+                &cx,
+                1,
+                [Ok(NativeChange::Upsert {
+                    sequence: 2,
+                    document: IndexableDocument::new("x", "oversized")
+                }),],
+                NativeChangeLimits {
+                    max_payload_bytes: 1,
+                    ..limits
+                }
+            )
+            .is_err()
+        );
+        let prepare = |name: &str, expected, nonce, size| {
+            live.prepare_changes(
+                &cx,
+                expected,
+                root.path().join(name),
+                nonce,
+                page(),
+                size,
+                pool.clone(),
+            )
+        };
+        let foreign = ArtifactGenerationIdentityV1::new(1, [0x63; 16]).unwrap();
+        for (name, expected, nonce, size) in [
+            ("foreign", foreign, [0x64; 16], 1),
+            ("reused", old.generation(), old.generation().nonce, 1),
+            ("zero", old.generation(), [0x64; 16], 0),
+        ] {
+            assert!(
+                Box::pin(prepare(name, expected, nonce, size))
+                    .await
+                    .is_err()
+            );
+            assert!(!root.path().join(name).exists());
+        }
+        assert_eq!(fast.documents.load(Ordering::SeqCst), 4);
+        assert_eq!(quality.documents.load(Ordering::SeqCst), 4);
+        let candidate = Box::pin(prepare("next", old.generation(), [0x64; 16], 1))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &old.index,
+            &live.snapshot(&cx).await.unwrap().index
+        ));
+        assert_eq!(candidate.index().vectors().partitions().len(), 4);
+        assert!(candidate.index().vectors().document("b").is_none());
+        assert_eq!(fast.documents.load(Ordering::SeqCst), 5);
+        assert_eq!(quality.documents.load(Ordering::SeqCst), 5);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        candidate.index().seal_for_reopen(&cx).unwrap();
+        assert!(Arc::ptr_eq(
+            &old.index,
+            &live.snapshot(&cx).await.unwrap().index
+        ));
+        let installed = live.install(&cx, &candidate).await.unwrap();
+        assert_eq!(
+            installed.generation(),
+            ArtifactGenerationIdentityV1::new(5, [0x64; 16]).unwrap()
+        );
+        assert_eq!(
+            installed.index().vectors().document("a").unwrap().metadata["version"],
+            "new"
+        );
+        let hits = live
+            .search_refined(&cx, "arrival vertical", 4)
+            .await
+            .unwrap();
+        assert_rows(&hits.snapshot, &hits.results);
+        assert_eq!(hits.results[0].result.doc_id, "aa");
+        assert!(
+            installed
+                .index()
+                .lexical()
+                .search(&cx, "legacytoken", 4)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            Box::pin(prepare("replay", old.generation(), [0x65; 16], 2))
+                .await
+                .is_err()
+        );
+        assert!(!root.path().join("replay").exists());
+        assert_eq!(image(old.index().vectors().directory()), before);
+        assert!(old.index().vectors().document("b").is_some());
+    });
+}
+
+#[test]
+fn sharded_change_feed_refuses_late_failure_stale_preparation_and_stopped_workers() {
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .blocking_threads(0, 1)
+        .build()
+        .unwrap();
+    let pool = runtime.blocking_handle().unwrap();
+    let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+    runtime.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let (live, _, quality) = Box::pin(fixture(&cx, root.path(), false)).await;
+        let old = live.snapshot(&cx).await.unwrap();
+        let before = image(old.index().vectors().directory());
+        let batch = |events| {
+            NativeChangeBatch::collect(&cx, 1, events, NativeChangeLimits::default()).unwrap()
+        };
+        quality.fail_late.store(true, Ordering::SeqCst);
+        let failing = batch(vec![Ok(NativeChange::Upsert {
+            sequence: 2,
+            document: IndexableDocument::new("z", "failuretoken vertical"),
+        })]);
+        assert!(
+            Box::pin(live.apply_changes(
+                &cx,
+                old.generation(),
+                root.path().join("failed"),
+                [0x63; 16],
+                failing,
+                1,
+                pool.clone(),
+            ))
+            .await
+            .is_err()
+        );
+        assert!(root.path().join("failed/shard-000000/fast.fsvi").is_file());
+        assert!(!root.path().join("failed/lexical").exists());
+        assert!(Arc::ptr_eq(
+            &old.index,
+            &live.snapshot(&cx).await.unwrap().index
+        ));
+        assert_eq!(image(old.index().vectors().directory()), before);
+        quality.fail_late.store(false, Ordering::SeqCst);
+        let candidate = Box::pin(live.prepare_changes(
+            &cx,
+            old.generation(),
+            root.path().join("stale"),
+            [0x64; 16],
+            batch(vec![
+                Ok(NativeChange::Delete {
+                    sequence: 2,
+                    id: "b".into(),
+                }),
+                Ok(NativeChange::Delete {
+                    sequence: 3,
+                    id: "c".into(),
+                }),
+            ]),
+            3,
+            pool.clone(),
+        ))
+        .await
+        .unwrap();
+        let winner = Box::pin(live.apply_changes(
+            &cx,
+            old.generation(),
+            root.path().join("winner"),
+            [0x65; 16],
+            batch(vec![Ok(NativeChange::Delete {
+                sequence: 2,
+                id: "a".into(),
+            })]),
+            1,
+            pool.clone(),
+        ))
+        .await
+        .unwrap();
+        assert!(live.install(&cx, &candidate).await.is_err());
+        assert!(Arc::ptr_eq(
+            &winner.index,
+            &live.snapshot(&cx).await.unwrap().index
+        ));
+        assert!(winner.index().vectors().document("b").is_some());
+        assert!(winner.index().vectors().document("a").is_none());
+        let stopped = asupersync::runtime::blocking_pool::BlockingPool::new(0, 1);
+        assert!(stopped.shutdown_and_wait(std::time::Duration::from_secs(10)));
+        let next = NativeChangeBatch::collect(
+            &cx,
+            2,
+            [Ok(NativeChange::Delete {
+                sequence: 3,
+                id: "b".into(),
+            })],
+            NativeChangeLimits::default(),
+        )
+        .unwrap();
+        assert!(
+            Box::pin(live.prepare_changes(
+                &cx,
+                winner.generation(),
+                root.path().join("stopped"),
+                [0x66; 16],
+                next,
+                1,
+                stopped.handle(),
+            ))
+            .await
+            .is_err()
+        );
+        assert!(!root.path().join("stopped").exists());
+        assert!(Arc::ptr_eq(
+            &winner.index,
+            &live.snapshot(&cx).await.unwrap().index
+        ));
+    });
+}
+
+#[cfg(feature = "durability")]
+#[test]
+fn sharded_change_feed_repairs_before_preparation_and_converges_across_partition_sizes() {
+    use frankensearch_durability::{
+        CodecFacade, DefaultSymbolCodec, DurabilityConfig, DurabilityMetrics,
+    };
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .blocking_threads(0, 1)
+        .build()
+        .unwrap();
+    let pool = runtime.blocking_handle().unwrap();
+    let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+    let codec = CodecFacade::new(
+        Arc::new(DefaultSymbolCodec),
+        DurabilityConfig {
+            symbol_size: 256,
+            ..Default::default()
+        },
+        Arc::new(DurabilityMetrics::default()),
+    )
+    .unwrap();
+    let limits = NativeChangeLimits::default();
+    let payload = "λ\n".repeat(900);
+    let page = NativeChangeBatch::collect(
+        &cx,
+        1,
+        [
+            Ok(NativeChange::Delete {
+                sequence: 2,
+                id: "b".into(),
+            }),
+            Ok(NativeChange::Upsert {
+                sequence: 3,
+                document: IndexableDocument::new("e", "renewed vertical")
+                    .with_title("replacement")
+                    .with_metadata("payload", &payload),
+            }),
+        ],
+        limits,
+    )
+    .unwrap();
+    let (receipt, wire) = page
+        .protect(&cx, &codec, generation(1), [0x63; 16])
+        .unwrap();
+    assert!(wire.k_source > 5);
+    let mut lossy = wire.source_symbols[2..].to_vec();
+    lossy.extend(wire.repair_symbols.clone());
+    lossy.reverse();
+    lossy.push(lossy[0].clone());
+    runtime.block_on(async {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let (a, _, _) = Box::pin(fixture(&cx, left.path(), false)).await;
+        let (b, fast, quality) = Box::pin(fixture(&cx, right.path(), false)).await;
+        let prepare = |symbols, budget, size| {
+            receipt.prepare_sharded(
+                &cx,
+                &b,
+                right.path().join("next"),
+                codec.clone(),
+                symbols,
+                budget,
+                size,
+                pool.clone(),
+            )
+        };
+        let mut corrupt = wire.source_symbols.clone();
+        corrupt[0].1[0] ^= 1;
+        let mut conflicting = wire.source_symbols.clone();
+        conflicting.push(corrupt[0].clone());
+        let tight = NativeChangeLimits {
+            max_payload_bytes: 10,
+            ..limits
+        };
+        for (bad, budget, size) in [
+            (wire.source_symbols[1..].to_vec(), limits, 3),
+            (corrupt, limits, 3),
+            (conflicting, limits, 3),
+            (lossy.clone(), tight, 3),
+            (lossy.clone(), limits, 0),
+        ] {
+            assert!(Box::pin(prepare(bad, budget, size)).await.is_err());
+            assert!(!right.path().join("next").exists());
+            assert_eq!(b.snapshot(&cx).await.unwrap().generation(), generation(1));
+            assert_eq!(fast.documents.load(Ordering::SeqCst), 4);
+            assert_eq!(quality.documents.load(Ordering::SeqCst), 4);
+        }
+        let candidate = Box::pin(prepare(lossy, limits, 3)).await.unwrap();
+        assert_eq!(b.snapshot(&cx).await.unwrap().generation(), generation(1));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        candidate.index().seal_for_reopen(&cx).unwrap();
+        assert_eq!(b.snapshot(&cx).await.unwrap().generation(), generation(1));
+        let repaired = b.install(&cx, &candidate).await.unwrap();
+        let installed = Box::pin(receipt.apply_sharded(
+            &cx,
+            &a,
+            left.path().join("next"),
+            codec.clone(),
+            wire.source_symbols.clone(),
+            limits,
+            1,
+            pool.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(repaired.generation(), receipt.successor());
+        assert_eq!(repaired.generation(), installed.generation());
+        assert_eq!(repaired.index().vectors().partitions().len(), 2);
+        assert_eq!(installed.index().vectors().partitions().len(), 4);
+        let a_docs = installed
+            .index()
+            .vectors()
+            .documents()
+            .cloned()
+            .collect::<Vec<_>>();
+        let b_docs = repaired
+            .index()
+            .vectors()
+            .documents()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            serde_json::to_value(a_docs).unwrap(),
+            serde_json::to_value(b_docs).unwrap()
+        );
+        for live in [&a, &b] {
+            let hits = live
+                .search_refined(&cx, "renewed vertical", 4)
+                .await
+                .unwrap();
+            assert_rows(&hits.snapshot, &hits.results);
+            assert_eq!(hits.results[0].result.doc_id, "e");
+        }
+        assert!(
+            Box::pin(prepare(wire.source_symbols, limits, 3))
+                .await
+                .is_err()
+        );
+        assert_eq!(fast.documents.load(Ordering::SeqCst), 5);
+        assert_eq!(quality.documents.load(Ordering::SeqCst), 5);
+    });
 }
 
 #[test]

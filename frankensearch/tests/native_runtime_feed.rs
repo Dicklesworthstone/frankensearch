@@ -11,6 +11,7 @@ use frankensearch::native_ann::builder::NativeIndexBuilder;
 use frankensearch::native_ann::builder::live::{
     NativeChange, NativeChangeBatch, NativeChangeLimits, NativeLiveHybridIndex,
 };
+use frankensearch::native_ann::builder::sharded::live::NativeLiveShardedHybridIndex;
 use frankensearch::{
     ArtifactGenerationIdentityV1, Embedder, IndexableDocument, NativeEmbedder,
     NativeEmbeddingModel, NativeReranker, RerankDocument, Reranker,
@@ -64,9 +65,14 @@ fn native_runtime_change_feed_parity() {
     let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
     let fixture = std::env::var_os("MINILM_FIXTURE_DIR").expect("MiniLM native fixture");
     let verified = |profile| {
-        let model = NativeEmbedder::load_model(&fixture, profile)
-            .unwrap()
-            .with_blocking_pool(pool.clone());
+        let model = runtime
+            .block_on(NativeEmbedder::load_model_on_pool(
+                &cx,
+                &fixture,
+                profile,
+                pool.clone(),
+            ))
+            .unwrap();
         let texts = &frankensearch::embed::model_manifest::MODEL_CONFORMANCE_TEXTS_V1;
         let vectors = runtime.block_on(model.embed_batch(&cx, texts)).unwrap();
         let golden = &model.identity().unwrap().producer.golden_vectors;
@@ -82,11 +88,13 @@ fn native_runtime_change_feed_parity() {
     // building the F32 index so the consumer never holds three models at once.
     drop(verified(NativeEmbeddingModel::AllMiniLmL6V2));
     let embedder = Arc::new(verified(NativeEmbeddingModel::AllMiniLmL6V2F32));
-    let reranker = NativeReranker::load_registered(
-        std::env::var_os("FRANKENSEARCH_RERANK_MODEL_DIR").expect("MS MARCO fixture"),
-    )
-    .unwrap()
-    .with_blocking_pool(pool.clone());
+    let reranker = runtime
+        .block_on(NativeReranker::load_registered_on_pool(
+            &cx,
+            std::env::var_os("FRANKENSEARCH_RERANK_MODEL_DIR").expect("MS MARCO fixture"),
+            pool.clone(),
+        ))
+        .unwrap();
 
     let root = tempfile::tempdir().unwrap();
     runtime.block_on(async {
@@ -111,7 +119,7 @@ fn native_runtime_change_feed_parity() {
         }
 
         let initial = ArtifactGenerationIdentityV1::new(20, [1; 16]).unwrap();
-        let builder = NativeIndexBuilder::new(root.path().join("base"), initial, embedder)
+        let builder = NativeIndexBuilder::new(root.path().join("base"), initial, embedder.clone())
             .unwrap()
             .with_blocking_pool(pool.clone())
             .add_documents([
@@ -144,8 +152,8 @@ fn native_runtime_change_feed_parity() {
             )
         };
         assert!(page(19).is_err(), "a missing event must fail");
-        let installed = live
-            .apply_changes(
+        let candidate = live
+            .prepare_changes(
                 &cx,
                 initial,
                 root.path().join("next"),
@@ -155,6 +163,26 @@ fn native_runtime_change_feed_parity() {
             )
             .await
             .unwrap();
+        assert_eq!(live.snapshot(&cx).await.unwrap().generation(), initial);
+        assert!(candidate.index().vectors().document(DOCS[0].0).is_some());
+        // A durable host can seal this complete candidate before it advances
+        // its live source offset. Use its one worker for sealing too.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let candidate = {
+            let mut seal = cx
+                .clone()
+                .with_blocking_pool_handle(Some(pool.clone()))
+                .spawn_blocking_drained(move |worker: frankensearch::Cx| {
+                    let receipt = candidate.index().seal_for_reopen(&worker)?;
+                    Ok::<_, frankensearch::SearchError>((candidate, receipt))
+                })
+                .unwrap();
+            let (candidate, sealed) = seal.join().await.unwrap().unwrap();
+            assert_ne!(sealed.byte_len, 0);
+            candidate
+        };
+        assert_eq!(live.snapshot(&cx).await.unwrap().generation(), initial);
+        let installed = live.install(&cx, &candidate).await.unwrap();
         assert_eq!(installed.generation().sequence, 22);
         assert!(old.index().vectors().document("removed").is_some());
         assert!(installed.index().vectors().document("removed").is_none());
@@ -173,7 +201,7 @@ fn native_runtime_change_feed_parity() {
         assert!(!root.path().join("replay").exists());
         let mut query = installed
             .index()
-            .progressive_with_reranker_on_pool(&cx, QUERY, 2, &reranker, 2, pool)
+            .progressive_with_reranker_on_pool(&cx, QUERY, 2, &reranker, 2, pool.clone())
             .unwrap();
         assert!(matches!(
             query.next_phase().await.unwrap(),
@@ -192,6 +220,78 @@ fn native_runtime_change_feed_parity() {
             assert_eq!(hit.rerank_score, Some(expected.score));
         }
         assert!(query.next_phase().await.unwrap().is_none());
+
+        let partitioned =
+            NativeIndexBuilder::new(root.path().join("sharded-base"), initial, embedder)
+                .unwrap()
+                .with_blocking_pool(pool.clone())
+                .add_documents([
+                    IndexableDocument::new("removed", "retired document"),
+                    IndexableDocument::new(DOCS[1].0, DOCS[1].1),
+                ]);
+        let sharded = NativeLiveShardedHybridIndex::new(
+            &cx,
+            Box::pin(partitioned.build_sharded_hybrid(&cx, 1))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let pinned = sharded.snapshot(&cx).await.unwrap();
+        assert_eq!(pinned.index().vectors().partitions().len(), 2);
+        let candidate = Box::pin(sharded.prepare_changes(
+            &cx,
+            initial,
+            root.path().join("sharded-next"),
+            [2; 16],
+            page(20).unwrap(),
+            1,
+            pool.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(sharded.snapshot(&cx).await.unwrap().generation(), initial);
+        let next = sharded.install(&cx, &candidate).await.unwrap();
+        assert_eq!(next.generation(), installed.generation());
+        assert!(pinned.index().vectors().document("removed").is_some());
+        assert!(next.index().vectors().document("removed").is_none());
+        assert_eq!(
+            next.index().vectors().document(DOCS[0].0).unwrap().content,
+            DOCS[0].1
+        );
+        let mut query = next
+            .index()
+            .progressive_with_reranker_on_pool(&cx, QUERY, 2, &reranker, 2, pool.clone())
+            .unwrap();
+        assert!(query.next_phase().await.unwrap().is_some());
+        let Some(frankensearch::native_ann::NativeShardedSearchPhase::Reranked {
+            results,
+            evaluated,
+            ..
+        }) = query.next_phase().await.unwrap()
+        else {
+            panic!("sharded reranking must deliver the complete updated candidate set");
+        };
+        assert_eq!(evaluated, 2);
+        for (hit, expected) in results.iter().zip(&ranked) {
+            assert_eq!(hit.result.doc_id, expected.doc_id);
+            assert_eq!(hit.result.rerank_score, Some(expected.score));
+        }
+        assert_eq!(results.len(), ranked.len());
+        assert!(query.next_phase().await.unwrap().is_none());
+        assert!(
+            Box::pin(sharded.apply_changes(
+                &cx,
+                initial,
+                root.path().join("sharded-replay"),
+                [3; 16],
+                page(20).unwrap(),
+                1,
+                pool,
+            ))
+            .await
+            .is_err()
+        );
+        assert!(!root.path().join("sharded-replay").exists());
     });
 
     // A virgin Rayon registry reaches the deliberately refusing spawn hook.
