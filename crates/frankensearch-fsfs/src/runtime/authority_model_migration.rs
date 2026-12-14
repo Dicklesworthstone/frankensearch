@@ -12,8 +12,11 @@ use frankensearch::native_ann::builder::{
     NativeBuiltExactGeneration, NativeIndexUpdate, NativePartialQualityUpdate,
 };
 use frankensearch_core::generation::{EmbeddingSpaceKindV1, FrozenEmbeddingIdentityBundleV1};
+use frankensearch_core::recovery_plan::SemanticReadiness;
+use frankensearch_core::traits::ModelTier;
 use frankensearch_core::{Embedder, EmbedderTierTag, SearchError, SearchResult, with_cancellation};
 use frankensearch_index::vector_cohort::VectorCohortCoverage;
+use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
 use super::authority_delete::new_generation;
@@ -53,15 +56,27 @@ impl Target {
         provider: Arc<dyn Embedder>,
         previous: &FrozenEmbeddingIdentityBundleV1,
     ) -> SearchResult<Self> {
+        let target = Self::inspect(provider, previous)?;
+        if target.binding.identity.input != previous.identity.input {
+            return Err(refused(
+                "each replacement must accept its tier's retained prepared-input contract",
+            ));
+        }
+        Ok(target)
+    }
+
+    fn inspect(
+        provider: Arc<dyn Embedder>,
+        previous: &FrozenEmbeddingIdentityBundleV1,
+    ) -> SearchResult<Self> {
         let mut identity = provider.identity()?.clone();
         identity.validate()?;
         if !provider.is_semantic()
             || identity.space.kind != EmbeddingSpaceKindV1::Semantic
             || usize::try_from(identity.space.dimension).ok() != Some(provider.dimension())
-            || identity.input != previous.identity.input
         {
             return Err(refused(
-                "each replacement must be a semantic producer accepting its tier's retained prepared-input contract",
+                "each replacement must be a semantic producer with a verified dimension",
             ));
         }
         // Pin the raw producer before normalizing just the FSVI persistence
@@ -184,7 +199,275 @@ impl Targets {
     }
 }
 
+#[derive(Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ModelComparison {
+    Unchanged,
+    Reembed,
+    InputChanged,
+    Unavailable,
+}
+
+impl ModelComparison {
+    const fn description(self) -> &'static str {
+        match self {
+            Self::Unchanged => "unchanged",
+            Self::Reembed => "producer changed, re-embedding required",
+            Self::InputChanged => "prepared input changed",
+            Self::Unavailable => "producer unavailable",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct TierCheck {
+    tier: &'static str,
+    documents: u64,
+    comparison: ModelComparison,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    configured_identity_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason_code: Option<&'static str>,
+}
+
+/// The authority commits the entire selected generation, including source
+/// and coverage. Each normalized target contributes one fixed-width SHA-256
+/// fingerprint in receipt order. Paths and configuration labels are irrelevant.
+fn migration_digest<'a>(
+    receipt: &NativeGenerationReceipt,
+    targets: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"frankensearch.fsfs.authority-migration-check.v1");
+    hash.update(receipt.root_id);
+    hash.update(Sha256::digest(&receipt.authority));
+    for fingerprint in targets {
+        hash.update(fingerprint.as_bytes());
+    }
+    sha256_digest_hex(hash.finalize())
+}
+
+/// Keep the proposed operation separate from a completed migration report.
+/// Neither a successful load nor matching fingerprints prove a query succeeded.
+#[derive(Serialize)]
+pub(super) struct MigrationCheck {
+    tiers: Vec<TierCheck>,
+    next_step: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    migration_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    argv_template: Option<Vec<String>>,
+}
+
+impl MigrationCheck {
+    pub(super) fn write_table(&self, writer: &mut impl Write) -> SearchResult<()> {
+        for check in &self.tiers {
+            writeln!(
+                writer,
+                "{} model {} ({} documents)",
+                check.tier,
+                check.comparison.description(),
+                check.documents
+            )?;
+            if let Some(code) = check.reason_code {
+                writeln!(writer, "  {code}")?;
+            }
+        }
+        writeln!(writer, "{}", self.next_step)?;
+        if let Some(args) = &self.argv_template {
+            writeln!(writer, "  {}", args.join(" "))?;
+        }
+        Ok(())
+    }
+
+    fn from_tiers(
+        receipt: &NativeGenerationReceipt,
+        tiers: Vec<TierCheck>,
+        image_budget: usize,
+        source_budget: usize,
+    ) -> Self {
+        let has = |comparison| tiers.iter().any(|check| check.comparison == comparison);
+        let mut argv_template = None;
+        let mut migration_sha256 = None;
+        let next_step = if has(ModelComparison::InputChanged) {
+            "Rebuild from freshly prepared source or restore the original producers. The retained inputs are incompatible."
+        } else if has(ModelComparison::Unavailable) {
+            "Verify the configured local models and their installation, then repeat the check."
+        } else if tiers.iter().all(|check| check.documents == 0) {
+            "The index has no live documents. Supply source documents before testing semantic retrieval."
+        } else if has(ModelComparison::Reembed) {
+            // A receipt path or configuration value may contain private text or
+            // shell syntax. Never interpolate one into a diagnostic command.
+            let digest = migration_digest(
+                receipt,
+                tiers
+                    .iter()
+                    .filter_map(|tier| tier.configured_identity_sha256.as_deref()),
+            );
+            let mut args = [
+                "fsfs",
+                "index",
+                "--migrate-model",
+                "--authority-receipt",
+                "CURRENT_RECEIPT",
+                "--authority-work-dir",
+                "NEW_WORK_DIR",
+                "--authority-output-receipt",
+                "NEW_RECEIPT",
+                "--offline",
+                "--no-fast-only",
+                "--authority-migration-sha256",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+            args.extend([
+                digest.clone(),
+                "--authority-max-image-bytes".to_owned(),
+                image_budget.to_string(),
+                "--authority-max-source-bytes".to_owned(),
+                source_budget.to_string(),
+            ]);
+            migration_sha256 = Some(digest);
+            argv_template = Some(args);
+            "To migrate, use the same configuration and current receipt with new work and output paths. Unchanged tiers reuse their vectors."
+        } else {
+            "All installed producer identities match. No model migration is needed."
+        };
+        Self {
+            tiers,
+            next_step,
+            migration_sha256,
+            argv_template,
+        }
+    }
+}
+
 impl FsfsRuntime {
+    fn validate_migration_preflight(&self) -> SearchResult<()> {
+        let overrides = &self.cli_input.overrides;
+        let policy = overrides
+            .degradation_override
+            .unwrap_or(self.config.pressure.degradation_override);
+        if matches!(
+            policy,
+            DegradationOverrideMode::ForcePaused
+                | DegradationOverrideMode::ForceMetadataOnly
+                | DegradationOverrideMode::ForceLexicalOnly
+        ) || overrides
+            .hard_pause_requested
+            .unwrap_or(self.config.pressure.hard_pause_requested)
+        {
+            return Err(refused(
+                "migration requires writes and semantic inference to be enabled",
+            ));
+        }
+        if !(1..=MAX_DOCUMENTS).contains(&self.config.indexing.embedding_batch_size) {
+            return Err(refused("embedding batch size must be 1..=100000"));
+        }
+        Ok(())
+    }
+
+    fn validate_migration_quality(&self, receipt: &NativeGenerationReceipt) -> SearchResult<()> {
+        let overrides = &self.cli_input.overrides;
+        let policy = overrides
+            .degradation_override
+            .unwrap_or(self.config.pressure.degradation_override);
+        if (receipt.tier == EmbedderTierTag::Quality || receipt.quality_identity.is_some())
+            && (policy == DegradationOverrideMode::ForceEmbedDeferred
+                || self.indexing_quality_deferral.is_some()
+                || overrides.fast_only.unwrap_or(self.config.search.fast_only)
+                || !overrides
+                    .profile
+                    .unwrap_or(self.config.pressure.profile)
+                    .quality_enabled()
+                || overrides
+                    .quality_circuit_open
+                    .unwrap_or(self.config.pressure.quality_circuit_open))
+        {
+            return Err(refused(
+                "migration of this authority requires its quality tier to be enabled. Use --no-fast-only with a quality-enabled profile and clear quality deferral",
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::future_not_send)]
+    pub(super) async fn check_authority_models<F, Fut>(
+        &self,
+        cx: &Cx,
+        receipt: &NativeGenerationReceipt,
+        mut load: F,
+    ) -> SearchResult<MigrationCheck>
+    where
+        F: FnMut(EmbedderTierTag) -> Fut,
+        Fut: Future<Output = SearchResult<Arc<dyn Embedder>>>,
+    {
+        self.validate_migration_preflight()?;
+        self.validate_migration_quality(receipt)?;
+        let mut tiers = Vec::with_capacity(2);
+        let primary = (receipt.tier, &receipt.identity, receipt.documents);
+        let quality = receipt.quality_identity.as_ref().map(|identity| {
+            (
+                EmbedderTierTag::Quality,
+                identity,
+                receipt.quality_documents.unwrap_or(receipt.documents),
+            )
+        });
+        for (tag, previous, documents) in std::iter::once(primary).chain(quality) {
+            retained_search_checkpoint(cx)?;
+            let (tier, role) = match tag {
+                EmbedderTierTag::Fast => ("fast", ModelTier::Fast),
+                EmbedderTierTag::Quality => ("quality", ModelTier::Quality),
+            };
+            let result = with_cancellation(cx, "fsfs.authority_doctor.model", load(tag))
+                .await
+                .and_then(|provider| {
+                    let target = Target::inspect(provider, previous)?;
+                    target.verify()?;
+                    Ok(target)
+                });
+            retained_search_checkpoint(cx)?;
+            let (comparison, configured_identity_sha256, reason_code) = match result {
+                Ok(target) => {
+                    let comparison = if target.binding.identity.input != previous.identity.input {
+                        ModelComparison::InputChanged
+                    } else if target.binding == *previous {
+                        ModelComparison::Unchanged
+                    } else {
+                        ModelComparison::Reembed
+                    };
+                    let reason = (comparison != ModelComparison::Unchanged)
+                        .then_some(SemanticReadiness::IdentityMismatch.state_code());
+                    (comparison, Some(target.binding.fingerprint), reason)
+                }
+                Err(error @ SearchError::Cancelled { .. }) => return Err(error),
+                Err(error) => (
+                    ModelComparison::Unavailable,
+                    None,
+                    Some(Self::doctor_model_error_readiness(&error, role).state_code()),
+                ),
+            };
+            tiers.push(TierCheck {
+                tier,
+                documents,
+                comparison,
+                configured_identity_sha256,
+                reason_code,
+            });
+        }
+        Ok(MigrationCheck::from_tiers(
+            receipt,
+            tiers,
+            self.cli_input
+                .authority_max_image_bytes
+                .unwrap_or(DEFAULT_IMAGE_BYTES),
+            self.cli_input
+                .authority_max_source_bytes
+                .unwrap_or(DEFAULT_SOURCE_BYTES),
+        ))
+    }
+
     #[allow(clippy::future_not_send)]
     pub(super) async fn run_authority_model_migration(&self, cx: &Cx) -> SearchResult<()> {
         self.migrate_authority_with_loader(cx, &mut io::stdout(), |tier| {
@@ -213,28 +496,8 @@ impl FsfsRuntime {
                 "explicit index --migrate-model authorization is required",
             ));
         }
-        let policy = input
-            .overrides
-            .degradation_override
-            .unwrap_or(self.config.pressure.degradation_override);
-        if matches!(
-            policy,
-            DegradationOverrideMode::ForcePaused
-                | DegradationOverrideMode::ForceMetadataOnly
-                | DegradationOverrideMode::ForceLexicalOnly
-        ) || input
-            .overrides
-            .hard_pause_requested
-            .unwrap_or(self.config.pressure.hard_pause_requested)
-        {
-            return Err(refused(
-                "migration requires writes and semantic inference to be enabled",
-            ));
-        }
+        self.validate_migration_preflight()?;
         let batch_size = self.config.indexing.embedding_batch_size;
-        if !(1..=MAX_DOCUMENTS).contains(&batch_size) {
-            return Err(refused("embedding batch size must be 1..=100000"));
-        }
         let started = Instant::now();
         let max_image_bytes = input
             .authority_max_image_bytes
@@ -253,24 +516,7 @@ impl FsfsRuntime {
         } else {
             prepare()?
         };
-        let overrides = &self.cli_input.overrides;
-        if (base.receipt.tier == EmbedderTierTag::Quality
-            || base.receipt.quality_identity.is_some())
-            && (policy == DegradationOverrideMode::ForceEmbedDeferred
-                || self.indexing_quality_deferral.is_some()
-                || overrides.fast_only.unwrap_or(self.config.search.fast_only)
-                || !overrides
-                    .profile
-                    .unwrap_or(self.config.pressure.profile)
-                    .quality_enabled()
-                || overrides
-                    .quality_circuit_open
-                    .unwrap_or(self.config.pressure.quality_circuit_open))
-        {
-            return Err(refused(
-                "migration of this authority requires its quality tier to be enabled",
-            ));
-        }
+        self.validate_migration_quality(&base.receipt)?;
         control
             .admit_work(cx, "authority_migration.primary")
             .await?;
@@ -299,6 +545,21 @@ impl FsfsRuntime {
         } else {
             None
         };
+        let digest = migration_digest(
+            &base.receipt,
+            std::iter::once(primary.binding.fingerprint.as_str())
+                .chain(quality.as_ref().map(|q| q.binding.fingerprint.as_str())),
+        );
+        if self
+            .cli_input
+            .authority_migration_sha256
+            .as_ref()
+            .is_some_and(|expected| *expected != digest)
+        {
+            return Err(refused(
+                "the selected authority or installed producers changed since the migration check. Repeat doctor --authority-check-models before migrating",
+            ));
+        }
         if primary.binding == base.receipt.identity
             && quality.as_ref().map(|q| &q.binding) == base.receipt.quality_identity.as_ref()
         {
@@ -368,7 +629,8 @@ impl FsfsRuntime {
             max_image_bytes,
             b"frankensearch.fsfs.authority-model-migration.v1",
         )?;
-        let report = migration_report(&base, &selected);
+        let mut report = migration_report(&base, &selected);
+        report["migration_sha256"] = serde_json::Value::String(digest);
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         with_buffered_output(writer, |writer| {
             if self.cli_input.format == OutputFormat::Table {

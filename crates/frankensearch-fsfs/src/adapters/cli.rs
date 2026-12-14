@@ -229,6 +229,10 @@ pub struct CliInput {
     pub quality_only: bool,
     /// Explicit trusted native fixed-authority receipt for reads, mutation or recovery.
     pub authority_receipt: Option<PathBuf>,
+    /// Compare the selected native generation with locally installed producers in doctor.
+    pub authority_check_models: bool,
+    /// Optional digest from a doctor preview binding the authority and replacement identities.
+    pub authority_migration_sha256: Option<String>,
     /// Independently trusted current receipt when searching an authenticated ancestor.
     pub authority_current_receipt: Option<PathBuf>,
     /// Exclusive document ID cursor for a retained source export page.
@@ -386,12 +390,13 @@ impl CliInput {
         )
     }
 
-    /// Mutations of an existing native authority admit installed producers
+    /// Mutations and explicit model checks of an existing native authority admit installed producers
     /// only. Ordinary source indexing retains first-run provisioning.
     pub(crate) fn installed_authority_models_only(&self) -> bool {
         (self.command == CliCommand::Repair && self.authority_repair_from_source)
             || (self.authority_receipt.is_some()
-                && matches!(self.command, CliCommand::Index | CliCommand::AppendBatch))
+                && (matches!(self.command, CliCommand::Index | CliCommand::AppendBatch)
+                    || (self.command == CliCommand::Doctor && self.authority_check_models)))
     }
 
     pub(crate) fn authority_selection_requested(&self) -> bool {
@@ -403,6 +408,8 @@ impl CliInput {
                 | CliCommand::Export
                 | CliCommand::Fetch
         ) || self.authority_receipt.is_some()
+            || self.authority_check_models
+            || self.authority_migration_sha256.is_some()
             || self.complete_fast
             || self.migrate_model
             || self.authority_current_receipt.is_some()
@@ -446,8 +453,31 @@ impl CliInput {
             || self.overrides.rerank.is_some()
             || self.overrides.ranking_priors.is_some()
             || (self.overrides.fast_only.is_some()
-                && !(retained_build && self.overrides.fast_only == Some(false)));
-        let reason = if self.migrate_model
+                && !((retained_build || self.authority_check_models)
+                    && self.overrides.fast_only == Some(false)));
+        let reason = if self.authority_check_models
+            && (self.command != CliCommand::Doctor
+                || self.authority_current_receipt.is_some()
+                || self.overrides.offline == Some(false))
+        {
+            Some(
+                "--authority-check-models requires doctor with a current --authority-receipt and installed models only. Omit --authority-current-receipt and --online",
+            )
+        } else if self
+            .authority_migration_sha256
+            .as_deref()
+            .is_some_and(|digest| {
+                !model_migration
+                    || digest.len() != 64
+                    || !digest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            })
+        {
+            Some(
+                "--authority-migration-sha256 requires index --migrate-model and the lowercase SHA-256 from doctor --authority-check-models",
+            )
+        } else if self.migrate_model
             && (!model_migration || self.complete_quality || self.complete_fast)
         {
             Some(
@@ -1434,6 +1464,31 @@ where
                 input.complete_fast = true;
                 idx += 1;
             }
+            "--authority-check-models" => {
+                if std::mem::replace(&mut input.authority_check_models, true) {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.doctor.authority_check_models".into(),
+                        value: flag.into(),
+                        reason: "supply --authority-check-models only once".into(),
+                    });
+                }
+                idx += 1;
+            }
+            "--authority-migration-sha256" => {
+                let value = expect_value(&tokens, idx, flag)?;
+                if input
+                    .authority_migration_sha256
+                    .replace(value.to_owned())
+                    .is_some()
+                {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.index.authority_migration_sha256".into(),
+                        value: flag.into(),
+                        reason: "supply --authority-migration-sha256 only once".into(),
+                    });
+                }
+                idx += 2;
+            }
             "--migrate-model" => {
                 if std::mem::replace(&mut input.migrate_model, true) {
                     return Err(SearchError::InvalidConfig {
@@ -2363,6 +2418,7 @@ fn split_long_flag_values(tokens: Vec<String>) -> Vec<String> {
                     | "--authority-allow-coverage-transition"
                     | "--authority-allow-damaged-current"
                     | "--repair-from-source"
+                    | "--authority-check-models"
                     | "--migrate-model"
             )
             && is_known_cli_flag(flag)
@@ -2426,6 +2482,7 @@ fn is_known_cli_flag(token: &str) -> bool {
         || token.starts_with("--authority-allow-coverage-transition=")
         || token.starts_with("--authority-allow-damaged-current=")
         || token.starts_with("--repair-from-source=")
+        || token.starts_with("--authority-check-models=")
         || token.starts_with("--migrate-model=")
         || matches!(
             token,
@@ -2463,6 +2520,8 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--full"
                 | "--complete-quality"
                 | "--complete-fast"
+                | "--authority-check-models"
+                | "--authority-migration-sha256"
                 | "--migrate-model"
                 | "--max-new-quality-documents"
                 | "--upgrade-reuse"
@@ -5191,6 +5250,57 @@ mod tests {
                 !parse_cli_args(args)
                     .unwrap()
                     .installed_authority_models_only()
+            );
+        }
+    }
+
+    #[test]
+    fn authority_doctor_checks_models_only_with_current_offline_selection() {
+        let args = [
+            "doctor",
+            "--authority-receipt=current.json",
+            "--authority-check-models",
+        ];
+        let input = parse_cli_args(args).unwrap();
+        assert!(input.authority_check_models && input.installed_authority_models_only());
+        for extra in [
+            "--authority-current-receipt=head",
+            "--online",
+            "--acquire-models",
+            "--authority-check-models",
+            "--authority-work-dir=temp",
+            "--migrate-model",
+            "--authority-check-models=false",
+        ] {
+            assert!(
+                parse_cli_args(args.into_iter().chain([extra])).is_err(),
+                "{extra}"
+            );
+        }
+        assert!(parse_cli_args(["doctor", "--authority-check-models"]).is_err());
+        assert!(
+            parse_cli_args([
+                "status",
+                "--authority-receipt=head",
+                "--authority-check-models"
+            ])
+            .is_err()
+        );
+        let mut migration = authority_fast_completion_arguments();
+        migration[1] = "--migrate-model";
+        let digest = format!("--authority-migration-sha256={}", "a".repeat(64));
+        assert!(parse_cli_args(migration.iter().copied().chain([digest.as_str()])).is_ok());
+        assert!(parse_cli_args(args.into_iter().chain([digest.as_str()])).is_err());
+        assert!(parse_cli_args(migration.iter().copied().chain([digest.as_str(); 2])).is_err());
+        for invalid in ["", "abcd", &"Z".repeat(64), &"A".repeat(64)] {
+            assert!(
+                parse_cli_args(
+                    migration
+                        .iter()
+                        .copied()
+                        .chain(["--authority-migration-sha256", invalid])
+                )
+                .is_err()
             );
         }
     }

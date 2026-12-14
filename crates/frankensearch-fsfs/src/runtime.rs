@@ -20455,7 +20455,6 @@ impl FsfsRuntime {
         }
     }
 
-    #[cfg(any(feature = "semantic-support", test))]
     fn doctor_model_error_readiness(
         error: &SearchError,
         tier: frankensearch_core::traits::ModelTier,
@@ -31097,7 +31096,10 @@ Search flags: --limit/-l <n|all> --filter \"lang:rust glob:src/** -path:generate
               --previous --index-dir STORE searches the most recent distinct predecessor; also supported by explain.
               --authority-receipt PATH selects one trusted native fixed-authority generation for search, status, doctor, append-batch, delete, export, fetch, recover, repair or rollback.
               Add --authority-current-receipt HEAD to read an authenticated ancestor with search, status, doctor, export or fetch.
-              Authority status verifies component admission; doctor also validates every retained source document without loading models.
+              Authority status verifies component admission. Doctor also validates every retained source document.
+              Add --authority-check-models to doctor with a current receipt to compare installed producers and preview --migrate-model.
+              Pass its --authority-migration-sha256 digest to index --migrate-model to reject a changed authority or producer before rebuilding.
+              The check runs offline. It never embeds your documents or changes the index. Ordinary status and doctor skip model loading.
               --authority-mode lexical|source-only|fast|quality|full|partial selects its query tier; default follows the receipt (partial defaults to fast).
               source-only authenticates the current Quill source for BM25 when a vector or ANN image is unavailable.
               --authority-max-image-bytes N (default 268435456) and --authority-max-source-bytes N (default 16777216) bound admission and hydration.

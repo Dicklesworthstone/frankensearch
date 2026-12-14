@@ -341,6 +341,26 @@ pub(super) fn prepare_retained_build(
             ));
         }
     }
+    check_retained_build_source(cx, &receipt, &snapshot, max_source_bytes)?;
+    Ok(RetainedIndexBuild {
+        receipt,
+        root,
+        snapshot,
+        work,
+        output_receipt,
+        sequence,
+        authority_sequence,
+    })
+}
+
+/// Doctor and the writer must agree whether the retained inputs fit the
+/// migration limits. Neither may truncate a document or omit an ID.
+pub(super) fn check_retained_build_source(
+    cx: &Cx,
+    receipt: &NativeGenerationReceipt,
+    snapshot: &NativeGenerationSnapshot,
+    max_source_bytes: usize,
+) -> SearchResult<u64> {
     if receipt.documents > MAX_DOCUMENTS as u64 {
         return Err(refused(
             "source",
@@ -365,15 +385,7 @@ pub(super) fn prepare_retained_build(
     }
     drop(documents);
     retained_search_checkpoint(cx)?;
-    Ok(RetainedIndexBuild {
-        receipt,
-        root,
-        snapshot,
-        work,
-        output_receipt,
-        sequence,
-        authority_sequence,
-    })
+    Ok(receipt.documents)
 }
 
 fn publish_completion(

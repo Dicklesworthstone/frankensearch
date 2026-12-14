@@ -179,7 +179,7 @@ pub(super) fn authority_delivery_failure(
 }
 
 impl FsfsRuntime {
-    /// Load one installed producer for an existing authority mutation. The
+    /// Load one installed producer for a native mutation or its doctor check. The
     /// selection must remain usable even when the other tier is unavailable.
     #[allow(clippy::future_not_send)]
     pub(super) async fn load_authority_model(
@@ -190,7 +190,7 @@ impl FsfsRuntime {
         if !self.cli_input.installed_authority_models_only() {
             return Err(repair_refused(
                 "selection",
-                "loading a mutation model requires an explicit native authority selection",
+                "loading an installed producer requires an explicit native authority selection",
             ));
         }
         let mut runtime = self.clone();

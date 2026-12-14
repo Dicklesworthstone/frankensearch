@@ -6,10 +6,12 @@
 //! Fetch materializes only the stored fields of one exact retained document.
 //! Current export and fetch can admit authenticated source independently of
 //! vector and ANN availability.
-//! These operations never discover a legacy catalog, load models, infer vectors,
-//! write an explanation or cache, repair artifacts, or change the selection.
+//! Only an explicit doctor model check loads installed producers. These
+//! operations never embed user documents, repair artifacts or change selection.
 
+use std::future::Future;
 use std::io::{self, Write};
+use std::sync::Arc;
 use std::time::Instant;
 
 use asupersync::Cx;
@@ -22,9 +24,11 @@ use frankensearch_core::generation::{
     ArtifactGenerationIdentityV1, CommitRange, EmbedderTierTag, FrozenEmbeddingIdentityBundleV1,
     VectorArtifact,
 };
-use frankensearch_core::{SearchError, SearchResult};
+use frankensearch_core::{Embedder, SearchError, SearchResult};
 use serde::Serialize;
 
+use super::authority_fast_completion::check_retained_build_source;
+use super::authority_model_migration::MigrationCheck;
 use super::authority_search::{DEFAULT_IMAGE_BYTES, DEFAULT_SOURCE_BYTES};
 use super::retained_reuse::{
     NATIVE_INVENTORY_MAX_BYTES, NATIVE_INVENTORY_MAX_DOCUMENTS, encode_native_inventory,
@@ -122,6 +126,8 @@ struct AuthorityDiagnostics {
     #[serde(skip_serializing_if = "Option::is_none")]
     source_budget_bytes: Option<usize>,
     model_execution: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_check: Option<MigrationCheck>,
 }
 
 impl AuthorityDiagnostics {
@@ -210,6 +216,7 @@ impl AuthorityDiagnostics {
             source_documents_verified,
             source_budget_bytes: source_documents_verified.map(|_| max_source_bytes),
             model_execution: "not_checked",
+            model_check: None,
         })
     }
 
@@ -260,10 +267,24 @@ impl AuthorityDiagnostics {
                 "Retained source fields: not decoded; use doctor to validate them"
             )?,
         }
-        writeln!(
-            writer,
-            "Model availability and numerical execution: not checked"
-        )?;
+        if let Some(check) = &self.model_check {
+            writeln!(
+                writer,
+                "Installed model check only. No document inference or index writes."
+            )?;
+            check.write_table(writer)?;
+        } else {
+            writeln!(
+                writer,
+                "Model availability and numerical execution: not checked"
+            )?;
+            if self.selected_history_of.is_none() {
+                writeln!(
+                    writer,
+                    "Use doctor --authority-check-models with the current receipt to check for producer changes."
+                )?;
+            }
+        }
         Ok(())
     }
 }
@@ -475,6 +496,24 @@ impl FsfsRuntime {
         cx: &Cx,
         writer: &mut W,
     ) -> SearchResult<()> {
+        self.run_authority_diagnostics_with_loader(cx, writer, |tier| {
+            self.load_authority_model(cx, tier)
+        })
+        .await
+    }
+
+    #[allow(clippy::future_not_send)]
+    pub(super) async fn run_authority_diagnostics_with_loader<W, F, Fut>(
+        &self,
+        cx: &Cx,
+        writer: &mut W,
+        load: F,
+    ) -> SearchResult<()>
+    where
+        W: Write,
+        F: FnMut(EmbedderTierTag) -> Fut,
+        Fut: Future<Output = SearchResult<Arc<dyn Embedder>>>,
+    {
         retained_search_checkpoint(cx)?;
         self.cli_input.validate_authority_selection()?;
         let command = self.cli_input.command;
@@ -497,12 +536,20 @@ impl FsfsRuntime {
             .unwrap_or(DEFAULT_SOURCE_BYTES);
         let context = cx.clone();
         let started = Instant::now();
+        let check_models = self.cli_input.authority_check_models;
         let inspect = move || {
             retained_search_checkpoint(&context)?;
             let receipt = NativeGenerationReceipt::read(&path)?;
-            let (_root, snapshot) =
+            let (root, snapshot) =
                 receipt.open_read_selection(&context, current.as_deref(), max_image_bytes)?;
-            let source_documents_verified = if command == CliCommand::Doctor {
+            let source_documents_verified = if check_models {
+                Some(check_retained_build_source(
+                    &context,
+                    &receipt,
+                    &snapshot,
+                    max_source_bytes,
+                )?)
+            } else if command == CliCommand::Doctor {
                 let documents = snapshot.source_documents(&context, max_source_bytes)?;
                 Some(
                     u64::try_from(documents.len())
@@ -512,20 +559,39 @@ impl FsfsRuntime {
                 None
             };
             retained_search_checkpoint(&context)?;
-            AuthorityDiagnostics::from_snapshot(
+            let report = AuthorityDiagnostics::from_snapshot(
                 &receipt,
                 &snapshot,
                 command,
                 max_image_bytes,
                 max_source_bytes,
                 source_documents_verified,
-            )
+            )?;
+            Ok::<_, SearchError>((report, check_models.then_some((receipt, root))))
         };
-        let payload = if cx.blocking_pool_handle().is_some() {
+        let (mut payload, selection) = if cx.blocking_pool_handle().is_some() {
             Self::search_blocking(cx, inspect).await??
         } else {
             inspect()?
         };
+        if let Some((receipt, root)) = selection {
+            let check = self.check_authority_models(cx, &receipt, load).await?;
+            // Model admission can take seconds. A concurrent publish must not
+            // produce instructions for migrating a now-historical selection.
+            let context = cx.clone();
+            let confirm = move || {
+                receipt
+                    .open_on_root(&context, &root, max_image_bytes)
+                    .map(drop)
+            };
+            if cx.blocking_pool_handle().is_some() {
+                Self::search_blocking(cx, confirm).await??;
+            } else {
+                confirm()?;
+            }
+            payload.model_execution = "loader_only";
+            payload.model_check = Some(check);
+        }
         retained_search_checkpoint(cx)?;
         with_buffered_output(writer, |writer| {
             if self.cli_input.format == OutputFormat::Table {
