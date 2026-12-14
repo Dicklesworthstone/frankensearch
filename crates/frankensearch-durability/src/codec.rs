@@ -128,8 +128,10 @@ impl SymbolCodec for DefaultSymbolCodec {
         let mut source_symbols = Vec::new();
         let mut repair_symbols = Vec::new();
         for packet in packets {
-            let esi = packet.payload_id().encoding_symbol_id();
-            let data = packet.data().to_vec();
+            // The encoder already owns each payload. Transfer it instead of
+            // copying every source and repair symbol a second time.
+            let (payload_id, data) = packet.split();
+            let esi = payload_id.encoding_symbol_id();
             if esi < k_source_u32 {
                 source_symbols.push((esi, data));
             } else {
@@ -1186,6 +1188,52 @@ mod tests {
             first.source_hash,
             xxhash_rust::xxh3::xxh3_64(b"deterministic payload").to_le_bytes()
         );
+    }
+
+    #[test]
+    fn default_codec_preserves_raptorq_packets_for_aligned_and_padded_sources() {
+        let codec = DefaultSymbolCodec;
+        let cx = Cx::new();
+        for (source_len, symbol_size, repair_overhead, repair_count) in [
+            (1_u32, 256_u16, 0.0, 0),
+            (256, 256, 1.0, 1),
+            (700, 256, 1.5, 5),
+            (4097, 4096, 2.0, 4),
+        ] {
+            let source = (0..source_len)
+                .map(|value| value.wrapping_mul(31).to_le_bytes()[0])
+                .collect::<Vec<_>>();
+            let encoded = codec
+                .encode(&cx, &source, u32::from(symbol_size), repair_overhead)
+                .expect("encode source");
+            let expected_k = source_len.div_ceil(u32::from(symbol_size));
+            let config = super::ObjectTransmissionInformation::new(
+                u64::from(expected_k) * u64::from(symbol_size),
+                symbol_size,
+                1,
+                1,
+                1,
+            );
+            let encoder = super::Encoder::new(&source, config);
+            let packets = encoder.get_encoded_packets(repair_count);
+            let expected: Vec<_> = packets
+                .iter()
+                .map(|packet| {
+                    (
+                        packet.payload_id().encoding_symbol_id(),
+                        packet.data().to_vec(),
+                    )
+                })
+                .collect();
+            let actual: Vec<_> = encoded
+                .source_symbols
+                .into_iter()
+                .chain(encoded.repair_symbols)
+                .collect();
+
+            assert_eq!(encoded.k_source, expected_k);
+            assert_eq!(actual, expected, "source length {source_len}");
+        }
     }
 
     #[test]
