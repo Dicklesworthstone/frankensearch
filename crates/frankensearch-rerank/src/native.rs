@@ -2276,9 +2276,11 @@ impl NativeReranker {
     /// Attach the caller's bounded blocking pool for async reranking.
     ///
     /// The caller retains and drains the pool at shutdown. Cancellation cannot
-    /// preempt a tensor kernel: the worker keeps model admission until it exits,
-    /// checking cancellation between tokenizations and inference chunks. No
-    /// runtime or pool is created internally; without a pool async calls fail.
+    /// preempt a tensor kernel: the request waits for actual worker retirement,
+    /// with checks between tokenizations and inference chunks. Dropping the
+    /// request leaves its worker and model admission owned by the runtime until
+    /// retirement. No runtime or pool is created internally; without a pool
+    /// async calls fail.
     #[must_use]
     pub fn with_blocking_pool(mut self, pool: BlockingPoolHandle) -> Self {
         self.blocking_pool = Some(pool);
@@ -2320,47 +2322,88 @@ impl NativeReranker {
         let owner = self.clone();
         let query = query.to_owned();
         let documents = documents.to_vec();
-        let request_cx = cx.clone();
-        let worker_cx = cx.clone().with_blocking_pool_handle(Some(pool));
-        let mut worker = worker_cx
-            .spawn_blocking(move |child| {
+        run_native_inference(
+            cx,
+            pool,
+            "native.rerank",
+            rerank_checkpoint,
+            |message| rerank_err("inference worker", message),
+            move |check| {
                 let _admission = admission;
-                // asupersync can recover a rejected pool submission by calling
-                // it inline on its wrapper task. Refuse that fallback before
-                // touching the model, including shutdown racing admission.
-                if Cx::is_active() {
-                    return Err(rerank_err(
-                        "inference worker",
-                        "blocking pool dispatch fell back to an async executor",
-                    ));
-                }
-                let mut scores = owner.rerank_checked(&query, &documents, || {
-                    rerank_checkpoint(&request_cx)?;
-                    rerank_checkpoint(&child)
-                })?;
+                let mut scores = owner.rerank_checked(&query, &documents, check)?;
                 scores.sort_by(|lhs, rhs| {
                     rhs.score
                         .total_cmp(&lhs.score)
                         .then_with(|| lhs.original_rank.cmp(&rhs.original_rank))
                         .then_with(|| lhs.doc_id.cmp(&rhs.doc_id))
                 });
-                rerank_checkpoint(&child)?;
-                rerank_checkpoint(&request_cx)?;
                 Ok(scores)
-            })
-            .map_err(|error| rerank_err("cannot admit inference worker", error))?;
-        let result = worker.join(cx).await.map_err(|error| match error {
-            asupersync::runtime::JoinError::Cancelled(_) => SearchError::Cancelled {
-                phase: "native.rerank".to_owned(),
-                reason: "native reranker worker cancelled".to_owned(),
             },
-            error => rerank_err("inference worker", error),
-        });
-        // TaskHandle::join is uninterruptible; it does not inspect its Cx.
-        // A request cancelled during the last chunk must never publish scores.
-        rerank_checkpoint(cx)?;
-        result?
+        )
+        .await
     }
+}
+
+/// Keep native work and its model admission owned until the closure and its
+/// captures actually retire. Drained dispatch cannot run rejected work inline.
+/// Both native adapters retain their own error mapping and checkpoint labels.
+pub(super) async fn run_native_inference<T, F, E>(
+    cx: &Cx,
+    pool: BlockingPoolHandle,
+    phase: &'static str,
+    checkpoint: fn(&Cx) -> SearchResult<()>,
+    failed: E,
+    infer: F,
+) -> SearchResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&dyn Fn() -> SearchResult<()>) -> SearchResult<T> + Send + 'static,
+    E: Fn(String) -> SearchError + Send,
+{
+    checkpoint(cx)?;
+    // The pool may have stopped while the adapter waited for model admission.
+    if pool.is_shutdown() {
+        return Err(failed("caller-owned blocking pool is shut down".to_owned()));
+    }
+    let request_cx = cx.clone();
+    let worker_cx = cx.clone().with_blocking_pool_handle(Some(pool.clone()));
+    let mut worker = worker_cx
+        .spawn_blocking_drained(move |child| {
+            let check = || {
+                checkpoint(&request_cx)?;
+                checkpoint(&child)
+            };
+            check()?;
+            let result = infer(&check);
+            check()?;
+            result
+        })
+        .map_err(|error| failed(format!("cannot admit native inference worker: {error}")))?;
+    let joined =
+        frankensearch_core::with_cancellation(cx, phase, async { Ok(worker.join().await) }).await;
+    let outcome = match joined {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // A request can be cancelled before the first join poll. Abort
+            // explicitly, then retain the real kernel/capture retirement wait.
+            worker.abort();
+            let _ = worker.join().await;
+            return Err(error);
+        }
+    };
+    // Cancellation dominates successful work and failures, including the final
+    // chunk or score sort. No native result is published after cancellation.
+    checkpoint(cx)?;
+    outcome.map_err(|error| match error {
+        asupersync::runtime::JoinError::Cancelled(_) if pool.is_shutdown() => failed(
+            "caller-owned blocking pool shut down during native inference admission".to_owned(),
+        ),
+        asupersync::runtime::JoinError::Cancelled(_) => SearchError::Cancelled {
+            phase: phase.to_owned(),
+            reason: "native inference worker cancelled".to_owned(),
+        },
+        error => failed(format!("native inference worker failed: {error}")),
+    })?
 }
 
 /// A weight tensor is a Linear weight iff it is a `.weight`
@@ -2922,6 +2965,304 @@ impl frankensearch_core::traits::Reranker for NativeReranker {
 mod tests {
     use super::*;
 
+    mod inference_dispatch {
+        use std::future::poll_fn;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::Poll;
+        use std::time::{Duration, Instant};
+
+        use asupersync::runtime::RuntimeBuilder;
+        use asupersync::runtime::blocking_pool::BlockingPool;
+        use asupersync::types::Budget;
+
+        use super::*;
+
+        async fn dispatch<T, F>(cx: &Cx, pool: BlockingPoolHandle, work: F) -> SearchResult<T>
+        where
+            T: Send + 'static,
+            F: FnOnce(&dyn Fn() -> SearchResult<()>) -> SearchResult<T> + Send + 'static,
+        {
+            run_native_inference(
+                cx,
+                pool,
+                "native.rerank",
+                rerank_checkpoint,
+                |message| rerank_err("inference worker", message),
+                work,
+            )
+            .await
+        }
+
+        struct Retired(Arc<AtomicBool>);
+
+        impl Drop for Retired {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        #[test]
+        fn preserves_results_and_refuses_shutdown_admission() {
+            let runtime = RuntimeBuilder::current_thread()
+                .blocking_threads(0, 1)
+                .build()
+                .unwrap();
+            let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+            let pool = runtime.blocking_handle().unwrap();
+            let caller = std::thread::current().id();
+            let worker = runtime
+                .block_on(dispatch(&cx, pool.clone(), |_| {
+                    assert!(!Cx::is_active());
+                    Ok(std::thread::current().id())
+                }))
+                .unwrap();
+            assert_ne!(worker, caller);
+            let error = runtime
+                .block_on(dispatch(&cx, pool, |_| {
+                    Err::<(), _>(SearchError::ModelNotFound {
+                        name: "typed-worker-error".to_owned(),
+                    })
+                }))
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                SearchError::ModelNotFound { name } if name == "typed-worker-error"
+            ));
+
+            let stopped = BlockingPool::new(0, 1);
+            assert!(stopped.shutdown_and_wait(Duration::from_secs(2)));
+            let result: SearchResult<()> =
+                runtime.block_on(dispatch(&cx, stopped.handle(), |_| {
+                    panic!("a stopped pool must not invoke native work")
+                }));
+            assert!(matches!(result, Err(SearchError::RerankFailed { .. })));
+            let cancelled = runtime.request_cx_with_budget(Budget::INFINITE);
+            cancelled.cancel_fast(asupersync::CancelKind::User);
+            let result: SearchResult<()> =
+                runtime.block_on(dispatch(&cancelled, stopped.handle(), |_| {
+                    panic!("cancellation must prevent native work")
+                }));
+            assert!(matches!(result, Err(SearchError::Cancelled { .. })));
+
+            let racing = BlockingPool::new(0, 1);
+            let calls = Arc::new(AtomicUsize::new(0));
+            runtime.block_on(async {
+                let observed = Arc::clone(&calls);
+                let mut pending = Box::pin(dispatch(&cx, racing.handle(), move |_| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }));
+                poll_fn(|task| {
+                    assert!(pending.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                // The current-thread runtime has admitted the child, but has
+                // not polled its pool submission before this shutdown.
+                assert!(racing.shutdown_and_wait(Duration::from_secs(2)));
+                let error = pending.await.unwrap_err();
+                assert!(matches!(error, SearchError::RerankFailed { .. }));
+                assert!(error.to_string().contains("shut down during"));
+            });
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(runtime.shutdown_timeout(Duration::from_secs(5)));
+        }
+
+        #[test]
+        fn cancellation_retains_model_admission_until_work_retires() {
+            let runtime = RuntimeBuilder::current_thread()
+                .blocking_threads(0, 1)
+                .build()
+                .unwrap();
+            let inspector = runtime.task_inspector(Default::default());
+            for fail in [false, true] {
+                let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+                let admission = Arc::new(AsyncMutex::new(()));
+                let started = Arc::new(AtomicBool::new(false));
+                let retired = Arc::new(AtomicBool::new(false));
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                runtime.block_on(async {
+                    let before: Vec<_> = inspector
+                        .list_active_tasks()
+                        .into_iter()
+                        .map(|task| task.id)
+                        .collect();
+                    let guard = OwnedMutexGuard::lock(Arc::clone(&admission), &cx)
+                        .await
+                        .unwrap();
+                    let entered = Arc::clone(&started);
+                    let retirement = Retired(Arc::clone(&retired));
+                    let mut pending = Box::pin(dispatch(
+                        &cx,
+                        runtime.blocking_handle().unwrap(),
+                        move |_| {
+                            let _admission = guard;
+                            let _retirement = retirement;
+                            entered.store(true, Ordering::Release);
+                            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                            if fail {
+                                Err(SearchError::ModelNotFound {
+                                    name: "late-worker-error".to_owned(),
+                                })
+                            } else {
+                                Ok(17)
+                            }
+                        },
+                    ));
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    poll_fn(|task| {
+                        assert!(pending.as_mut().poll(task).is_pending());
+                        if started.load(Ordering::Acquire) {
+                            Poll::Ready(())
+                        } else {
+                            assert!(Instant::now() < deadline, "worker did not start");
+                            task.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    let admitted: Vec<_> = inspector
+                        .list_active_tasks()
+                        .into_iter()
+                        .filter(|task| !before.contains(&task.id))
+                        .collect();
+                    assert_eq!(admitted.len(), 1);
+                    let admitted = &admitted[0];
+
+                    cx.cancel_fast(asupersync::CancelKind::User);
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    poll_fn(|task| {
+                        assert!(
+                            pending.as_mut().poll(task).is_pending(),
+                            "cancellation must await actual native work retirement"
+                        );
+                        let current = inspector
+                            .inspect_task(admitted.id)
+                            .expect("the paused worker remains region-owned");
+                        assert!(!current.is_terminal());
+                        // A first Pending alone also passes with a soft wrapper.
+                        // Require this exact worker to dispatch cancellation.
+                        if current.poll_count > admitted.poll_count {
+                            Poll::Ready(())
+                        } else {
+                            assert!(Instant::now() < deadline, "cancellation was not dispatched");
+                            task.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    assert!(!retired.load(Ordering::Acquire));
+                    assert!(admission.try_lock().is_err());
+                    release_tx.send(()).unwrap();
+                    assert!(matches!(pending.await, Err(SearchError::Cancelled { .. })));
+                    assert!(retired.load(Ordering::Acquire));
+                    assert!(admission.try_lock().is_ok());
+                });
+            }
+            assert!(runtime.shutdown_timeout(Duration::from_secs(5)));
+        }
+
+        #[test]
+        fn dropped_queued_work_never_runs_or_releases_admission_early() {
+            let runtime = RuntimeBuilder::current_thread()
+                .blocking_threads(0, 1)
+                .build()
+                .unwrap();
+            let inspector = runtime.task_inspector(Default::default());
+            let pool = BlockingPool::new(0, 1);
+            let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+            let admission = Arc::new(AsyncMutex::new(()));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let retired = Arc::new(AtomicBool::new(false));
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = pool.spawn(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            runtime.block_on(async {
+                let before: Vec<_> = inspector
+                    .list_active_tasks()
+                    .into_iter()
+                    .map(|task| task.id)
+                    .collect();
+                let guard = OwnedMutexGuard::lock(Arc::clone(&admission), &cx)
+                    .await
+                    .unwrap();
+                let observed = Arc::clone(&calls);
+                let retirement = Retired(Arc::clone(&retired));
+                let mut pending = Box::pin(dispatch(&cx, pool.handle(), move |_| {
+                    let _admission = guard;
+                    let _retirement = retirement;
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }));
+                let deadline = Instant::now() + Duration::from_secs(2);
+                poll_fn(|task| {
+                    assert!(pending.as_mut().poll(task).is_pending());
+                    if pool.pending_count() == 1 {
+                        Poll::Ready(())
+                    } else {
+                        assert!(Instant::now() < deadline, "native work was not queued");
+                        task.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                })
+                .await;
+                let admitted: Vec<_> = inspector
+                    .list_active_tasks()
+                    .into_iter()
+                    .filter(|task| !before.contains(&task.id))
+                    .collect();
+                assert_eq!(admitted.len(), 1);
+                let admitted = &admitted[0];
+                drop(pending);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                poll_fn(|task| {
+                    let current = inspector
+                        .inspect_task(admitted.id)
+                        .expect("queued captures remain region-owned");
+                    assert!(!current.is_terminal());
+                    if current.poll_count > admitted.poll_count {
+                        Poll::Ready(())
+                    } else {
+                        assert!(Instant::now() < deadline, "abandonment was not dispatched");
+                        task.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                })
+                .await;
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert!(!retired.load(Ordering::Acquire));
+                assert!(admission.try_lock().is_err());
+
+                release_tx.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                poll_fn(|task| {
+                    if inspector
+                        .inspect_task(admitted.id)
+                        .is_none_or(|task| task.is_terminal())
+                    {
+                        Poll::Ready(())
+                    } else {
+                        assert!(Instant::now() < deadline, "queued captures did not retire");
+                        task.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                })
+                .await;
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert!(retired.load(Ordering::Acquire));
+                assert!(admission.try_lock().is_ok());
+                assert_eq!(dispatch(&cx, pool.handle(), |_| Ok(19)).await.unwrap(), 19);
+            });
+            assert!(blocker.wait_timeout(Duration::from_secs(2)));
+            assert!(pool.shutdown_and_wait(Duration::from_secs(2)));
+            assert!(runtime.shutdown_timeout(Duration::from_secs(5)));
+        }
+    }
+
     #[test]
     fn registered_artifact_reader_rejects_changed_bytes_even_with_restored_mtime() {
         use frankensearch_embed::model_manifest::ModelFile;
@@ -3362,8 +3703,8 @@ mod tests {
         assert!(error.to_string().contains("blocking pool is shut down"));
         assert!(native.admission.try_lock().is_ok());
 
-        // Shutdown after the initial pool check but before admission tests the
-        // runtime's inline recovery path with an otherwise live scheduler.
+        // Shutdown after the initial pool check but before admission must be
+        // refused before native work can reach the live scheduler.
         let racing_pool = asupersync::runtime::blocking_pool::BlockingPool::new(0, 1);
         let racing = native.clone().with_blocking_pool(racing_pool.handle());
         runtime.block_on(async {
@@ -3380,11 +3721,7 @@ mod tests {
             drop(admission);
             let error = pending.await.unwrap_err();
             assert!(matches!(error, SearchError::RerankFailed { .. }));
-            assert!(
-                error
-                    .to_string()
-                    .contains("dispatch fell back to an async executor")
-            );
+            assert!(error.to_string().contains("blocking pool is shut down"));
         });
         assert!(native.admission.try_lock().is_ok());
         assert!(runtime.shutdown_timeout(std::time::Duration::from_secs(5)));

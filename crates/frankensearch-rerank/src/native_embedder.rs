@@ -413,9 +413,10 @@ impl NativeEmbedder {
 
     /// Attach the caller's bounded blocking pool for async inference.
     ///
-    /// The caller must retain and fully drain the pool at shutdown. Cancelling
-    /// a waiting future cannot preempt an executing tensor kernel; its worker
-    /// retains model admission until it finishes. No internal runtime is made.
+    /// The caller must retain and fully drain the pool at shutdown. Cancellation
+    /// waits for an executing tensor kernel and its captures to retire; it cannot
+    /// preempt that kernel. Dropping a request leaves its worker and model
+    /// admission owned by the runtime until retirement. No internal runtime is made.
     /// Without an attached pool, async inference returns an actionable error.
     ///
     /// ```no_run
@@ -474,44 +475,22 @@ impl NativeEmbedder {
                 },
             })?;
         let owner = self.clone();
-        let request_cx = cx.clone();
-        let worker_cx = cx.clone().with_blocking_pool_handle(Some(pool));
-        let mut worker = worker_cx
-            .spawn_blocking(move |child| {
+        crate::native::run_native_inference(
+            cx,
+            pool,
+            "native.infer",
+            native_checkpoint,
+            |message| SearchError::EmbeddingFailed {
+                model: self.name.clone(),
+                source: message.into(),
+            },
+            move |check| {
                 let _admission = admission;
-                // A rejected pool submission can fall back to the async
-                // wrapper task. Refuse before touching the model, including
-                // shutdown racing admission.
-                if Cx::is_active() {
-                    return Err(SearchError::EmbeddingFailed {
-                        model: owner.name.clone(),
-                        source: "blocking pool dispatch fell back to an async executor".into(),
-                    });
-                }
                 let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-                owner.embed_batch_checked(&texts, || {
-                    native_checkpoint(&request_cx)?;
-                    native_checkpoint(&child)
-                })
-            })
-            .map_err(|error| SearchError::EmbeddingFailed {
-                model: self.name.clone(),
-                source: format!("cannot admit native inference worker: {error}").into(),
-            })?;
-        let result = worker.join(cx).await.map_err(|error| match error {
-            asupersync::runtime::JoinError::Cancelled(_) => SearchError::Cancelled {
-                phase: "native.infer".to_owned(),
-                reason: "native inference worker cancelled".to_owned(),
+                owner.embed_batch_checked(&texts, check)
             },
-            error => SearchError::EmbeddingFailed {
-                model: self.name.clone(),
-                source: format!("native inference worker failed: {error}").into(),
-            },
-        });
-        // Joining is uninterruptible and does not inspect its Cx. A request
-        // cancelled during the last chunk must never publish vectors.
-        native_checkpoint(cx)?;
-        result?
+        )
+        .await
     }
 
     /// Tokenize one text to token ids (with `[CLS]`/`[SEP]`), truncated to `max_length`.
@@ -569,6 +548,9 @@ impl NativeEmbedder {
                 if model.is_none() {
                     model = Some(self.lock_model()?);
                 }
+                // A synchronous caller may have held model admission while
+                // this request was cancelled. Do not start another forward.
+                checkpoint()?;
                 model
                     .as_mut()
                     .expect("model guard acquired above")
@@ -971,7 +953,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires verified native MiniLM assets via MINILM_FIXTURE_DIR; run optimized"]
-    fn async_fixture_shutdown_during_admission_refuses_inline_fallback() {
+    fn async_fixture_shutdown_during_admission_refuses_worker_dispatch() {
         use frankensearch_core::traits::Embedder;
         use std::time::Duration;
 
@@ -992,8 +974,8 @@ mod tests {
                 std::task::Poll::Ready(())
             })
             .await;
-            // The initial pool check already passed. Shutdown now forces the
-            // runtime's fallback when admission resumes on this live scheduler.
+            // The initial pool check already passed. The post-admission check
+            // must still refuse this stopped pool before submitting model work.
             assert!(racing_pool.shutdown_and_wait(Duration::from_secs(2)));
             drop(admission);
             let result = pending.await;
@@ -1006,7 +988,7 @@ mod tests {
                 result
                     .unwrap_err()
                     .to_string()
-                    .contains("dispatch fell back to an async executor")
+                    .contains("blocking pool is shut down")
             );
         });
         assert!(native.admission.try_lock().is_ok());
