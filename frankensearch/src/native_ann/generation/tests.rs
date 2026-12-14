@@ -611,6 +611,112 @@ fn partial_quality_metadata_and_complete_contracts_cannot_be_interchanged() {
 }
 
 #[test]
+fn exact_generation_views_preserve_both_owners_and_partial_coverage() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        for coverage in [
+            VectorCohortCoverage::Complete,
+            VectorCohortCoverage::PartialQuality,
+        ] {
+            for (fast_ann, quality_ann) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let fixture =
+                    progressive_fixture_with_coverage(&cx, fast_ann, quality_ann, coverage).await;
+                let readers = match coverage {
+                    VectorCohortCoverage::Complete => fixture.admit(&cx),
+                    VectorCohortCoverage::PartialQuality => fixture.admit_partial(&cx),
+                }
+                .unwrap();
+                let exact = readers.with_exact_retrieval(&cx).unwrap();
+                assert!(Arc::ptr_eq(&readers.vector.owner, &exact.vector.owner));
+                assert!(Arc::ptr_eq(
+                    &readers.quality.as_ref().unwrap().owner,
+                    &exact.quality.as_ref().unwrap().owner,
+                ));
+                assert_eq!(exact.topology(), readers.topology());
+                assert_eq!(exact.components, readers.components);
+                assert_eq!(exact.metadata.manifest_hash, readers.metadata.manifest_hash);
+                assert_progressive_policy(exact.retrieval, fast_ann, false);
+                assert_progressive_policy(exact.quality_retrieval.unwrap(), quality_ann, true);
+                assert_eq!(
+                    matches!(readers.vector.retrieval_mode(), NativeRetrievalMode::Ann),
+                    fast_ann
+                );
+                assert_eq!(
+                    matches!(
+                        readers.quality.as_ref().unwrap().retrieval_mode(),
+                        NativeRetrievalMode::Ann
+                    ),
+                    quality_ann
+                );
+                for index in [&exact.vector, exact.quality.as_ref().unwrap()] {
+                    assert_eq!(
+                        index.retrieval_mode(),
+                        NativeRetrievalMode::Exact {
+                            reason: super::super::NativeExactReason::Requested,
+                        }
+                    );
+                }
+                assert_eq!(fixture.fast.calls.load(Ordering::SeqCst), 0);
+                assert_eq!(fixture.quality.calls.load(Ordering::SeqCst), 0);
+                let allowed = Arc::new(
+                    exact
+                        .source_documents(&cx, BUDGET)
+                        .unwrap()
+                        .into_iter()
+                        .map(|document| document.id)
+                        .collect(),
+                );
+                std::fs::rename(
+                    fixture.directory.path().join("source"),
+                    fixture.directory.path().join("relocated"),
+                )
+                .unwrap();
+                let hits = exact
+                    .scoped_progressive_with_coverage(
+                        &cx,
+                        fixture.fast.as_ref(),
+                        Some(fixture.quality.as_ref()),
+                        false,
+                        &exact.lexical,
+                        "unmatched",
+                        6,
+                        allowed,
+                        None,
+                        coverage,
+                    )
+                    .unwrap()
+                    .collect()
+                    .await
+                    .unwrap();
+                assert_eq!(hits.len(), 6);
+                assert_eq!(hits[0].doc_id, "quality-only");
+                assert_eq!(hits[0].quality_score, Some(1.0));
+                assert_eq!(hits[0].metadata.as_ref().unwrap()["version"], "old");
+                let covered = hits
+                    .iter()
+                    .filter(|hit| hit.quality_score.is_some())
+                    .count();
+                assert_eq!(
+                    covered,
+                    match coverage {
+                        VectorCohortCoverage::Complete => 6,
+                        VectorCohortCoverage::PartialQuality => 5,
+                    }
+                );
+                cx.set_cancel_requested(true);
+                assert!(matches!(
+                    readers.with_exact_retrieval(&cx),
+                    Err(SearchError::Cancelled { .. })
+                ));
+                cx.set_cancel_requested(false);
+                assert_eq!(readers.topology(), exact.topology());
+            }
+        }
+    });
+}
+
+#[test]
 fn progressive_ann_admission_keeps_each_graph_policy_and_quality_candidate_retrieval() {
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         for (fast_ann, quality_ann) in [(true, false), (false, true), (true, true)] {
@@ -3041,8 +3147,18 @@ fn authenticated_ann_searches_both_tiers_and_retains_images_after_relocation() {
             )
             .unwrap();
             let readmitted = fixture.admit(&cx).unwrap();
+            let exact_view = readers.with_exact_retrieval(&cx).unwrap();
+            assert!(Arc::ptr_eq(&readers.vector.owner, &exact_view.vector.owner));
+            assert!(exact_view.quality.is_none());
+            assert_eq!(exact_view.tier, tier);
+            assert_eq!(exact_view.components, readers.components);
+            assert_eq!(exact_view.retrieval, readers.retrieval);
+            assert!(matches!(
+                exact_view.vector.retrieval_mode(),
+                NativeRetrievalMode::Exact { .. }
+            ));
             drop(fixture);
-            for readers in [readers, readmitted] {
+            for readers in [readers, readmitted, exact_view] {
                 let hits = readers
                     .search_text(&cx, &provider, "common", usize::MAX)
                     .await
@@ -3577,6 +3693,74 @@ mod qualified_rollback {
             ExpectedAuthorityPairV1::default(),
             [0xa3; 16],
         )
+    }
+
+    #[test]
+    fn exact_view_keeps_authority_and_authenticated_graph_policy_after_relocation() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let parent = update_parent("exact-view");
+            let root_path = parent.join("root");
+            let root = create_root(&root_path);
+            let provider = Provider::new();
+            let fixture = fixture(&cx, &provider, EmbedderTierTag::Fast)
+                .await
+                .with_ann(
+                    &cx,
+                    HnswParams {
+                        m: 4,
+                        m0: 8,
+                        ef_construction: 24,
+                        ef_search: 12,
+                    },
+                    9876,
+                );
+            let original = publish_fixture(&cx, &root, &fixture);
+            let exact = original.with_exact_retrieval(&cx).unwrap();
+            assert!(Arc::ptr_eq(
+                original.retained_snapshot(),
+                exact.retained_snapshot()
+            ));
+            assert_eq!(original.authority(), exact.authority());
+            assert_eq!(original.retrieval_mode(), NativeRetrievalMode::Ann);
+            assert_eq!(
+                exact.retrieval_mode(),
+                NativeRetrievalMode::Exact {
+                    reason: super::super::super::NativeExactReason::Requested,
+                }
+            );
+            assert_eq!(
+                original.retrieval_configuration(),
+                exact.retrieval_configuration()
+            );
+            assert_eq!(
+                original.metadata().manifest_hash,
+                exact.metadata().manifest_hash
+            );
+            assert_eq!(original.topology(), exact.topology());
+            assert!(exact.quality_retrieval_configuration().is_none());
+            fs::rename(root_path, parent.join("relocated")).unwrap();
+            let expected = original
+                .search_text(&cx, &provider, "common", 2)
+                .await
+                .unwrap();
+            let actual = exact
+                .search_text(&cx, &provider, "common", 2)
+                .await
+                .unwrap();
+            assert_eq!(actual.len(), 2);
+            for (actual, expected) in actual.iter().zip(expected) {
+                assert_eq!(actual.doc_id, expected.doc_id);
+                assert_eq!(actual.score.to_bits(), expected.score.to_bits());
+                assert_eq!(actual.lexical_score, expected.lexical_score);
+                assert_eq!(actual.fast_score, expected.fast_score);
+                assert_eq!(actual.metadata, expected.metadata);
+            }
+            cx.set_cancel_requested(true);
+            assert!(matches!(
+                original.with_exact_retrieval(&cx),
+                Err(SearchError::Cancelled { .. })
+            ));
+        });
     }
 
     fn stored_vector(readers: &CompositeReaders, id: &str) -> Vec<f32> {

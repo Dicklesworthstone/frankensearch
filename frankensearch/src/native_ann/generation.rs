@@ -1118,15 +1118,34 @@ impl NativeGenerationSnapshot {
         self.readers.topology()
     }
 
+    /// Query this admitted generation exactly without traversing either ANN graph.
+    ///
+    /// Both tiers retain their original immutable FSVI owners, lexical reader,
+    /// metadata, coverage and authority. No artifact is reopened, copied,
+    /// rebuilt or re-embedded. The original handle keeps its retrieval strategy.
+    /// This is useful when a request requires exhaustive retrieval or must apply
+    /// an eligibility predicate before scoring any vector.
+    ///
+    /// This override applies only after complete generation admission: a corrupt
+    /// or missing declared graph still prevents opening the original snapshot.
+    /// The authenticated construction policies returned by
+    /// [`Self::retrieval_configuration`] and [`Self::quality_retrieval_configuration`]
+    /// remain unchanged, so a later update preserves the persisted graph policy.
+    /// [`Self::retrieval_mode`] reports this handle's actual exact strategy.
+    ///
+    /// # Errors
+    /// Returns cancellation without changing the original reader.
+    pub fn with_exact_retrieval(&self, cx: &Cx) -> SearchResult<Self> {
+        Ok(Self {
+            authority: Arc::clone(&self.authority),
+            readers: self.readers.with_exact_retrieval(cx)?,
+        })
+    }
+
     /// The actual primary-tier retrieval mode of this handle.
     #[must_use]
-    pub const fn retrieval_mode(&self) -> NativeRetrievalMode {
-        match self.readers.retrieval {
-            NativeBuildRetrieval::Exact => NativeRetrievalMode::Exact {
-                reason: super::NativeExactReason::Requested,
-            },
-            NativeBuildRetrieval::Hnsw { .. } => NativeRetrievalMode::Ann,
-        }
+    pub fn retrieval_mode(&self) -> NativeRetrievalMode {
+        self.readers.vector.retrieval_mode()
     }
 
     /// The authenticated primary-tier construction/search policy.
@@ -2416,6 +2435,29 @@ fn same_anchor_security_identity(
 }
 
 impl CompositeReaders {
+    fn with_exact_retrieval(&self, cx: &Cx) -> SearchResult<Self> {
+        checkpoint(cx, "native_ann.generation.exact_view")?;
+        let vector = Arc::new(NativeAnnIndex::exact(cx, Arc::clone(&self.vector.owner))?);
+        let quality = self
+            .quality
+            .as_ref()
+            .map(|index| NativeAnnIndex::exact(cx, Arc::clone(&index.owner)).map(Arc::new))
+            .transpose()?;
+        let readers = Self {
+            vector,
+            quality,
+            lexical: self.lexical.clone(),
+            metadata: self.metadata.clone(),
+            tier: self.tier,
+            retrieval: self.retrieval,
+            quality_retrieval: self.quality_retrieval,
+            components: self.components.clone(),
+            topology: self.topology,
+        };
+        checkpoint(cx, "native_ann.generation.exact_view_ready")?;
+        Ok(readers)
+    }
+
     const fn topology(&self) -> NativeGenerationTopology {
         self.topology
     }
