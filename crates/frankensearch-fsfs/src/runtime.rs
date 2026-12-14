@@ -3376,25 +3376,27 @@ const FSFS_VECTOR_GENERATION_FILES: [(&str, &str); 2] = [
 /// Every writer handle on the file must be dropped first: the protector takes
 /// the reader side of the FSVI map lock.
 fn protect_vector_generations(index_root: &Path, reason: &str) -> Vec<String> {
-    protect_vector_generations_except(index_root, reason, &[])
+    let protector = match fsfs_fsvi_protector() {
+        Ok(protector) => protector,
+        Err(error) => return vector_protector_unavailable(reason, &error),
+    };
+    protect_vector_generations_except(index_root, reason, &[], &protector)
+}
+
+fn vector_protector_unavailable(reason: &str, error: &SearchError) -> Vec<String> {
+    warn!(error = %error, reason, "RaptorQ protector unavailable; vector generations left unprotected");
+    vec!["vector.durability.protector_unavailable".to_owned()]
 }
 
 /// Skip only tiers whose candidate bytes and copied repair symbols were
-/// authenticated by the retained-generation build guard.
+/// authenticated and matched to one another by the retained-generation guard.
 fn protect_vector_generations_except(
     index_root: &Path,
     reason: &str,
     authenticated_tiers: &[&str],
+    protector: &FsviProtector,
 ) -> Vec<String> {
     let mut reason_codes = Vec::new();
-    let protector = match fsfs_fsvi_protector() {
-        Ok(protector) => protector,
-        Err(error) => {
-            warn!(error = %error, reason, "RaptorQ protector unavailable; vector generations left unprotected");
-            reason_codes.push("vector.durability.protector_unavailable".to_owned());
-            return reason_codes;
-        }
-    };
     for (tier, rel) in FSFS_VECTOR_GENERATION_FILES {
         if authenticated_tiers.contains(&rel) {
             continue;

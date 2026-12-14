@@ -1052,7 +1052,12 @@ impl FsfsRuntime {
             .map(|_| self.retire_superseded_generations(cx, root));
         if self.cli_input.format == OutputFormat::Table {
             let (Some(generation), Some(retention)) = (&generation, &retention) else {
-                writeln!(writer, "{}", Self::lexical_only_compact_report().0)?;
+                let summary = if payload["already_compacted"] == true {
+                    "Retained the current generation because all vector tiers are already compacted and protected"
+                } else {
+                    Self::lexical_only_compact_report().0
+                };
+                writeln!(writer, "{summary}")?;
                 return writer.flush().map_err(SearchError::Io);
             };
             writeln!(

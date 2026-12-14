@@ -1457,15 +1457,53 @@ impl<'a> ReprotectingBuild<'a> {
         sentinel: &mut super::IndexSentinel,
     ) -> SearchResult<GenerationBuild> {
         retained_search_checkpoint(cx)?;
-        // Unchanged tiers already have authenticated repair symbols. Reuse
-        // those before invoking the encoder, rather than re-encoding the whole
-        // file after a no-op compaction or an unrelated membership change.
+        match super::fsfs_fsvi_protector() {
+            Ok(protector) => self.protect_with_protector(cx, reason, sentinel, &protector),
+            Err(error) => self.finish_protection(
+                cx,
+                sentinel,
+                super::vector_protector_unavailable(reason, &error),
+                None,
+            ),
+        }
+    }
+
+    pub(super) fn protect_with_protector(
+        self,
+        cx: &Cx,
+        reason: &str,
+        sentinel: &mut super::IndexSentinel,
+        protector: &super::FsviProtector,
+    ) -> SearchResult<GenerationBuild> {
+        retained_search_checkpoint(cx)?;
+        // Sealed bytes can faithfully contain stale or malformed symbols.
+        // Authenticate copies first, then prove their complete source witness
+        // against the actual candidate before granting an encoding exemption.
         // Rewritten tiers skip this pre-hash, avoiding an extra full read on
         // ordinary same-size updates. Hints are only a scheduling decision.
-        let reused = self.restore_missing_sidecars(cx, true)?;
-        let failures = super::protect_vector_generations_except(self.path(), reason, &reused);
+        let copied = self.restore_missing_sidecars(cx, true)?;
+        let reused = matching_copied_sidecars(cx, self.path(), reason, &copied, protector)?;
+        let failures =
+            super::protect_vector_generations_except(self.path(), reason, &reused, protector);
+        self.finish_protection(cx, sentinel, failures, Some(protector))
+    }
+
+    fn finish_protection(
+        self,
+        cx: &Cx,
+        sentinel: &mut super::IndexSentinel,
+        failures: Vec<String>,
+        protector: Option<&super::FsviProtector>,
+    ) -> SearchResult<GenerationBuild> {
         if !failures.is_empty() {
-            self.restore_missing_sidecars(cx, false)?;
+            if protector.is_some() {
+                self.restore_missing_sidecars(cx, false)?;
+            }
+            // A rejected copy can remain after an atomic encoding failure.
+            // Do not expose a build with known stale or malformed symbols.
+            // With no verifier, leave deferred symbols absent rather than
+            // copying a fallback that cannot be admitted.
+            self.validate_failed_sidecars(cx, &failures, protector)?;
             for code in failures {
                 if !sentinel.reason_codes.contains(&code) {
                     sentinel.reason_codes.push(code);
@@ -1476,9 +1514,54 @@ impl<'a> ReprotectingBuild<'a> {
         Ok(self.build)
     }
 
+    fn validate_failed_sidecars(
+        &self,
+        cx: &Cx,
+        failures: &[String],
+        protector: Option<&super::FsviProtector>,
+    ) -> SearchResult<()> {
+        let unavailable = failures
+            .iter()
+            .any(|code| code == "vector.durability.protector_unavailable");
+        let sealed = self.predecessor.sealed_artifacts()?;
+        for (tier, relative) in super::FSFS_VECTOR_GENERATION_FILES {
+            retained_search_checkpoint(cx)?;
+            if !unavailable
+                && !failures.contains(&format!("vector.durability.protect_failed.{tier}"))
+            {
+                continue;
+            }
+            let candidate = self.path().join(relative);
+            let sidecar = super::FsviProtector::sidecar_path(&candidate);
+            if !super::complete_cli::complete_entry_exists(&sidecar)? {
+                continue;
+            }
+            let protector = protector.ok_or_else(|| {
+                reuse_error(
+                    "cannot retain unverified repair symbols while the protector is unavailable",
+                )
+            })?;
+            validate_failed_tier_sidecar(
+                cx,
+                &candidate,
+                &self.predecessor.path().join(relative),
+                &sidecar,
+                sealed.get(relative),
+                protector,
+            )?;
+        }
+        if !self.store.is_selected(cx, &self.predecessor)? {
+            return Err(reuse_error(
+                "selected predecessor changed during repair-symbol fallback",
+            ));
+        }
+        Ok(())
+    }
+
     /// Protection is best effort. A no-op compaction can leave a tier intact.
     /// Only that exact sealed tier may inherit its original repair symbols:
     /// repairing a changed tier with old symbols could undo a deletion.
+    /// Returned tiers have authenticated copies, not yet source-match proofs.
     fn restore_missing_sidecars(
         &self,
         cx: &Cx,
@@ -1505,7 +1588,7 @@ impl<'a> ReprotectingBuild<'a> {
         let sealed = self.predecessor.sealed_artifacts()?;
         let mut restored = CopyStats::default();
         let mut batch = CopyBatch::new(&mut restored);
-        let mut reused = Vec::new();
+        let mut copied = Vec::new();
         for (relative, file, candidate_bytes) in candidates {
             retained_search_checkpoint(cx)?;
             let Some((bytes, digest)) = sealed.get(relative) else {
@@ -1526,7 +1609,7 @@ impl<'a> ReprotectingBuild<'a> {
                 continue;
             }
             batch.copy_file(cx, &self.predecessor.path().join(sidecar), &target)?;
-            reused.push(relative);
+            copied.push(relative);
             if let Some(parent) = target.parent() {
                 File::open(parent)?.sync_all()?;
             }
@@ -1536,8 +1619,84 @@ impl<'a> ReprotectingBuild<'a> {
             restored.confirm(cx, self.store, &self.predecessor, self.path())?;
         }
         retained_search_checkpoint(cx)?;
-        Ok(reused)
+        Ok(copied)
     }
+}
+
+/// Certify the source witness only after the caller has authenticated these
+/// exact copied sidecars against the selected generation's sealed inventory.
+/// Existing candidate sidecars outside `copied_tiers` never grant reuse.
+fn matching_copied_sidecars(
+    cx: &Cx,
+    index_root: &Path,
+    reason: &str,
+    copied_tiers: &[&'static str],
+    protector: &super::FsviProtector,
+) -> SearchResult<Vec<&'static str>> {
+    let mut reused = Vec::new();
+    for &relative in copied_tiers {
+        retained_search_checkpoint(cx)?;
+        let tier = index_root.join(relative);
+        let sidecar = super::FsviProtector::sidecar_path(&tier);
+        match protector.sidecar_matches_source(&tier, &sidecar) {
+            Ok(true) => reused.push(relative),
+            Ok(false) => {}
+            Err(error) => tracing::debug!(
+                path = %tier.display(),
+                error = %error,
+                reason,
+                "copied repair symbols could not be matched; regenerating protection"
+            ),
+        }
+    }
+    retained_search_checkpoint(cx)?;
+    Ok(reused)
+}
+
+/// Failed atomic protection can leave either an old copy or newly complete
+/// symbols whose final sync failed. A direct source match admits the latter.
+/// If a candidate writer lock prevents matching, only the exact sealed source
+/// may use its pinned predecessor as a surrogate; neither source may have
+/// changed, and the retained sidecar must still match that source.
+fn validate_failed_tier_sidecar(
+    cx: &Cx,
+    candidate: &Path,
+    predecessor: &Path,
+    sidecar: &Path,
+    sealed_source: Option<&(u64, String)>,
+    protector: &super::FsviProtector,
+) -> SearchResult<()> {
+    retained_search_checkpoint(cx)?;
+    if matches!(
+        protector.sidecar_matches_source(candidate, sidecar),
+        Ok(true)
+    ) {
+        return retained_search_checkpoint(cx);
+    }
+    let (bytes, digest) = sealed_source.ok_or_else(|| {
+        reuse_error("failed protection left repair symbols without a sealed source")
+    })?;
+    let mut buffer = vec![0; 64 * 1024];
+    for source in [candidate, predecessor] {
+        let file = open_regular(source)?;
+        if file.metadata()?.len() != *bytes {
+            return Err(reuse_error(
+                "failed protection left repair symbols for a changed vector source",
+            ));
+        }
+        let hash = stream_artifact(cx, &file, None, *bytes, &mut buffer)?;
+        if frankensearch_storage::ContentHasher::to_hex(&hash) != *digest {
+            return Err(reuse_error(
+                "failed protection left repair symbols for a changed vector source",
+            ));
+        }
+    }
+    if !protector.sidecar_matches_source(predecessor, sidecar)? {
+        return Err(reuse_error(
+            "failed protection left repair symbols that do not match the sealed vector source",
+        ));
+    }
+    retained_search_checkpoint(cx)
 }
 
 /// Must be called while the caller owns `store.begin()` and before opening any
@@ -4316,14 +4475,27 @@ mod generation_tests {
                 generation
             } else if operation == "compact" {
                 runtime.cli_input.command = CliCommand::Compact;
-                let (publication, _) = runtime
+                let store = CompleteGenerationStore::open(cx, &root).unwrap();
+                let predecessor = store.active(cx).unwrap().unwrap();
+                let allocations = fs::read_dir(root.join("generations")).unwrap().count();
+                let (publication, stats) = runtime
                     .compact_retained_generation(cx, &root)
                     .await
                     .unwrap();
-                let Some(GenerationPublication::Durable(generation)) = publication else {
-                    panic!("compaction must publish durably");
-                };
-                generation
+                match publication {
+                    Some(GenerationPublication::Durable(generation)) => generation,
+                    None => {
+                        assert_eq!(stats["already_compacted"], true);
+                        assert_eq!(store.active(cx).unwrap(), Some(predecessor.clone()));
+                        assert_eq!(
+                            fs::read_dir(root.join("generations")).unwrap().count(),
+                            allocations,
+                            "no-op compaction must not allocate a successor"
+                        );
+                        predecessor
+                    }
+                    Some(_) => panic!("compaction must publish durably"),
+                }
             } else if operation == "delete" {
                 runtime.cli_input.command = CliCommand::Delete;
                 runtime.cli_input.delete_ids = vec!["doc-0.md".to_owned()];
@@ -4393,13 +4565,18 @@ mod generation_tests {
                 let parent = tempfile::tempdir().unwrap();
                 let (_, source, _) = fixture(parent.path(), 2);
                 assert_index_calls(&run_counted(&cx, parent.path(), "index").await, 2, 2);
-                assert_index_calls(&run_counted(&cx, parent.path(), "index").await, 0, 0);
+                let unchanged = run_counted(&cx, parent.path(), "index").await;
+                assert_index_calls(&unchanged, 0, 0);
                 let compact = run_counted(&cx, parent.path(), "compact").await;
+                assert_eq!(compact["generation"], unchanged["generation"]);
                 assert_eq!(compact["fast_documents"], 0);
                 assert_eq!(compact["quality_documents"], 0);
                 assert_eq!(compact["fast_probes"], 0);
                 assert_eq!(compact["quality_probes"], 0);
-                assert_eq!(compact["checkpoint_present"], false);
+                assert_eq!(
+                    compact["checkpoint_present"],
+                    unchanged["checkpoint_present"]
+                );
                 assert_eq!(compact["receipt_present"], true);
                 assert_index_calls(&run_counted(&cx, parent.path(), "index").await, 0, 0);
                 fs::write(

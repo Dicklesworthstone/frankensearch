@@ -1475,9 +1475,9 @@ impl FsfsRuntime {
     /// readers keep their original files. A quality-only generation needs only
     /// its quality producer and reports that tier's counts at the top level,
     /// identified by `primary_tier: "quality"`. Two-tier output keeps its nested
-    /// quality statistics. The caller reports success only after checking the
-    /// publication outcome. A lexical-only selection has nothing to compact
-    /// and returns no publication.
+    /// quality statistics. A fully compacted, protected selection is retained
+    /// without allocating a successor. The caller checks the publication
+    /// outcome whenever maintenance does require a new generation.
     #[allow(clippy::future_not_send)]
     pub(crate) async fn compact_retained_generation(
         &self,
@@ -1493,10 +1493,11 @@ impl FsfsRuntime {
         validate_retained_catalog_path(&self.config.storage.db_path)?;
         let store = CompleteGenerationStore::open(cx, store_root)?
             .with_admission_digest_receipts(self.config.storage.generation_digest_receipts);
+        let admission = store.admit_build(cx)?;
         // A lexical-only generation (built without semantic loaders) has no
         // vector tier to compact, and its keyword index merges itself: as on
         // the legacy layout there is nothing to do, so nothing is published.
-        let active = store.active(cx)?.ok_or_else(|| {
+        let active = admission.predecessor().cloned().ok_or_else(|| {
             complete_cli::complete_cli_error(
                 "selection",
                 "no complete generation has been published",
@@ -1506,14 +1507,75 @@ impl FsfsRuntime {
         if candidate_mode == SearchExecutionMode::LexicalOnly {
             return Ok((None, Self::lexical_only_compact_report().1));
         }
+        let membership = retained_reuse::MutationMembership::read(&active)?.ok_or_else(|| {
+            complete_cli::complete_cli_error(
+                "compact_membership",
+                "selected membership manifests disagree",
+            )
+        })?;
+        if let Some(mut payload) =
+            Self::retained_compaction_noop(cx, active.path(), candidate_mode)?
+        {
+            // Preserve the reader admission a successor would receive without
+            // loading a producer or opening a writer on this sealed generation.
+            if candidate_mode != SearchExecutionMode::QualityOnly {
+                let sentinel = Self::read_index_sentinel(active.path())?.ok_or_else(|| {
+                    complete_cli::complete_cli_error(
+                        "compact_membership",
+                        "selected generation has no completion sentinel",
+                    )
+                })?;
+                let index =
+                    VectorIndex::open_read_only(&active.path().join(FSFS_VECTOR_INDEX_FILE))?;
+                semantic_windows::validate_mapping(
+                    Some(&sentinel),
+                    Some(&membership.entries),
+                    &index.live_doc_ids()?,
+                )?;
+            }
+            let lexical = Self::resolve_lexical_engine(active.path())?;
+            if lexical.engine() == Some(BlueGreenEngine::Tantivy) {
+                return Err(complete_cli::complete_cli_error(
+                    "compact_lexical",
+                    "complete-generation mutations require a Quill or vector-only bundle; rebuild the legacy lexical generation first",
+                ));
+            }
+            if let (Some(BlueGreenEngine::Quill), Some(path)) =
+                (lexical.engine(), lexical.engine_dir())
+            {
+                let reader =
+                    Box::pin(QuillSearchIndex::open(cx, path, QuillConfig::default())).await?;
+                drop(reader);
+            }
+            retained_search_checkpoint(cx)?;
+            if !store.is_selected(cx, &active)? {
+                return Err(complete_cli::complete_cli_error(
+                    "compact_selection",
+                    "selected predecessor changed during compaction admission",
+                ));
+            }
+            payload["already_compacted"] = serde_json::json!(true);
+            payload["generation_id"] = serde_json::json!(active.id());
+            payload["generation_path"] = serde_json::json!(active.path());
+            payload["store_root"] = serde_json::json!(store_root);
+            payload["manifest_sha256"] = serde_json::json!(active.manifest_sha256());
+            payload["generation_complete"] = serde_json::json!(true);
+            return Ok((None, payload));
+        }
         self.admit_storage_write(cx, store_root, "retained_compact.start")?;
-        let build = store.begin(cx)?;
+        let build = admission.allocate(cx, false)?;
         let mut input = self.cli_input.clone();
         input.index_dir = Some(build.path().to_path_buf());
         input.daemon = false;
         input.daemon_socket = None;
         let candidate = self.clone().with_cli_input(input);
-        let build = retained_reuse::ReprotectingBuild::copy(cx, &candidate, &store, build, None)?;
+        let build = retained_reuse::ReprotectingBuild::copy(
+            cx,
+            &candidate,
+            &store,
+            build,
+            Some(&membership),
+        )?;
         if build.predecessor() != &active {
             return Err(complete_cli::complete_cli_error(
                 "compact_selection",
@@ -1590,6 +1652,65 @@ impl FsfsRuntime {
             Self::validate_search_generation_at_root(path, candidate_mode)
         })?;
         Ok((Some(publication), payload))
+    }
+
+    /// Prove that maintenance would leave every tier unchanged while the
+    /// caller holds the store's publication lease. Missing or stale protection
+    /// still requires a successor, even if there are no rows to compact.
+    fn retained_compaction_noop(
+        cx: &Cx,
+        root: &Path,
+        mode: SearchExecutionMode,
+    ) -> SearchResult<Option<serde_json::Value>> {
+        let Ok(protector) = fsfs_fsvi_protector() else {
+            return Ok(None);
+        };
+        let mut payload = serde_json::Value::Null;
+        for (tier, relative) in FSFS_VECTOR_GENERATION_FILES {
+            retained_search_checkpoint(cx)?;
+            let path = root.join(relative);
+            if !complete_cli::complete_entry_exists(&path)? {
+                continue;
+            }
+            // A stale or empty WAL can require writer-side cleanup even when
+            // a reader sees no pending rows. Keep that on the ordinary path.
+            if complete_cli::complete_entry_exists(&frankensearch_index::wal_path_for(&path))? {
+                return Ok(None);
+            }
+            let index = VectorIndex::open_read_only(&path)?;
+            if index.wal_record_count() != 0 || index.tombstone_count() != 0 {
+                return Ok(None);
+            }
+            let records = index.record_count();
+            // Trailer failures mean that protection needs regeneration. This
+            // probe never attempts recovery or changes the selected artifacts.
+            if !matches!(
+                protector.sidecar_matches_source(&path, &FsviProtector::sidecar_path(&path)),
+                Ok(true)
+            ) {
+                return Ok(None);
+            }
+            retained_search_checkpoint(cx)?;
+            let stats = serde_json::json!({
+                "main_records_before": records,
+                "wal_records_merged": 0,
+                "total_records_after": records,
+                "tombstones_removed": 0,
+                "compaction_elapsed_ms": 0.0,
+                "vacuum_elapsed_ms": 0.0,
+            });
+            if tier == "fast" || mode == SearchExecutionMode::QualityOnly {
+                payload = stats;
+                if mode == SearchExecutionMode::QualityOnly {
+                    payload["primary_tier"] = serde_json::json!("quality");
+                }
+            } else {
+                payload["quality"] = stats;
+            }
+        }
+        // The topology admission normally ensures a vector tier is present.
+        // Refuse the optimization if that invariant changed during the probe.
+        Ok((!payload.is_null()).then_some(payload))
     }
 }
 
@@ -3349,7 +3470,7 @@ mod retained_delete_tests {
     }
 
     #[test]
-    fn mutation_reuses_unchanged_symbols_without_encoding_under_a_writer_lock() {
+    fn mutation_restores_unchanged_symbols_when_writer_locks_prevent_protection() {
         run_test_with_cx(|cx| async move {
             let parent = tempfile::tempdir().unwrap();
             let (runtime, _, root, predecessor) = fixture(&cx, parent.path(), false).await;
@@ -3390,8 +3511,9 @@ mod retained_delete_tests {
             let mut changed = fs::read(&quality).unwrap();
             changed[0] ^= 1;
             fs::write(&quality, changed).unwrap();
-            // Encoding either tier would fail on its real nonblocking map
-            // lock. Only the changed tier needs the encoder now.
+            // Matching and encoding both require the reader map lock. A
+            // writer therefore denies the successful reuse proof as well as
+            // encoding; only the unchanged tier can retain fallback symbols.
             let writers = [&fast, &quality].map(|path| {
                 let file = fs::OpenOptions::new()
                     .read(true)
@@ -3406,16 +3528,13 @@ mod retained_delete_tests {
                 .unwrap();
             let _build = build.protect(&cx, "test", &mut sentinel).unwrap();
             drop(writers);
-            assert!(
-                !sentinel
-                    .reason_codes
-                    .contains(&"vector.durability.protect_failed.fast".to_owned())
-            );
-            assert!(
-                sentinel
-                    .reason_codes
-                    .contains(&"vector.durability.protect_failed.quality".to_owned())
-            );
+            for (tier, _) in FSFS_VECTOR_GENERATION_FILES {
+                assert!(
+                    sentinel
+                        .reason_codes
+                        .contains(&format!("vector.durability.protect_failed.{tier}"))
+                );
+            }
             assert_eq!(
                 fsfs_fsvi_protector().unwrap().verify(&fast).unwrap(),
                 FsviVerifyResult::Intact
@@ -3427,6 +3546,195 @@ mod retained_delete_tests {
                 before[&fast_sidecar]
             );
             assert_eq!(file_bytes(predecessor.path()), before);
+        });
+    }
+
+    #[test]
+    fn mutation_skips_encoding_only_for_authenticated_matching_sidecar_copies() {
+        run_test_with_cx(|cx| async move {
+            for already_present in [false, true] {
+                let parent = tempfile::tempdir().unwrap();
+                let (runtime, _, root, predecessor) = fixture(&cx, parent.path(), false).await;
+                let before = file_bytes(predecessor.path());
+                let store = CompleteGenerationStore::open(&cx, &root).unwrap();
+                let build = retained_reuse::ReprotectingBuild::copy(
+                    &cx,
+                    &runtime,
+                    &store,
+                    store.begin(&cx).unwrap(),
+                    None,
+                )
+                .unwrap();
+                let mut total_bytes = 0;
+                for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
+                    let source = build.path().join(relative);
+                    total_bytes += fs::metadata(&source).unwrap().len();
+                    let sidecar = FsviProtector::sidecar_path(Path::new(relative));
+                    assert!(!build.path().join(&sidecar).exists());
+                    if already_present {
+                        // Even a valid pre-existing file is outside the
+                        // authenticated copy result and cannot grant reuse.
+                        fs::write(build.path().join(&sidecar), &before[&sidecar]).unwrap();
+                    }
+                }
+                let mut sentinel = FsfsRuntime::read_index_sentinel(build.path())
+                    .unwrap()
+                    .unwrap();
+                let protector = fsfs_fsvi_protector().unwrap();
+                let metrics_before = protector.metrics_snapshot();
+                let build = build
+                    .protect_with_protector(&cx, "test", &mut sentinel, &protector)
+                    .unwrap();
+                let metrics_after = protector.metrics_snapshot();
+                assert_eq!(
+                    metrics_after.encode_ops - metrics_before.encode_ops,
+                    if already_present { 2 } else { 0 }
+                );
+                assert_eq!(
+                    metrics_after.encoded_bytes_total - metrics_before.encoded_bytes_total,
+                    if already_present { total_bytes } else { 0 }
+                );
+                assert_eq!(metrics_after.decode_ops, metrics_before.decode_ops);
+                for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
+                    let path = build.path().join(relative);
+                    assert_eq!(protector.verify(&path).unwrap(), FsviVerifyResult::Intact);
+                    assert_eq!(fs::read(&path).unwrap(), before[Path::new(relative)]);
+                    if !already_present {
+                        let sidecar = FsviProtector::sidecar_path(Path::new(relative));
+                        assert_eq!(
+                            fs::read(build.path().join(&sidecar)).unwrap(),
+                            before[&sidecar]
+                        );
+                    }
+                }
+                assert!(
+                    !sentinel
+                        .reason_codes
+                        .iter()
+                        .any(|code| code.starts_with("vector.durability.protect_failed."))
+                );
+                assert_eq!(file_bytes(predecessor.path()), before);
+                assert_eq!(store.active(&cx).unwrap(), Some(predecessor));
+            }
+        });
+    }
+
+    #[test]
+    fn mutation_regenerates_invalid_sealed_symbols_or_refuses_failed_protection() {
+        run_test_with_cx(|cx| async move {
+            for (defect, lock_encoder) in [
+                ("stale", false),
+                ("malformed", false),
+                ("missing_source_hash", false),
+                ("stale", true),
+                ("malformed", true),
+                ("missing_source_hash", true),
+            ] {
+                let parent = tempfile::tempdir().unwrap();
+                let (runtime, _, root, _) = fixture(&cx, parent.path(), false).await;
+                let store = CompleteGenerationStore::open(&cx, &root).unwrap();
+                let predecessor = store.begin(&cx).unwrap();
+                retained_reuse::copy_selected_generation(&cx, &runtime, &store, predecessor.path())
+                    .unwrap();
+                let fast = predecessor.path().join(FSFS_VECTOR_INDEX_FILE);
+                let sidecar = FsviProtector::sidecar_path(&fast);
+                let mut symbols = fs::read(&sidecar).unwrap();
+                match defect {
+                    "stale" => {
+                        symbols = fs::read(FsviProtector::sidecar_path(
+                            &predecessor.path().join(FSFS_VECTOR_QUALITY_INDEX_FILE),
+                        ))
+                        .unwrap();
+                    }
+                    "malformed" => *symbols.last_mut().unwrap() ^= 1,
+                    _ => {
+                        let (mut header, repair_symbols) =
+                            frankensearch_durability::deserialize_repair_trailer(&symbols).unwrap();
+                        // Legacy CRC-only witnesses cannot authorize reuse,
+                        // even when the trailer and current source are valid.
+                        header.source_xxh3 = 0;
+                        symbols = frankensearch_durability::serialize_repair_trailer(
+                            &header,
+                            &repair_symbols,
+                        )
+                        .unwrap();
+                    }
+                }
+                fs::write(&sidecar, symbols).unwrap();
+                // Authenticate the defective symbols faithfully, so rejection
+                // must come from matching the copied symbols to their source.
+                let GenerationPublication::Durable(predecessor) = predecessor
+                    .publish(&cx, |_, path| {
+                        FsfsRuntime::validate_search_generation_at_root(
+                            path,
+                            SearchExecutionMode::Full,
+                        )
+                    })
+                    .unwrap()
+                else {
+                    panic!("repair-symbol fixture must publish durably");
+                };
+                let before = file_bytes(predecessor.path());
+                let build = retained_reuse::ReprotectingBuild::copy(
+                    &cx,
+                    &runtime,
+                    &store,
+                    store.begin(&cx).unwrap(),
+                    None,
+                )
+                .unwrap();
+                let mut sentinel = FsfsRuntime::read_index_sentinel(build.path())
+                    .unwrap()
+                    .unwrap();
+                let protector = fsfs_fsvi_protector().unwrap();
+                let metrics_before = protector.metrics_snapshot();
+                let writer = lock_encoder.then(|| {
+                    let file = fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(build.path().join(FSFS_VECTOR_INDEX_FILE))
+                        .unwrap();
+                    file.try_lock().unwrap();
+                    file
+                });
+                let result = build.protect_with_protector(&cx, "test", &mut sentinel, &protector);
+                let metrics_after = protector.metrics_snapshot();
+                if lock_encoder {
+                    assert!(
+                        result.is_err(),
+                        "failed regeneration must not expose a build containing {defect} symbols"
+                    );
+                    assert_eq!(metrics_after.encode_ops, metrics_before.encode_ops);
+                    assert_eq!(metrics_after.decode_ops, metrics_before.decode_ops);
+                    assert_eq!(file_bytes(predecessor.path()), before);
+                    assert_eq!(store.active(&cx).unwrap(), Some(predecessor));
+                    drop(writer);
+                    continue;
+                }
+                let build = result.unwrap();
+                assert_eq!(metrics_after.encode_ops - metrics_before.encode_ops, 1);
+                assert_eq!(
+                    metrics_after.encoded_bytes_total - metrics_before.encoded_bytes_total,
+                    fs::metadata(build.path().join(FSFS_VECTOR_INDEX_FILE))
+                        .unwrap()
+                        .len(),
+                    "only the fast tier with {defect} symbols needs encoding"
+                );
+                assert_eq!(metrics_after.decode_ops, metrics_before.decode_ops);
+                for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
+                    let path = build.path().join(relative);
+                    assert_eq!(protector.verify(&path).unwrap(), FsviVerifyResult::Intact);
+                    assert_eq!(fs::read(&path).unwrap(), before[Path::new(relative)]);
+                }
+                assert!(
+                    !sentinel
+                        .reason_codes
+                        .iter()
+                        .any(|code| code.starts_with("vector.durability.protect_failed."))
+                );
+                assert_eq!(file_bytes(predecessor.path()), before);
+                assert_eq!(store.active(&cx).unwrap(), Some(predecessor));
+            }
         });
     }
 
@@ -3466,7 +3774,19 @@ mod retained_delete_tests {
             let mut sentinel = FsfsRuntime::read_index_sentinel(build.path())
                 .unwrap()
                 .unwrap();
-            let build = build.protect(&cx, "test", &mut sentinel).unwrap();
+            let protector = fsfs_fsvi_protector().unwrap();
+            let metrics_before = protector.metrics_snapshot();
+            let build = build
+                .protect_with_protector(&cx, "test", &mut sentinel, &protector)
+                .unwrap();
+            let metrics_after = protector.metrics_snapshot();
+            assert_eq!(metrics_after.encode_ops - metrics_before.encode_ops, 1);
+            assert_eq!(
+                metrics_after.encoded_bytes_total - metrics_before.encoded_bytes_total,
+                original_length,
+                "only the changed quality tier reaches the production encoder"
+            );
+            assert_eq!(metrics_after.decode_ops, metrics_before.decode_ops);
             for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
                 assert_eq!(
                     fsfs_fsvi_protector()
@@ -4042,6 +4362,346 @@ mod retained_delete_tests {
                     .unwrap();
                 assert!(publication.is_none());
                 assert_eq!(deleted, 0, "stale manifest entries are not live documents");
+            }
+        });
+    }
+
+    #[test]
+    fn retained_compact_noop_refuses_sealed_inconsistent_window_coverage() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let (runtime, _, root, original) =
+                fixture_with_quality_windows(&cx, parent.path(), false, None, 4).await;
+            let original_bytes = file_bytes(original.path());
+            assert!(
+                runtime
+                    .compact_retained_generation(&cx, &root)
+                    .await
+                    .unwrap()
+                    .0
+                    .is_none(),
+                "valid windowed generations still qualify for reuse"
+            );
+            let store = CompleteGenerationStore::open(&cx, &root).unwrap();
+            let build = store.begin(&cx).unwrap();
+            retained_reuse::copy_selected_generation(&cx, &runtime, &store, build.path()).unwrap();
+            let mut manifests = FsfsRuntime::read_matching_manifest_generation(build.path())
+                .unwrap()
+                .unwrap()
+                .into_values()
+                .collect::<Vec<_>>();
+            let renamed = manifests
+                .iter_mut()
+                .find(|entry| entry.file_key == "alpha.md")
+                .unwrap();
+            "missing-alpha.md".clone_into(&mut renamed.file_key);
+            manifests.sort_by(|left, right| left.file_key.cmp(&right.file_key));
+            let layout = FsfsRuntime::resolve_lexical_engine(build.path()).unwrap();
+            let lexical_manifest = if layout.lexical_root() == build.path() {
+                layout
+                    .engine_dir()
+                    .unwrap()
+                    .join(FSFS_INDEX_MANIFEST_FILE_NAME)
+            } else {
+                build.path().join(FSFS_LEXICAL_MANIFEST_FILE)
+            };
+            runtime
+                .write_index_artifacts(build.path(), &lexical_manifest, &manifests)
+                .unwrap();
+            let mut sentinel = FsfsRuntime::read_index_sentinel(build.path())
+                .unwrap()
+                .unwrap();
+            sentinel.source_hash_hex = index_source_hash_hex(&manifests);
+            runtime
+                .write_index_sentinel(build.path(), &sentinel)
+                .unwrap();
+            // Both membership files and their sentinel agree, while the
+            // unchanged FSVI still contains alpha.md's original window rows.
+            let publication = build
+                .publish(&cx, |_, path| {
+                    FsfsRuntime::validate_search_generation_at_root(path, SearchExecutionMode::Full)
+                })
+                .unwrap();
+            let GenerationPublication::Durable(predecessor) = publication else {
+                panic!("window coverage fixture must publish durably");
+            };
+            let before = file_bytes(predecessor.path());
+            let allocations = fs::read_dir(root.join("generations")).unwrap().count();
+            assert!(
+                FsfsRuntime::retained_compaction_noop(
+                    &cx,
+                    predecessor.path(),
+                    SearchExecutionMode::Full,
+                )
+                .unwrap()
+                .is_some(),
+                "vector bytes and protection alone cannot admit window coverage"
+            );
+            let error = runtime
+                .compact_retained_generation(&cx, &root)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                SearchError::InvalidConfig { field, reason, .. }
+                    if field == "index.fast_windows" && reason.contains("declared fast windows")
+            ));
+            assert_eq!(file_bytes(predecessor.path()), before);
+            assert_eq!(file_bytes(original.path()), original_bytes);
+            assert_eq!(store.active(&cx).unwrap(), Some(predecessor));
+            assert_eq!(
+                fs::read_dir(root.join("generations")).unwrap().count(),
+                allocations
+            );
+        });
+    }
+
+    #[test]
+    fn retained_compact_noop_refuses_sealed_unreadable_lexical_engine() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let (runtime, _, root, original) = fixture(&cx, parent.path(), false).await;
+            let original_bytes = file_bytes(original.path());
+            let store = CompleteGenerationStore::open(&cx, &root).unwrap();
+            let build = store.begin(&cx).unwrap();
+            retained_reuse::copy_selected_generation(&cx, &runtime, &store, build.path()).unwrap();
+            let lexical = FsfsRuntime::resolve_lexical_engine(build.path())
+                .unwrap()
+                .engine_dir()
+                .unwrap();
+            for name in ["MANIFEST", "MANIFEST.prev"] {
+                let path = lexical.join(name);
+                if path.exists() {
+                    fs::write(path, b"invalid lexical manifest").unwrap();
+                }
+            }
+            let publication = build
+                .publish(&cx, |_, path| {
+                    FsfsRuntime::validate_search_generation_at_root(path, SearchExecutionMode::Full)
+                })
+                .unwrap();
+            let GenerationPublication::Durable(predecessor) = publication else {
+                panic!("lexical admission fixture must publish durably");
+            };
+            let before = file_bytes(predecessor.path());
+            let allocations = fs::read_dir(root.join("generations")).unwrap().count();
+            assert!(
+                FsfsRuntime::retained_compaction_noop(
+                    &cx,
+                    predecessor.path(),
+                    SearchExecutionMode::Full,
+                )
+                .unwrap()
+                .is_some()
+            );
+            assert!(
+                runtime
+                    .compact_retained_generation(&cx, &root)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(file_bytes(predecessor.path()), before);
+            assert_eq!(file_bytes(original.path()), original_bytes);
+            assert_eq!(store.active(&cx).unwrap(), Some(predecessor));
+            assert_eq!(
+                fs::read_dir(root.join("generations")).unwrap().count(),
+                allocations
+            );
+        });
+    }
+
+    #[test]
+    fn retained_compact_keeps_healthy_generation_without_allocating_under_pressure() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let (mut runtime, _, root, predecessor) = fixture(&cx, parent.path(), false).await;
+            let before = file_bytes(predecessor.path());
+            let allocations = fs::read_dir(root.join("generations")).unwrap().count();
+            let store = CompleteGenerationStore::open(&cx, &root).unwrap();
+            let mut old = runtime.open_retained_search(&cx, &root).await.unwrap();
+            let old_hits = old.search(&cx, "sharedtoken", 10).await.unwrap();
+            // A healthy no-op needs no candidate space, including when actual
+            // writes would be refused by either disk admission condition.
+            runtime.config.storage.disk_budget_bytes = Some(1);
+            for emergency in [false, true] {
+                runtime.config.storage.storage_pressure_emergency = emergency;
+                let (publication, stats) = runtime
+                    .compact_retained_generation(&cx, &root)
+                    .await
+                    .unwrap();
+                assert!(publication.is_none());
+                assert_eq!(stats["already_compacted"], true);
+                assert_eq!(stats["generation_id"], predecessor.id());
+                assert_eq!(stats["manifest_sha256"], predecessor.manifest_sha256());
+                for tier in [&stats, &stats["quality"]] {
+                    assert_eq!(tier["main_records_before"], 3);
+                    assert_eq!(tier["total_records_after"], 3);
+                    assert_eq!(tier["wal_records_merged"], 0);
+                    assert_eq!(tier["tombstones_removed"], 0);
+                    assert_eq!(tier["compaction_elapsed_ms"], 0.0);
+                    assert_eq!(tier["vacuum_elapsed_ms"], 0.0);
+                }
+                assert_eq!(store.active(&cx).unwrap(), Some(predecessor.clone()));
+                assert_eq!(file_bytes(predecessor.path()), before);
+                assert_eq!(
+                    fs::read_dir(root.join("generations")).unwrap().count(),
+                    allocations
+                );
+            }
+            cx.set_cancel_requested(true);
+            let cancelled = runtime.compact_retained_generation(&cx, &root).await;
+            cx.set_cancel_requested(false);
+            assert!(matches!(cancelled, Err(SearchError::Cancelled { .. })));
+            assert_eq!(store.active(&cx).unwrap(), Some(predecessor.clone()));
+            assert_eq!(file_bytes(predecessor.path()), before);
+            assert_eq!(
+                fs::read_dir(root.join("generations")).unwrap().count(),
+                allocations
+            );
+            let new_hits = old.search(&cx, "sharedtoken", 10).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(&new_hits[0].hits).unwrap(),
+                serde_json::to_value(&old_hits[0].hits).unwrap()
+            );
+        });
+    }
+
+    #[test]
+    fn retained_compact_noop_probe_checks_every_tier_and_pending_work() {
+        run_test_with_cx(|cx| async move {
+            for mode in [
+                SearchExecutionMode::FastOnly,
+                SearchExecutionMode::QualityOnly,
+                SearchExecutionMode::Full,
+            ] {
+                for work in ["none", "wal", "tombstone", "empty_wal"] {
+                    let parent = tempfile::tempdir().unwrap();
+                    let root = parent.path();
+                    fs::create_dir(root.join("vector")).unwrap();
+                    for (tier, relative) in FSFS_VECTOR_GENERATION_FILES {
+                        if (mode == SearchExecutionMode::FastOnly && tier == "quality")
+                            || (mode == SearchExecutionMode::QualityOnly && tier == "fast")
+                        {
+                            continue;
+                        }
+                        let path = root.join(relative);
+                        let mut writer = VectorIndex::create(&path, "compact-probe", 3).unwrap();
+                        writer.write_record("doc", &[1.0, 0.0, 0.0]).unwrap();
+                        writer.finish().unwrap();
+                    }
+                    // In full mode leave fast untouched to prove quality-only
+                    // work cannot be hidden by an already compacted fast tier.
+                    let work_path = root.join(if mode == SearchExecutionMode::FastOnly {
+                        FSFS_VECTOR_INDEX_FILE
+                    } else {
+                        FSFS_VECTOR_QUALITY_INDEX_FILE
+                    });
+                    match work {
+                        "wal" => {
+                            let mut writer =
+                                FsfsRuntime::open_vector_index_for_mutation(&work_path).unwrap();
+                            writer.append("doc", &[0.0, 1.0, 0.0]).unwrap();
+                        }
+                        "tombstone" => {
+                            let mut writer =
+                                FsfsRuntime::open_vector_index_for_mutation(&work_path).unwrap();
+                            assert!(writer.soft_delete("doc").unwrap());
+                        }
+                        "empty_wal" => {
+                            fs::write(frankensearch_index::wal_path_for(&work_path), []).unwrap();
+                        }
+                        _ => {}
+                    }
+                    assert!(
+                        protect_vector_generations(root, "compaction probe fixture").is_empty()
+                    );
+                    let before = file_bytes(root);
+                    let probe = FsfsRuntime::retained_compaction_noop(&cx, root, mode).unwrap();
+                    if work == "none" {
+                        let stats = probe.expect("healthy tiers need no successor");
+                        assert_eq!(stats["total_records_after"], 1);
+                        assert_eq!(stats["wal_records_merged"], 0);
+                        assert_eq!(stats["tombstones_removed"], 0);
+                        if mode == SearchExecutionMode::QualityOnly {
+                            assert_eq!(stats["primary_tier"], "quality");
+                        } else if mode == SearchExecutionMode::Full {
+                            assert_eq!(stats["quality"]["total_records_after"], 1);
+                        }
+                    } else {
+                        assert!(probe.is_none(), "{mode:?} must perform {work}");
+                    }
+                    assert_eq!(file_bytes(root), before, "the probe must be read-only");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn retained_compact_regenerates_missing_stale_and_malformed_protection() {
+        run_test_with_cx(|cx| async move {
+            for damage in ["missing", "stale", "malformed"] {
+                let parent = tempfile::tempdir().unwrap();
+                let (runtime, _, root, original) = fixture(&cx, parent.path(), false).await;
+                let original_bytes = file_bytes(original.path());
+                let store = CompleteGenerationStore::open(&cx, &root).unwrap();
+                let build = store.begin(&cx).unwrap();
+                retained_reuse::copy_selected_generation(&cx, &runtime, &store, build.path())
+                    .unwrap();
+                let sidecar =
+                    FsviProtector::sidecar_path(&build.path().join(FSFS_VECTOR_INDEX_FILE));
+                fs::rename(&sidecar, parent.path().join("saved-fast.fec")).unwrap();
+                match damage {
+                    "stale" => {
+                        let quality = FsviProtector::sidecar_path(
+                            &build.path().join(FSFS_VECTOR_QUALITY_INDEX_FILE),
+                        );
+                        fs::write(&sidecar, fs::read(quality).unwrap()).unwrap();
+                    }
+                    "malformed" => fs::write(&sidecar, b"invalid repair trailer").unwrap(),
+                    _ => {}
+                }
+                // Seal the defective sidecar state faithfully. Admission must
+                // succeed so the no-op proof, not inventory corruption, is
+                // what decides that protection needs to be regenerated.
+                let publication = build
+                    .publish(&cx, |_, path| {
+                        FsfsRuntime::validate_search_generation_at_root(
+                            path,
+                            SearchExecutionMode::Full,
+                        )
+                    })
+                    .unwrap();
+                let GenerationPublication::Durable(predecessor) = publication else {
+                    panic!("repair fixture publication must be durable");
+                };
+                let before = file_bytes(predecessor.path());
+                let (publication, stats) = runtime
+                    .compact_retained_generation(&cx, &root)
+                    .await
+                    .unwrap();
+                let Some(GenerationPublication::Durable(next)) = publication else {
+                    panic!("{damage} protection must be regenerated in a successor");
+                };
+                assert_ne!(next.id(), predecessor.id());
+                assert_eq!(stats["wal_records_merged"], 0);
+                assert_eq!(stats["quality"]["wal_records_merged"], 0);
+                assert_eq!(stats["tombstones_removed"], 0);
+                for (_, relative) in FSFS_VECTOR_GENERATION_FILES {
+                    assert_eq!(
+                        live_ids(next.path(), relative),
+                        live_ids(predecessor.path(), relative)
+                    );
+                    assert_eq!(
+                        fsfs_fsvi_protector()
+                            .unwrap()
+                            .verify(&next.path().join(relative))
+                            .unwrap(),
+                        FsviVerifyResult::Intact
+                    );
+                }
+                assert_eq!(file_bytes(predecessor.path()), before);
+                assert_eq!(file_bytes(original.path()), original_bytes);
+                assert_eq!(store.active(&cx).unwrap(), Some(next));
             }
         });
     }

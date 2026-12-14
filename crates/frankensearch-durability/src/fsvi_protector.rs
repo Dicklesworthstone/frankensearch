@@ -22,7 +22,9 @@ use tracing::{info, warn};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::config::DurabilityConfig;
-use crate::file_protector::{FileProtector, FileRecoveryOutcome, publish_durable};
+use crate::file_protector::{
+    FileProtector, FileRecoveryOutcome, FileSourceWitness, publish_durable,
+};
 use crate::metrics::DurabilityMetrics;
 use crate::repair_trailer::deserialize_repair_trailer;
 
@@ -308,6 +310,76 @@ impl FsviProtector {
             source_hash,
             encode_time,
         })
+    }
+
+    /// Check whether a sidecar describes the complete current source bytes.
+    ///
+    /// The sidecar may belong to another generation. This only checks its
+    /// full-file witness: a mismatch never decodes repair symbols or repairs
+    /// the source. Missing files and legacy sidecars without a full-file hash
+    /// return `false`. Callers reusing generation artifacts must keep the
+    /// supplied sidecar path pinned for the duration of this check.
+    ///
+    /// # Errors
+    /// Returns an error for malformed sidecars, non-regular or symlink sources,
+    /// I/O failures, unavailable reader locks, or a changed source identity.
+    pub fn sidecar_matches_source(
+        &self,
+        fsvi_path: &Path,
+        sidecar_path: &Path,
+    ) -> SearchResult<bool> {
+        let absolute = std::path::absolute(fsvi_path)?;
+        let path = absolute.as_path();
+        if !sidecar_path.try_exists()? {
+            return Ok(false);
+        }
+        let source_metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if !source_metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "FSVI source must be a regular file, not a symlink",
+            )
+            .into());
+        }
+        let mut options = fs::File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // Do not follow a symlink substituted after the metadata check, or
+            // block opening a FIFO before its descriptor can be rejected.
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        let file = match options.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "FSVI source must be a regular file",
+            )
+            .into());
+        }
+        let _guard = acquire_shared_fsvi_map_lock(&file, path)?;
+        ensure_selected_fsvi_file(&file, path)?;
+        let mapping = map_locked_source(Some(&file))?;
+        let witness = FileSourceWitness::from_bytes(mapping.as_deref().unwrap_or_default());
+        let matches = match self
+            .protector
+            .sidecar_matches_witness(sidecar_path, witness)
+        {
+            Ok(matches) => matches,
+            Err(SearchError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        ensure_selected_fsvi_file(&file, path)?;
+        Ok(matches)
     }
 
     /// Verify integrity using the sidecar.
@@ -1089,6 +1161,205 @@ mod tests {
         // Verify
         let verify = protector.verify(&path).expect("verify");
         assert_eq!(verify, FsviVerifyResult::Intact);
+    }
+
+    #[test]
+    fn sidecar_matches_source_checks_complete_bytes_at_an_alternate_path() {
+        let protector = make_protector();
+        let predecessor = temp_path("sidecar-match-predecessor");
+        let candidate = predecessor.with_extension("candidate.fsvi");
+        let payload = vec![42_u8; 700];
+        std::fs::write(&predecessor, &payload).expect("write predecessor");
+        let sidecar = protector
+            .protect_atomic(&predecessor)
+            .expect("protect predecessor")
+            .sidecar_path;
+        let repair_bytes = std::fs::read(&sidecar).expect("read sidecar");
+        let metrics = protector.metrics_snapshot();
+        std::fs::write(&candidate, &payload).expect("write candidate");
+
+        assert!(
+            protector
+                .sidecar_matches_source(&candidate, &sidecar)
+                .expect("matching predecessor sidecar")
+        );
+        assert!(!FsviProtector::sidecar_path(&candidate).exists());
+
+        let mut same_length = payload.clone();
+        *same_length.last_mut().expect("payload byte") ^= 1;
+        let shorter = payload[..payload.len() - 1].to_vec();
+        let mut longer = payload.clone();
+        longer.push(42);
+        for changed in [same_length, shorter, longer] {
+            std::fs::write(&candidate, &changed).expect("change candidate");
+            assert!(
+                !protector
+                    .sidecar_matches_source(&candidate, &sidecar)
+                    .expect("stale sidecar is a mismatch")
+            );
+            assert_eq!(std::fs::read(&candidate).expect("read candidate"), changed);
+            assert_eq!(std::fs::read(&sidecar).expect("read sidecar"), repair_bytes);
+        }
+        assert_eq!(
+            std::fs::read(&predecessor).expect("read predecessor"),
+            payload
+        );
+        assert_eq!(protector.metrics_snapshot(), metrics);
+    }
+
+    #[test]
+    fn sidecar_matches_source_handles_missing_files_and_empty_sources() {
+        let protector = make_protector();
+        let path = temp_path("sidecar-match-empty");
+        let sidecar = FsviProtector::sidecar_path(&path);
+        assert!(
+            !protector
+                .sidecar_matches_source(&path, &sidecar)
+                .expect("both files missing")
+        );
+        std::fs::write(&path, []).expect("write empty source");
+        assert!(
+            !protector
+                .sidecar_matches_source(&path, &sidecar)
+                .expect("sidecar missing")
+        );
+        protector
+            .protect_atomic(&path)
+            .expect("protect empty source");
+        let repair_bytes = std::fs::read(&sidecar).expect("read sidecar");
+        let metrics = protector.metrics_snapshot();
+        assert!(
+            protector
+                .sidecar_matches_source(&path, &sidecar)
+                .expect("empty source matches")
+        );
+
+        let saved_source = path.with_extension("saved");
+        std::fs::rename(&path, &saved_source).expect("move source aside");
+        assert!(
+            !protector
+                .sidecar_matches_source(&path, &sidecar)
+                .expect("missing source is a mismatch")
+        );
+        assert!(!path.exists(), "matching must not restore a missing source");
+        assert_eq!(std::fs::read(&sidecar).expect("read sidecar"), repair_bytes);
+        std::fs::rename(&saved_source, &path).expect("restore source fixture");
+
+        let saved_sidecar = path.with_extension("saved.fec");
+        std::fs::rename(&sidecar, &saved_sidecar).expect("move sidecar aside");
+        assert!(
+            !protector
+                .sidecar_matches_source(&path, &sidecar)
+                .expect("missing sidecar is a mismatch")
+        );
+        assert!(!sidecar.exists(), "matching must not regenerate a sidecar");
+        assert!(std::fs::read(&path).expect("read source").is_empty());
+        assert_eq!(
+            std::fs::read(&saved_sidecar).expect("read saved sidecar"),
+            repair_bytes
+        );
+        assert_eq!(protector.metrics_snapshot(), metrics);
+    }
+
+    #[test]
+    fn sidecar_matches_source_rejects_malformed_and_legacy_sidecars() {
+        let protector = make_protector();
+        let path = temp_path("sidecar-match-invalid");
+        let payload = vec![13_u8; 700];
+        std::fs::write(&path, &payload).expect("write payload");
+        let sidecar = protector
+            .protect_atomic(&path)
+            .expect("protect")
+            .sidecar_path;
+        let mut trailer = std::fs::read(&sidecar).expect("read sidecar");
+        let metrics = protector.metrics_snapshot();
+
+        let mut malformed = trailer.clone();
+        *malformed.last_mut().expect("trailer checksum byte") ^= 1;
+        std::fs::write(&sidecar, &malformed).expect("write invalid checksum");
+        assert!(matches!(
+            protector.sidecar_matches_source(&path, &sidecar),
+            Err(frankensearch_core::SearchError::IndexCorrupted { .. })
+        ));
+        assert_eq!(std::fs::read(&sidecar).expect("read sidecar"), malformed);
+
+        // A valid V1 trailer still binds the CRC, but has no full-file xxh3
+        // witness and therefore cannot authorize generation reuse.
+        trailer[4..6].copy_from_slice(&1_u16.to_le_bytes());
+        trailer.drain(26..34);
+        trailer.truncate(trailer.len() - 4);
+        let checksum = crc32fast::hash(&trailer);
+        trailer.extend_from_slice(&checksum.to_le_bytes());
+        std::fs::write(&sidecar, &trailer).expect("write legacy sidecar");
+        assert!(
+            !protector
+                .sidecar_matches_source(&path, &sidecar)
+                .expect("legacy sidecar is a mismatch")
+        );
+        assert_eq!(std::fs::read(&sidecar).expect("read sidecar"), trailer);
+        assert_eq!(std::fs::read(&path).expect("read source"), payload);
+        assert_eq!(protector.metrics_snapshot(), metrics);
+    }
+
+    #[test]
+    fn sidecar_matches_source_observes_writer_locks() {
+        let protector = make_protector();
+        let path = temp_path("sidecar-match-writer");
+        let payload = vec![23_u8; 700];
+        std::fs::write(&path, &payload).expect("write payload");
+        let sidecar = protector
+            .protect_atomic(&path)
+            .expect("protect")
+            .sidecar_path;
+        let repair_bytes = std::fs::read(&sidecar).expect("read sidecar");
+        let metrics = protector.metrics_snapshot();
+        let writer = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open writer");
+        writer.try_lock().expect("hold writer lock");
+
+        assert!(matches!(
+            protector.sidecar_matches_source(&path, &sidecar),
+            Err(frankensearch_core::SearchError::InvalidConfig { field, .. })
+                if field == "fsvi.map_lock"
+        ));
+        assert_eq!(std::fs::read(&path).expect("read source"), payload);
+        assert_eq!(std::fs::read(&sidecar).expect("read sidecar"), repair_bytes);
+        drop(writer);
+        assert!(
+            protector
+                .sidecar_matches_source(&path, &sidecar)
+                .expect("match after writer releases its lock")
+        );
+        assert_eq!(protector.metrics_snapshot(), metrics);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn sidecar_matches_source_rejects_symlink_sources() {
+        let protector = make_protector();
+        let path = temp_path("sidecar-match-symlink");
+        let payload = vec![23_u8; 700];
+        std::fs::write(&path, &payload).expect("write payload");
+        let sidecar = protector
+            .protect_atomic(&path)
+            .expect("protect")
+            .sidecar_path;
+        let repair_bytes = std::fs::read(&sidecar).expect("read sidecar");
+        let metrics = protector.metrics_snapshot();
+        let alias = path.with_extension("alias.fsvi");
+        std::os::unix::fs::symlink(&path, &alias).expect("symlink source");
+
+        assert!(matches!(
+            protector.sidecar_matches_source(&alias, &sidecar),
+            Err(frankensearch_core::SearchError::Io(error))
+                if error.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert_eq!(std::fs::read(&path).expect("read source"), payload);
+        assert_eq!(std::fs::read(&sidecar).expect("read sidecar"), repair_bytes);
+        assert_eq!(protector.metrics_snapshot(), metrics);
     }
 
     #[test]
