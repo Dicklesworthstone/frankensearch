@@ -179,8 +179,37 @@ impl SymbolCodec for DefaultSymbolCodec {
             })?;
         let symbol_size_usize = symbol_size as usize;
 
+        if k_source > MAX_SOURCE_SYMBOLS_PER_BLOCK {
+            return Err(fsqlite_error::FrankenError::OutOfRange {
+                what: "k_source (exceeds single RaptorQ source block limit)".to_owned(),
+                value: k_source.to_string(),
+            });
+        }
+
+        // Validate the complete input before decoding: a malformed trailing
+        // symbol must still fail even when an earlier prefix recovers the data.
+        // The empty-payload sentinel is the only valid zero-length symbol.
+        let empty_payload = symbols.len() == 1 && symbols[0].1.is_empty();
+        for (esi, payload) in symbols {
+            if !empty_payload && payload.len() != symbol_size_usize {
+                return Ok(CodecDecodeResult::Failure {
+                    reason: DecodeFailureReason::SymbolSizeMismatch,
+                    symbols_received: u32::try_from(symbols.len()).unwrap_or(u32::MAX),
+                    k_required: k_source,
+                });
+            }
+            // PayloadId::new asserts this RFC 6330 bound rather than returning
+            // an error. Sidecar ESIs are untrusted u32 values at this boundary.
+            if *esi >= (1 << 24) {
+                return Err(fsqlite_error::FrankenError::OutOfRange {
+                    what: "encoding_symbol_id (exceeds 24-bit RaptorQ limit)".to_owned(),
+                    value: esi.to_string(),
+                });
+            }
+        }
+
         // Empty-payload short path: the single empty source symbol is the payload.
-        if symbols.len() == 1 && symbols[0].1.is_empty() {
+        if empty_payload {
             return Ok(CodecDecodeResult::Success {
                 data: Vec::new(),
                 symbols_used: 1,
@@ -193,42 +222,26 @@ impl SymbolCodec for DefaultSymbolCodec {
         let config = Self::object_transmission_info(transfer_length, symbol_size_u16);
         let mut decoder = Decoder::new(config);
 
-        let mut recovered: Option<Vec<u8>> = None;
         for (esi, payload) in symbols {
-            if payload.len() != symbol_size_usize {
-                return Ok(CodecDecodeResult::Failure {
-                    reason: DecodeFailureReason::SymbolSizeMismatch,
-                    symbols_received: u32::try_from(symbols.len()).unwrap_or(u32::MAX),
-                    k_required: k_source,
-                });
-            }
-
             let payload_id = PayloadId::new(0, *esi);
             let packet = EncodingPacket::new(payload_id, payload.clone());
-            if let Some(result) = decoder.decode(packet) {
-                recovered = Some(result);
-                // Continue feeding the remaining symbols so the decoder is left
-                // in a clean terminal state, but the result is already fixed.
-            }
-        }
-
-        recovered.map_or_else(
-            || {
-                Ok(CodecDecodeResult::Failure {
-                    reason: DecodeFailureReason::InsufficientSymbols,
-                    symbols_received: u32::try_from(symbols.len()).unwrap_or(u32::MAX),
-                    k_required: k_source,
-                })
-            },
-            |data| {
-                Ok(CodecDecodeResult::Success {
+            if let Some(data) = decoder.decode(packet) {
+                // RaptorQ caches completed blocks but builds a fresh full output
+                // Vec on every later decode call. Stop once the object is complete.
+                return Ok(CodecDecodeResult::Success {
                     data,
                     symbols_used: k_source,
                     peeled_count: 0,
                     inactivated_count: 0,
-                })
-            },
-        )
+                });
+            }
+        }
+
+        Ok(CodecDecodeResult::Failure {
+            reason: DecodeFailureReason::InsufficientSymbols,
+            symbols_received: u32::try_from(symbols.len()).unwrap_or(u32::MAX),
+            k_required: k_source,
+        })
     }
 }
 
@@ -863,7 +876,9 @@ fn saturating_u64_from_u128(value: u128) -> u64 {
 mod tests {
     use std::sync::Arc;
 
-    use fsqlite_core::raptorq_integration::{CodecDecodeResult, CodecEncodeResult, SymbolCodec};
+    use fsqlite_core::raptorq_integration::{
+        CodecDecodeResult, CodecEncodeResult, DecodeFailureReason, SymbolCodec,
+    };
     use fsqlite_error::FrankenError;
 
     use super::{
@@ -1234,6 +1249,185 @@ mod tests {
             assert_eq!(encoded.k_source, expected_k);
             assert_eq!(actual, expected, "source length {source_len}");
         }
+    }
+
+    #[test]
+    fn default_codec_decodes_surplus_packets_in_multiple_orders() {
+        let codec = DefaultSymbolCodec;
+        let cx = Cx::new();
+        for source_len in [1_u32, 256, 700, 4097] {
+            let source = (0..source_len)
+                .map(|value| value.wrapping_mul(31).to_le_bytes()[0])
+                .collect::<Vec<_>>();
+            let encoded = codec.encode(&cx, &source, 256, 3.0).expect("encode");
+            let mut expected = source;
+            expected.resize(encoded.k_source as usize * 256, 0);
+
+            let mut source_first = encoded.source_symbols.clone();
+            source_first.extend(encoded.repair_symbols.clone());
+            let mut repair_only = encoded.repair_symbols.clone();
+            repair_only.reverse();
+            // Repeated ESIs must not count as additional independent symbols.
+            repair_only.insert(0, repair_only[0].clone());
+            let mut mixed = encoded.source_symbols[..1].to_vec();
+            mixed.extend(repair_only.clone());
+
+            for symbols in [source_first, repair_only, mixed] {
+                let decoded = codec
+                    .decode(&cx, &symbols, encoded.k_source, 256)
+                    .expect("decode surplus symbols");
+                match decoded {
+                    CodecDecodeResult::Success {
+                        data,
+                        symbols_used,
+                        peeled_count,
+                        inactivated_count,
+                    } => {
+                        assert_eq!(data, expected, "source length {source_len}");
+                        assert_eq!(symbols_used, encoded.k_source);
+                        assert_eq!((peeled_count, inactivated_count), (0, 0));
+                    }
+                    other => panic!("expected recovery for source length {source_len}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_codec_rejects_malformed_packets_after_a_recoverable_prefix() {
+        let codec = DefaultSymbolCodec;
+        let cx = Cx::new();
+        let encoded = codec.encode(&cx, &[0xA5; 700], 256, 1.0).expect("encode");
+        assert!(matches!(
+            codec.decode(&cx, &encoded.source_symbols, encoded.k_source, 256),
+            Ok(CodecDecodeResult::Success { .. })
+        ));
+
+        for payload_len in [0, 255, 257] {
+            let mut symbols = encoded.source_symbols.clone();
+            symbols.push((encoded.k_source, vec![0; payload_len]));
+            assert!(matches!(
+                codec.decode(&cx, &symbols, encoded.k_source, 256),
+                Ok(CodecDecodeResult::Failure {
+                    reason: DecodeFailureReason::SymbolSizeMismatch,
+                    symbols_received: 4,
+                    k_required: 3,
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn default_codec_reports_malformed_packets_in_input_order() {
+        let codec = DefaultSymbolCodec;
+        let cx = Cx::new();
+        let wrong_length = (0, vec![0; 255]);
+        let wrong_esi = (1 << 24, vec![0; 256]);
+        for symbols in [
+            vec![wrong_length.clone(), wrong_esi.clone()],
+            vec![(1 << 24, vec![0; 255])],
+        ] {
+            assert!(matches!(
+                codec.decode(&cx, &symbols, 1, 256),
+                Ok(CodecDecodeResult::Failure {
+                    reason: DecodeFailureReason::SymbolSizeMismatch,
+                    ..
+                })
+            ));
+        }
+        assert!(matches!(
+            codec.decode(&cx, &[wrong_esi, wrong_length], 1, 256),
+            Err(FrankenError::OutOfRange { what, .. }) if what.contains("encoding_symbol_id")
+        ));
+    }
+
+    #[test]
+    fn default_codec_validates_esi_bounds_including_surplus_and_empty_packets() {
+        let codec = DefaultSymbolCodec;
+        let cx = Cx::new();
+        let source = vec![0xA5; 256];
+        let maximum_esi = (1 << 24) - 1;
+        assert!(matches!(
+            codec.decode(&cx, &[(0, source.clone()), (maximum_esi, vec![0; 256])], 1, 256),
+            Ok(CodecDecodeResult::Success { data, .. }) if data == source
+        ));
+
+        for invalid_esi in [1 << 24, u32::MAX] {
+            for symbols in [
+                vec![(invalid_esi, source.clone())],
+                vec![(0, source.clone()), (invalid_esi, source.clone())],
+                vec![(invalid_esi, Vec::new())],
+            ] {
+                let error = codec
+                    .decode(&cx, &symbols, 1, 256)
+                    .expect_err("out-of-range ESI must be an error, never a panic");
+                assert!(matches!(
+                    error,
+                    FrankenError::OutOfRange { what, value }
+                        if what.contains("encoding_symbol_id") && value == invalid_esi.to_string()
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn default_codec_checks_source_block_bound_before_constructing_decoder() {
+        let codec = DefaultSymbolCodec;
+        let cx = Cx::new();
+        for invalid_k in [56_404, u32::MAX] {
+            let error = codec
+                .decode(&cx, &[], invalid_k, 1)
+                .expect_err("oversized source block must be an error, never a panic");
+            assert!(matches!(
+                error,
+                FrankenError::OutOfRange { what, value }
+                    if what.contains("k_source") && value == invalid_k.to_string()
+            ));
+        }
+        assert!(matches!(
+            codec.decode(&cx, &[], 56_403, 1),
+            Ok(CodecDecodeResult::Failure {
+                reason: DecodeFailureReason::InsufficientSymbols,
+                symbols_received: 0,
+                k_required: 56_403,
+            })
+        ));
+    }
+
+    #[test]
+    fn default_codec_preserves_empty_zero_and_insufficient_input_outcomes() {
+        let codec = DefaultSymbolCodec;
+        let cx = Cx::new();
+        let empty = codec.encode(&cx, &[], 256, 1.0).expect("encode empty");
+        assert!(matches!(
+            codec.decode(&cx, &empty.source_symbols, empty.k_source, 256),
+            Ok(CodecDecodeResult::Success { data, symbols_used: 1, .. }) if data.is_empty()
+        ));
+        assert!(matches!(
+            codec.decode(&cx, &[], 0, 256),
+            Ok(CodecDecodeResult::Failure {
+                reason: DecodeFailureReason::InsufficientSymbols,
+                symbols_received: 0,
+                k_required: 0,
+            })
+        ));
+        assert!(matches!(
+            codec.decode(&cx, &[], 1, 0),
+            Ok(CodecDecodeResult::Failure {
+                reason: DecodeFailureReason::SymbolSizeMismatch,
+                symbols_received: 0,
+                k_required: 1,
+            })
+        ));
+        let duplicates = vec![(0, vec![0; 256]); 3];
+        assert!(matches!(
+            codec.decode(&cx, &duplicates, 3, 256),
+            Ok(CodecDecodeResult::Failure {
+                reason: DecodeFailureReason::InsufficientSymbols,
+                symbols_received: 3,
+                k_required: 3,
+            })
+        ));
     }
 
     #[test]
