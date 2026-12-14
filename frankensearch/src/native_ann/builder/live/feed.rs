@@ -13,6 +13,11 @@ use crate::{Cx, IndexableDocument, SearchResult};
 
 /// One committed source edit. Sequences are contiguous within one feed.
 /// A rename is a deletion and an upsert in the same atomic page.
+#[cfg_attr(feature = "durability", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "durability",
+    serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")
+)]
 pub enum NativeChange {
     /// Replace every source field, including title and metadata.
     Upsert {

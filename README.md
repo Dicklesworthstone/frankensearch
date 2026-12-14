@@ -1400,6 +1400,16 @@ Set `MINILM_FIXTURE_DIR` to the registered native MiniLM F32 bundle and
 and tokenizer directory. Run `bash scripts/check_native_runtime.sh` from
 the checkout. No models are downloaded by the test.
 
+For lossy transport, enable `native-runtime,durability`. On a CPU worker,
+call `NativeChangeBatch::protect` with a `CodecFacade`, predecessor and fresh
+nonce. Keep each encoded page within one codec block (64 KiB by default).
+Authenticate the returned `NativeChangeReceipt` separately. Send the source
+and RaptorQ repair symbols in any order. The receiver calls `receipt.apply`
+with its own limits and pool. It checks the predecessor, reconstructs the
+page, verifies its SHA-256 digest and repeats admission before indexing.
+Insufficient independent symbols, conflicting duplicates and damaged pages
+leave the current generation selected. Retry with additional intact symbols.
+
 ## Design Principles
 
 Core engineering principles in this project:

@@ -26,6 +26,10 @@ use crate::{Cx, IndexableDocument, ScoredResult, SearchError, SearchResult};
 
 mod feed;
 pub use feed::{NativeChange, NativeChangeBatch, NativeChangeLimits};
+#[cfg(feature = "durability")]
+mod repair;
+#[cfg(feature = "durability")]
+pub use repair::NativeChangeReceipt;
 mod migration;
 pub use migration::NativeLiveHybridMigration;
 
@@ -790,6 +794,135 @@ mod tests {
         );
         // The superseded upsert still counts against the UTF-8 byte limit.
         assert!(NativeChangeBatch::collect(&cx, 7, [insert(), delete(9)], limits).is_err());
+    }
+
+    #[cfg(feature = "durability")]
+    #[test]
+    fn repaired_and_systematic_receivers_converge_without_installing_damaged_pages() {
+        use frankensearch_durability::{
+            CodecFacade, DefaultSymbolCodec, DurabilityConfig, DurabilityMetrics,
+        };
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 1)
+            .build()
+            .unwrap();
+        let pool = runtime.blocking_handle().unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+        let limits = NativeChangeLimits::default();
+        let codec = CodecFacade::new(
+            Arc::new(DefaultSymbolCodec),
+            DurabilityConfig {
+                symbol_size: 256,
+                ..Default::default()
+            },
+            Arc::new(DurabilityMetrics::default()),
+        )
+        .unwrap();
+        let payload = "λ\n".repeat(900);
+        let page = NativeChangeBatch::collect(
+            &cx,
+            1,
+            [
+                Ok(NativeChange::Delete {
+                    sequence: 2,
+                    id: "b".into(),
+                }),
+                Ok(NativeChange::Upsert {
+                    sequence: 3,
+                    document: IndexableDocument::new("d", "vertical updatedterm")
+                        .with_metadata("payload", &payload)
+                        .with_metadata("version", "new"),
+                }),
+            ],
+            limits,
+        )
+        .unwrap();
+        let (receipt, wire) = page
+            .protect(&cx, &codec, generation(1), [0x73; 16])
+            .unwrap();
+        assert!(wire.k_source > 5);
+        let receipt: NativeChangeReceipt =
+            serde_json::from_slice(&serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert_eq!(receipt.predecessor(), generation(1));
+        assert_eq!(
+            receipt.successor(),
+            ArtifactGenerationIdentityV1::new(3, [0x73; 16]).unwrap()
+        );
+        let mut lossy = wire.source_symbols[2..].to_vec();
+        lossy.extend(wire.repair_symbols.clone());
+        lossy.reverse();
+        lossy.push(lossy[0].clone());
+        let recovered = receipt.recover(&cx, &codec, lossy.clone(), limits).unwrap();
+        // The receiving process has a different metadata map and insertion order.
+        assert_eq!(
+            recovered
+                .protect(&cx, &codec, generation(1), [0x73; 16])
+                .unwrap()
+                .0,
+            receipt
+        );
+        let tight = NativeChangeLimits {
+            max_payload_bytes: 100,
+            ..limits
+        };
+        assert!(receipt.recover(&cx, &codec, lossy.clone(), tight).is_err());
+
+        runtime.block_on(async {
+            let left = tempfile::tempdir().unwrap();
+            let right = tempfile::tempdir().unwrap();
+            let (a, _, _) = Box::pin(fixture(&cx, left.path())).await;
+            let (b, fast, quality) = Box::pin(fixture(&cx, right.path())).await;
+            let receive = |symbols| {
+                receipt.apply(
+                    &cx,
+                    &b,
+                    right.path().join("next"),
+                    codec.clone(),
+                    symbols,
+                    limits,
+                    pool.clone(),
+                )
+            };
+            let mut corrupt = wire.source_symbols.clone();
+            corrupt[0].1[0] ^= 1;
+            let mut conflicting = wire.source_symbols.clone();
+            conflicting.push(corrupt[0].clone());
+            for bad in [wire.source_symbols[1..].to_vec(), corrupt, conflicting] {
+                assert!(Box::pin(receive(bad)).await.is_err());
+                assert_eq!(b.snapshot(&cx).await.unwrap().generation(), generation(1));
+                assert!(!right.path().join("next").exists());
+                assert_eq!(fast.documents.load(Ordering::SeqCst), 3);
+                assert_eq!(quality.documents.load(Ordering::SeqCst), 3);
+            }
+            let installed = Box::pin(receipt.apply(
+                &cx,
+                &a,
+                left.path().join("next"),
+                codec.clone(),
+                wire.source_symbols.clone(),
+                limits,
+                pool.clone(),
+            ))
+            .await
+            .unwrap();
+            let repaired = Box::pin(receive(lossy)).await.unwrap();
+            assert_eq!(installed.generation(), receipt.successor());
+            assert_eq!(installed.generation(), repaired.generation());
+            for snapshot in [&installed, &repaired] {
+                let docs = snapshot.index().vectors();
+                assert!(docs.document("b").is_none());
+                assert_eq!(docs.document("d").unwrap().metadata["payload"], payload);
+            }
+            for live in [&a, &b] {
+                let hits = live
+                    .search_refined(&cx, "vertical updatedterm", 3)
+                    .await
+                    .unwrap();
+                assert_rows(&hits);
+                assert_eq!(hits.results[0].doc_id, "d");
+            }
+            assert!(Box::pin(receive(wire.source_symbols)).await.is_err());
+        });
     }
 
     #[test]
