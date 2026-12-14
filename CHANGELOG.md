@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-14
+
 ### Added
 
 - Native authority rescans accept a complete document inventory through
