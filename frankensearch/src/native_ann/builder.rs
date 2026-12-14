@@ -80,6 +80,15 @@ pub mod deadline;
 #[cfg(feature = "quill")]
 pub mod scope;
 
+/// Revocable visibility scopes with eligible-only lexical statistics and exact vectors.
+#[cfg(feature = "quill")]
+pub mod visibility;
+#[cfg(feature = "quill")]
+pub use visibility::{
+    NativeVisibilityRevision, NativeVisibilityRevisionProvider, NativeVisibilityScope,
+    NativeVisibilitySearch,
+};
+
 /// Persisted vector precision; neither option changes the producing model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

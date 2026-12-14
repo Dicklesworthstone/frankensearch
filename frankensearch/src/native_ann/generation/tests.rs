@@ -3533,6 +3533,10 @@ mod qualified_rollback {
         include!("deletion_tests.rs");
     }
 
+    mod visibility_tests {
+        include!("visibility_tests.rs");
+    }
+
     use super::*;
     use std::fs::{self, File, OpenOptions};
     use std::io::Write as _;

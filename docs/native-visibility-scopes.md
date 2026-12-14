@@ -1,0 +1,132 @@
+# Native search with revocable document visibility
+
+With the `quill` feature, an admitted `Arc<NativeGenerationSnapshot>` can build
+a `NativeVisibilityScope`. The host supplies the document IDs the principal may
+read, an opaque revision identifying those rights and that membership, and a
+fallible provider of the current revision. The scope checks the revision before
+work and immediately before delivering results. A changed or unavailable
+revision fails the operation.
+
+The public types are exported from `frankensearch::native_ann::builder`:
+
+- `NativeVisibilityRevision`
+- `NativeVisibilityRevisionProvider`
+- `NativeVisibilityScope`
+- `NativeVisibilitySearch`
+
+## Build the readable corpus
+
+```rust,no_run
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use frankensearch::{Cx, ScoredResult, SearchResult};
+use frankensearch::native_ann::NativeGenerationSnapshot;
+use frankensearch::native_ann::builder::{
+    NativeVisibilityRevision, NativeVisibilityRevisionProvider,
+};
+
+async fn search_readable_documents(
+    snapshot: &Arc<NativeGenerationSnapshot>,
+    cx: &Cx,
+    readable_ids: &BTreeSet<String>,
+    authorized_revision: NativeVisibilityRevision,
+    current_rights: Arc<dyn NativeVisibilityRevisionProvider>,
+    query: &str,
+) -> SearchResult<Vec<ScoredResult>> {
+    let scope = snapshot.visibility_scope(
+        cx,
+        readable_ids,
+        authorized_revision,
+        current_rights,
+        8 * 1024 * 1024,
+    ).await?;
+    scope.search_lexical_text(cx, query, 20).await
+}
+```
+
+The host must derive `readable_ids` from its authorization policy. Constructing
+a revision with `NativeVisibilityRevision::new([u8; 32])` does not authenticate
+those IDs. The revision must bind the principal, current rights, and selected
+membership; the provider must change it when any relevant authorization changes
+and return an error if it cannot establish current rights. Checking only the
+generation number or returning a constant revision does not provide revocation.
+
+Selection happens before source hydration. The byte limit covers the selected
+documents' serialized stored fields, including IDs, titles, content, and
+metadata. Hidden bodies do not consume it. Missing or deleted selected IDs add
+no document. The limit is not a bound on total private-index memory.
+
+The constructor inserts selected source in deterministic ID order into a private
+in-memory Quill index and pins its immutable reader. Its BM25 document counts,
+term statistics, length normalization, and tie ordering therefore depend on the
+readable corpus. Reuse a scope while its authorization revision stays current;
+construct a new scope when membership or rights change.
+
+## Query and deliver guarded phases
+
+`search_tier_progressive` selects a fast-only or quality-only hybrid query.
+`search_progressive_with_quality` independently retrieves both complete tiers.
+`search_progressive_with_partial_quality` explicitly selects the existing
+partial-quality contract. These factories accept an optional caller-owned
+blocking pool and return a lazy `NativeVisibilitySearch`.
+
+Call `next_phase().await` to deliver progressive results, or `collect().await`
+to require the final successful page. `with_reranker` supplies only retained
+readable source text to the reranker. `with_explanations` and
+`with_candidate_multiplier` configure the existing native phase engine before
+execution. No model inference starts until the stream is polled.
+
+Both vector tiers use an exact view of the already admitted FSVI owners.
+Membership is tested before computing each vector score, and excluded documents
+never enter candidate normalization, fusion, or reranking. Successful phase
+counts describe the actual readable candidate pools. Returned `ScoredResult`
+values have no physical vector `index`; original full-corpus row positions are
+not part of this API's output.
+
+Every phase checks current rights before work and after result preparation,
+including when inference or reranking fails. Stale rights, unavailable rights,
+caller cancellation, and query failures release no fallback page. Dropping a
+polled, pending phase leaves the stream terminal. A previously delivered page
+cannot be retracted; the host is responsible for its subsequent use.
+
+Authorization lookups are cancellation-aware even when the provider itself
+does not poll `Cx`. Provider error messages are replaced with a bounded
+unavailable-revision error. Cancellation from the caller's `Cx` remains a
+cancellation. Synchronous work cannot be preempted; construction and queries
+still need an appropriate execution lane.
+
+## Guarantees and boundaries
+
+For the same admitted tier topology, readable source, retained vectors, and
+query producers, adding or changing excluded documents cannot change the
+scope's lexical statistics, candidate scores, or result ranking. The scope
+exposes no raw source reader, unguarded lexical reader, underlying snapshot, or
+shared result cache.
+
+This is whole-document authorization. A readable document's metadata is
+returned as stored, so the host must apply any required field-level redaction
+before indexing. The contract does not hide timing or memory usage, make model
+training or vector quantization independent of hidden documents, or replace
+the host's authorization service. Topology admission is still observable:
+requesting a missing tier or using the wrong complete/partial API fails even
+for an empty scope or zero result limit.
+
+The ordinary `scope` methods and request filters retain their existing frozen
+membership and full-corpus lexical statistics. Applications requiring the
+semantics described here must select `visibility_scope` explicitly. This
+library API does not add authorization middleware to the native CLI or fsfs.
+
+## Exact views preserve persisted generation policy
+
+`NativeGenerationSnapshot::with_exact_retrieval(&cx)` is also available
+independently. It retains both vector owners, lexical data, admitted authority,
+and complete/partial coverage without reopening, copying, rebuilding, or
+reembedding artifacts. The original handle continues using its original
+retrieval strategy.
+
+The exact view reports exact execution through `retrieval_mode()`, while
+`retrieval_configuration()` and `quality_retrieval_configuration()` retain the
+authenticated construction policies used by later updates. A declared corrupt
+or missing ANN artifact still prevents initial generation admission; the exact
+view is not a way to bypass that admission.

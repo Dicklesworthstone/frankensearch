@@ -1710,6 +1710,14 @@ and the search refills until it finds enough eligible results or exhausts the
 source. Requests without an enumerable bound keep their configured retrieval
 backend. Coverage describes the candidates actually served by each tier.
 
+For native generation readers that need current authorization checks and
+lexical statistics computed exclusively from readable documents, use
+[`NativeGenerationSnapshot::visibility_scope`](docs/native-visibility-scopes.md).
+This API accepts caller-authorized document IDs and a fallible current-rights
+revision provider, builds a private Quill corpus, and uses exact retrieval over
+the retained vector owners. It checks rights again before delivering each phase
+and refuses stale scopes without returning a fallback page.
+
 ### Following immutable index generations
 
 `frankensearch_fusion::IndexCache::relocate_admitted_v2_if_current` lets a warm
