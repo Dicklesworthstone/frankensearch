@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::PathBuf;
 
 use frankensearch_core::{SearchError, SearchResult};
@@ -35,6 +36,18 @@ pub fn serialize_repair_trailer(
     header: &RepairTrailerHeader,
     symbols: &[RepairSymbol],
 ) -> SearchResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    write_repair_trailer(&mut bytes, header, symbols)?;
+    Ok(bytes)
+}
+
+/// Write the existing trailer format without allocating a second copy of the
+/// repair payload. The caller owns buffering, flushing, and atomic publication.
+pub(crate) fn write_repair_trailer(
+    writer: &mut impl Write,
+    header: &RepairTrailerHeader,
+    symbols: &[RepairSymbol],
+) -> SearchResult<()> {
     let expected =
         usize::try_from(header.repair_symbol_count).map_err(|_| SearchError::InvalidConfig {
             field: "repair_symbol_count".to_owned(),
@@ -49,31 +62,35 @@ pub fn serialize_repair_trailer(
         });
     }
 
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&REPAIR_TRAILER_MAGIC);
-    bytes.extend_from_slice(&REPAIR_TRAILER_VERSION.to_le_bytes());
-    bytes.extend_from_slice(&header.symbol_size.to_le_bytes());
-    bytes.extend_from_slice(&header.k_source.to_le_bytes());
-    bytes.extend_from_slice(&header.source_len.to_le_bytes());
-    bytes.extend_from_slice(&header.source_crc32.to_le_bytes());
-    bytes.extend_from_slice(&header.source_xxh3.to_le_bytes());
-    bytes.extend_from_slice(&header.repair_symbol_count.to_le_bytes());
+    let mut checksum = crc32fast::Hasher::new();
+    let mut write_part = |bytes: &[u8]| -> std::io::Result<()> {
+        writer.write_all(bytes)?;
+        checksum.update(bytes);
+        Ok(())
+    };
+    write_part(&REPAIR_TRAILER_MAGIC)?;
+    write_part(&REPAIR_TRAILER_VERSION.to_le_bytes())?;
+    write_part(&header.symbol_size.to_le_bytes())?;
+    write_part(&header.k_source.to_le_bytes())?;
+    write_part(&header.source_len.to_le_bytes())?;
+    write_part(&header.source_crc32.to_le_bytes())?;
+    write_part(&header.source_xxh3.to_le_bytes())?;
+    write_part(&header.repair_symbol_count.to_le_bytes())?;
 
     for symbol in symbols {
-        bytes.extend_from_slice(&symbol.esi.to_le_bytes());
+        write_part(&symbol.esi.to_le_bytes())?;
         let symbol_len =
             u32::try_from(symbol.data.len()).map_err(|_| SearchError::InvalidConfig {
                 field: "repair_symbol".to_owned(),
                 value: symbol.data.len().to_string(),
                 reason: "symbol byte length exceeds u32".to_owned(),
             })?;
-        bytes.extend_from_slice(&symbol_len.to_le_bytes());
-        bytes.extend_from_slice(&symbol.data);
+        write_part(&symbol_len.to_le_bytes())?;
+        write_part(&symbol.data)?;
     }
 
-    let checksum = crc32fast::hash(&bytes);
-    bytes.extend_from_slice(&checksum.to_le_bytes());
-    Ok(bytes)
+    writer.write_all(&checksum.finalize().to_le_bytes())?;
+    Ok(())
 }
 
 /// Deserialize and validate a repair trailer.
@@ -298,10 +315,86 @@ fn trailer_corruption(detail: &str) -> SearchError {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, Write};
+
+    use frankensearch_core::SearchError;
+
     use super::{
         RepairSymbol, RepairTrailerHeader, deserialize_repair_trailer, serialize_repair_trailer,
-        validate_repair_trailer, visit_repair_trailer,
+        validate_repair_trailer, visit_repair_trailer, write_repair_trailer,
     };
+
+    #[test]
+    fn streaming_preserves_v2_wire_bytes_through_short_writes() {
+        struct ShortWriter(Vec<u8>);
+
+        impl Write for ShortWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let len = bytes.len().min(3);
+                self.0.extend_from_slice(&bytes[..len]);
+                Ok(len)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Fixed V2 fixture, including the CRC of all preceding bytes. This
+        // pins compatibility independently of the shared serialization code.
+        let expected = [
+            0x46, 0x53, 0x44, 0x52, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+            0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xef, 0xcd, 0xab, 0xef, 0xcd,
+            0xab, 0x89, 0x67, 0x45, 0x23, 0x01, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00,
+            0x04, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x04, 0x00,
+            0x00, 0x00, 0x04, 0x05, 0x06, 0x07, 0xdb, 0xfa, 0x3f, 0x95,
+        ];
+        let (header, symbols, _) = trailer_fixture(2);
+        let mut writer = ShortWriter(Vec::new());
+        write_repair_trailer(&mut writer, &header, &symbols).expect("stream trailer");
+
+        assert_eq!(writer.0, expected);
+        assert_eq!(
+            serialize_repair_trailer(&header, &symbols).expect("serialize trailer"),
+            expected
+        );
+        assert_eq!(
+            deserialize_repair_trailer(&expected).expect("decode fixture"),
+            (header, symbols)
+        );
+    }
+
+    #[test]
+    fn streaming_propagates_write_errors_in_header_symbols_and_checksum() {
+        struct FailingWriter {
+            remaining: usize,
+        }
+
+        impl Write for FailingWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.remaining == 0 {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected"));
+                }
+                let len = bytes.len().min(self.remaining);
+                self.remaining -= len;
+                Ok(len)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (header, symbols, _) = trailer_fixture(2);
+        for remaining in [0, 7, 38, 48, 62, 65] {
+            let error = write_repair_trailer(&mut FailingWriter { remaining }, &header, &symbols)
+                .expect_err("injected write error must propagate");
+            assert!(matches!(
+                error,
+                SearchError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied
+            ));
+        }
+    }
 
     fn refresh_trailer_crc(bytes: &mut [u8]) {
         let payload_len = bytes.len() - 4;
@@ -639,6 +732,11 @@ mod tests {
             err.to_string().contains("repair_symbol_count"),
             "error: {err}"
         );
+        let mut streamed = Vec::new();
+        let stream_error = write_repair_trailer(&mut streamed, &header, &symbols)
+            .expect_err("stream must reject the same invalid header");
+        assert_eq!(stream_error.to_string(), err.to_string());
+        assert!(streamed.is_empty(), "validate counts before writing bytes");
     }
 
     #[test]

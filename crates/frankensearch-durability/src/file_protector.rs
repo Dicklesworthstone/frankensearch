@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,8 +16,8 @@ use crate::codec::{CodecFacade, DecodedPayload};
 use crate::config::DurabilityConfig;
 use crate::metrics::{DurabilityMetrics, DurabilityMetricsSnapshot};
 use crate::repair_trailer::{
-    RepairSymbol, RepairTrailerHeader, deserialize_repair_trailer, serialize_repair_trailer,
-    validate_repair_trailer,
+    RepairSymbol, RepairTrailerHeader, deserialize_repair_trailer, validate_repair_trailer,
+    write_repair_trailer,
 };
 
 /// Result produced after writing a durability sidecar.
@@ -511,6 +511,10 @@ impl FileProtector {
             (self.codec.encode(&mmap)?, xxh3_64(&mmap))
         };
 
+        // Sidecars contain only repair packets. Release the potentially
+        // file-sized source packets before writing the repair payload.
+        drop(encoded.source_symbols);
+
         let repair_symbol_count = u32::try_from(encoded.repair_symbols.len()).map_err(|_| {
             SearchError::InvalidConfig {
                 field: "repair_symbol_count".to_owned(),
@@ -532,10 +536,12 @@ impl FileProtector {
             .into_iter()
             .map(|(esi, data)| RepairSymbol { esi, data })
             .collect();
-        let trailer = serialize_repair_trailer(&header, &repair_symbols)?;
-
         let sidecar_path = Self::sidecar_path(path);
-        write_durable(&sidecar_path, &trailer)?;
+        publish_durable(&sidecar_path, |file| {
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            write_repair_trailer(&mut writer, &header, &repair_symbols)?;
+            writer.flush().map_err(SearchError::Io)
+        })?;
 
         info!(
             path = %path.display(),
@@ -1640,10 +1646,10 @@ fn write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
     publish_durable(path, |out| out.write_all(data))
 }
 
-pub(crate) fn publish_durable(
+pub(crate) fn publish_durable<E: From<std::io::Error>>(
     path: &Path,
-    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+    write: impl FnOnce(&mut fs::File) -> Result<(), E>,
+) -> Result<(), E> {
     // Concurrent repairs of files with the same stem, or concurrent sidecar
     // writers, must never open the same staging inode. A complete image is
     // installed only after its own descriptor has been flushed to disk.
@@ -1662,7 +1668,7 @@ pub(crate) fn publish_durable(
         let permissions = match fs::metadata(path) {
             Ok(metadata) => fs::Permissions::from_mode(metadata.permissions().mode() & 0o777),
             Err(error) if error.kind() == ErrorKind::NotFound => fs::Permissions::from_mode(0o666),
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         builder.permissions(permissions);
     }
@@ -1795,6 +1801,89 @@ mod tests {
         let snapshot = protector.metrics_snapshot();
         assert_eq!(snapshot.repair_attempts, 1);
         assert_eq!(snapshot.repair_successes, 1);
+    }
+
+    #[test]
+    fn streamed_default_sidecar_matches_vec_format_and_repairs_padded_source() {
+        use crate::repair_trailer::{RepairSymbol, RepairTrailerHeader, serialize_repair_trailer};
+
+        let protector =
+            FileProtector::new(Arc::new(crate::codec::DefaultSymbolCodec), test_config())
+                .expect("protector");
+        for source_len in [0_u32, 1, 256, 700, 8193] {
+            let source = temp_path("streamed-default-codec");
+            let payload = (0..source_len)
+                .map(|value| value.wrapping_mul(31).to_le_bytes()[0])
+                .collect::<Vec<_>>();
+            std::fs::write(&source, &payload).expect("write payload");
+            let protected = protector.protect_file(&source).expect("protect source");
+            let encoded = protector.codec.encode(&payload).expect("encode fixture");
+            let header = RepairTrailerHeader {
+                symbol_size: encoded.symbol_size,
+                k_source: encoded.k_source,
+                source_len: encoded.source_len,
+                source_crc32: encoded.source_crc32,
+                source_xxh3: protected.source_xxh3,
+                repair_symbol_count: protected.repair_symbol_count,
+            };
+            let symbols: Vec<_> = encoded
+                .repair_symbols
+                .into_iter()
+                .map(|(esi, data)| RepairSymbol { esi, data })
+                .collect();
+            assert_eq!(
+                std::fs::read(&protected.sidecar_path).expect("read streamed sidecar"),
+                serialize_repair_trailer(&header, &symbols).expect("serialize fixture"),
+                "source length {source_len}"
+            );
+            assert!(
+                protector
+                    .verify_file(&source, &protected.sidecar_path)
+                    .expect("verify source")
+                    .healthy
+            );
+
+            std::fs::write(&source, b"lost source data").expect("replace source");
+            assert!(matches!(
+                protector
+                    .repair_file(&source, &protected.sidecar_path)
+                    .expect("repair source"),
+                FileRepairOutcome::Repaired { .. }
+            ));
+            assert_eq!(std::fs::read(&source).expect("read repair"), payload);
+        }
+    }
+
+    #[test]
+    fn failed_stream_preserves_existing_destination_and_cleans_staging_file() {
+        use std::io::Write as _;
+
+        use frankensearch_core::SearchError;
+
+        let path = temp_path("failed-stream");
+        std::fs::write(&path, b"previous sidecar").expect("create destination");
+        let error = super::publish_durable(&path, |writer| {
+            writer.write_all(b"partial replacement")?;
+            Err(SearchError::InvalidConfig {
+                field: "repair_symbol".to_owned(),
+                value: "injected".to_owned(),
+                reason: "stream failed after writing".to_owned(),
+            })
+        })
+        .expect_err("partial stream must not be published");
+
+        assert!(matches!(error, SearchError::InvalidConfig { .. }));
+        assert_eq!(
+            std::fs::read(&path).expect("read preserved destination"),
+            b"previous sidecar"
+        );
+        assert_eq!(
+            std::fs::read_dir(path.parent().expect("parent directory"))
+                .expect("read parent")
+                .count(),
+            1,
+            "failed publication must remove its staging file"
+        );
     }
 
     #[test]
