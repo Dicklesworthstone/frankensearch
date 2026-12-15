@@ -115,7 +115,7 @@ mod native_loading {
         }
     }
 
-    pub(super) async fn run<T, F>(cx: &Cx, pool: BlockingPoolHandle, load: F) -> SearchResult<T>
+    pub async fn run<T, F>(cx: &Cx, pool: BlockingPoolHandle, load: F) -> SearchResult<T>
     where
         T: Send + 'static,
         F: FnOnce(&dyn Fn() -> SearchResult<()>) -> SearchResult<T> + Send + 'static,

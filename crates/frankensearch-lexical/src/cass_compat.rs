@@ -4102,7 +4102,7 @@ mod cass_query_tests {
             schema.add_text_field("unrelated", STORED);
             for (_, field) in cass_build_schema().fields() {
                 match field.name() {
-                    "conversation_id" => continue,
+                    "conversation_id" => {}
                     "content" => {
                         let FieldType::Str(text) = field.field_type() else {
                             unreachable!()
@@ -5384,7 +5384,7 @@ mod cass_query_tests {
             "caf\u{00E9} 𠀀 token",
             "Привет-мир nginx-Сервер Ελληνικά العربية עברית ١٢٣",
             "abcСЕРВЕР123検索大阪é東京",
-            "İ ΟΣ ǅ K ke\u{301}rlek",
+            "İ ΟΣ ǅ \u{212A} ke\u{301}rlek",
             "multi---dash and trailing- hyphen",
         ] {
             let mut regex_stream = regex.token_stream(text);
