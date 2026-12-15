@@ -6870,7 +6870,7 @@ mod tests {
             let mut expected = Vec::new();
             if kind == AnalyzerKind::FrankensearchDefault {
                 analyze_default_scalar_reference(&source, &mut |token| {
-                    expected.push(token.clone())
+                    expected.push(token.clone());
                 });
             } else {
                 // The owned CASS implementation retains its independent
@@ -7711,7 +7711,8 @@ mod tests {
             let mut tokens = Vec::new();
             CassAnalyzer::default().analyze_borrowed(
                 kind,
-                "ПРИВІТ Ελληνικά ΟΣ İ ǅ K مرحبا שלום ١٢٣ abcРус123",
+                // Keep the Kelvin sign distinct from ASCII K in the input.
+                "ПРИВІТ Ελληνικά ΟΣ İ ǅ \u{212A} مرحبا שלום ١٢٣ abcРус123",
                 &mut |token| tokens.push(owned_analyzed_token(token)),
             );
             assert_eq!(

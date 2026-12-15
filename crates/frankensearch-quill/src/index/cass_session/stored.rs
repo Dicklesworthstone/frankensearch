@@ -151,7 +151,7 @@ mod tests {
                 field::MSG_IDX => Some(ordinal.as_slice()),
                 field::CREATED_AT => Some(created.as_slice()),
                 field::AGENT => Some("λ".as_bytes()),
-                field::PREVIEW => Some("".as_bytes()),
+                field::PREVIEW => Some(b"".as_slice()),
                 _ => None,
             })
         };
