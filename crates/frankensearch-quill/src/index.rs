@@ -12797,11 +12797,12 @@ impl QuillReader {
             return Ok(Vec::new());
         }
         let search = self.search_paginated_on(cx, query, limit, 0, false, snapshot)?;
-        self.materialize_scored_page(
+        snapshot.materialize_scored_page(
             cx,
             &search,
             hydrate_metadata.then_some(MetadataProjection::Document),
-            snapshot,
+            #[cfg(feature = "conformance-internals")]
+            &self.conformance_controller,
         )
     }
 
@@ -12814,13 +12815,15 @@ impl QuillReader {
             snapshot,
         })
     }
+}
 
+impl QuillSearchSnapshot {
     fn materialize_scored_page(
         &self,
         cx: &Cx,
         search: &QuillSearchResult,
         projection: Option<MetadataProjection>,
-        snapshot: &QuillSearchSnapshot,
+        #[cfg(feature = "conformance-internals")] controller: &ConformanceCancellationController,
     ) -> Result<Vec<ScoredResult>, QuillIndexError> {
         check_cancel(cx, "search")?;
         let mut results = Vec::new();
@@ -12829,11 +12832,10 @@ impl QuillReader {
             .map_err(|_| invalid_state("could not allocate lexical results"))?;
         for hit in search.hits.iter() {
             #[cfg(feature = "conformance-internals")]
-            self.conformance_controller
-                .checkpoint(ConformanceCancellationStage::ResultMaterialization, cx);
+            controller.checkpoint(ConformanceCancellationStage::ResultMaterialization, cx);
             check_cancel(cx, "search")?;
             let metadata = projection
-                .map(|selected| selected.read(snapshot, hit.global_docid))
+                .map(|selected| selected.read(self, hit.global_docid))
                 .transpose()?
                 .flatten();
             results.push(ScoredResult {
@@ -12850,12 +12852,13 @@ impl QuillReader {
             });
         }
         #[cfg(feature = "conformance-internals")]
-        self.conformance_controller
-            .checkpoint(ConformanceCancellationStage::ResultMaterialization, cx);
+        controller.checkpoint(ConformanceCancellationStage::ResultMaterialization, cx);
         check_cancel(cx, "search")?;
         Ok(results)
     }
+}
 
+impl QuillReader {
     /// Collect the complete deterministic set of matching global document IDs.
     ///
     /// This is the scoreless collector lane: it lowers the same canonical
@@ -17091,24 +17094,31 @@ fn quill_search_candidates<'a>(
         let (results, snapshot) = reader
             .scored_results_pinned(cx, query, limit, false)
             .map_err(SearchError::from)?;
-        Ok(reader.deferred_batch(snapshot, results))
+        Ok(snapshot.deferred_batch(
+            results,
+            #[cfg(feature = "conformance-internals")]
+            Arc::clone(&reader.conformance_controller),
+        ))
     })
 }
 
-impl QuillReader {
+impl QuillSearchSnapshot {
+    /// Retain the exact scoring publication through deferred metadata lookup.
     fn deferred_batch(
-        &self,
-        snapshot: Arc<QuillSearchSnapshot>,
+        self: Arc<Self>,
         results: Vec<ScoredResult>,
+        #[cfg(feature = "conformance-internals")] controller: Arc<
+            ConformanceCancellationController,
+        >,
     ) -> LexicalCandidateBatch {
         #[cfg(not(feature = "conformance-internals"))]
-        let context = LexicalHydrationContext::new(QUILL_LEXICAL_BACKEND, Box::new(snapshot));
+        let context = LexicalHydrationContext::new(QUILL_LEXICAL_BACKEND, Box::new(self));
         #[cfg(feature = "conformance-internals")]
         let context = LexicalHydrationContext::new(
             QUILL_LEXICAL_BACKEND,
             Box::new(ConformanceHydrationPin {
-                snapshot,
-                controller: Arc::clone(&self.conformance_controller),
+                snapshot: self,
+                controller,
             }),
         );
         LexicalCandidateBatch::deferred(results, context)
@@ -17259,7 +17269,11 @@ impl LexicalRead for QuillIndex {
                 .reader
                 .scored_results_on(cx, query, limit, false, snapshot.as_ref())
                 .map_err(SearchError::from)?;
-            Ok(self.reader.deferred_batch(snapshot, results))
+            Ok(snapshot.deferred_batch(
+                results,
+                #[cfg(feature = "conformance-internals")]
+                Arc::clone(&self.reader.conformance_controller),
+            ))
         })
     }
 
@@ -17566,9 +17580,11 @@ impl LexicalRead for QuillSearchSession {
             let results = self
                 .reader
                 .scored_results_on(cx, query, limit, false, &self.snapshot)?;
-            Ok(self
-                .reader
-                .deferred_batch(Arc::clone(&self.snapshot), results))
+            Ok(Arc::clone(&self.snapshot).deferred_batch(
+                results,
+                #[cfg(feature = "conformance-internals")]
+                Arc::clone(&self.reader.conformance_controller),
+            ))
         })
     }
 

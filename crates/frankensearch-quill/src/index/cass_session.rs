@@ -157,11 +157,12 @@ impl CassSearchSession {
         }
         let page =
             self.search_paginated(cx, query, &CassQueryFilters::default(), limit, 0, false)?;
-        self.session.reader.materialize_scored_page(
+        self.session.snapshot.materialize_scored_page(
             cx,
             &page,
             hydrate_metadata.then_some(MetadataProjection::CassMessage),
-            &self.session.snapshot,
+            #[cfg(feature = "conformance-internals")]
+            &self.session.reader.conformance_controller,
         )
     }
 }
@@ -198,10 +199,11 @@ impl LexicalRead for CassSearchSession {
     ) -> SearchFuture<'a, LexicalCandidateBatch> {
         Box::pin(async move {
             let results = self.lexical_results(cx, query, limit, false)?;
-            Ok(self
-                .session
-                .reader
-                .deferred_batch(Arc::clone(&self.session.snapshot), results))
+            Ok(Arc::clone(&self.session.snapshot).deferred_batch(
+                results,
+                #[cfg(feature = "conformance-internals")]
+                Arc::clone(&self.session.reader.conformance_controller),
+            ))
         })
     }
 
