@@ -821,9 +821,8 @@ impl TwoTierSearcher {
             nqc_downweight_beta: 0.0,
             nqc_downweight_w_min: 0.0,
             nqc_dense_weight: NqcDenseWeight::new(),
-            // Self-driving NQC dense down-weight ON BY DEFAULT — neutral during its 128-query
-            // warm-up, then realizing the measured +0.0022 nDCG@10 gain. Opt out via
-            // `with_nqc_dense_downweight_disabled`; an explicit static sketch also overrides it.
+            // Rolling NQC starts neutral. An explicit static sketch or
+            // with_nqc_dense_downweight_disabled overrides this default.
             nqc_adaptive: Some(Mutex::new(AdaptiveNqcDenseWeight::production_default())),
             adaptive_fusion: None,
             score_calibrator: None,
@@ -888,20 +887,16 @@ impl TwoTierSearcher {
         self
     }
 
-    /// Enable the opt-in **NQC dense down-weight** (default OFF), applied at the phase-1
-    /// hybrid fusion.
+    /// Replace the default rolling NQC sketch with a static sketch for phase-1 fusion.
     ///
     /// Per query, the dense tier's phase-1 fusion weight is scaled by
     /// `clip(1 − beta·CDF(nqc_cv(lexical scores)), w_min, 1)`, where `CDF` is the empirical
     /// percentile from `weight` — a [`NqcDenseWeight`] built offline from a sample of observed
-    /// NQC values. High lexical commitment (high NQC), where the dense tier tends to add little
-    /// or hurt, gets a lower dense weight. See `docs/SEARCH_QUALITY_FINDINGS.md`.
+    /// NQC values. High lexical commitment (high NQC) gets a lower dense weight.
     ///
-    /// `beta <= 0` (the default) or an empty `weight` leaves fusion **byte-identical**. Use
-    /// `w_min > 0` (the measured `beta ≈ 0.5` floors the multiplier at `0.5`): a scaled weight
-    /// reaching `<= 0` is treated as neutral `1.0` by the tier-weight sanitizer. NOTE: this
-    /// applies at PHASE-1 only; phase-2 refines the vector tiers from that seeded ranking (see
-    /// the async-wiring trace in `docs/NEGATIVE_EVIDENCE.md`) — validate the refined effect via A/B.
+    /// `beta <= 0` or an empty `weight` gives the same multiplier as disabling NQC.
+    /// Use `w_min > 0` because fusion treats nonpositive weights as neutral.
+    /// Phase 2 refines the ranking seeded by phase 1. Measure each phase separately.
     #[must_use]
     pub fn with_nqc_dense_downweight(
         mut self,

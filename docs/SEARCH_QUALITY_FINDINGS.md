@@ -247,14 +247,13 @@ now with a **stem/stop Python proxy** via `snowballstemmer` + a fixed stopword s
   down to +0.0017 (arguana ≈ nothing). An ORACLE that skips dense exactly where it doesn't help would drop ~¾ of the
   (dominant-cost) dense scans AND gain +0.017–0.042 nDCG. This quantifies the long-standing "hybrid absorbs dense
   micro-opts" theme: dense's marginal hybrid value (≤+0.025) upper-bounds any dense-*side* quality tweak.
-- **★ NEW LEVERAGE (landable) — NQC-adaptive dense DOWN-WEIGHT.** Down-weight (not skip) the dense tier on
-  high-commitment queries: `w_dense = clip(1 − β·CDF(cv), w_min, 1)`, `cv` = coefficient-of-variation of the top-k
-  BM25 scores (NQC), β≈0.5. Beats equal-weight pool-min-max on **4/4** corpora; **statistically real POOLED**
-  (3029 queries, +0.0022, bootstrap 95% CI **[+0.0008, +0.0035]**), deployment-validated leakage-free (held-out cv
-  CDF). Small but real, **latency-neutral** (NQC is a single-pass reduction, 0.37× the per-tier min-max the fusion
-  already does). The HARD gate (skip dense) is NOT robustly Pareto (nfcorpus needs dense on its committed queries) —
-  the SOFT down-weight is, because it retains partial dense. LAND-SCOPING: must use a per-deployment cv-**percentile**
-  CDF (streaming t-digest over the query stream) — a fixed `β·cv` does NOT transfer (cv scale is corpus-dependent).
+- **Python proxy experiment with NQC weighting.** The model2vec and rank_bm25
+  harness scaled the dense tier by `clip(1 − β·CDF(cv), w_min, 1)` with β≈0.5.
+  Here `cv` is the coefficient of variation of the top-k BM25 scores. Using a
+  held-out distribution, this beat equal-weight pool-min-max on all four corpora.
+  The pooled estimate over 3,029 queries was +0.0022 nDCG@10 (bootstrap 95% CI
+  [+0.0008, +0.0035]). Skipping dense retrieval hurt some NFcorpus queries.
+  The experiment leaves the effect on Rust search quality and latency unmeasured.
   **Library implementation history (2026-07-13): default-on adaptive NQC.** The pipeline landed as 6 increments
   (`66592753` `NqcCvSampler` rolling sample → `749030c2` `AdaptiveNqcDenseWeight` self-driving cv→percentile
   sketch → `5fa9acfd`/`af1a7678` sync+async searcher wiring → `eb6fa58c` blessed defaults + disable escape →
@@ -274,6 +273,16 @@ now with a **stem/stop Python proxy** via `snowballstemmer` + a fixed stopword s
   warm-up and held-out query order. Unit coverage of cv → percentile → weight →
   fusion does not establish an end-to-end nDCG gain. `fsfs` has no corresponding
   adaptive-NQC wiring, so its product tests are a separate serving path.
+
+  Run `cargo test --locked -p frankensearch-fusion --lib nqc` for Rust
+  mechanism checks. For the E6.7 relevance comparison, freeze the ordered query
+  IDs, corpus and judgments before starting. Run two independent searchers
+  against the same index in one invocation. Disable NQC on one and keep the
+  default on the other. Retain both rankings, observed multiplier, nDCG@10
+  and timing per query. Report the first 128 observations separately from the
+  warmed remainder and the full stream. Use paired intervals and retain losses
+  and ties. Record peak memory. Recreate both searchers for every repeat and
+  reject changed query order or nonneutral cold starts.
 - **Statistical caution (applies to every single-run number in this harness):** each nDCG figure is a POINT
   ESTIMATE; treat **±0.003-scale deltas as noise** unless pooled/CI'd. The large deltas above (stem+stop +0.024/
   +0.035, pool-min-max>RRF +0.017) are trustworthy; the sub-0.003 washes (z-score, pool-size) were correctly read

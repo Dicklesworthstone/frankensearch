@@ -493,12 +493,10 @@ pub struct SyncTwoTierSearcher {
 impl SyncTwoTierSearcher {
     /// Create a sync searcher over an in-memory two-tier index.
     ///
-    /// The self-driving NQC dense down-weight is **on by default**
-    /// ([`AdaptiveNqcDenseWeight::production_default`]) — neutral (byte-identical fusion) during
-    /// its 128-query warm-up, then realizing the measured +0.0022 nDCG@10 gain. Opt out with
-    /// [`Self::with_nqc_dense_downweight_disabled`]; an explicit
-    /// [`Self::with_nqc_dense_downweight`] (static sketch) also overrides it. (No longer `const`
-    /// — the default rolling sketch allocates.)
+    /// Rolling NQC weighting is **on by default** and stays neutral for the first
+    /// 128 observations. See [`AdaptiveNqcDenseWeight::production_default`].
+    /// Use [`Self::with_nqc_dense_downweight_disabled`] to opt out or
+    /// [`Self::with_nqc_dense_downweight`] to supply a static sketch.
     #[must_use]
     pub fn new(index: Arc<InMemoryTwoTierIndex>, config: TwoTierConfig) -> Self {
         Self {
@@ -706,20 +704,17 @@ impl SyncTwoTierSearcher {
         self
     }
 
-    /// Enable the opt-in **NQC dense down-weight** (default OFF).
+    /// Replace the default rolling NQC sketch with a static sketch.
     ///
     /// Per query, the dense tier's fusion weight is scaled by
     /// `clip(1 − beta·CDF(nqc_cv(lexical scores)), w_min, 1)`, where `CDF` is the empirical
     /// percentile from `weight` — a [`NqcDenseWeight`] built offline from a sample of
-    /// observed NQC values (the query stream). High lexical commitment (high NQC), where the
-    /// dense tier tends to add little or hurt, gets a lower dense weight. Measured aggregate
-    /// gain +0.0022 nDCG@10 (pooled 95% CI `[+0.0008, +0.0035]`); latency-neutral (the NQC is
-    /// a single-pass reduction, only computed when enabled). See `docs/SEARCH_QUALITY_FINDINGS.md`.
+    /// observed NQC values. High lexical commitment (high NQC) gets a lower dense weight.
+    /// The Python proxy results in `docs/SEARCH_QUALITY_FINDINGS.md` do not establish
+    /// the relevance or latency effect of this searcher.
     ///
-    /// `beta <= 0` (the default) or an empty `weight` leaves fusion **byte-identical**.
-    /// Use `w_min > 0` (e.g. the measured `beta ≈ 0.5` already floors the multiplier at
-    /// `0.5`): a scaled semantic weight that reaches `<= 0` is treated as neutral `1.0` by the
-    /// tier-weight sanitizer, which would *undo* the down-weight rather than maximize it.
+    /// `beta <= 0` or an empty `weight` gives the same multiplier as disabling NQC.
+    /// Use `w_min > 0` because fusion treats nonpositive weights as neutral.
     #[must_use]
     pub fn with_nqc_dense_downweight(
         mut self,

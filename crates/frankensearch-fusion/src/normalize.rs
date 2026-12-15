@@ -528,13 +528,13 @@ impl AdaptiveNqcDenseWeight {
         self.weight_for_cv(nqc_cv(scores))
     }
 
-    /// The blessed production defaults for the rolling dense down-weight: `beta = 0.5`
-    /// (measured best — floors the dense multiplier at `0.5`, so the tier is never fully
-    /// dropped and keeps its minority upside), `w_min = 0.5` (the natural floor at `beta=0.5`,
-    /// `> 0` so a scaled weight is never sanitized back to neutral), a `2048`-query rolling
-    /// window, `min_samples = 128` before the sketch activates, and a rebuild every `64`
-    /// observations. Realizes the measured aggregate +0.0022 nDCG@10 (pooled 95% CI
-    /// `[+0.0008, +0.0035]`) once warmed; neutral (byte-identical) during the 128-query warm-up.
+    /// Both searchers use a rolling window of 2,048 observations by default.
+    /// The first 128 observations receive a neutral multiplier. The sketch
+    /// refreshes every 64 observations. With `beta = 0.5` and `w_min = 0.5`
+    /// the dense multiplier stays between 0.5 and 1.
+    ///
+    /// The Python experiment in `docs/SEARCH_QUALITY_FINDINGS.md` informed
+    /// these settings. Its relevance estimate does not measure this Rust implementation.
     #[must_use]
     pub fn production_default() -> Self {
         Self::new(0.5, 0.5, 2048, 128, 64)
