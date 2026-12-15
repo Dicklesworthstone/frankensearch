@@ -1,11 +1,16 @@
 # Quill Language and Scoring Contract
 
-**Contract version:** 1.0.5
+**Contract version** 1.0.6
 
 **Owning bead:** `bd-quill-e0-contracts-j53p.1`
 
 **Oracle:** Tantivy 0.27.0 (crates.io registry), pinned by `Cargo.lock`
-**Contract fixture:** `tests/fixtures/quill_language_contract.json`
+**Contract fixture** `tests/fixtures/quill_language_contract.json` (1.0.5)
+
+**Amendment 1.0.6** updates the CASS analyzer and rebuild instructions in
+§§3.3 and 4.6 for the Unicode generations. The pinned fixture retains its
+original bytes and version. For Unicode term and identity checks use the
+reader-specific tests in §4.6.
 
 **Amendment 1.0.1:** Corrects the default-parser duplicate fixture to match the pinned grammar's pre-analysis stable deduplication of exact raw siblings. Programmatically constructed scoring duplicates remain distinct in the post-parse canonicalizer.
 
@@ -98,14 +103,19 @@ CassTokenizer
 
 `CassTokenizer` emits either:
 
-- ASCII alphanumeric runs with interior hyphens only when both sides are ASCII alphanumeric; or
+- Unicode alphanumeric runs outside the CJK ranges, with a single interior hyphen retained between two such alphanumerics, or
 - contiguous runs in the exact CJK ranges listed in `cass_compat.rs`.
 
 `HyphenDecompose` replaces an interior-hyphen token with the compound followed by each non-empty part. All alternatives retain the compound’s position, full source offsets, and position length.
 
 `CjkBigramDecompose` replaces an all-CJK token of at least two characters with overlapping bigrams in source order. A single CJK character remains a unigram; non-CJK tokens pass through. All generated bigrams retain the source token’s position and full offsets.
 
-`CassNormalizeAndLimit` drops tokens whose UTF-8 length exceeds 256 bytes, then ASCII-lowercases retained tokens. The boundary is deliberately inclusive: the shipping CASS analyzer retains exactly 256 bytes and starts dropping at 257. Tantivy 0.26.1's `RemoveLongFilter::limit(256)` instead retains only lengths strictly below 256, so it is not the boundary oracle. The restriction is safe because `CassTokenizer` emits ASCII/hyphen tokens or CJK runs.
+`CassNormalizeAndLimit` measures each token's UTF-8 length **before**
+lowercasing. It keeps 256 bytes and drops 257. Each retained scalar uses
+Unicode lowercase mapping, including expansions. For example, 128 copies of
+`İ` occupy 256 input bytes and yield 128 copies of `i` plus the combining
+dot above. The resulting 384 bytes are valid. Positions and offsets still
+refer to the source text.
 
 The `prefix_normalize` pipeline omits `HyphenDecompose` because its input is generated whitespace-separated edge prefixes:
 
@@ -185,51 +195,31 @@ These rules are pinned independently of the parser because query planners also c
 - Pure CJK terms expand into overlapping bigrams. Every bigram is `Must` and may match any searchable field (`title`, `content`, `title_prefix`, `content_prefix`). A single CJK character remains a unigram and can match an indexed single-character run. Mixed ASCII alphanumeric and CJK operands use the analyzer's separate runs and require all their terms in one title or content field. A final ASCII fragment can qualify for prefix expansion as described in §4.6.
 - Empty/whitespace CASS input produces `All`, after which any supplied filters still apply. Nonempty input without a searchable operand refuses the complete query, including under negation. Star-only and operator-only inputs are not browse requests; see §4.6.
 
-### 4.6 CASS queries over existing accented-Latin indexes (cass #548)
+### 4.6 CASS Unicode queries and index migration (cass #548)
 
-This query correction builds on materemias' illustrative
-[frankensearch #74](https://github.com/Dicklesworthstone/frankensearch/pull/74).
-It does not change the analyzer, term bytes, positions, prefix generation,
-schema hash or on-disk format. It reads existing indexes within their current
-schema generation without rebuilding them.
+**Rebuild ASCII-only indexes from the original messages.** The old
+[query workaround](https://github.com/Dicklesworthstone/frankensearch/pull/74)
+searched for adjacent fragments. Current readers expect Unicode postings.
+Changing a marker or reusing an old term dictionary loses matches.
 
-An affected operand contains a non-ASCII character outside the CASS CJK
-ranges. Analyze its original spelling with the complete CASS indexing
-pipeline before Unicode case conversion or canonicalization. In particular,
-kérlek emits k and rlek, İstanbul emits stanbul, and the Kelvin sign is not
-turned into an indexed ASCII k. Preserve combining marks through operand
-parsing so decomposed Latin words use their actual indexed fragment sequence.
-No normalization is applied to exact agent/workspace/source filter values.
+The analyzer maps `KÉRLEK` to the single term `kérlek`. Adjacent `k rlek`
+cannot satisfy it. Composed `é` and decomposed `e` followed by U+0301
+can produce different terms. A combining mark outside the alphanumeric
+class separates runs. Lowercasing preserves the difference between
+`Straße` and `STRASSE`. Exact agent, workspace and source filters keep
+their original values.
 
-Bare affected words and affected quoted phrases require the analyzed
-fragments at their original positions in one title or content field. This
-excludes reversed, separated and cross-field fragment false positives. ASCII
-punctuation still separates unquoted operand groups; repeated hyphens also
-separate affected groups, while a single compound hyphen is retained.
-Generated fragments are typed query leaves and are never reparsed as Boolean
-syntax, even when a fragment spells an operator.
+Quoted phrases require the indexed positions in one field. For mixed CJK
+operands, keep the distinct runs in that field. For example, `東é京`
+has three runs. Joining the two CJK characters would introduce a spurious
+`東京` bigram. The pure CJK behavior is described in §4.5.
 
-For affected operands containing CJK, use the actual analyzer output, including
-its separate runs. Never concatenate CJK characters across discarded accents:
-東é京 emits the single-character terms 東 and 京, not the bigram 東京.
-Same-position CJK bigrams are all required in one field, rather than treated as
-phrase alternatives. This mixed-script route remains a same-field conjunction,
-so it does not enforce distances between runs. The existing pure CJK route in
-§4.5 remains unchanged.
+Unquoted `kér*`, `*érlek`, `kér*lek` and `*kérlek*` can all match
+`kérlek`. A trailing prefix searches the complete title and content
+dictionaries. Bare operands also have the 2–20 scalar edge prefixes
+described in §4.5. An interior star in a quoted phrase is invalid.
 
-Affected prefixes use the full title/content term dictionaries, retaining
-adjacency and field boundaries for the fixed Latin fragments. Only the final
-ASCII fragment can expand, and only when its source token reaches the end of
-the operand. Thus café followed by a star still requires exact caf; a discarded
-trailing accent does not move the wildcard backward. An explicit trailing star
-works at any admitted operand length. A bare affected operand retains CASS's
-implicit prefix behavior at 2–20 original Unicode scalar values; quoted
-operands remain exact. A single retained fragment also supports prefix matching.
-Mixed CJK operands retain their same-field conjunction, with only a terminal
-ASCII fragment eligible for dictionary expansion. Existing pure ASCII and pure
-CJK query interpretation is unchanged.
-
-Both adapters admit at most 1,024 distinct completions per target field and
+For prefix expansion both adapters admit at most 1,024 distinct completions per target field and
 index leaf. They include every completion within this limit, including matches
 beyond the old generated-prefix coverage. Encountering a 1,025th completion
 refuses the complete search, including under OR or NOT; it never returns a
@@ -241,16 +231,12 @@ includes the larger expansion bound and reuses query-local document-frequency
 statistics. This policy is selected by the CASS text analyzer; default-schema
 phrase prefixes retain their pinned Tantivy 50-completion truncation contract.
 
-Reject the complete expression when a required operand has no indexed terms,
-contains an unsupported affected suffix/substring/interior wildcard, or contains
-an interior wildcard in a quoted phrase. Quoted edge stars retain their legacy
-stripping behavior: a quoted *kérlek* is the exact recovered phrase, while an
-unquoted *kérlek* is unsupported. ASCII punctuation separates groups; other
-non-ASCII separators inside an affected group retain analyzer positions. This applies under OR, NOT and repeated
-negation: an invalid operand is a refusal, not an empty set whose complement
-could become every document. Empty quotes, empty or operator-only groups,
-punctuation-only, emoji-only, unsupported-script-only, star-only and
-operator-only inputs cannot browse.
+Reject the complete expression when a required operand has no indexed
+terms or a quoted phrase contains an interior wildcard. Apply this under
+OR, NOT and repeated negation so an invalid operand cannot turn a
+complement into every document. Empty quotes, empty or operator-only
+groups, punctuation-only, emoji-only, star-only and operator-only inputs
+cannot browse.
 Only genuinely blank/whitespace input remains an intentional browse request,
 with the caller's structured filters still applied. Valid negative ASCII or
 accented operands retain ordinary complement semantics.
@@ -264,24 +250,49 @@ weaker term conjunctions.
 Normalization admits at most 256 analyzed fragments per operand or expanded
 phrase and retains the analyzer's inclusive 256-byte token boundary. Reject
 filtered required tokens and excessive expansion instead of compacting a
-phrase or retaining only part of a conjunction. An affected nonempty query
-exceeding 10,000 Unicode scalar values also refuses the complete expression.
+phrase or retaining only part of a conjunction. For nonblank queries with a
+non-ASCII character outside the CJK ranges, the normalization preflight
+refuses the complete expression above 10,000 Unicode scalar values.
 Quill reports refusal through parser diagnostics; the compatibility builder
 logs construction failure. Before recursive parsing, both adapters enforce a
 128-group nesting limit, including for ASCII queries.
 
-Token-level precision has an unavoidable limit: adjacent literal k rlek and
-different accents producing those same fragments remain indistinguishable
-from kérlek. NFC/NFD equivalence, sharp-s/ss folding, transliteration and
-accent-insensitive matching require a separately versioned analyzer contract
-and rebuilt terms from canonical content.
+#### Choose the reader and key policy before rebuilding
 
-Upgrading released CASS v9-quill to current main's v10-quill is an unrelated
-document-identity migration. The explicit `cass::legacy_v9` module retains
-the v9 sentinel, index path, identity function and document projection as one
-opt-in contract. CASS adopts that complete contract when using the new engine
-on existing indexes; v10 defaults remain unchanged. Accepting the old sentinel
-with a v10 identity writer is never a compatible upgrade.
+| Reader | Directory below the chosen root | Document key |
+|---|---|---|
+| Native Quill `cass` | `index/v11-quill` | `cass_document_identity` length-prefixes the UTF-8 source and path, tags an optional signed conversation ID as `none` or `some`, and appends the message ordinal. |
+| Explicit Quill `cass::legacy_v9` | `index/v9-quill` | `source#path#ordinal` or `source#path#id#ordinal`. The directory name stayed the same when the Unicode sentinel changed. |
+| Tantivy `cass_compat` | `index/v9-unicode` | `source#ordinal`. Two conversations from one source can share ordinal zero. The gauntlet uses this projection for compatibility comparisons. |
+
+With the same source and ordinal, path `/a#7` without an ID and path
+`/a` with ID 7 collide under the Quill v9 policy. Native v11 keeps them
+distinct. If the target key repeats, stop before replaying updates or
+deletes. Rebuild with v11 when independent message mutation is required.
+Compatibility comparisons alone cannot verify v11 identity.
+
+1. Identify the reader. Compare its full `CASS_SCHEMA_HASH` with the saved
+   sentinel using that module's `cass_schema_hash_matches`. For Tantivy,
+   inspect `schema_hash.json` and let the writer check the stored fields.
+   A missing or invalid marker in a populated directory, a foreign engine,
+   ASCII-only v9 or v10, or a mismatched native analyzer requires a fresh
+   target. Keep the original directory and its reader together.
+2. Pick a separate empty root, including when retaining the v9 directory
+   name. Reindex canonical messages with the chosen document projection.
+   Use the same key function for ingest, upsert and delete. A stored
+   preview or a truncated prefix column cannot reconstruct the source.
+3. Commit and reopen the new generation. Compare source counts and keys,
+   case and accent probes, mixed CJK, phrase, prefix and glob results.
+   On a disposable pair of messages, update one and delete it, then reopen
+   and verify the other's content and identity. Switch readers and writers
+   together only after validation. Keep the old selection for rollback.
+
+Run the reader checks from the repository root.
+
+```sh
+cargo test --locked -p frankensearch-quill --lib -- cass_unicode_ legacy_v9_ schema_sentinel_rejects identity_upgrade_ colliding_legacy_identities_ a_multi_conversation_local_batch
+cargo test --locked -p frankensearch-lexical --lib -- unicode_words_index_and_search_roundtrip unicode_fragment_limits cass_mixed_ascii_cjk cass_regex_globs cass_writer_open_preserves
+```
 
 ## 5. Scoring and statistics contract
 
