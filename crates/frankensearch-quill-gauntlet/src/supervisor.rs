@@ -73,7 +73,6 @@ pub const COMPLETION_ISSUER_ROLE: &str = "completion_issuer";
 
 const MAX_BOUNDED_LABEL_BYTES: usize = 96;
 const MAX_ARTIFACT_INDEX_ENTRIES: usize = 64;
-const MAX_REASON_CODE_BYTES: usize = 96;
 
 fn invalid(reason: String) -> GauntletError {
     GauntletError::InvalidPreparedArtifact { reason }
@@ -228,6 +227,14 @@ fn validate_bounded_ascii_label(label: &str, what: &str) -> Result<(), GauntletE
 
 fn validate_identity_hex(identity: &str, what: &str) -> Result<(), GauntletError> {
     decode_hex_exact(identity, 32, what).map(|_| ())
+}
+
+fn validate_nonce(nonce_hex: &str) -> Result<(), GauntletError> {
+    let nonce = decode_hex_exact(nonce_hex, 16, "execution nonce")?;
+    if nonce.iter().all(|byte| *byte == 0) {
+        return Err(invalid("execution nonce must be non-zero".to_owned()));
+    }
+    Ok(())
 }
 
 /// One key in the versioned trust-root set.
@@ -495,10 +502,7 @@ impl ArtifactStoreV4ExecutionObject {
             &self.environment_policy_sha256,
             "execution environment policy digest",
         )?;
-        let nonce = decode_hex_exact(&self.nonce_hex, 16, "execution nonce")?;
-        if nonce.iter().all(|byte| *byte == 0) {
-            return Err(invalid("execution nonce must be non-zero".to_owned()));
-        }
+        validate_nonce(&self.nonce_hex)?;
         let lifetime = self
             .nonce_expires_at_ns
             .checked_sub(self.nonce_issued_at_ns)
@@ -621,15 +625,8 @@ impl ArtifactStoreV4CompletionObject {
             &self.predecessor_execution_identity_sha256,
             "completion predecessor execution identity",
         )?;
-        decode_hex_exact(&self.nonce_hex, 16, "completion nonce")?;
-        if self.outcome_reason_code.is_empty()
-            || self.outcome_reason_code.len() > MAX_REASON_CODE_BYTES
-            || !self.outcome_reason_code.is_ascii()
-        {
-            return Err(invalid(
-                "completion reason code must be non-empty bounded ASCII".to_owned(),
-            ));
-        }
+        validate_nonce(&self.nonce_hex)?;
+        validate_bounded_ascii_label(&self.outcome_reason_code, "completion reason code")?;
         if self.artifact_index.len() > MAX_ARTIFACT_INDEX_ENTRIES {
             return Err(invalid(format!(
                 "completion artifact index exceeds the bound of {MAX_ARTIFACT_INDEX_ENTRIES}"
@@ -725,6 +722,8 @@ impl CompletionAbsenceV4 {
             &self.execution_identity_sha256,
             "absence execution identity",
         )?;
+        validate_nonce(&self.nonce_hex)?;
+        validate_bounded_ascii_label(&self.reason_code, "absence reason code")?;
         let verifying_key =
             trust_roots.resolve(&self.key_id, COMPLETION_ISSUER_ROLE, self.witnessed_at_ns)?;
         let signature_bytes = decode_hex_exact(&self.signature_hex, 64, "absence signature")?;
@@ -1678,7 +1677,7 @@ impl ArtifactStoreV4ChainIndex {
         ] {
             validate_identity_hex(identity, what)?;
         }
-        decode_hex_exact(&self.nonce_hex, 16, "chain nonce")?;
+        validate_nonce(&self.nonce_hex)?;
         let canonical = canonical_json_bytes(self)?;
         let identity = domain_identity(ARTIFACTSTORE_V4_CHAIN_INDEX_DOMAIN, &canonical);
         Ok((canonical, identity))
@@ -2694,6 +2693,7 @@ mod tests {
             dir.path().join("never-written.json"),
         );
         let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        authority.sign_execution(&execution, now_ns()).unwrap();
         let termination =
             supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
         assert_eq!(
@@ -2729,6 +2729,40 @@ mod tests {
             !String::from_utf8_lossy(&as_bytes).contains("terminal_outcome"),
             "an absence carries no terminal outcome"
         );
+    }
+
+    #[test]
+    fn f2_authentic_terminal_records_still_require_valid_nonces_and_reasons() {
+        let (mut authority, roots) = test_authority(82);
+        let spec = sh_spec("exit 0", Duration::from_secs(10), 4096);
+        let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        authority.sign_execution(&execution, now_ns()).unwrap();
+        let termination =
+            supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).unwrap();
+        let mut end = completion_from(&execution, &termination);
+        let mut absence = authority
+            .sign_absence(&execution, "interrupted", now_ns())
+            .unwrap();
+        let zero = "00".repeat(16);
+        for (nonce, reason) in [
+            (zero.as_str(), "interrupted"),
+            ("aa", "interrupted"),
+            (&execution.nonce_hex, "  "),
+            (&execution.nonce_hex, "line\nbreak"),
+            (&execution.nonce_hex, "private/path"),
+        ] {
+            nonce.clone_into(&mut end.nonce_hex);
+            reason.clone_into(&mut end.outcome_reason_code);
+            assert!(end.identity().is_err());
+            // A trusted issuer's signature alone cannot legitimize bad fields.
+            nonce.clone_into(&mut absence.nonce_hex);
+            reason.clone_into(&mut absence.reason_code);
+            let signature = authority
+                .signing_key
+                .sign(&absence.signing_message().unwrap());
+            absence.signature_hex = lower_hex(&signature.to_bytes());
+            assert!(absence.verify(&roots).is_err());
+        }
     }
 
     /// Nonce replay: a second completion for the same nonce is refused
