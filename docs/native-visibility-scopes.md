@@ -57,11 +57,13 @@ documents' serialized stored fields, including IDs, titles, content, and
 metadata. Hidden bodies do not consume it. Missing or deleted selected IDs add
 no document. The limit is not a bound on total private-index memory.
 
-The constructor inserts selected source in deterministic ID order into a private
-in-memory Quill index and pins its immutable reader. Its BM25 document counts,
-term statistics, length normalization, and tie ordering therefore depend on the
-readable corpus. Reuse a scope while its authorization revision stays current;
-construct a new scope when membership or rights change.
+The constructor builds a private in-memory Quill index and pins its reader.
+It orders readable documents by the FSVI hash of the document ID, then by
+the full ID on a collision. This matches an independent native build of the
+readable corpus, including ties at the result limit. Excluded rows contribute
+neither ordinals nor BM25 statistics. Reuse a scope while its authorization
+revision stays current. Construct a new scope when membership or rights
+change.
 
 ## Query and deliver guarded phases
 

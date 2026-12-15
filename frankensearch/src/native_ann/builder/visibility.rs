@@ -138,9 +138,14 @@ impl NativeGenerationSnapshot {
                 max_ingest_shards: 1,
                 ..QuillConfig::default()
             })?;
-            // Stable ID order makes equal-score lexical ties independent of the
-            // original full corpus's physical insertion order.
-            for document in documents.values() {
+            // Native generations feed Quill in FSVI (hash, ID) order. Quill
+            // uses those ordinals to break ties, including at the k boundary.
+            // Derive that order solely from eligible IDs. The stable sort
+            // preserves the BTreeMap's exact ID order on hash collisions.
+            let mut ordered: Vec<_> = documents.values().collect();
+            ordered.sort_by_cached_key(|doc| frankensearch_core::fnv1a_hash(doc.id.as_bytes()));
+            for document in ordered {
+                checkpoint(cx, "native_ann.visibility.lexical")?;
                 LexicalWrite::index_document(&index, cx, document).await?;
             }
             LexicalWrite::commit(&index, cx).await?;

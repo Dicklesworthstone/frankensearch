@@ -894,6 +894,21 @@ fn visibility_statistics_scores_and_phases_match_an_independent_eligible_corpus(
                 "{query}"
             );
             assert!(second.iter().all(|result| result.index.is_none()));
+            if query == "cohort" {
+                // The tie crosses the requested page. Reordering a truncated
+                // result cannot recover a winner dropped during retrieval.
+                assert_eq!(expected.len(), 4);
+                assert_eq!(expected[1].score.to_bits(), expected[2].score.to_bits());
+                assert_eq!(expected[1].doc_id.as_str(), "d");
+                assert_eq!(expected[2].doc_id.as_str(), "c");
+                for scope in [&left, &right] {
+                    let page = scope.search_lexical_text(&cx, query, 2).await.unwrap();
+                    assert_eq!(
+                        serde_json::to_value(&page).unwrap(),
+                        serde_json::to_value(&expected[..2]).unwrap()
+                    );
+                }
+            }
         }
         // The control confirms that hidden documents change global statistics;
         // equality above is not an uninformative corpus fixture.
