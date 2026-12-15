@@ -5231,7 +5231,6 @@ impl PinnedDirectory {
 
     /// Open or create one direct child directory through this pinned
     /// descriptor.  The resulting capability never follows a child symlink.
-    #[cfg(feature = "fuzz-harness")]
     pub(crate) fn ensure_child_directory(&self, name: &OsStr) -> Result<Self, GauntletError> {
         self.ensure_child(name)
     }
@@ -5408,7 +5407,6 @@ impl PinnedDirectory {
 
     /// Sync the held directory after a final child entry is authenticated and
     /// before its public operation returns success.
-    #[cfg(feature = "fuzz-harness")]
     pub(crate) fn sync_directory(&self) -> Result<(), GauntletError> {
         #[cfg(all(test, feature = "fuzz-harness"))]
         pinned_directory_before_sync(&self.display_path);
@@ -5418,7 +5416,6 @@ impl PinnedDirectory {
     /// Reject a display path whose current directory object is no longer the
     /// one held by this capability.  Re-opening uses the same no-follow walk,
     /// so an inserted symlink is rejected as well.
-    #[cfg(feature = "fuzz-harness")]
     pub(crate) fn verify_display_path_identity(&self) -> Result<(), GauntletError> {
         use rustix::fs::fstat;
 
@@ -5857,7 +5854,6 @@ impl PinnedDirectory {
         self.publish_no_clobber_io(name, bytes).map_err(Into::into)
     }
 
-    #[cfg(all(test, feature = "tantivy-oracle", feature = "pruning-conformance"))]
     pub(crate) fn publish_unique_no_clobber(
         &self,
         temporary_name: &OsStr,
@@ -6118,7 +6114,6 @@ impl PinnedDirectory {
         Self::unsupported()
     }
 
-    #[cfg(feature = "fuzz-harness")]
     pub(crate) fn ensure_child_directory(&self, _name: &OsStr) -> Result<Self, GauntletError> {
         Self::unsupported()
     }
@@ -6152,7 +6147,6 @@ impl PinnedDirectory {
         Self::unsupported()
     }
 
-    #[cfg(feature = "fuzz-harness")]
     pub(crate) fn verify_display_path_identity(&self) -> Result<(), GauntletError> {
         Self::unsupported()
     }
@@ -6166,7 +6160,6 @@ impl PinnedDirectory {
         Self::unsupported()
     }
 
-    #[cfg(feature = "fuzz-harness")]
     pub(crate) fn sync_directory(&self) -> Result<(), GauntletError> {
         Self::unsupported()
     }
@@ -6191,7 +6184,6 @@ impl PinnedDirectory {
         Self::unsupported()
     }
 
-    #[cfg(all(test, feature = "tantivy-oracle", feature = "pruning-conformance"))]
     pub(crate) fn publish_unique_no_clobber(
         &self,
         _temporary_name: &OsStr,

@@ -24,6 +24,7 @@
 //! and demands byte-for-byte equality, and unknown fields fail closed.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -35,6 +36,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::artifact::PinnedDirectory;
 use crate::{
     ArtifactStore, ArtifactStoreV4SourceBuildBinding, ArtifactStoreV4SourceBuildSnapshots,
     ArtifactStoreV4SourceSnapshot, GauntletError,
@@ -51,8 +53,13 @@ pub const ARTIFACTSTORE_V4_ABSENCE_DOMAIN: &str = "frankensearch.artifactstore.v
 
 /// Wire schema version for every F2 object in this module.
 pub const SUPERVISOR_AUTH_SCHEMA_VERSION: u32 = 1;
-/// Index v1 carried only execution and completion receipts.
-const CHAIN_INDEX_SCHEMA_VERSION: u32 = 2;
+/// V1 lacked prefix receipts. V2 used one receipt per object, which
+/// prevented another issuance of the same source or build after rotation.
+const CHAIN_INDEX_SCHEMA_VERSION: u32 = 3;
+// A completion has at most 64 entries, each with a 96-byte ASCII label
+// (up to six JSON bytes per byte) and a fixed-size digest record. Even
+// worst-case escaping fits in 64 KiB. F1 snapshots have separate limits.
+const MAX_CHAIN_ENTRY_BYTES: u64 = 64 * 1024;
 pub const SOURCE_PUBLISHER_ROLE: &str = "source_publisher";
 pub const BUILD_SERVICE_ROLE: &str = "build_service";
 
@@ -1622,6 +1629,10 @@ pub struct ArtifactStoreV4ChainIndex {
 }
 
 impl ArtifactStoreV4ChainIndex {
+    fn receipt_directory(&self) -> String {
+        format!("receipts/{}", self.receipt_set_sha256)
+    }
+
     /// Canonical bytes + store-domain identity.
     ///
     /// # Errors
@@ -1698,12 +1709,13 @@ enum PublishOutcome {
 ///
 /// Layout under the root: `v4/sources` and `v4/builds` (F1 snapshots),
 /// `objects/<identity>` (execution and completion bytes),
-/// `receipts/<object-identity>` (canonical receipt bytes),
+/// `receipts/<receipt-set>/<object-identity>` (canonical receipts for a chain),
+/// `receipts/<execution-identity>` (execution receipts for absences),
 /// `absences/<execution-identity>` (canonical absence bytes), and
 /// `chains/<chain-identity>` (canonical index bytes; published LAST as the
-/// commit point). Every publication is create-new atomic: exclusive pending
-/// file, write, fsync, rename, parent-directory fsync. A leftover pending
-/// file from a crash fails closed rather than being silently overwritten.
+/// commit point). Chain entries use exclusive pending files, fsync,
+/// no-replace rename and parent-directory fsync. A leftover pending file
+/// blocks publication. F1 snapshots retain their own prefix recovery rules.
 #[derive(Debug)]
 pub struct ArtifactStoreV4ChainStore {
     root: PathBuf,
@@ -1716,11 +1728,10 @@ impl ArtifactStoreV4ChainStore {
     ///
     /// Returns [`GauntletError`] when the directories cannot be created.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, GauntletError> {
-        let root = root.into();
+        let root = std::path::absolute(root.into())?;
+        let directory = PinnedDirectory::ensure_path(&root)?;
         for child in ["objects", "receipts", "absences", "chains"] {
-            std::fs::create_dir_all(root.join(child)).map_err(|error| {
-                invalid(format!("cannot create v4 chain store directory: {error}"))
-            })?;
+            directory.ensure_child_directory(OsStr::new(child))?;
         }
         Ok(Self { root })
     }
@@ -1741,51 +1752,46 @@ impl ArtifactStoreV4ChainStore {
         bytes: &[u8],
     ) -> Result<PublishOutcome, GauntletError> {
         validate_identity_hex(name, "store entry name")?;
-        let dir = self.child_dir(kind);
-        let final_path = dir.join(name);
-        if final_path.exists() {
-            let existing = std::fs::read(&final_path)
-                .map_err(|error| invalid(format!("cannot read existing store entry: {error}")))?;
-            if existing == bytes {
-                return Ok(PublishOutcome::AlreadyPresentIdentical);
+        if bytes.len() as u64 > MAX_CHAIN_ENTRY_BYTES {
+            return Err(invalid("chain entry exceeds its byte budget".to_owned()));
+        }
+        let dir = PinnedDirectory::open_path(&self.child_dir(kind))?;
+        let pending = format!(".{name}.pending");
+        let target = OsStr::new(name);
+        let outcome = match dir.publish_unique_no_clobber(OsStr::new(&pending), target, bytes) {
+            Ok(()) => {
+                if dir.read_regular_bounded(target, MAX_CHAIN_ENTRY_BYTES)? != bytes {
+                    return Err(invalid(format!("published bytes changed in {kind}")));
+                }
+                PublishOutcome::Written
             }
-            return Err(invalid(format!(
-                "content-address collision in {kind}: existing bytes differ; \
-                 this is a terminal quarantine, not an overwrite"
-            )));
-        }
-        let pending_path = dir.join(format!(".{name}.pending"));
-        let mut pending = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&pending_path)
-            .map_err(|error| {
-                invalid(format!(
-                    "cannot create pending store entry (a leftover pending file from a \
-                     crash fails closed and needs explicit operator recovery): {error}"
-                ))
-            })?;
-        use std::io::Write as _;
-        pending
-            .write_all(bytes)
-            .and_then(|()| pending.sync_all())
-            .map_err(|error| invalid(format!("cannot write pending store entry: {error}")))?;
-        drop(pending);
-        std::fs::rename(&pending_path, &final_path)
-            .map_err(|error| invalid(format!("cannot publish store entry: {error}")))?;
-        if let Ok(dir_handle) = std::fs::File::open(&dir) {
-            let _ = dir_handle.sync_all();
-        }
-        Ok(PublishOutcome::Written)
+            Err(GauntletError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // The directory lock is held until the descriptor drops.
+                // EEXIST can also mean a crash left only the pending file.
+                match dir.read_regular_bounded(target, MAX_CHAIN_ENTRY_BYTES) {
+                    Ok(existing) if existing == bytes => {
+                        dir.sync_directory()?;
+                        PublishOutcome::AlreadyPresentIdentical
+                    }
+                    Ok(_) => return Err(invalid(format!("content-address collision in {kind}"))),
+                    Err(GauntletError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(invalid("pending chain entry requires recovery".to_owned()));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        dir.verify_display_path_identity()?;
+        Ok(outcome)
     }
 
     fn read_entry(&self, kind: &str, name: &str) -> Result<Vec<u8>, GauntletError> {
         validate_identity_hex(name, "store entry name")?;
-        std::fs::read(self.child_dir(kind).join(name)).map_err(|error| {
-            invalid(format!(
-                "v4 chain store entry {kind}/{name} is absent or unreadable: {error}"
-            ))
-        })
+        let dir = PinnedDirectory::open_path(&self.child_dir(kind))?;
+        let bytes = dir.read_regular_bounded(OsStr::new(name), MAX_CHAIN_ENTRY_BYTES)?;
+        dir.verify_display_path_identity()?;
+        Ok(bytes)
     }
 
     /// Verify a chain FIRST, then publish it atomically; the chain index is
@@ -1832,25 +1838,23 @@ impl ArtifactStoreV4ChainStore {
         };
         let (index_bytes, chain_identity) = index.identity()?;
         ArtifactStore::new(&self.root).persist_v4_source_build_snapshots(&prefix.snapshots)?;
-        for receipt in [&prefix.source_receipt, &prefix.build_receipt] {
+        self.publish_atomic("objects", &execution_identity, &execution_bytes)?;
+        self.publish_atomic("objects", &completion_identity, &completion_bytes)?;
+        PinnedDirectory::open_path(&self.child_dir("receipts"))?
+            .ensure_child_directory(OsStr::new(&index.receipt_set_sha256))?;
+        let receipts = index.receipt_directory();
+        for receipt in [
+            &prefix.source_receipt,
+            &prefix.build_receipt,
+            execution_receipt,
+            completion_receipt,
+        ] {
             self.publish_atomic(
-                "receipts",
+                &receipts,
                 &receipt.object_identity_sha256,
                 &canonical_json_bytes(receipt)?,
             )?;
         }
-        self.publish_atomic("objects", &execution_identity, &execution_bytes)?;
-        self.publish_atomic("objects", &completion_identity, &completion_bytes)?;
-        self.publish_atomic(
-            "receipts",
-            &execution_identity,
-            &canonical_json_bytes(execution_receipt)?,
-        )?;
-        self.publish_atomic(
-            "receipts",
-            &completion_identity,
-            &canonical_json_bytes(completion_receipt)?,
-        )?;
         self.publish_atomic("chains", &chain_identity, &index_bytes)?;
         Ok(chain_identity)
     }
@@ -1936,13 +1940,14 @@ impl ArtifactStoreV4ChainStore {
                 build_identity_sha256: index.build_identity_sha256.clone(),
             },
         )?;
+        let receipts = index.receipt_directory();
         let prefix = SignedSourceBuildV4 {
             snapshots,
             source_receipt: decode_canonical(
-                &self.read_entry("receipts", &index.source_identity_sha256)?,
+                &self.read_entry(&receipts, &index.source_identity_sha256)?,
             )?,
             build_receipt: decode_canonical(
-                &self.read_entry("receipts", &index.build_identity_sha256)?,
+                &self.read_entry(&receipts, &index.build_identity_sha256)?,
             )?,
         };
 
@@ -1963,9 +1968,9 @@ impl ArtifactStoreV4ChainStore {
             ));
         }
         let execution_receipt: SignedReceiptV4 =
-            decode_canonical(&self.read_entry("receipts", &index.execution_identity_sha256)?)?;
+            decode_canonical(&self.read_entry(&receipts, &index.execution_identity_sha256)?)?;
         let completion_receipt: SignedReceiptV4 =
-            decode_canonical(&self.read_entry("receipts", &index.completion_identity_sha256)?)?;
+            decode_canonical(&self.read_entry(&receipts, &index.completion_identity_sha256)?)?;
         let (execution, completion) = verify_execution_completion_chain(
             trust_roots,
             &execution_bytes,
@@ -2384,7 +2389,7 @@ mod tests {
         (prefix, execution)
     }
 
-    fn bound_execution(
+    pub(super) fn bound_execution(
         authority: &mut SupervisorSigningAuthority,
         spec: &SupervisedLaunchSpec,
         executable_sha256: &str,
@@ -3271,6 +3276,62 @@ mod f3_store_tests {
     }
 
     #[test]
+    fn f3_rotating_a_builder_preserves_both_issuances_of_identical_inputs() {
+        let (mut authority, mut roots) = test_authority(77);
+        let spec = sh_spec("printf repeat", Duration::from_secs(10), 4096);
+        let (mut prefix, execution) =
+            super::tests::signed_fixture_execution(&mut authority, &mut roots, &spec);
+        let root = tempfile::tempdir().unwrap();
+        let store = ArtifactStoreV4ChainStore::open(root.path()).unwrap();
+        let publish = |authority: &mut SupervisorSigningAuthority,
+                       roots: &SupervisorTrustRoots,
+                       prefix: &SignedSourceBuildV4,
+                       execution: &ArtifactStoreV4ExecutionObject| {
+            let start = authority.sign_execution(execution, now_ns()).unwrap();
+            let termination =
+                supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).unwrap();
+            let completion = completion_from(execution, &termination);
+            let end = authority
+                .sign_completion(execution, &completion, now_ns())
+                .unwrap();
+            store
+                .publish_verified_chain(roots, prefix, execution, &start, &completion, &end)
+                .unwrap()
+        };
+        let first = publish(&mut authority, &roots, &prefix, &execution);
+        let old_receipt = prefix.build_receipt.clone();
+        let builder = SupervisorSigningAuthority::generate().unwrap();
+        let mut key = builder.trust_root_key(0);
+        key.roles = vec![BUILD_SERVICE_ROLE.to_owned()];
+        roots.keys.insert(builder.key_id().to_owned(), key);
+        prefix.build_receipt = builder.sign_build(&prefix.snapshots, now_ns()).unwrap();
+        let repeated = super::tests::bound_execution(
+            &mut authority,
+            &spec,
+            &sh_sha256(),
+            execution.source_identity_sha256.clone(),
+            execution.predecessor_build_identity_sha256.clone(),
+        );
+        let second = publish(&mut authority, &roots, &prefix, &repeated);
+        let reopened = ArtifactStoreV4ChainStore::open(root.path()).unwrap();
+        let first_chain = reopened.load_verified_chain(&roots, &first).unwrap();
+        let second_chain = reopened.load_verified_chain(&roots, &second).unwrap();
+        let old = first_chain.index();
+        let new = second_chain.index();
+        assert_eq!(old.source_identity_sha256, new.source_identity_sha256);
+        assert_eq!(old.build_identity_sha256, new.build_identity_sha256);
+        assert_ne!(old.receipt_set_sha256, new.receipt_set_sha256);
+        // A genuine, earlier signature also fits these inputs and this
+        // timeline. The stored set digest must catch its substitution.
+        let path = reopened
+            .child_dir(&new.receipt_directory())
+            .join(&new.build_identity_sha256);
+        std::fs::write(path, canonical_json_bytes(&old_receipt).unwrap()).unwrap();
+        assert!(reopened.load_verified_chain(&roots, &second).is_err());
+        reopened.load_verified_chain(&roots, &first).unwrap();
+    }
+
+    #[test]
     fn f3_rechecks_both_prefix_objects_receipts_and_roles_on_every_read() {
         let published = publish_fixture_chain(71);
         let store = &published.store;
@@ -3291,7 +3352,9 @@ mod f3_store_tests {
                 &chain.index.build_identity_sha256,
             ),
         ] {
-            let receipt_path = store.child_dir("receipts").join(identity);
+            let receipt_path = store
+                .child_dir(&chain.index().receipt_directory())
+                .join(identity);
             let receipt: SignedReceiptV4 =
                 decode_canonical(&std::fs::read(&receipt_path).expect("read")).expect("receipt");
             assert_eq!(receipt.role, role);
@@ -3557,7 +3620,7 @@ mod f3_store_tests {
     #[test]
     fn f3_missing_and_cross_object_receipts_and_wrong_roots_reject() {
         let published = publish_fixture_chain(32);
-        let receipts = published.store.child_dir("receipts");
+        let receipts = published.receipts();
         let execution_receipt_path = receipts.join(published.index_execution_identity());
         let completion_receipt_path = receipts.join(published.index_completion_identity());
         let completion_receipt_bytes =
@@ -3634,6 +3697,44 @@ mod f3_store_tests {
             reason.contains("pending"),
             "typed pending refusal: {reason}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f3_refuses_linked_entries_linked_directories_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        let published = publish_fixture_chain(78);
+        let store = &published.store;
+        let entry = published
+            .receipts()
+            .join(published.index_execution_identity());
+        let moved = entry.with_extension("original");
+        std::fs::rename(&entry, &moved).unwrap();
+        symlink(&moved, &entry).unwrap();
+        // Byte-identical contents do not make a link an admissible receipt.
+        assert!(matches!(
+            store.load_verified_chain(&published.trust_roots, &published.chain_identity),
+            Err(GauntletError::UnsafeStorePath { .. })
+        ));
+        let oversized = test_identity("oversized");
+        let path = store.child_dir("objects").join(&oversized);
+        std::fs::File::create_new(path)
+            .unwrap()
+            .set_len(MAX_CHAIN_ENTRY_BYTES + 1)
+            .unwrap();
+        assert!(matches!(
+            store.read_entry("objects", &oversized),
+            Err(GauntletError::UnsafeStorePath { .. })
+        ));
+        let chains = store.child_dir("chains");
+        let aside = store.child_dir("moved-chains");
+        std::fs::rename(&chains, &aside).unwrap();
+        symlink(&aside, &chains).unwrap();
+        let id = test_identity("new");
+        assert!(store.publish_atomic("chains", &id, b"new").is_err());
+        assert!(!aside.join(&id).exists());
+        assert!(ArtifactStoreV4ChainStore::open(&store.root).is_err());
     }
 
     /// The chain index is the commit point: without it the chain does not
@@ -3723,8 +3824,7 @@ mod f3_store_tests {
         .expect("read index");
         let receipt_bytes = std::fs::read(
             published
-                .store
-                .child_dir("receipts")
+                .receipts()
                 .join(published.index_execution_identity()),
         )
         .expect("read receipt");
@@ -3768,6 +3868,14 @@ mod f3_store_tests {
     }
 
     impl PublishedChain {
+        fn receipts(&self) -> PathBuf {
+            let chain = self
+                .store
+                .load_verified_chain(&self.trust_roots, &self.chain_identity)
+                .unwrap();
+            self.store.child_dir(&chain.index().receipt_directory())
+        }
+
         fn index_execution_identity(&self) -> String {
             let (_, identity) = self.execution.identity().expect("identity");
             identity
@@ -3934,7 +4042,7 @@ mod f4_consumer_policy_tests {
             let receipt = fixture
                 .root
                 .path()
-                .join("receipts")
+                .join(fixture.chain.index().receipt_directory())
                 .join(&fixture.binding.build_identity_sha256);
             std::fs::rename(&receipt, receipt.with_extension("pending"))
                 .expect("missing build receipt");
