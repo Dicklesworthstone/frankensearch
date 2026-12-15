@@ -420,7 +420,7 @@ impl FencedQuillRead {
 }
 
 impl LexicalRead for FencedQuillRead {
-    fn match_all_query(&self) -> &str {
+    fn match_all_query(&self) -> &'static str {
         self.index.match_all_query()
     }
 

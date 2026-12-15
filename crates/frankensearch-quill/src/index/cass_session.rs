@@ -167,7 +167,7 @@ impl CassSearchSession {
 }
 
 impl LexicalRead for CassSearchSession {
-    fn match_all_query(&self) -> &str {
+    fn match_all_query(&self) -> &'static str {
         ""
     }
 

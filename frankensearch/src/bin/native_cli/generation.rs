@@ -2062,6 +2062,7 @@ fn stage_prepared_and_publish(
     })
 }
 
+#[cfg(test)]
 fn publish_and_admit(
     cx: &Cx,
     root: &QualifiedGenerationRoot,

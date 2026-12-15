@@ -1695,7 +1695,7 @@ pub(in crate::native_ann) fn keyword_scope(
 }
 
 impl LexicalRead for ScopedLexical<'_> {
-    fn match_all_query(&self) -> &str {
+    fn match_all_query(&self) -> &'static str {
         self.index.lexical().match_all_query()
     }
 

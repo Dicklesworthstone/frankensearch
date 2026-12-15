@@ -322,6 +322,14 @@ fn retained_cass_session_reads_filtered_messages_after_dropping_the_source() {
             Some(&expected)
         );
         let pin = LexicalRead::pin_search(&cass, &cx).await.unwrap().unwrap();
+        assert_eq!(pin.match_all_query(), "");
+        let all = pin.search(&cx, pin.match_all_query(), 2).await.unwrap();
+        let mut ids = all
+            .iter()
+            .map(|hit| hit.doc_id.as_str())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, ["one", "two"]);
         let batch = pin.search_candidates(&cx, "message", 2).await.unwrap();
         let (mut winners, context) = batch.into_parts();
         assert!(winners.iter().all(|hit| hit.metadata.is_none()));

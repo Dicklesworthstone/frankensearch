@@ -1906,8 +1906,10 @@ pub trait LexicalRead: Send + Sync {
     /// Backend query syntax that enumerates the complete lexical corpus.
     ///
     /// Exclusion-only searches issue this directly and reuse it for each
-    /// candidate refill. Adapters that wrap another reader should forward it.
-    fn match_all_query(&self) -> &str {
+    /// candidate refill. This is a grammar token (`*` by default, empty for
+    /// CASS), independent of the publication. Forward the underlying reader's
+    /// token when wrapping a reader, without escaping it as user input.
+    fn match_all_query(&self) -> &'static str {
         "*"
     }
 
@@ -2654,6 +2656,15 @@ mod tests {
         fn doc_count(&self) -> SearchResult<usize> {
             Ok(1)
         }
+    }
+
+    #[test]
+    fn default_match_all_query_is_a_stable_grammar_token() {
+        let token: &'static str = {
+            let reader: Box<dyn LexicalRead> = Box::new(EagerOnlyLexical);
+            reader.match_all_query()
+        };
+        assert_eq!(token, "*");
     }
 
     /// An eager batch carries its metadata and needs no context.

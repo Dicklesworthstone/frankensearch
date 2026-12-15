@@ -5984,7 +5984,7 @@ impl UnionScoreWindow {
 
 /// Shadow cursors often nominate the same document once per term or field.
 /// Discovery needs only a set, never a postings-sized vector or a final sort.
-/// Store offsets, not absolute IDs, so the last horizon can include u32::MAX.
+/// Offsets let the last horizon include `u32::MAX`.
 struct CandidateDocs {
     start: u32,
     ready: u64,

@@ -7411,7 +7411,7 @@ mod tests {
     }
 
     impl LexicalRead for RetainedMetadataLexical {
-        fn match_all_query(&self) -> &str {
+        fn match_all_query(&self) -> &'static str {
             ""
         }
 
@@ -19160,6 +19160,10 @@ mod tests {
                 .unwrap();
             LexicalWrite::commit(&quill, &cx).await.unwrap();
             verify_backend_lexical_complement(&cx, Arc::new(quill), &docs).await;
+            let reopened = QuillIndex::open(&cx, directory.path(), QuillConfig::default())
+                .await
+                .unwrap();
+            verify_backend_lexical_complement(&cx, Arc::new(reopened), &docs).await;
         });
     }
 

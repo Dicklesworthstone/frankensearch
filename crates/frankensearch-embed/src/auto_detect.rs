@@ -565,7 +565,7 @@ impl EmbedderStack {
                 index: None,
                 configured: model_root,
             },
-            options,
+            *options,
         )
     }
 
@@ -586,12 +586,12 @@ impl EmbedderStack {
             index: model_root.is_none().then_some(index_dir),
             configured: model_root,
         };
-        Self::detect_at_roots(roots, options)?.require_semantic()
+        Self::detect_at_roots(roots, *options)?.require_semantic()
     }
 
-    fn detect_at_roots(roots: DetectionRoots<'_>, options: &DetectOptions) -> SearchResult<Self> {
+    fn detect_at_roots(roots: DetectionRoots<'_>, options: DetectOptions) -> SearchResult<Self> {
         let remote_env = RemoteIntentEnv::from_environment();
-        let (offline, remote) = resolve_remote_intent(*options, &remote_env)?;
+        let (offline, remote) = resolve_remote_intent(options, &remote_env)?;
 
         #[cfg(all(
             feature = "download",

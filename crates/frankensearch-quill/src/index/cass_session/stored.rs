@@ -3,6 +3,7 @@ use super::super::{QuillIndexError, QuillSearchSnapshot, invalid_state};
 use crate::schema::{FieldKind, SchemaDescriptor};
 
 /// Message fields from the publication that produced the search result.
+///
 /// Missing columns are absent in lexical metadata. The original message body
 /// is indexed in CASS and its bounded preview is stored for display.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
