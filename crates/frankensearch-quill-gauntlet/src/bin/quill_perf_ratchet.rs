@@ -22,7 +22,7 @@ use frankensearch_quill_gauntlet::{
     Qg1AuthorityRegisterEntryV1, Qg1ExpectedAuthority, Qg1StartupHandshakeV1, Qg1TargetPinV1,
     Qg6ScheduleAuthority, Qg6StartupAuthoritySetV1, Qg6StartupHandshakeV1, VerifiedRunnerIdentity,
     evaluate_perf_ratchet_against_authorities, is_explicit_bootstrap, is_explicit_bootstrap_for,
-    perf_manifest_contract_sha256,
+    perf_manifest_contract_sha256, validate_perf_manifest_oracle,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -491,9 +491,7 @@ fn run() -> Result<PerfGateDecision, Box<dyn Error>> {
     let manifest_bytes = fs::read(&args.manifest)?;
     let manifest_text = std::str::from_utf8(&manifest_bytes)?;
     let manifest_sha256 = perf_manifest_contract_sha256(manifest_text);
-    let manifest = toml::from_str::<toml::Value>(manifest_text)?;
-    validate_manifest_gate_set(&manifest)?;
-    validate_manifest_schema_bindings(&manifest)?;
+    let manifest = parse_manifest(manifest_text)?;
 
     let _history_lock = acquire_promotion_history_lock(&args)?;
     let loaded_baseline = read_baseline(&args.baseline, args.baseline_evidence.as_deref())?;
@@ -2151,15 +2149,21 @@ fn read_perf_artifact_file(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
     read_no_follow(path, PERF_ASSEMBLY_MAX_ARTIFACT_BYTES)
 }
 
+fn parse_manifest(text: &str) -> Result<toml::Value, Box<dyn Error>> {
+    let manifest = toml::from_str::<toml::Value>(text)?;
+    validate_perf_manifest_oracle(&manifest)?;
+    validate_manifest_gate_set(&manifest)?;
+    validate_manifest_schema_bindings(&manifest)?;
+    Ok(manifest)
+}
+
 fn emit_current_bootstraps(
     manifest_path: &Path,
     output_dir: &Path,
 ) -> Result<usize, Box<dyn Error>> {
     let manifest_bytes = fs::read(manifest_path)?;
     let manifest_text = std::str::from_utf8(&manifest_bytes)?;
-    let manifest = toml::from_str::<toml::Value>(manifest_text)?;
-    validate_manifest_gate_set(&manifest)?;
-    validate_manifest_schema_bindings(&manifest)?;
+    let manifest = parse_manifest(manifest_text)?;
     let manifest_sha256 = perf_manifest_contract_sha256(manifest_text);
 
     let mut names = BTreeSet::new();
@@ -3565,6 +3569,36 @@ mod tests {
             .expect("current versioned bootstrap must load without a rebaseline incompatibility");
         assert_eq!(loaded.artifact.schema_version, PERF_ARTIFACT_SCHEMA_VERSION);
         assert!(loaded.evidence_bytes.is_none());
+    }
+
+    #[test]
+    fn bootstrap_emitter_rejects_oracle_drift_before_creating_outputs() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("manifest.toml");
+        let output = directory.path().join("output");
+        let manifest = fs::read_to_string(canonical_manifest_path()).expect("manifest");
+        let oracle = frankensearch_quill_gauntlet::oracle_version_contract().expect("oracle");
+        for (field, old, new) in [
+            ("oracle", "tantivy 0.27.0 via", "tantivy 0.26.2 via"),
+            (
+                "oracle_source",
+                oracle.tantivy_source.as_str(),
+                "git+https://example.invalid/tantivy",
+            ),
+            (
+                "oracle_checksum_sha256",
+                oracle.tantivy_checksum_sha256.as_str(),
+                "00",
+            ),
+        ] {
+            fs::write(&path, manifest.replacen(old, new, 1)).expect("mutated manifest");
+            let error = emit_current_bootstraps(&path, &output).expect_err("stale oracle");
+            assert!(
+                error.to_string().contains(&format!("defaults.{field} ")),
+                "{error}"
+            );
+            assert!(!output.exists());
+        }
     }
 
     #[test]

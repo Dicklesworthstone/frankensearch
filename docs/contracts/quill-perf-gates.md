@@ -12,6 +12,15 @@ assignments to `false`. This makes the evidence used for a false→true review
 stable across the flip itself; changing a fixture, target, estimator, or any
 other manifest byte still invalidates prior evidence.
 
+As of December 15, the planner and ratchet require the registry source and
+package checksum of Tantivy `0.27.0` in the v14 oracle contract. A version
+label alone could reuse the identity of an earlier build. The manifest now
+hashes to `74de1b74253cc79edc36f77443f7d92b50bfd3b668e1f29b980548a9756c84c0`.
+Only the run plan and ten unmeasured v8 sentinels adopt this identity. All
+120 cells retain their targets and eligibility. All ten gates remain inactive.
+This admits zero measured rows (0 WIN, 0 LOSE). Replay older evidence at its
+original revision and collect fresh paired runs before any activation.
+
 The November 23 oracle-label correction from `0.27.0` to the linked registry
 `0.26.2` changes that hash from
 `03b5b0ab47a3d79b2418b720fec716aa11056792b8ca86678e35ccd8d052403a` to

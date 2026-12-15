@@ -201,6 +201,7 @@ pub use perf::{
     machine_fingerprint, parse_macos_time_max_rss_bytes, peak_rss_bytes,
     perf_manifest_contract_sha256, perf_writer_heap_bytes, preregister_qg1_tantivy_incumbents,
     project_qg6_effect_leaf_distributions, seeded_balanced_pair_order, validate_matrix,
+    validate_perf_manifest_oracle,
 };
 pub use perf::{PERF_RUN_PLAN_DOC_PATH, render_perf_run_plan_markdown};
 pub use perf_assembly::{

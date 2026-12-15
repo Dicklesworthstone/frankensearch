@@ -109,6 +109,39 @@ pub fn perf_manifest_contract_sha256(manifest: &str) -> String {
     lower_sha256_hex(normalized.as_bytes())
 }
 
+/// Bind the performance comparator to the package resolved by the gauntlet.
+///
+/// # Errors
+///
+/// Rejects a stale oracle contract or a missing, mistyped or mismatched pin.
+pub fn validate_perf_manifest_oracle(manifest: &toml::Value) -> Result<(), GauntletError> {
+    let oracle = crate::oracle_version_contract()?;
+    let label = format!(
+        "tantivy {} via {} (feature tantivy-oracle)",
+        oracle.tantivy_version, oracle.lexical_package
+    );
+    let defaults = manifest.get("defaults").and_then(toml::Value::as_table);
+    for (field, expected) in [
+        ("oracle", label.as_str()),
+        ("oracle_source", oracle.tantivy_source.as_str()),
+        (
+            "oracle_checksum_sha256",
+            oracle.tantivy_checksum_sha256.as_str(),
+        ),
+    ] {
+        if defaults
+            .and_then(|table| table.get(field))
+            .and_then(toml::Value::as_str)
+            != Some(expected)
+        {
+            return Err(GauntletError::InvalidContract {
+                reason: format!("defaults.{field} does not match the locked Tantivy oracle"),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn lower_sha256_hex(bytes: &[u8]) -> String {
     finish_sha256_hex(Sha256::new_with_prefix(bytes))
 }
@@ -2697,6 +2730,12 @@ fn perf_gate_manifest_identity(
         PerfApplicabilityPlanError::ManifestContract {
             gate,
             detail: format!("manifest is not valid TOML: {error}"),
+        }
+    })?;
+    validate_perf_manifest_oracle(&parsed).map_err(|error| {
+        PerfApplicabilityPlanError::ManifestContract {
+            gate,
+            detail: error.to_string(),
         }
     })?;
     validate_perf_manifest_schema_bindings(&parsed, gate)?;
@@ -8376,6 +8415,7 @@ pub fn render_perf_run_plan_markdown() -> Result<String, GauntletError> {
             reason: format!("normative perf manifest does not parse: {error}"),
         }
     })?;
+    validate_perf_manifest_oracle(&manifest)?;
     let defaults = manifest
         .get("defaults")
         .and_then(toml::Value::as_table)
@@ -13940,15 +13980,11 @@ mod tests {
     fn manifest_contract_hash_ignores_only_activation_state() {
         let manifest = PERF_MANIFEST;
         assert_eq!(manifest.matches("activated = false").count(), 10);
-        // GOLDEN-CHANGE (bd-current-oracle-routing-docs-2fzfn): correct the
-        // stale 0.27.0 label to the actual linked 0.26.2 oracle. Only the label
-        // changes; targets, fixtures, rules and inactive flags remain frozen.
-        // Retain the previous label's exact identity below. The earlier QG-10
-        // amendment introduced evidence v8 and made its structural witness
-        // Required. Activation remains the sole normalization exception.
+        // GOLDEN-CHANGE (bd-0hu77.14): bind the v14 registry package. Both
+        // earlier label-only manifests retain their own historical hashes.
         assert_eq!(
             perf_manifest_contract_sha256(manifest),
-            "32a6a5e0f4ed48b6fd86949fa2ed3e7bc71654c0f5e750a96b03c7eb2df6937d",
+            "74de1b74253cc79edc36f77443f7d92b50bfd3b668e1f29b980548a9756c84c0",
             "the normalized all-inactive manifest digest must remain frozen"
         );
         assert_eq!(
@@ -13957,17 +13993,28 @@ mod tests {
             "the all-inactive manifest's normalized digest equals its raw-file digest"
         );
 
-        let retired_oracle = manifest.replacen("tantivy 0.26.2 via", "tantivy 0.27.0 via", 1);
+        let label_only = manifest.replacen(
+            concat!(
+                "oracle_source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+                "oracle_checksum_sha256 = \"ad1ebacf6bc124b741ffbfb088f9835cb55e1e2ff57e182e9219e3efa1377b97\"\n",
+            ),
+            "",
+            1,
+        );
+        let november = label_only.replacen("tantivy 0.27.0 via", "tantivy 0.26.2 via", 1);
         assert_eq!(
-            perf_manifest_contract_sha256(&retired_oracle),
+            perf_manifest_contract_sha256(&november),
+            "32a6a5e0f4ed48b6fd86949fa2ed3e7bc71654c0f5e750a96b03c7eb2df6937d",
+            "the November correction retains its original manifest identity"
+        );
+        assert_eq!(
+            perf_manifest_contract_sha256(&label_only),
             "03b5b0ab47a3d79b2418b720fec716aa11056792b8ca86678e35ccd8d052403a",
             "the prior oracle label retains its original manifest identity"
         );
-        assert_ne!(
-            perf_manifest_contract_sha256(manifest),
-            perf_manifest_contract_sha256(&retired_oracle),
-            "correcting an oracle label must not relabel prior measurements"
-        );
+        for historical in [&november, &label_only] {
+            assert!(validate_normative_manifest_all_gates(historical).is_err());
+        }
 
         let activated = manifest.replacen("activated = false", "activated = true", 1);
         assert_eq!(
@@ -13995,6 +14042,38 @@ mod tests {
             perf_manifest_contract_sha256(&changed_target),
             "a performance-contract change must invalidate old evidence"
         );
+    }
+
+    #[test]
+    fn manifest_oracle_rejects_independent_version_source_and_checksum_drift() {
+        validate_normative_manifest_all_gates(PERF_MANIFEST).expect("locked v14 oracle");
+        let oracle = crate::oracle_version_contract().expect("current lock resolution");
+        let git_source = concat!(
+            "git+https://github.com/quickwit-oss/tantivy?rev=",
+            "1f32c1a8af0eb9d68bd3f5576caf20941364b657#1f32c1a8af0eb9d68bd3f5576caf20941364b657",
+        );
+        let wrong_hash = "0".repeat(64);
+        for (field, old, new) in [
+            ("oracle", "tantivy 0.27.0 via", "tantivy 0.26.2 via"),
+            ("oracle_source", oracle.tantivy_source.as_str(), git_source),
+            (
+                "oracle_checksum_sha256",
+                oracle.tantivy_checksum_sha256.as_str(),
+                wrong_hash.as_str(),
+            ),
+            ("oracle_source", "oracle_source =", "unknown_source ="),
+            ("oracle", "oracle =", "oracle = 27\nunused_label ="),
+        ] {
+            let mutated = PERF_MANIFEST.replacen(old, new, 1);
+            for gate in PerfGate::ALL {
+                let error = validate_normative_manifest(&mutated, gate)
+                    .expect_err("each pin is mandatory for every gate");
+                assert!(
+                    error.to_string().contains(&format!("defaults.{field} ")),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[test]
