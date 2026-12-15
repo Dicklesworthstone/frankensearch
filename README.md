@@ -1627,9 +1627,11 @@ cargo run --locked -p frankensearch --features hybrid --example hybrid_search --
 ```
 
 Use a fresh path for the three-document demo. Run the same command again to
-reopen it. A successful search prints the BM25 and fast vector scores for
-`retry` in **Initial**, then its quality score in **Refined**. The example
-fails if the lexical reader, either model, a phase or a contribution is missing.
+reopen it. The keyword `borrowing` matches the `rust` document. The question
+“how can I restore a lost network connection” matches `retry`. For each query,
+the example prints the expected document's BM25 and fast vector scores in
+**Initial**, then its quality score in **Refined**. It fails if the lexical
+reader, either model, a phase or a contribution is missing.
 
 For a standalone Rust 2024 app, use the linked file as `src/main.rs` and add
 these normal dependencies to `Cargo.toml`. Run `cargo run -- ./demo-index`

@@ -41,36 +41,43 @@ fn main() -> Result<(), Box<dyn Error>> {
             .with_lexical(lexical)
             .with_quality_embedder(quality);
 
-        let mut phases = Vec::new();
-        searcher
-            .search(
-                &cx,
-                "how to recover a dropped connection",
-                3,
-                |_| None,
-                |phase| phases.push(phase),
-            )
-            .await?;
-        let [
-            SearchPhase::Initial { results: first, .. },
-            SearchPhase::Refined { results: last, .. },
-        ] = phases.as_slice()
-        else {
-            return Err(format!("expected Initial then Refined, received {phases:?}").into());
-        };
-        let hit = first
-            .iter()
-            .find(|hit| hit.doc_id == "retry")
-            .ok_or("missing initial hit")?;
-        let bm25 = hit.lexical_score.ok_or("missing lexical contribution")?;
-        let fast = hit.fast_score.ok_or("missing fast contribution")?;
-        println!("Initial retry    BM25={bm25} fast={fast}");
-        let quality = last
-            .iter()
-            .find(|hit| hit.doc_id == "retry")
-            .and_then(|hit| hit.quality_score)
-            .ok_or("missing quality contribution")?;
-        println!("Refined retry    quality={quality}");
+        // The keyword occurs in just one document. The paraphrase retains
+        // some word overlap so we can observe both arms on the same hit.
+        for (query, expected) in [
+            ("borrowing", "rust"),
+            ("how can I restore a lost network connection", "retry"),
+        ] {
+            let mut phases = Vec::new();
+            searcher
+                .search(&cx, query, 3, |_| None, |phase| phases.push(phase))
+                .await?;
+            let [
+                SearchPhase::Initial { results: first, .. },
+                SearchPhase::Refined { results: last, .. },
+            ] = phases.as_slice()
+            else {
+                return Err(format!(
+                    "{expected}: expected Initial then Refined, received {phases:?}"
+                )
+                .into());
+            };
+            let hit = first
+                .iter()
+                .find(|hit| hit.doc_id == expected)
+                .ok_or("missing initial hit")?;
+            let bm25 = hit.lexical_score.ok_or("missing lexical contribution")?;
+            let fast = hit.fast_score.ok_or("missing fast contribution")?;
+            let quality = last
+                .iter()
+                .find(|hit| hit.doc_id == expected)
+                .and_then(|hit| hit.quality_score)
+                .ok_or("missing quality contribution")?;
+            if !bm25.is_finite() || bm25 <= 0.0 || !fast.is_finite() || !quality.is_finite() {
+                return Err(format!("invalid scores for {expected}").into());
+            }
+            println!("Initial {expected}    BM25={bm25} fast={fast}");
+            println!("Refined {expected}    quality={quality}");
+        }
         Ok(())
     })
 }
