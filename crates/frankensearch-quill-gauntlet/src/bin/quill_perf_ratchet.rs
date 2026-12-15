@@ -3572,6 +3572,38 @@ mod tests {
     }
 
     #[test]
+    fn sentinel_manifest_drift_loses_the_bootstrap_exemption_for_each_committed_gate() {
+        let manifest = fs::read_to_string(canonical_manifest_path()).expect("canonical manifest");
+        let current = perf_manifest_contract_sha256(&manifest);
+        let history = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.bench-history");
+        for gate in PerfGate::ALL {
+            let path = history.join(current_bootstrap_basename(gate));
+            let loaded = read_baseline(&path, None).expect("committed unmeasured baseline");
+            assert!(loaded.evidence_bytes.is_none());
+            let mut artifact = loaded.artifact;
+            let eligible = is_explicit_bootstrap_for(&artifact, gate, &current);
+            assert!(eligible, "{gate:?} sentinel is stale");
+            validate_baseline_identity_inputs(PerfRatchetMode::Promotion, eligible, false)
+                .expect("exact bootstrap needs no fabricated evidence");
+
+            // Change one binding in memory, keeping a well-formed digest and all
+            // other fields intact. No measured history or fixtures are rewritten.
+            let replacement = if current.starts_with('0') { "1" } else { "0" };
+            artifact.manifest_sha256.replace_range(..1, replacement);
+            assert!(is_explicit_bootstrap(&artifact));
+            let stale = is_explicit_bootstrap_for(&artifact, gate, &current);
+            let refusal =
+                validate_baseline_identity_inputs(PerfRatchetMode::Promotion, stale, false)
+                    .expect_err("stale sentinel cannot bypass the evidence requirement");
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("already-bound committed evidence")
+            );
+        }
+    }
+
+    #[test]
     fn bootstrap_emitter_rejects_oracle_drift_before_creating_outputs() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("manifest.toml");

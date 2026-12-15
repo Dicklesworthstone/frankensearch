@@ -4025,65 +4025,87 @@ mod f4_consumer_policy_tests {
         }
     }
 
+    fn verify_fresh_reader(root: std::ffi::OsString) {
+        let store = ArtifactStoreV4ChainStore::open(root).expect("reopen");
+        let roots: SupervisorTrustRoots = serde_json::from_str(
+            &std::env::var("QUILL_TEST_F4_PUBLIC_ROOTS").expect("public roots"),
+        )
+        .expect("independent trust configuration");
+        let key = std::env::var("QUILL_TEST_F4_CHAIN").expect("chain");
+        let loaded = store.load_verified_chain(&roots, &key);
+        if std::env::var_os("QUILL_TEST_F4_BROKEN").is_some() {
+            assert!(loaded.is_err());
+            println!("reader rejected incomplete prefix");
+            return;
+        }
+        let chain = loaded.expect("fresh verified read");
+        let binding = AdmittedChainBinding {
+            source_identity_sha256: std::env::var("QUILL_TEST_F4_SOURCE").expect("source"),
+            build_identity_sha256: std::env::var("QUILL_TEST_F4_BUILD").expect("build"),
+            executable_sha256: sh_sha256(),
+        };
+        let decision = if chain.completion().stdout.sha256 == test_identity("pass") {
+            DecisionState::Pass
+        } else {
+            assert_eq!(chain.completion().stdout.sha256, test_identity("miss"));
+            DecisionState::Miss
+        };
+        let evaluate = |claim, admitted: &AdmittedChainBinding| {
+            evaluate_consumer_claim(
+                ConsumerMode::FixturePublic,
+                claim,
+                &chain,
+                admitted,
+                AdmissionState::Admitted,
+                decision,
+                &complete_coverage(&chain),
+                Some(&release()),
+                None,
+            )
+            .expect("evaluate")
+        };
+        assert_eq!(
+            evaluate(ConsumerClaim::AdmittedCampaignEvidence, &binding),
+            PromotionOutput::RecordedEvidence { decision }
+        );
+        assert_eq!(
+            evaluate(ConsumerClaim::ReplacementQualified, &binding),
+            if decision == DecisionState::Pass {
+                PromotionOutput::Qualified
+            } else {
+                no_claim("qualification_requires_a_pass_decision")
+            }
+        );
+        // Swap just the source with another genuine candidate. Keeping the
+        // build and executable fixed isolates the source-identity check.
+        let other = AdmittedChainBinding {
+            source_identity_sha256: std::env::var("QUILL_TEST_F4_OTHER_SOURCE")
+                .expect("another source"),
+            ..binding.clone()
+        };
+        assert_ne!(binding.source_identity_sha256, other.source_identity_sha256);
+        for claim in [
+            ConsumerClaim::AdmittedCampaignEvidence,
+            ConsumerClaim::ReplacementQualified,
+        ] {
+            assert_eq!(
+                evaluate(claim, &other),
+                no_claim("chain_does_not_bind_admitted_identities")
+            );
+        }
+        println!("reader recorded {decision:?} and refused substituted source");
+    }
+
     #[test]
     fn f4_fresh_reader_records_separate_pass_and_miss_and_refuses_broken_prefix() {
         const STORE: &str = "QUILL_TEST_F4_READER_STORE";
         if let Some(root) = std::env::var_os(STORE) {
-            let store = ArtifactStoreV4ChainStore::open(root).expect("reopen");
-            let roots: SupervisorTrustRoots = serde_json::from_str(
-                &std::env::var("QUILL_TEST_F4_PUBLIC_ROOTS").expect("public roots"),
-            )
-            .expect("independent trust configuration");
-            let key = std::env::var("QUILL_TEST_F4_CHAIN").expect("chain");
-            let loaded = store.load_verified_chain(&roots, &key);
-            if std::env::var_os("QUILL_TEST_F4_BROKEN").is_some() {
-                assert!(loaded.is_err());
-                println!("reader rejected incomplete prefix");
-                return;
-            }
-            let chain = loaded.expect("fresh verified read");
-            let binding = AdmittedChainBinding {
-                source_identity_sha256: std::env::var("QUILL_TEST_F4_SOURCE").expect("source"),
-                build_identity_sha256: std::env::var("QUILL_TEST_F4_BUILD").expect("build"),
-                executable_sha256: sh_sha256(),
-            };
-            let decision = if chain.completion().stdout.sha256 == test_identity("pass") {
-                DecisionState::Pass
-            } else {
-                assert_eq!(chain.completion().stdout.sha256, test_identity("miss"));
-                DecisionState::Miss
-            };
-            let evaluate = |claim| {
-                evaluate_consumer_claim(
-                    ConsumerMode::FixturePublic,
-                    claim,
-                    &chain,
-                    &binding,
-                    AdmissionState::Admitted,
-                    decision,
-                    &complete_coverage(&chain),
-                    Some(&release()),
-                    None,
-                )
-                .expect("evaluate")
-            };
-            assert_eq!(
-                evaluate(ConsumerClaim::AdmittedCampaignEvidence),
-                PromotionOutput::RecordedEvidence { decision }
-            );
-            assert_eq!(
-                evaluate(ConsumerClaim::ReplacementQualified),
-                if decision == DecisionState::Pass {
-                    PromotionOutput::Qualified
-                } else {
-                    no_claim("qualification_requires_a_pass_decision")
-                }
-            );
-            println!("reader recorded {decision:?}");
+            verify_fresh_reader(root);
             return;
         }
-        for (seed, script, expected) in [(73, "printf pass", "Pass"), (74, "printf miss", "Miss")] {
-            let fixture = verified_fixture(seed, script);
+        let pass = verified_fixture(73, "printf pass");
+        let miss = verified_fixture(74, "printf miss");
+        for (fixture, other, expected) in [(&pass, &miss, "Pass"), (&miss, &pass, "Miss")] {
             let key = fixture.chain.index().identity().expect("chain id").1;
             let mut reader = Command::new(std::env::current_exe().expect("test binary"));
             reader
@@ -4099,7 +4121,12 @@ mod f4_consumer_policy_tests {
                     "--nocapture",
                 ])
                 .env(STORE, fixture.root.path())
-                .env("QUILL_TEST_F4_CHAIN", key)
+                .env_remove("QUILL_TEST_F4_BROKEN")
+                .env("QUILL_TEST_F4_CHAIN", &key)
+                .env(
+                    "QUILL_TEST_F4_OTHER_SOURCE",
+                    &other.binding.source_identity_sha256,
+                )
                 .env(
                     "QUILL_TEST_F4_SOURCE",
                     &fixture.binding.source_identity_sha256,
@@ -4114,10 +4141,9 @@ mod f4_consumer_policy_tests {
                 );
             let success = reader.output().expect("first reader");
             assert!(success.status.success(), "{success:?}");
-            assert!(
-                String::from_utf8_lossy(&success.stdout)
-                    .contains(&format!("reader recorded {expected}"))
-            );
+            assert!(String::from_utf8_lossy(&success.stdout).contains(&format!(
+                "reader recorded {expected} and refused substituted source"
+            )));
             let receipt = fixture
                 .root
                 .path()
@@ -4133,6 +4159,13 @@ mod f4_consumer_policy_tests {
             assert!(
                 String::from_utf8_lossy(&refused.stdout)
                     .contains("reader rejected incomplete prefix")
+            );
+            println!(
+                "{expected} chain={key} source={} build={} executable={} stdout={} rejected=chain_does_not_bind_admitted_identities,incomplete_prefix",
+                fixture.binding.source_identity_sha256,
+                fixture.binding.build_identity_sha256,
+                fixture.binding.executable_sha256,
+                fixture.chain.completion().stdout.sha256,
             );
         }
     }
