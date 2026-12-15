@@ -1536,8 +1536,8 @@ mod tests {
                 1,
                 1,
             );
-            let encoder = super::Encoder::new(&source, config);
-            let packets = encoder.get_encoded_packets(repair_count);
+            let reference = super::Encoder::new(&source, config);
+            let packets = reference.get_encoded_packets(repair_count);
             let expected: Vec<_> = packets
                 .iter()
                 .map(|packet| {
@@ -1594,7 +1594,9 @@ mod tests {
                         assert_eq!(symbols_used, encoded.k_source);
                         assert_eq!((peeled_count, inactivated_count), (0, 0));
                     }
-                    other => panic!("expected recovery for source length {source_len}: {other:?}"),
+                    failure @ CodecDecodeResult::Failure { .. } => {
+                        panic!("expected recovery for source length {source_len}: {failure:?}");
+                    }
                 }
             }
         }

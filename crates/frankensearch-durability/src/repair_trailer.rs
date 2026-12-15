@@ -834,7 +834,7 @@ mod tests {
                 assert_eq!(data, expected.data.as_slice());
                 let end = cursor + 8 + data.len();
                 assert!(
-                    std::ptr::eq(data, &encoded[cursor + 8..end]),
+                    std::ptr::eq(data, &raw const encoded[cursor + 8..end]),
                     "validation must borrow the serialized payload, not copy it"
                 );
                 cursor = end;
