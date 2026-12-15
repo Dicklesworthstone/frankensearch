@@ -239,16 +239,22 @@ fn keyword_index_search_serve_and_source_recovery_use_the_receipt_without_models
         fs::remove_file(&input).unwrap();
 
         output.clear();
-        Box::pin(crate::execute(&cx, options(&receipt, &[]), &mut output, None))
-            .await
-            .unwrap();
+        Box::pin(crate::execute(
+            &cx,
+            options(&receipt, &[]),
+            &mut output,
+            None,
+        ))
+        .await
+        .unwrap();
         let search = frames(&output);
         let hits = search[0]["results"].as_array().unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0]["doc_id"], "z");
         assert_eq!(search[0]["generation"], generation);
         output.clear();
-        let mut requests = keyword_input(&[serde_json::json!({"id": "request", "query": "common"})]);
+        let mut requests =
+            keyword_input(&[serde_json::json!({"id": "request", "query": "common"})]);
         serve_with_io(&cx, &server_options(&receipt), &mut requests, &mut output)
             .await
             .unwrap();
@@ -264,9 +270,14 @@ fn keyword_index_search_serve_and_source_recovery_use_the_receipt_without_models
         fs::rename(directory.join("lexical"), root.path().join("lost-lexical")).unwrap();
         output.clear();
         assert!(
-            Box::pin(crate::execute(&cx, options(&receipt, &[]), &mut output, None))
-                .await
-                .is_err()
+            Box::pin(crate::execute(
+                &cx,
+                options(&receipt, &[]),
+                &mut output,
+                None
+            ))
+            .await
+            .is_err()
         );
         assert!(output.is_empty());
         let fetch = || {
@@ -302,7 +313,10 @@ fn keyword_index_search_serve_and_source_recovery_use_the_receipt_without_models
 
         let source = directory.join("native.source.jsonl");
         let mut bytes = fs::read(&source).unwrap();
-        let at = bytes.windows(6).position(|window| window == b"common").unwrap();
+        let at = bytes
+            .windows(6)
+            .position(|window| window == b"common")
+            .unwrap();
         bytes[at] = b's';
         fs::write(&source, bytes).unwrap();
         for request in [fetch(), export()] {
@@ -312,7 +326,10 @@ fn keyword_index_search_serve_and_source_recovery_use_the_receipt_without_models
                     .await
                     .is_err()
             );
-            assert!(output.is_empty(), "corruption cannot deliver a source prefix");
+            assert!(
+                output.is_empty(),
+                "corruption cannot deliver a source prefix"
+            );
         }
     });
 }
@@ -412,7 +429,10 @@ fn keyword_scope_collects_before_cutoff_and_preserves_raw_scores_and_metadata() 
                 &serde_json::json!({"ids": [first.doc_id, target.doc_id]}).to_string(),
             )
             .unwrap();
-            let page = index.search(&cx, "common", 2, [Some(&ends), None]).await.unwrap();
+            let page = index
+                .search(&cx, "common", 2, [Some(&ends), None])
+                .await
+                .unwrap();
             assert_eq!(
                 results(&page["results"]),
                 serde_json::to_value([first, target]).unwrap()

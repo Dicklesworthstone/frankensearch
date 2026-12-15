@@ -487,7 +487,10 @@ impl VectorIndex {
         rescored.truncate(limit);
 
         // Resolve doc_ids.
-        Ok((self.resolve_mrl_hits(&rescored, cancel)?, candidates_rescored))
+        Ok((
+            self.resolve_mrl_hits(&rescored, cancel)?,
+            candidates_rescored,
+        ))
     }
 
     // ── Internal: truncated scan ─────────────────────────────────────
@@ -1449,7 +1452,9 @@ mod tests {
             panic!("a zero projected query must not inspect candidates")
         });
         let query = [-0.0, 0.0, 1.0];
-        let (hits, stats) = index.mrl_search_with_stats(&query, 1, &config, Some(&filter)).unwrap();
+        let (hits, stats) = index
+            .mrl_search_with_stats(&query, 1, &config, Some(&filter))
+            .unwrap();
         assert!(hits.is_empty());
         assert_eq!(stats.zero_signal, Some(ZeroSignalReason::ZeroNormQuery));
         assert_eq!((stats.records_scanned, stats.candidates_rescored), (0, 0));
@@ -1459,7 +1464,9 @@ mod tests {
         ));
         // A usable projection can still produce a real zero score (orthogonal
         // documents); a zero score alone must not be a refusal condition.
-        let (hits, stats) = index.mrl_search_with_stats(&[0., 1., 0.], 2, &config, None).unwrap();
+        let (hits, stats) = index
+            .mrl_search_with_stats(&[0., 1., 0.], 2, &config, None)
+            .unwrap();
         assert_eq!(stats.zero_signal, None);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].doc_id, "wal");

@@ -307,7 +307,10 @@ impl Options {
                     if fetch_ids.len() == serve::source::MAX_DOCUMENTS {
                         return Err(bad("fetch accepts at most 32 document IDs"));
                     }
-                    fetch_ids.push(args.next().ok_or_else(|| bad("fetch requires a document ID"))?);
+                    fetch_ids.push(
+                        args.next()
+                            .ok_or_else(|| bad("fetch requires a document ID"))?,
+                    );
                 }
                 "--offset-bytes" if command == Command::Fetch => {
                     offset_bytes = value(&mut args)?
@@ -331,8 +334,13 @@ impl Options {
                 "--lexical-only"
                     if matches!(
                         command,
-                        Command::Index | Command::Search | Command::Serve | Command::Update | Command::Rebuild
-                    ) => {
+                        Command::Index
+                            | Command::Search
+                            | Command::Serve
+                            | Command::Update
+                            | Command::Rebuild
+                    ) =>
+                {
                     options.lexical_only = true;
                 }
                 "--allow-activation" if command == Command::Serve => {
@@ -351,7 +359,9 @@ impl Options {
                 {
                     options.new_receipt = Some(PathBuf::from(value(&mut args)?));
                 }
-                "--model-dir" if command != Command::Fetch => options.models = Some(PathBuf::from(value(&mut args)?)),
+                "--model-dir" if command != Command::Fetch => {
+                    options.models = Some(PathBuf::from(value(&mut args)?))
+                }
                 "--quality-backend" if command != Command::Fetch => {
                     options.quality.backend =
                         Some(models::QualityBackend::parse(&value(&mut args)?)?);
@@ -416,7 +426,9 @@ impl Options {
                 "--rerank-window" if matches!(command, Command::Search | Command::Serve) => {
                     options.rerank_window = positive(&value(&mut args)?, 1_000)?;
                 }
-                "--filter" if matches!(command, Command::Search | Command::Serve | Command::Fetch) => {
+                "--filter"
+                    if matches!(command, Command::Search | Command::Serve | Command::Fetch) =>
+                {
                     options.filter = Some(filter::Filter::parse(&value(&mut args)?)?);
                 }
                 "--full-query" if matches!(command, Command::Search | Command::Serve) => {
@@ -433,9 +445,14 @@ impl Options {
         }
         if command == Command::Fetch {
             for id in fetch_ids {
-                options.fetch_windows.push(serve::source::DocumentRequest::new(
-                    id, offset_bytes, max_bytes, include_metadata,
-                )?);
+                options
+                    .fetch_windows
+                    .push(serve::source::DocumentRequest::new(
+                        id,
+                        offset_bytes,
+                        max_bytes,
+                        include_metadata,
+                    )?);
             }
             serve::source::DocumentRequest::validate_many(&options.fetch_windows)?;
         }
@@ -643,7 +660,8 @@ impl Selection {
             selection.schema.as_str(),
             SELECTION_SCHEMA | sharded::SELECTION_SCHEMA | KEYWORD_SELECTION_SCHEMA
         ) || (selection.schema == KEYWORD_SELECTION_SCHEMA) != selection.fast_producer.is_empty()
-            || (selection.schema == KEYWORD_SELECTION_SCHEMA && selection.quality_producer.is_some())
+            || (selection.schema == KEYWORD_SELECTION_SCHEMA
+                && selection.quality_producer.is_some())
             || !selection.directory.is_absolute()
             || selection.documents > MAX_DOCUMENTS
         {
@@ -919,11 +937,12 @@ async fn execute(
     // Native builders inherit the same caller-owned lane used for model and
     // query work, including warm updates and replacement-model builds. Refuse
     // a stopped lane before opening input, creating paths or loading models.
-    let context = if options.lexical_only || matches!(options.command, Command::Export | Command::Fetch) {
-        cx.clone()
-    } else {
-        execution_context(cx, pool)?
-    };
+    let context =
+        if options.lexical_only || matches!(options.command, Command::Export | Command::Fetch) {
+            cx.clone()
+        } else {
+            execution_context(cx, pool)?
+        };
     let cx = &context;
     let pool = cx.blocking_pool_handle();
     match options.command {
@@ -995,7 +1014,9 @@ async fn execute(
             // both old and new native models use this caller-owned pool.
             let selection = Selection::read(&options.receipt)?;
             if selection.schema == KEYWORD_SELECTION_SCHEMA {
-                return Err(bad("use --lexical-only to search this keyword index, or rebuild it with embedding models"));
+                return Err(bad(
+                    "use --lexical-only to search this keyword index, or rebuild it with embedding models",
+                ));
             }
             let rerank = options
                 .reranker_dir

@@ -591,10 +591,9 @@ mod tests {
         )
         .unwrap();
         let mut fixtures = vec![trailer_fixture(1).2, trailer_fixture(2).2, uneven];
-        for (symbol_size, source_len, k_source) in [
-            (1, 0, 0),
-            (u32::MAX, u64::from(u32::MAX).pow(2), u32::MAX),
-        ] {
+        for (symbol_size, source_len, k_source) in
+            [(1, 0, 0), (u32::MAX, u64::from(u32::MAX).pow(2), u32::MAX)]
+        {
             fixtures.push(
                 serialize_repair_trailer(
                     &RepairTrailerHeader {
@@ -753,8 +752,8 @@ mod tests {
         let error =
             validate_repair_trailer_reader(&mut appended.as_slice(), len, || Ok(())).unwrap_err();
         assert!(error.to_string().contains("exceeds admitted length"));
-        let error = validate_repair_trailer_reader(&mut bytes.as_slice(), len + 1, || Ok(()))
-            .unwrap_err();
+        let error =
+            validate_repair_trailer_reader(&mut bytes.as_slice(), len + 1, || Ok(())).unwrap_err();
         assert!(matches!(
             error,
             SearchError::Io(error) if error.kind() == io::ErrorKind::UnexpectedEof

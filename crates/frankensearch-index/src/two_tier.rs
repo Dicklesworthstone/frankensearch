@@ -4757,7 +4757,9 @@ mod tests {
         let path = directory.path().join(VECTOR_INDEX_FAST_FILENAME);
         let mut writer = VectorIndex::create(&path, "test", 2).unwrap();
         for i in 0..32_u16 {
-            writer.write_record(&format!("row-{i}"), &[f32::from(i), 1.0]).unwrap();
+            writer
+                .write_record(&format!("row-{i}"), &[f32::from(i), 1.0])
+                .unwrap();
         }
         writer.finish().unwrap();
         let config = TwoTierConfig {
@@ -4767,29 +4769,51 @@ mod tests {
         };
         let index = TwoTierIndex::open_with_paths(&TwoTierIndexPaths::new(path), config).unwrap();
         let observed = AtomicUsize::new(0);
-        let scan = ObserveScan { max_offset: &observed, stop_at: None };
+        let scan = ObserveScan {
+            max_offset: &observed,
+            stop_at: None,
+        };
         let params = SearchParams {
             parallel_enabled: false,
             parallel_threshold: 0,
             parallel_chunk_size: 4,
         };
         let query = [1.0, 0.0];
-        let serial = index.search_fast_classified_controlled(&query, 1, Some(params), scan).unwrap();
+        let serial = index
+            .search_fast_classified_controlled(&query, 1, Some(params), scan)
+            .unwrap();
         assert_eq!(observed.swap(0, Ordering::Relaxed), 31);
 
-        let parallel = index.search_fast_classified_controlled(
-            &query, 1, Some(SearchParams { parallel_enabled: true, ..params }), scan,
-        ).unwrap();
+        let parallel = index
+            .search_fast_classified_controlled(
+                &query,
+                1,
+                Some(SearchParams {
+                    parallel_enabled: true,
+                    ..params
+                }),
+                scan,
+            )
+            .unwrap();
         assert_eq!(observed.swap(0, Ordering::Relaxed), 3);
         assert_eq!(parallel.hits[0].doc_id, "row-31");
         assert_eq!(parallel.hits[0].doc_id, serial.hits[0].doc_id);
-        assert_eq!(parallel.hits[0].score.to_bits(), serial.hits[0].score.to_bits());
+        assert_eq!(
+            parallel.hits[0].score.to_bits(),
+            serial.hits[0].score.to_bits()
+        );
 
         // The full-width fallback for a zero shortlist prefix must also cancel
         // while scanning, even though the classified output has just one hit.
         for query in [[1.0, 0.0], [0.0, 1.0]] {
             let result = index.search_fast_classified_controlled(
-                &query, 1, Some(params), ObserveScan { stop_at: Some(6), ..scan },
+                &query,
+                1,
+                Some(params),
+                ObserveScan {
+                    stop_at: Some(6),
+                    ..scan
+                },
             );
             assert!(matches!(result, Err(SearchError::Cancelled { .. })));
         }

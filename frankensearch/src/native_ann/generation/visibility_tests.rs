@@ -4,6 +4,7 @@ use std::future::Future as _;
 use std::sync::atomic::AtomicBool;
 use std::task::{Context, Poll, Wake, Waker};
 
+use crate::native_ann::NativeSearchPhase;
 use crate::native_ann::builder::{
     NativeVisibilityRevision, NativeVisibilityRevisionProvider, NativeVisibilityScope,
     NativeVisibilitySearch,
@@ -346,7 +347,7 @@ fn observe_phase(phase: NativeSearchPhase) -> serde_json::Value {
     assert!(
         results
             .iter()
-            .all(|result| allowed.contains(&result.doc_id) && result.index.is_none())
+            .all(|result| allowed.contains(result.doc_id.as_str()) && result.index.is_none())
     );
     serde_json::json!({
         "phase": name,
@@ -364,6 +365,35 @@ async fn observe_all(mut stream: NativeVisibilitySearch<'_>) -> Vec<serde_json::
     }
     assert!(stream.is_finished());
     phases
+}
+
+#[test]
+fn visibility_matches_exact_unicode_ids_across_inline_and_heap_storage() {
+    asupersync::test_utils::run_test_with_cx(|cx| async move {
+        let short = "é";
+        let long = "shared/long-document-identifier/東京";
+        let hidden = "shared/long-document-identifier/東京都";
+        let documents = [short, long, hidden, "e\u{301}"]
+            .into_iter()
+            .map(|id| IndexableDocument::new(id, "cohort"))
+            .collect();
+        let fixture = visibility_fixture(&cx, "visibility-id", documents, false).await;
+        let allowed = BTreeSet::from([short.to_owned(), long.to_owned()]);
+        let scope = fixture
+            .snapshot
+            .visibility_scope(&cx, &allowed, REVISION, fixture.rights.clone(), BUDGET)
+            .await
+            .unwrap();
+        let hits = scope.search_lexical_text(&cx, "cohort", 4).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|hit| hit.index.is_none()));
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit.doc_id.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([short, long])
+        );
+    });
 }
 
 #[test]

@@ -566,14 +566,18 @@ pub(super) fn write_sources(
         checkpoint(cx, "native_ann.snapshot.write_source")?;
         line.bytes.clear();
         if let Some(limits) = limits {
-            line.max_bytes = limits.max_source_bytes
+            line.max_bytes = limits
+                .max_source_bytes
                 .saturating_sub(byte_len)
                 .min(limits.max_document_bytes)
                 .checked_sub(1)
                 .ok_or_else(|| rejected("source_size", "encoded source exceeds its byte limit"))?;
         }
         serde_json::to_writer(&mut line, document).map_err(|_| {
-            rejected("source", "source serialization failed or exceeded its byte limit")
+            rejected(
+                "source",
+                "source serialization failed or exceeded its byte limit",
+            )
         })?;
         let encoded = &line.bytes;
         byte_len = byte_len

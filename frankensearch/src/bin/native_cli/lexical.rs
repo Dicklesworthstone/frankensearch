@@ -38,7 +38,11 @@ pub(super) async fn build(
 ) -> Result<Selection> {
     let count = documents.len();
     let snapshot = frankensearch::native_ann::builder::keyword::build(
-        cx, directory, generation, documents, limits(),
+        cx,
+        directory,
+        generation,
+        documents,
+        limits(),
     )
     .await?;
     checkpoint(cx)?;
@@ -72,7 +76,10 @@ fn checkpoint(cx: &Cx) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn verified_documents(cx: &Cx, selection: &Selection) -> Result<Vec<IndexableDocument>> {
+pub(super) async fn verified_documents(
+    cx: &Cx,
+    selection: &Selection,
+) -> Result<Vec<IndexableDocument>> {
     Ok(Opened::open(cx, selection).await?.documents)
 }
 
@@ -83,50 +90,55 @@ impl Opened {
             byte_len: selection.snapshot.byte_len,
             sha256: selection.snapshot.sha256,
         };
-        let (generation, reader, documents, layout, keyword_directory) = match selection.schema.as_str() {
-            super::KEYWORD_SELECTION_SCHEMA => {
-                let directory = std::fs::canonicalize(&selection.directory)?;
-                let (generation, reader, documents) = frankensearch::native_ann::builder::keyword::open_selected(
-                    cx, &selection.directory, &expected, limits(),
-                )
-                .await?;
-                (generation, reader, documents, "keyword", Some(directory))
-            }
-            SELECTION_SCHEMA => {
-                let limits = limits();
-                let (generation, reader, documents) =
-                    NativeBuiltHybridIndex::open_selected_lexical(
-                        cx,
-                        &selection.directory,
-                        &expected,
-                        limits,
-                    )
-                    .await?;
-                (generation, reader, documents, "single", None)
-            }
-            sharded::SELECTION_SCHEMA => {
-                let mut limits = NativeShardedHybridReopenLimits::default();
-                limits.vectors.max_documents = MAX_DOCUMENTS;
-                limits.vectors.max_artifact_bytes = MAX_INPUT_BYTES as u64;
-                limits.vectors.partition.max_documents = MAX_DOCUMENTS;
-                limits.vectors.partition.max_source_bytes = MAX_INPUT_BYTES as u64;
-                limits.vectors.partition.max_document_bytes = MAX_RECORD_BYTES as u64;
-                let (generation, reader, documents) =
-                    NativeBuiltShardedHybridIndex::open_selected_lexical(
-                        cx,
-                        &selection.directory,
-                        &expected,
-                        limits,
-                    )
-                    .await?;
-                (generation, reader, documents, "sharded", None)
-            }
-            _ => {
-                return Err(bad(
-                    "unknown keyword selection layout; no discovery or fallback",
-                ));
-            }
-        };
+        let (generation, reader, documents, layout, keyword_directory) =
+            match selection.schema.as_str() {
+                super::KEYWORD_SELECTION_SCHEMA => {
+                    let directory = std::fs::canonicalize(&selection.directory)?;
+                    let (generation, reader, documents) =
+                        frankensearch::native_ann::builder::keyword::open_selected(
+                            cx,
+                            &selection.directory,
+                            &expected,
+                            limits(),
+                        )
+                        .await?;
+                    (generation, reader, documents, "keyword", Some(directory))
+                }
+                SELECTION_SCHEMA => {
+                    let limits = limits();
+                    let (generation, reader, documents) =
+                        NativeBuiltHybridIndex::open_selected_lexical(
+                            cx,
+                            &selection.directory,
+                            &expected,
+                            limits,
+                        )
+                        .await?;
+                    (generation, reader, documents, "single", None)
+                }
+                sharded::SELECTION_SCHEMA => {
+                    let mut limits = NativeShardedHybridReopenLimits::default();
+                    limits.vectors.max_documents = MAX_DOCUMENTS;
+                    limits.vectors.max_artifact_bytes = MAX_INPUT_BYTES as u64;
+                    limits.vectors.partition.max_documents = MAX_DOCUMENTS;
+                    limits.vectors.partition.max_source_bytes = MAX_INPUT_BYTES as u64;
+                    limits.vectors.partition.max_document_bytes = MAX_RECORD_BYTES as u64;
+                    let (generation, reader, documents) =
+                        NativeBuiltShardedHybridIndex::open_selected_lexical(
+                            cx,
+                            &selection.directory,
+                            &expected,
+                            limits,
+                        )
+                        .await?;
+                    (generation, reader, documents, "sharded", None)
+                }
+                _ => {
+                    return Err(bad(
+                        "unknown keyword selection layout; no discovery or fallback",
+                    ));
+                }
+            };
         if generation != selection.generation || documents.len() != selection.documents {
             return Err(bad(
                 "keyword snapshot differs from the trusted receipt's generation or count",
@@ -143,7 +155,9 @@ impl Opened {
     }
 
     pub(super) fn keyword_source(&self) -> Option<(&std::path::Path, &[IndexableDocument])> {
-        self.keyword_directory.as_deref().map(|path| (path, self.documents.as_slice()))
+        self.keyword_directory
+            .as_deref()
+            .map(|path| (path, self.documents.as_slice()))
     }
 
     async fn apply_control(
@@ -153,9 +167,16 @@ impl Opened {
         allow_activation: bool,
     ) -> Result<()> {
         serve::validate_id(request.id())?;
-        if let Control::Activate { receipt, expected_generation, .. } = request {
+        if let Control::Activate {
+            receipt,
+            expected_generation,
+            ..
+        } = request
+        {
             if !allow_activation {
-                return Err(bad("activation is disabled; start serve with --allow-activation"));
+                return Err(bad(
+                    "activation is disabled; start serve with --allow-activation",
+                ));
             }
             checkpoint(cx)?;
             let selection = read_successor(receipt, *expected_generation, self.generation)?;
@@ -264,12 +285,17 @@ impl Opened {
             // hydration context so the selected document IDs and scores stay paired.
             let mut width = target;
             let context = loop {
-                let batch = self.reader.search_candidates(cx, &query_text, width).await?;
+                let batch = self
+                    .reader
+                    .search_candidates(cx, &query_text, width)
+                    .await?;
                 checkpoint(cx)?;
                 let (candidates, context) = batch.into_parts();
                 let returned = candidates.len();
                 if returned > width {
-                    return Err(bad("keyword candidate response exceeds its declared window"));
+                    return Err(bad(
+                        "keyword candidate response exceeds its declared window",
+                    ));
                 }
                 results.clear();
                 let mut seen = BTreeSet::new();
@@ -285,7 +311,9 @@ impl Opened {
                     }
                     if results.len() < target
                         && !excluded.contains(document.id.as_str())
-                        && allowed.as_ref().is_none_or(|ids| ids.contains(document.id.as_str()))
+                        && allowed
+                            .as_ref()
+                            .is_none_or(|ids| ids.contains(document.id.as_str()))
                     {
                         results.push(candidate);
                     }
@@ -481,9 +509,7 @@ pub async fn serve_with_io<R: BufRead, W: Write>(
 ) -> Result<()> {
     checkpoint(cx)?;
     if options.allow_model_migration {
-        return Err(bad(
-            "keyword-only serving does not accept model migrations",
-        ));
+        return Err(bad("keyword-only serving does not accept model migrations"));
     }
     let selection = Selection::read(&options.receipt)?;
     // Requests retain this exact reader until a granted activation fully admits a successor.
@@ -569,7 +595,8 @@ async fn run_opened<R: BufRead, W: Write>(
         };
         match message {
             Message::Update(request) => {
-                warm_update::execute_keyword(index, cx, request, ordinal, controls.updates, output).await?;
+                warm_update::execute_keyword(index, cx, request, ordinal, controls.updates, output)
+                    .await?;
             }
             Message::Fetch(request) => {
                 // Share the hybrid server's complete source protocol and byte
@@ -605,7 +632,8 @@ async fn run_opened<R: BufRead, W: Write>(
             }
             Message::Control(control) => {
                 let previous = index.generation;
-                let mut payload = match index.apply_control(cx, &control, controls.activation).await {
+                let mut payload = match index.apply_control(cx, &control, controls.activation).await
+                {
                     Ok(()) => {
                         let mut status = describe(index, controls, base_filter, policy);
                         status["status"] = serde_json::json!("complete");
@@ -624,7 +652,9 @@ async fn run_opened<R: BufRead, W: Write>(
                 payload["partial_results"] = serde_json::json!(false);
                 payload["previous_generation"] = serde_json::json!(previous);
                 payload["selection_changed"] = serde_json::json!(previous != index.generation);
-                let id = control.id().filter(|id| serve::validate_id(Some(id)).is_ok());
+                let id = control
+                    .id()
+                    .filter(|id| serve::validate_id(Some(id)).is_ok());
                 serve::Frames::new(output, ordinal, id, index.generation).send(payload)?;
             }
         }

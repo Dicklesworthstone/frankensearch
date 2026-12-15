@@ -1,5 +1,4 @@
 use super::*;
-use std::future::Future as _;
 
 use crate::native_ann::NativeSourceWindow;
 

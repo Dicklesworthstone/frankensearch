@@ -312,19 +312,32 @@ fn retained_cass_session_reads_filtered_messages_after_dropping_the_source() {
             "msg_idx": u64::MAX, "created_at": -17, "conversation_id": -5,
         });
         let eager = LexicalRead::search(&cass, &cx, "message", 2).await.unwrap();
-        assert_eq!(eager.iter().find(|hit| hit.doc_id == "two").unwrap().metadata.as_deref(), Some(&expected));
+        assert_eq!(
+            eager
+                .iter()
+                .find(|hit| hit.doc_id == "two")
+                .unwrap()
+                .metadata
+                .as_deref(),
+            Some(&expected)
+        );
         let pin = LexicalRead::pin_search(&cass, &cx).await.unwrap().unwrap();
         let batch = pin.search_candidates(&cx, "message", 2).await.unwrap();
         let (mut winners, context) = batch.into_parts();
         assert!(winners.iter().all(|hit| hit.metadata.is_none()));
-        pin.hydrate_candidates(&cx, context.as_ref(), &mut winners).await.unwrap();
+        pin.hydrate_candidates(&cx, context.as_ref(), &mut winners)
+            .await
+            .unwrap();
         assert_eq!(eager.len(), winners.len());
         for (direct, hydrated) in eager.iter().zip(&winners) {
             assert_eq!(direct.doc_id, hydrated.doc_id);
             assert_eq!(direct.score.to_bits(), hydrated.score.to_bits());
             assert_eq!(direct.metadata, hydrated.metadata);
         }
-        let selected = pin.metadata_for_documents(&cx, &["two", "missing", "two"]).await.unwrap();
+        let selected = pin
+            .metadata_for_documents(&cx, &["two", "missing", "two"])
+            .await
+            .unwrap();
         assert_eq!(selected[0].as_deref(), Some(&expected));
         assert_eq!(selected[1], None);
         assert_eq!(selected[0], selected[2]);

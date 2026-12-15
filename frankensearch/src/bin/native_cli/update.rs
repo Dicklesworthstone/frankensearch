@@ -368,7 +368,11 @@ pub async fn execute(
     output: &mut impl Write,
     pool: Option<BlockingPoolHandle>,
 ) -> Result<()> {
-    let context = if options.lexical_only { cx.clone() } else { execution_context(cx, pool)? };
+    let context = if options.lexical_only {
+        cx.clone()
+    } else {
+        execution_context(cx, pool)?
+    };
     let cx = &context;
     let pool = cx.blocking_pool_handle();
     execute_with_loader(cx, options, output, |root, quality| {

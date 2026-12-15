@@ -266,7 +266,7 @@ impl NativeVisibilityScope {
 
     fn prepare_results(&self, results: &mut [ScoredResult]) -> SearchResult<()> {
         for result in results {
-            if !self.allowed.contains(&result.doc_id) {
+            if !self.allowed.contains(result.doc_id.as_str()) {
                 return Err(invalid(
                     "visibility.results",
                     "ineligible-document",

@@ -74,10 +74,19 @@ pub async fn build(
         source,
         lexical,
     };
-    let bytes = serde_json::to_vec(&snapshot)
-        .map_err(|_| invalid("keyword.descriptor", "encoding", "could not encode keyword descriptor"))?;
+    let bytes = serde_json::to_vec(&snapshot).map_err(|_| {
+        invalid(
+            "keyword.descriptor",
+            "encoding",
+            "could not encode keyword descriptor",
+        )
+    })?;
     if bytes.len() as u64 > MAX_DESCRIPTOR_BYTES {
-        return Err(invalid("keyword.descriptor", "size", "keyword descriptor exceeds its byte limit"));
+        return Err(invalid(
+            "keyword.descriptor",
+            "size",
+            "keyword descriptor exceeds its byte limit",
+        ));
     }
     checkpoint(cx, "native_ann.keyword.seal")?;
     let mut file = create_private_new(&directory.join(DESCRIPTOR))?;
@@ -102,13 +111,25 @@ fn selected(
     let bytes = read_selected(
         cx,
         &directory.join(DESCRIPTOR),
-        Artifact { byte_len: expected.byte_len, sha256: expected.sha256 },
+        Artifact {
+            byte_len: expected.byte_len,
+            sha256: expected.sha256,
+        },
         MAX_DESCRIPTOR_BYTES,
     )?;
-    let snapshot: Snapshot = serde_json::from_slice(&bytes)
-        .map_err(|_| invalid("keyword.descriptor", "schema", "malformed keyword descriptor"))?;
+    let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|_| {
+        invalid(
+            "keyword.descriptor",
+            "schema",
+            "malformed keyword descriptor",
+        )
+    })?;
     if snapshot.schema != SCHEMA {
-        return Err(invalid("keyword.descriptor", "schema", "unsupported keyword snapshot schema"));
+        return Err(invalid(
+            "keyword.descriptor",
+            "schema",
+            "unsupported keyword snapshot schema",
+        ));
     }
     snapshot.generation.validate()?;
     let count = usize::try_from(snapshot.documents)
@@ -167,7 +188,11 @@ pub async fn open_selected(
     directory: &Path,
     expected: &GenerationComponentReceiptV1,
     limits: NativeHybridReopenLimits,
-) -> SearchResult<(ArtifactGenerationIdentityV1, QuillSearchIndex, Vec<IndexableDocument>)> {
+) -> SearchResult<(
+    ArtifactGenerationIdentityV1,
+    QuillSearchIndex,
+    Vec<IndexableDocument>,
+)> {
     limits.validate()?;
     let directory = checked_directory(directory)?;
     let (snapshot, selection) = selected(cx, &directory, expected, limits.vectors)?;
@@ -189,23 +214,36 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let generation = ArtifactGenerationIdentityV1::new(1, [31; 16]).unwrap();
             let limits = NativeHybridReopenLimits::default();
-            let input = || vec![
-                IndexableDocument::new("z", "exact source"),
-                IndexableDocument::new("a", "東京"),
-            ];
+            let input = || {
+                vec![
+                    IndexableDocument::new("z", "exact source"),
+                    IndexableDocument::new("a", "東京"),
+                ]
+            };
             let mut too_small = limits;
             too_small.vectors.max_document_bytes = 8;
             let partial = tmp.path().join("partial");
-            assert!(build(&cx, &partial, generation, input(), too_small).await.is_err());
+            assert!(
+                build(&cx, &partial, generation, input(), too_small)
+                    .await
+                    .is_err()
+            );
             assert!(!partial.join(DESCRIPTOR).exists());
 
             let directory = tmp.path().join("one");
-            let receipt = build(&cx, &directory, generation, input(), limits).await.unwrap();
+            let receipt = build(&cx, &directory, generation, input(), limits)
+                .await
+                .unwrap();
             let mut wrong = receipt.clone();
             wrong.sha256[0] ^= 0xff;
             assert!(recover_selected_source(&cx, &directory, &wrong, limits.vectors).is_err());
-            assert!(build(&cx, &directory.join("nested"), generation, input(), limits).await.is_err());
-            let (actual, docs) = recover_selected_source(&cx, &directory, &receipt, limits.vectors).unwrap();
+            assert!(
+                build(&cx, &directory.join("nested"), generation, input(), limits)
+                    .await
+                    .is_err()
+            );
+            let (actual, docs) =
+                recover_selected_source(&cx, &directory, &receipt, limits.vectors).unwrap();
             assert_eq!(actual, generation);
             assert_eq!(docs[0].id, "a");
             assert_eq!(docs[1].content, "exact source");

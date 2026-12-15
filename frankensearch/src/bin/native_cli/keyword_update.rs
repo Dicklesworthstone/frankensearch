@@ -4,7 +4,10 @@
 use std::borrow::Cow;
 
 use super::{Edits, remove_omitted_source, update_checkpoint, validate_final_source};
-use crate::{ArtifactGenerationIdentityV1, Cx, IndexableDocument, Path, Result, Selection, bad, lexical, new_generation};
+use crate::{
+    ArtifactGenerationIdentityV1, Cx, IndexableDocument, Path, Result, Selection, bad, lexical,
+    new_generation,
+};
 
 pub(super) async fn apply(
     cx: &Cx,
@@ -25,7 +28,14 @@ pub(super) async fn apply(
         .ok_or_else(|| bad("generation sequence exhausted"))?;
     let generation = new_generation(sequence)?;
     let edited_ids = edits.len();
-    let selection = build_successor(cx, directory, generation, documents.into_iter().map(Cow::Owned), edits).await?;
+    let selection = build_successor(
+        cx,
+        directory,
+        generation,
+        documents.into_iter().map(Cow::Owned),
+        edits,
+    )
+    .await?;
     Ok((edited_ids, selection))
 }
 
@@ -56,14 +66,16 @@ mod tests {
 
     use asupersync::test_utils::run_test_with_cx;
 
-    use super::*;
     use super::super::execute_with_loader;
+    use super::*;
     use crate::{IndexableDocument, Options, save_selection};
 
     async fn predecessor(cx: &Cx, root: &Path) -> Selection {
         let mut untouched = IndexableDocument::new("untouched", "original café");
         untouched.title = Some("Original title".to_owned());
-        untouched.metadata.insert("language".to_owned(), "fr".to_owned());
+        untouched
+            .metadata
+            .insert("language".to_owned(), "fr".to_owned());
         let selection = lexical::build(
             cx,
             &root.join("original"),
@@ -143,7 +155,9 @@ mod tests {
                 "{\"op\":\"upsert\",\"id\":\"added\",\"content\":\"brand new\"}\n",
                 "{\"op\":\"delete\",\"id\":\"already-absent\"}\n",
             )).unwrap();
-            let event = update(&cx, &options(root, "mutated", &["--lexical-only"])).await.unwrap();
+            let event = update(&cx, &options(root, "mutated", &["--lexical-only"]))
+                .await
+                .unwrap();
             assert_eq!(event["event"], "updated");
             assert_eq!(event["edited_ids"], 4);
             let successor_path = root.join("mutated.json");
@@ -155,9 +169,15 @@ mod tests {
             assert!(successor.quality_producer.is_none());
             assert_eq!(keyword_hits(&cx, &successor_path, "brand").await, ["added"]);
             assert!(keyword_hits(&cx, &successor_path, "gone").await.is_empty());
-            assert_eq!(keyword_hits(&cx, &original_receipt, "gone").await, ["deleted"]);
+            assert_eq!(
+                keyword_hits(&cx, &original_receipt, "gone").await,
+                ["deleted"]
+            );
             let rows = lexical::verified_documents(&cx, &successor).await.unwrap();
-            assert_eq!(rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["added", "changed", "untouched"]);
+            assert_eq!(
+                rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+                ["added", "changed", "untouched"]
+            );
             assert_eq!(rows[1].content, "new term");
             assert_eq!(rows[1].title.as_deref(), Some("Updated"));
             assert_eq!(rows[1].metadata["version"], "two");
@@ -166,7 +186,10 @@ mod tests {
             assert_eq!(rows[2].metadata["language"], "fr");
             assert_eq!(fs::read(original_receipt).unwrap(), receipt_bytes);
             let unchanged = lexical::verified_documents(&cx, &old).await.unwrap();
-            assert_eq!(serde_json::to_value(unchanged).unwrap(), serde_json::to_value(original).unwrap());
+            assert_eq!(
+                serde_json::to_value(unchanged).unwrap(),
+                serde_json::to_value(original).unwrap()
+            );
         });
     }
 
@@ -177,7 +200,11 @@ mod tests {
             let root = dir.path();
             let old = predecessor(&cx, root).await;
             for (name, input, ids) in [
-                ("replaced", r#"{"id":"changed","content":"complete inventory"}"#, vec!["changed"]),
+                (
+                    "replaced",
+                    r#"{"id":"changed","content":"complete inventory"}"#,
+                    vec!["changed"],
+                ),
                 ("empty", "", vec![]),
             ] {
                 fs::write(root.join(format!("{name}.jsonl")), input).unwrap();
@@ -186,12 +213,18 @@ mod tests {
                 assert_eq!(event["edited_ids"], 3);
                 let receipt = Selection::read(&root.join(format!("{name}.json"))).unwrap();
                 let docs = lexical::verified_documents(&cx, &receipt).await.unwrap();
-                assert_eq!(docs.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ids);
+                assert_eq!(
+                    docs.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+                    ids
+                );
                 if let Some(row) = docs.first() {
                     assert_eq!(row.content, "complete inventory");
                 }
             }
-            assert_eq!(lexical::verified_documents(&cx, &old).await.unwrap().len(), 3);
+            assert_eq!(
+                lexical::verified_documents(&cx, &old).await.unwrap().len(),
+                3
+            );
         });
     }
 
@@ -207,8 +240,16 @@ mod tests {
             assert!(!root.join("wrong-mode").exists());
             assert!(!root.join("wrong-mode.json").exists());
             for (name, input, flags) in [
-                ("invalid", r#"{"op":"upsert","id":" ","content":"invalid"}"#, vec!["--lexical-only"]),
-                ("duplicate", "{\"id\":\"same\",\"content\":\"one\"}\n{\"id\":\"same\",\"content\":\"two\"}", vec!["--lexical-only", "--replace-source"]),
+                (
+                    "invalid",
+                    r#"{"op":"upsert","id":" ","content":"invalid"}"#,
+                    vec!["--lexical-only"],
+                ),
+                (
+                    "duplicate",
+                    "{\"id\":\"same\",\"content\":\"one\"}\n{\"id\":\"same\",\"content\":\"two\"}",
+                    vec!["--lexical-only", "--replace-source"],
+                ),
             ] {
                 fs::write(root.join(format!("{name}.jsonl")), input).unwrap();
                 assert!(update(&cx, &options(root, name, &flags)).await.is_err());
@@ -217,7 +258,14 @@ mod tests {
             }
             fs::remove_dir_all(old.directory.join("lexical")).unwrap();
             fs::write(root.join("corrupt.jsonl"), "").unwrap();
-            assert!(update(&cx, &options(root, "corrupt", &["--lexical-only", "--replace-source"])).await.is_err());
+            assert!(
+                update(
+                    &cx,
+                    &options(root, "corrupt", &["--lexical-only", "--replace-source"])
+                )
+                .await
+                .is_err()
+            );
             assert!(!root.join("corrupt").exists());
             assert!(!root.join("corrupt.json").exists());
         });

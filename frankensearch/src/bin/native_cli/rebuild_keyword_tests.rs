@@ -106,7 +106,10 @@ fn keyword_rebuild_recovers_every_source_layout_without_a_model_or_derived_index
             .unwrap();
             let rebuilt = Selection::read(request.new_receipt.as_ref().unwrap()).unwrap();
             assert_eq!(rebuilt.schema, crate::KEYWORD_SELECTION_SCHEMA);
-            assert_eq!(rebuilt.generation.sequence, previous.generation.sequence + 1);
+            assert_eq!(
+                rebuilt.generation.sequence,
+                previous.generation.sequence + 1
+            );
             assert!(rebuilt.fast_producer.is_empty());
             assert!(rebuilt.quality_producer.is_none());
             let frame: serde_json::Value = serde_json::from_slice(&output).unwrap();

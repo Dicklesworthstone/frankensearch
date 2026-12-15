@@ -50,19 +50,20 @@ pub use grimoire::{
     TermDictionaryError, TermDictionaryLimits, TermInput, TermMatch, TermMetadata, TermRef,
     TermScratch, TermSectionLengths,
 };
+pub use index::{
+    CassSearchSession, CassStoredMessage, ParallelIngestTerminal, QUILL_LEXICAL_BACKEND,
+    QuillClauseKind, QuillDocumentWitness, QuillHit, QuillIndex, QuillIndexError, QuillMutation,
+    QuillMutationOutcome, QuillObservedUpsert, QuillScaleoutRoute, QuillScaleoutWitness,
+    QuillScoreExplanation, QuillSearchIndex, QuillSearchResult, QuillSearchSession,
+    QuillSearchSnapshot, QuillSnapshotIndex, QuillSnippetHit, QuillTermScore,
+    RootBoundQuillSearchIndex, SchemaDocument, SnapshotError, SnapshotPublisher,
+    indexable_document_content_hash,
+};
 #[cfg(feature = "pruning-conformance")]
 #[doc(hidden)]
 pub use index::{
     ConformancePruningExecutionMode, ConformancePruningRefillReceipt, ConformancePruningStrategy,
     ConformancePruningTraceReceipt, ConformanceSegmentPruningReceipt,
-};
-pub use index::{
-    CassSearchSession, CassStoredMessage, ParallelIngestTerminal, QUILL_LEXICAL_BACKEND, QuillClauseKind, QuillDocumentWitness, QuillHit,
-    QuillIndex, QuillIndexError, QuillMutation, QuillMutationOutcome, QuillObservedUpsert,
-    QuillScaleoutRoute, QuillScaleoutWitness, QuillScoreExplanation, QuillSearchIndex,
-    QuillSearchResult, QuillSearchSession, QuillSearchSnapshot, QuillSnapshotIndex,
-    QuillSnippetHit, QuillTermScore, RootBoundQuillSearchIndex, SchemaDocument, SnapshotError,
-    SnapshotPublisher, indexable_document_content_hash,
 };
 #[cfg(feature = "profile-internals")]
 #[doc(hidden)]

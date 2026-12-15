@@ -519,7 +519,11 @@ pub(super) fn new_root(path: &Path) -> SearchResult<PathBuf> {
     let name = path
         .file_name()
         .ok_or_else(|| rejected("directory", "missing root name"))?;
-    let parent = fs::canonicalize(if parent.as_os_str().is_empty() { Path::new(".") } else { parent })?;
+    let parent = fs::canonicalize(if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })?;
     for ancestor in parent.ancestors() {
         for marker in [
             SNAPSHOT_FILE,

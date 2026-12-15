@@ -3539,7 +3539,6 @@ mod qualified_rollback {
 
     use super::*;
     use std::fs::{self, File, OpenOptions};
-    use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};

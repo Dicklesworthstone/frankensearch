@@ -3207,7 +3207,7 @@ mod tests {
             hits: rows
                 .iter()
                 .map(|&(doc_id, score)| frankensearch_core::ScoredResult {
-                    doc_id: doc_id.to_owned(),
+                    doc_id: doc_id.into(),
                     score,
                     source: ScoreSource::SemanticFast,
                     index: None,

@@ -345,10 +345,15 @@ fn keyword_sources_promote_to_single_and_sharded_semantic_selections_after_lexic
             options.shard_size = size;
             options.exact = true;
             let mut output = Vec::new();
-            Box::pin(rebuild_with_loader(&cx, &options, &mut output, |_, require_quality| {
-                assert!(require_quality);
-                Ok(models.clone())
-            }))
+            Box::pin(rebuild_with_loader(
+                &cx,
+                &options,
+                &mut output,
+                |_, require_quality| {
+                    assert!(require_quality);
+                    Ok(models.clone())
+                },
+            ))
             .await
             .unwrap();
             let rebuilt = Selection::read(options.new_receipt.as_ref().unwrap()).unwrap();

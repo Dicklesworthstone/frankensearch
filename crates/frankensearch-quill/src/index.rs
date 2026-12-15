@@ -12797,7 +12797,12 @@ impl QuillReader {
             return Ok(Vec::new());
         }
         let search = self.search_paginated_on(cx, query, limit, 0, false, snapshot)?;
-        self.materialize_scored_page(cx, &search, hydrate_metadata.then_some(MetadataProjection::Document), snapshot)
+        self.materialize_scored_page(
+            cx,
+            &search,
+            hydrate_metadata.then_some(MetadataProjection::Document),
+            snapshot,
+        )
     }
 
     fn pin_session(&self, cx: &Cx) -> Result<QuillSearchSession, QuillIndexError> {
@@ -14233,10 +14238,7 @@ impl QuillReader {
                     let branch_matches = branch_matches
                         && (node == query.root_id()
                             || score_of(
-                                Query::boost(
-                                    copy_explanation_subquery(cx, query, node)?,
-                                    boost,
-                                ),
+                                Query::boost(copy_explanation_subquery(cx, query, node)?, boost),
                                 false,
                             )?
                             .is_some());
@@ -17387,7 +17389,9 @@ impl LexicalRead for QuillSnapshotIndex {
 
     fn pin_search<'a>(&'a self, cx: &'a Cx) -> SearchFuture<'a, Option<Arc<dyn LexicalRead>>> {
         Box::pin(async move {
-            Ok(Some(Arc::new(self.native_session(cx)?) as Arc<dyn LexicalRead>))
+            Ok(Some(
+                Arc::new(self.native_session(cx)?) as Arc<dyn LexicalRead>
+            ))
         })
     }
 
@@ -17559,8 +17563,12 @@ impl LexicalRead for QuillSearchSession {
         limit: usize,
     ) -> SearchFuture<'a, LexicalCandidateBatch> {
         Box::pin(async move {
-            let results = self.reader.scored_results_on(cx, query, limit, false, &self.snapshot)?;
-            Ok(self.reader.deferred_batch(Arc::clone(&self.snapshot), results))
+            let results = self
+                .reader
+                .scored_results_on(cx, query, limit, false, &self.snapshot)?;
+            Ok(self
+                .reader
+                .deferred_batch(Arc::clone(&self.snapshot), results))
         })
     }
 
@@ -17570,7 +17578,13 @@ impl LexicalRead for QuillSearchSession {
         context: Option<&'a LexicalHydrationContext>,
         results: &'a mut [ScoredResult],
     ) -> SearchFuture<'a, ()> {
-        quill_hydrate_candidates(cx, context, results, Some(&self.snapshot), MetadataProjection::Document)
+        quill_hydrate_candidates(
+            cx,
+            context,
+            results,
+            Some(&self.snapshot),
+            MetadataProjection::Document,
+        )
     }
 
     fn doc_count(&self) -> SearchResult<usize> {
@@ -22955,13 +22969,14 @@ mod tests {
                 .await
                 .unwrap();
                 let documents = [(id, "codex"), ("outside-filter", "other")].map(|(id, agent)| {
-                    let content = if agent == "codex" { "needle" } else { "needle hidden" };
+                    let content = if agent == "codex" {
+                        "needle"
+                    } else {
+                        "needle hidden"
+                    };
                     SchemaDocument {
                         id: id.to_owned(),
-                        indexed: vec![
-                            (0, agent.to_owned()),
-                            (7, content.to_owned()),
-                        ],
+                        indexed: vec![(0, agent.to_owned()), (7, content.to_owned())],
                         stored: vec![(3, id.as_bytes().to_vec())],
                         ..SchemaDocument::default()
                     }
@@ -23002,12 +23017,18 @@ mod tests {
                     pin.search_preparsed_paginated(&cx, &parsed.query, 1, 0, true)
                         .unwrap()
                 );
-                let browse = cass.search_paginated(&cx, "", &filters, 0, 0, true).unwrap();
+                let browse = cass
+                    .search_paginated(&cx, "", &filters, 0, 0, true)
+                    .unwrap();
                 assert_eq!(browse.total_count, Some(1));
-                let ids = cass.collect_docids(&cx, cass.match_all_query(), &filters).unwrap();
+                let ids = cass
+                    .collect_docids(&cx, cass.match_all_query(), &filters)
+                    .unwrap();
                 assert_eq!(ids, [page.hits[0].global_docid]);
                 assert_eq!(
-                    cass.publication().materialize_document_id(ids[0]).as_deref(),
+                    cass.publication()
+                        .materialize_document_id(ids[0])
+                        .as_deref(),
                     Some(expected)
                 );
                 assert!(cass.collect_docids(&cx, "*", &filters).unwrap().is_empty());
@@ -23045,11 +23066,20 @@ mod tests {
 
             let cass = original.into_cass().unwrap();
             let lexical = LexicalRead::pin_search(&cass, &cx).await.unwrap().unwrap();
-            let hits = lexical.search(&cx, "needle AND NOT hidden", 10).await.unwrap();
-            let batch = lexical.search_candidates(&cx, "needle AND NOT hidden", 10).await.unwrap();
+            let hits = lexical
+                .search(&cx, "needle AND NOT hidden", 10)
+                .await
+                .unwrap();
+            let batch = lexical
+                .search_candidates(&cx, "needle AND NOT hidden", 10)
+                .await
+                .unwrap();
             let (mut winners, pin) = batch.into_parts();
             assert!(pin.is_some());
-            lexical.hydrate_candidates(&cx, pin.as_ref(), &mut winners).await.unwrap();
+            lexical
+                .hydrate_candidates(&cx, pin.as_ref(), &mut winners)
+                .await
+                .unwrap();
             assert_eq!(winners.len(), hits.len());
             assert_eq!(winners[0].doc_id, hits[0].doc_id);
             assert_eq!(winners[0].score.to_bits(), hits[0].score.to_bits());
@@ -40733,9 +40763,20 @@ mod tests {
             let (mut candidates, context) = async_refilled.into_parts();
             assert!(context.is_some());
             assert!(candidates.iter().all(|hit| hit.metadata.is_none()));
-            let successor = LexicalRead::pin_search(&reader, &cx).await.unwrap().unwrap();
-            assert!(successor.hydrate_candidates(&cx, context.as_ref(), &mut candidates).await.is_err());
-            async_session.hydrate_candidates(&cx, context.as_ref(), &mut candidates).await.unwrap();
+            let successor = LexicalRead::pin_search(&reader, &cx)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                successor
+                    .hydrate_candidates(&cx, context.as_ref(), &mut candidates)
+                    .await
+                    .is_err()
+            );
+            async_session
+                .hydrate_candidates(&cx, context.as_ref(), &mut candidates)
+                .await
+                .unwrap();
             assert_eq!(
                 candidates
                     .iter()

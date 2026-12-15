@@ -5870,7 +5870,9 @@ mod tests {
                 &crate::TwoTierIndexPaths::new(&fast).with_quality_index(&canonical_quality),
             ),
         ] {
-            assert!(matches!(result, Err(SearchError::InvalidConfig { field, .. }) if field == "index_paths"));
+            assert!(
+                matches!(result, Err(SearchError::InvalidConfig { field, .. }) if field == "index_paths")
+            );
         }
     }
 
@@ -5878,7 +5880,8 @@ mod tests {
     #[test]
     fn dangling_tier_refuses_both_openers_before_serving_a_fallback() {
         use crate::two_tier::{
-            VECTOR_INDEX_FALLBACK_FILENAME, VECTOR_INDEX_FAST_FILENAME, VECTOR_INDEX_QUALITY_FILENAME,
+            VECTOR_INDEX_FALLBACK_FILENAME, VECTOR_INDEX_FAST_FILENAME,
+            VECTOR_INDEX_QUALITY_FILENAME,
         };
         use frankensearch_core::TwoTierConfig;
 
@@ -5894,7 +5897,9 @@ mod tests {
             let mapped =
                 crate::TwoTierIndex::open(dir.path(), TwoTierConfig::default()).unwrap_err();
             for error in [resident, mapped] {
-                assert!(matches!(error, SearchError::InvalidConfig { field, .. } if field == "index_paths"));
+                assert!(
+                    matches!(error, SearchError::InvalidConfig { field, .. } if field == "index_paths")
+                );
             }
         }
     }

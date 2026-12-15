@@ -50,7 +50,9 @@ fn stopped_command_pool_is_refused_before_input_models_or_candidate_paths() {
                     quality_completion::execute(&cx, &options, &mut output, Some(handle.clone()))
                         .await
                 }
-                Command::Search | Command::Serve | Command::Export | Command::Fetch => unreachable!(),
+                Command::Search | Command::Serve | Command::Export | Command::Fetch => {
+                    unreachable!()
+                }
             }
             .unwrap_err();
             assert!(matches!(
@@ -126,8 +128,24 @@ fn parser_requires_explicit_destinations_and_rejects_inapplicable_options() {
         ],
         vec!["index", "--index-dir", "--receipt", "r"],
         vec!["fetch", "--receipt", "r"],
-        vec!["fetch", "--receipt", "r", "--doc-id", "a", "--max-bytes", "3"],
-        vec!["fetch", "--receipt", "r", "--doc-id", "a", "--model-dir", "models"],
+        vec![
+            "fetch",
+            "--receipt",
+            "r",
+            "--doc-id",
+            "a",
+            "--max-bytes",
+            "3",
+        ],
+        vec![
+            "fetch",
+            "--receipt",
+            "r",
+            "--doc-id",
+            "a",
+            "--model-dir",
+            "models",
+        ],
         vec!["export"],
         vec!["export", "--receipt", "r", "--model-dir", "models"],
         vec!["export", "--receipt", "r", "--query", "needle"],
@@ -297,9 +315,21 @@ fn receipt_export_round_trips_original_documents_and_rejects_incomplete_sources(
             };
             let fetch_options = || {
                 options(&[
-                    "fetch", "--receipt", receipt.to_str().unwrap(), "--doc-id", "retry.rs",
-                    "--doc-id", "garden.md", "--doc-id", "missing", "--offset-bytes", "6",
-                    "--max-bytes", "7", "--include-metadata", "--filter",
+                    "fetch",
+                    "--receipt",
+                    receipt.to_str().unwrap(),
+                    "--doc-id",
+                    "retry.rs",
+                    "--doc-id",
+                    "garden.md",
+                    "--doc-id",
+                    "missing",
+                    "--offset-bytes",
+                    "6",
+                    "--max-bytes",
+                    "7",
+                    "--include-metadata",
+                    "--filter",
                     r#"{"metadata":{"language":"rust"}}"#,
                 ])
             };
@@ -360,9 +390,14 @@ fn receipt_export_round_trips_original_documents_and_rejects_incomplete_sources(
             }
 
             output.clear();
-            execute(&cx, fetch_options(), &mut output, None).await.unwrap();
+            execute(&cx, fetch_options(), &mut output, None)
+                .await
+                .unwrap();
             let frame: serde_json::Value = serde_json::from_slice(&output).unwrap();
-            assert_eq!(frame["generation"], serde_json::to_value(selection.generation).unwrap());
+            assert_eq!(
+                frame["generation"],
+                serde_json::to_value(selection.generation).unwrap()
+            );
             assert_eq!(frame["documents"][0]["content"], "network");
             assert_eq!(frame["documents"][0]["metadata"]["language"], "rust");
             for (i, id) in [(1, "garden.md"), (2, "missing")] {
