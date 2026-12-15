@@ -2219,12 +2219,16 @@ pub fn evaluate_consumer_claim(
         }
         for label in &coverage.required {
             validate_bounded_ascii_label(label, "required coverage label")?;
-            let Some((machine_profile, digest)) = coverage.witnessed.get(label) else {
+            if !coverage.witnessed.contains_key(label) {
                 return Ok(no_claim(match claim {
                     ConsumerClaim::ReplacementQualified => "qualification_coverage_incomplete",
                     _ => "evidence_coverage_incomplete",
                 }));
-            };
+            }
+        }
+        // The profile applies to the whole set, including optional witnesses.
+        for (label, (machine_profile, digest)) in &coverage.witnessed {
+            validate_bounded_ascii_label(label, "coverage witness label")?;
             if machine_profile != &chain.execution.machine_profile {
                 return Ok(no_claim(match claim {
                     ConsumerClaim::ReplacementQualified => {
@@ -4196,6 +4200,30 @@ mod f4_consumer_policy_tests {
         };
         assert!(evaluate(ConsumerClaim::ReplacementQualified, &coverage, &unnamed).is_err());
         let claim = ConsumerClaim::AdmittedCampaignEvidence;
+        let mut extra = coverage.clone();
+        let profile = &fixture.chain.execution.machine_profile;
+        extra.witnessed.insert(
+            "throughput".to_owned(),
+            (profile.clone(), test_identity("throughput")),
+        );
+        let qualify = ConsumerClaim::ReplacementQualified;
+        assert_eq!(
+            evaluate(qualify, &extra, &release()).unwrap(),
+            PromotionOutput::Qualified
+        );
+        extra.witnessed.get_mut("throughput").unwrap().0 = "other-host".to_owned();
+        assert_eq!(
+            evaluate(claim, &extra, &release()).unwrap(),
+            no_claim("evidence_coverage_cross_worker_mix")
+        );
+        assert_eq!(
+            evaluate(qualify, &extra, &release()).unwrap(),
+            no_claim("qualification_coverage_cross_worker_mix")
+        );
+        extra
+            .witnessed
+            .insert("throughput".to_owned(), (profile.clone(), String::new()));
+        assert!(evaluate(claim, &extra, &release()).is_err());
         coverage.witnessed.get_mut("quality").unwrap().0 = "other-host".to_owned();
         assert_eq!(
             evaluate(claim, &coverage, &release()).unwrap(),
