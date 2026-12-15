@@ -3135,14 +3135,16 @@ mod tests {
                         map_inventory_files(&cx, &paths, |file, check| {
                             check()?;
                             if matches!(file.relative.as_str(), "artifact-0" | "artifact-1") {
-                                let mut count = entered.lock().unwrap();
-                                *count += 1;
-                                ready.notify_all();
-                                let (arrivals, _) = ready
-                                    .wait_timeout_while(count, Duration::from_secs(5), |count| {
-                                        *count < 2
-                                    })
-                                    .unwrap();
+                                let (arrivals, _) = {
+                                    let mut count = entered.lock().unwrap();
+                                    *count += 1;
+                                    ready.notify_all();
+                                    ready
+                                        .wait_timeout_while(count, Duration::from_secs(5), |n| {
+                                            *n < 2
+                                        })
+                                        .unwrap()
+                                };
                                 let total = *arrivals;
                                 drop(arrivals);
                                 assert_eq!(
