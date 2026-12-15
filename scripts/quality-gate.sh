@@ -71,8 +71,6 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-export RCH_DISABLE=1
-export RCH_CARGO_WRAPPER_BYPASS=1
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-16}"
 export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-never}"
 MODEL_DIR="${QUALITY_GATE_MODEL_DIR:-$HOME/.local/share/frankensearch/models}"
@@ -113,7 +111,17 @@ run_stage() {
 
 echo "[quality-gate] repo=$REPO_ROOT rev=$(git rev-parse --short HEAD) dirty=$(git status --porcelain | wc -l | tr -d ' ') started=$started host=$(hostname)"
 
-want fmt       && run_stage fmt    cargo fmt --check
+# Formatting requires no compilation. Let the host's normal Cargo policy
+# handle it, including on remote-only clients that reject build bypasses.
+# cargo-fmt on the pinned nightly reports success for a signalled child.
+if want fmt; then
+  run_stage fmt env FRANKENSEARCH_RUSTFMT="${RUSTFMT:-rustfmt}" \
+    RUSTFMT="$REPO_ROOT/scripts/checked-rustfmt.sh" cargo fmt --check
+fi
+
+# Keep every compilation and test on the registered gate host.
+export RCH_DISABLE=1
+export RCH_CARGO_WRAPPER_BYPASS=1
 want check     && run_stage check  cargo check --locked --workspace --all-targets
 want clippy    && run_stage clippy cargo clippy --locked --workspace --all-targets -- -D warnings
 # The facade's product feature set (loaders + Quill) is what users build; it was never linted
