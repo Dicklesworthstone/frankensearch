@@ -621,7 +621,7 @@ pub struct TwoTierSearcher {
     rrf_lexical_weight: f64,
     rrf_semantic_weight: f64,
     rrf_tiebreak: RrfTiebreak,
-    /// Opt-in NQC dense down-weight (default off, `beta = 0.0`). Applied at the phase-1
+    /// Opt-in static NQC sketch (default off, `beta = 0.0`). Applied at the phase-1
     /// hybrid fusion. See [`Self::with_nqc_dense_downweight`].
     nqc_downweight_beta: f32,
     nqc_downweight_w_min: f32,
@@ -958,9 +958,8 @@ impl TwoTierSearcher {
         self
     }
 
-    /// The dense-tier phase-1 fusion weight for this query: the static `rrf_semantic_weight`,
-    /// scaled by the per-query NQC dense down-weight when enabled (`beta > 0`). Off (default)
-    /// returns `rrf_semantic_weight` unchanged with zero extra work.
+    /// The default rolling sketch scales the dense weight during phase 1.
+    /// Explicitly disabling NQC returns the base weight without scanning scores.
     fn effective_semantic_weight(&self, lexical: &[ScoredResult]) -> f64 {
         // The self-driving rolling down-weight takes precedence: it observes this query's NQC
         // (warming the online sketch) and scores it against the sketch from prior queries.
@@ -22388,13 +22387,14 @@ mod tests {
         };
         let hits = [lex_hit("a", 10.0), lex_hit("b", 1.0)]; // peaked → high NQC (cv ≈ 0.818)
 
-        // Default OFF: fields neutral, effective weight == base.
+        // Explicit opt-out keeps the effective weight equal to the base.
         let (_off_index_dir, off_index) = build_test_index(4);
         let off = TwoTierSearcher::new(
             off_index,
             Arc::new(StubEmbedder::new("f", 4)),
             TwoTierConfig::default(),
-        );
+        )
+        .with_nqc_dense_downweight_disabled();
         assert_eq!(off.nqc_downweight_beta.to_bits(), 0);
         assert!((off.effective_semantic_weight(&hits) - off.rrf_semantic_weight).abs() < 1e-12);
 
@@ -22473,6 +22473,43 @@ mod tests {
             weight < searcher.rrf_semantic_weight,
             "high-NQC query down-weighted after the online sketch warms up, got {weight}"
         );
+    }
+
+    #[test]
+    fn nqc_default_changes_the_first_warm_ranking_and_resets_per_searcher() {
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let (_directory, index) = build_promotion_index();
+            let make = || {
+                TwoTierSearcher::new(
+                    Arc::clone(&index),
+                    Arc::new(StubEmbedder::new("fast", 4)),
+                    TwoTierConfig {
+                        fusion_strategy: frankensearch_core::FusionStrategy::Rrf,
+                        ..TwoTierConfig::default()
+                    },
+                )
+                .with_lexical(Arc::new(StubLexical))
+                .with_rrf_weights(1.0, 1.5)
+            };
+            // Identical lexical scores place the next observation at the top
+            // of the prior distribution. Dense wins at 1.5 and loses at 0.75.
+            for _ in 0..2 {
+                let rolling = make();
+                let disabled = make().with_nqc_dense_downweight_disabled();
+                for observation in 1..=129 {
+                    for (searcher, lexical_wins) in
+                        [(&disabled, false), (&rolling, observation == 129)]
+                    {
+                        let (page, _) = searcher
+                            .search_collect(&cx, "natural language retrieval query", 1)
+                            .await
+                            .unwrap();
+                        assert_eq!(page.len(), 1);
+                        assert_eq!(page[0].doc_id.starts_with("lex-doc-"), lexical_wins);
+                    }
+                }
+            }
+        });
     }
 
     #[test]

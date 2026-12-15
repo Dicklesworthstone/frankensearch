@@ -469,7 +469,7 @@ pub struct SyncTwoTierSearcher {
     rrf_lexical_weight: f64,
     rrf_semantic_weight: f64,
     rrf_tiebreak: RrfTiebreak,
-    /// Opt-in NQC dense down-weight (default off, `beta = 0.0`). See
+    /// Opt-in static NQC sketch (default off, `beta = 0.0`). See
     /// [`Self::with_nqc_dense_downweight`].
     nqc_downweight_beta: f32,
     nqc_downweight_w_min: f32,
@@ -776,9 +776,8 @@ impl SyncTwoTierSearcher {
         self
     }
 
-    /// The dense-tier fusion weight for this query: the static `rrf_semantic_weight`, scaled
-    /// by the per-query NQC dense down-weight when enabled (`beta > 0`). Off (default) returns
-    /// `rrf_semantic_weight` unchanged with zero extra work.
+    /// The default rolling sketch scales the dense weight during phase 1.
+    /// Explicitly disabling NQC returns the base weight without scanning scores.
     fn effective_semantic_weight(&self, lexical: &[ScoredResult]) -> f64 {
         // The self-driving rolling down-weight takes precedence: it observes this query's NQC
         // (warming the online sketch) and scores it against the sketch from prior queries.
@@ -9450,6 +9449,43 @@ mod tests {
             weight < searcher.rrf_semantic_weight,
             "a high-NQC query is down-weighted after the online sketch warms up, got {weight}"
         );
+    }
+
+    #[test]
+    fn nqc_default_changes_the_first_warm_ranking_and_resets_per_searcher() {
+        let index = make_index();
+        let query = fast_only_query(vec![1.0, 0.0]);
+        let make = || {
+            SyncTwoTierSearcher::new(
+                Arc::clone(&index),
+                TwoTierConfig {
+                    fusion_strategy: frankensearch_core::FusionStrategy::Rrf,
+                    ..TwoTierConfig::default()
+                },
+            )
+            .with_lexical(Arc::new(StaticLexical {
+                hits: vec![
+                    lexical_result("lex-only", 3.0),
+                    lexical_result("other", 1.0),
+                ],
+            }))
+            .with_rrf_weights(1.0, 1.5)
+        };
+        for _ in 0..2 {
+            let rolling = make();
+            let disabled = make().with_nqc_dense_downweight_disabled();
+            for observation in 1..=129 {
+                let (control, _) = disabled.search_collect(&query, 1).unwrap();
+                let (page, _) = rolling.search_collect(&query, 1).unwrap();
+                assert_eq!(control[0].doc_id, "a");
+                if observation <= 128 {
+                    assert_eq!(page[0].doc_id, control[0].doc_id);
+                    assert_eq!(page[0].score.to_bits(), control[0].score.to_bits());
+                } else {
+                    assert_eq!(page[0].doc_id, "lex-only");
+                }
+            }
+        }
     }
 
     #[test]
