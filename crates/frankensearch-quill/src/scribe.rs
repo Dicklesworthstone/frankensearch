@@ -404,7 +404,7 @@ pub(crate) fn analysis_checkpoint<E>(
 fn simd_tokenizer_masks(bytes: &[u8], at: usize) -> (u32, u32) {
     let mut chunk = [0_u8; SIMD_TOKENIZER_LANES];
     chunk.copy_from_slice(&bytes[at..at + SIMD_TOKENIZER_LANES]);
-    let lanes = u8x32::new(chunk);
+    let lanes = u8x32::from(chunk);
     let digits = lanes.simd_ge(b'0') & lanes.simd_le(b'9');
     let uppercase = lanes.simd_ge(b'A') & lanes.simd_le(b'Z');
     let lowercase = lanes.simd_ge(b'a') & lanes.simd_le(b'z');
