@@ -1909,6 +1909,12 @@ mod retained_quill_receipt_tests {
                 .await
                 .unwrap();
             assert_search(&cx, &mut selected).await;
+            let parent = directory.parent().unwrap();
+            assert_eq!(
+                fs::metadata(parent).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "the shared receipt parent must be private from creation",
+            );
             assert_eq!(
                 selected
                     .runtime

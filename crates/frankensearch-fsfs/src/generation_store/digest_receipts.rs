@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -130,7 +131,10 @@ fn persist(root: &Path, id: &str, manifest_sha256: &str, files: Vec<VerifiedFile
     }
     let write = || -> SearchResult<()> {
         let directory = root.join(DIRECTORY);
-        match fs::create_dir(&directory) {
+        // Quill shares this parent and refuses group-writable directories.
+        // Request private permissions even under umask 0002. Leave existing
+        // permissions alone so readers can still decline an unsuitable cache.
+        match fs::DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
