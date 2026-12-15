@@ -392,12 +392,17 @@ be git-sourced and are now registry renames — keep the rename form, never the 
 | `ann` | `hnsw_rs = { package = "frankenhnsw", version = "=0.3.5" }` | The published fork carries the layer-invariant/search-correctness fixes; registry `hnsw_rs` 0.3.4 is upstream and would silently drop them. |
 
 `rerank` and `native` are exact aliases — there is no ONNX-only rerank lane, and
-`fastembed-reranker` also enables `native`. The 2026-11-21 release publishes
+`fastembed-reranker` also enables `native`. The 2026-11-21 release published
 facade `frankensearch 0.8.0`, rerank `0.6.0`, fsfs `1.13.0` and the other
 ten library packages at `0.5.0`. Tags `crates-v0.8.0` and `v1.13.0` point
 to `d1b9da15b384f587a0acaca3173756417aa557b4`. The GitHub binary assets
-use the signing key in `minisign.pub`. Never republish a version that exists on the registry;
-bumps go forward only. Crate publication does not qualify a binary release.
+use the signing key in `minisign.pub`. As checked on 2026-12-15 the latest
+GitHub binary release was `v1.13.1` at `8bb81d0c5ab4dc4851d0b5ea1dc08d1adab1113f`.
+The registry still served fsfs 1.13.0 and facade 0.8.0. The latter lacks
+`native-runtime`. Use the [pinned source instructions](README.md#pinned-source-checkout)
+for change feeds, visibility scopes and partial-quality completion during source repair.
+Never republish a version that exists on the registry.
+Bumps go forward only. Crate publication does not qualify a binary release.
 Verify later updates against the registry and GitHub release receipts. Embedder adapter and dependency-protocol updates
 change producer fingerprints; retain historical fixture checks and require
 explicit rebuilding of incompatible semantic indexes as described in CHANGELOG.

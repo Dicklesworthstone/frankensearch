@@ -19,7 +19,7 @@ Define a deterministic packaging/release/install workflow for `fsfs` that covers
 
 ## Target and Capability Matrices (Required)
 
-### Ownership and current delivery boundary (2026-11-22)
+### Ownership and current delivery boundary (2026-12-15)
 
 This contract defines required capabilities and install failure behavior.
 `scripts/quality-gate.sh`, run on real hosts through
@@ -35,14 +35,26 @@ Crate publication is governed by
 topological publication requirements supersede the old hard-coded crate list
 and generic "already published" success rule in this document.
 
-The [v1.13.0 release](https://github.com/Dicklesworthstone/frankensearch/releases/tag/v1.13.0)
-asset inventory checked on November 22 contains:
+The [v1.13.1 binary release](https://github.com/Dicklesworthstone/frankensearch/releases/tag/v1.13.1)
+was published December 14. All six signed versioned metadata files identify
+`8bb81d0c5ab4dc4851d0b5ea1dc08d1adab1113f`, the commit behind the annotated
+tag. Unversioned aliases for the two full archives have the same digests.
+The December 15 check covered the following targets.
 
 | Profile | Targets with published archives | Evidence boundary |
 |---|---|---|
-| Full semantic | `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin` | The signed Linux archive passed offline installation and executable quickstart with verified cached models. Signed Apple Silicon metadata records native version execution. |
-| Explicit lite | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin` | These builds deliberately omit semantic loaders. |
-| Open full-platform delivery | Windows and Linux ARM | Neither full archive appears in v1.13.0. Delivery and platform qualification remain under `bd-fsfs-cross-platform-semantic-installer-46z3u`. |
+| Full semantic | `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin` | Linux x86-64 executed search with both tiers. Apple Silicon metadata records a native version check. Apple search was not exercised in this review. |
+| Explicit lite | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin` | All four metadata files declare no semantic loaders. Linux x86-64 returned lexical results and refused required quality with exit 78. |
+| Open full-platform delivery | Windows and Linux ARM | Neither full archive appears in v1.13.1. Delivery and platform qualification remain under `bd-fsfs-cross-platform-semantic-installer-46z3u`. |
+
+The [v1.13.0 inventory](https://github.com/Dicklesworthstone/frankensearch/releases/tag/v1.13.0)
+checked November 22 covered the same targets. Its Linux offline installation
+and cached-model quickstart results apply to that build. The newest non-yanked
+registry packages checked December 15 were [frankensearch-fsfs 1.13.0](https://crates.io/crates/frankensearch-fsfs/1.13.0)
+and [frankensearch 0.8.0](https://crates.io/crates/frankensearch/0.8.0), both
+from `d1b9da15`. Use the [source instructions](../README.md#pinned-source-checkout)
+for features added since those uploads. The 1.13.1 release and later source
+builds can print the same version while accepting different repair options.
 
 The earlier exact-six matrix required full embedded Apple Silicon **and
 Windows**, plus the four lite targets below. Its Windows obligation is not

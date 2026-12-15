@@ -77,15 +77,20 @@ documents and configuration available; opening an old generation with the new
 producer is refused. Model artifact checksums and native producer fingerprints
 are unchanged, but the fast Potion tier has a new adapter fingerprint.
 
-Installer goals:
-- zero-friction first run
-- auto-configured model cache path
-- sane defaults for interactive usage
+### Choose the right build
 
-The [fsfs 1.13.0 release](https://github.com/Dicklesworthstone/frankensearch/releases/tag/v1.13.0)
-ships full archives for Linux x86-64 GNU and Apple Silicon, and lite archives
-for Linux x86-64/ARM64 MUSL and macOS Intel/Apple Silicon. There is no Windows
-archive. When the Windows x86-64 full archive
+Checked December 15, 2026. Run `fsfs version` and `fsfs doctor`. Full and
+lite builds can print the same version. Check the installed loaders and the
+source revision before relying on an example.
+
+| What you need | Where to get it |
+|---|---|
+| Search files with both semantic tiers | [fsfs 1.13.1](https://github.com/Dicklesworthstone/frankensearch/releases/tag/v1.13.1) at `8bb81d0c`. Full archives cover Linux x86-64 GNU and Apple Silicon. Install both models. |
+| Keyword search only | The same release with `--lite` covers Linux x86-64 and ARM64 MUSL, macOS Intel and Apple Silicon. Lite has no vector tiers. |
+| Rust hybrid search | [frankensearch 0.8.0](https://crates.io/crates/frankensearch/0.8.0) with `hybrid`. The [CLI package](https://crates.io/crates/frankensearch-fsfs/1.13.0) is still 1.13.0. Both packages come from `d1b9da15`. |
+| Native change feeds, revocable visibility, or completing partial quality during source repair | Use the [pinned checkout](#pinned-source-checkout) below. The published 0.8.0 library lacks `native-runtime`. Visibility scopes and combined repair arrived after the 1.13.1 tag. |
+
+There is no Windows archive in 1.13.1. When the Windows x86-64 full archive
 ships, it will require the
 [Microsoft Visual C++ v14 x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
 Install the current supported x64 package if the required `MSVCP140` or
@@ -94,14 +99,31 @@ Install the current supported x64 package if the required `MSVCP140` or
 
 ## Cargo Install (Developer Path)
 
-`fsfs` currently builds from this workspace and uses the pinned nightly toolchain
-(`rust-toolchain.toml`). Its default feature set compiles the Model2Vec and
-FastEmbed loaders, but keeps the large model bytes outside the crate. Normal
-workspace and crates.io builds therefore need no model artifacts at compile
-time. The documented default path is loader-capable without any feature flags:
+### Pinned source checkout
+
+Start in a fresh directory. Cargo resolves the unpublished optimizer's sibling
+`fast_cmaes` dependency when loading the workspace. The published library
+doesn't require either checkout.
 
 ```bash
-cargo +nightly install --path crates/frankensearch-fsfs
+git clone https://github.com/Dicklesworthstone/fast_cmaes.git
+git -C fast_cmaes switch --detach 18b3910246862468893ca1d0cd345a379e4f7082
+git clone https://github.com/Dicklesworthstone/frankensearch.git
+cd frankensearch
+git switch --detach 3dc7e02931bdd6681166e68c07b5da0b061be872
+cargo metadata --locked --format-version 1 --no-deps
+```
+
+For a Rust app next to those checkouts, the library path is
+`../frankensearch/frankensearch`. For the CLI, run these commands from the
+repository root with its pinned nightly (`rust-toolchain.toml`). This keeps the
+source binary separate from an installed release and selects it for the
+current shell. The default build includes Model2Vec and FastEmbed loaders.
+Install the model files separately after building.
+
+```bash
+cargo install --locked --path crates/frankensearch-fsfs --root "$PWD/target/source-install"
+export PATH="$PWD/target/source-install/bin:$PATH"
 fsfs download-models potion-multilingual-128m
 fsfs download-models all-minilm-l6-v2
 fsfs download-models potion-multilingual-128m --verify
@@ -191,7 +213,7 @@ results when refinement fails. The standard build's default quality model remain
 
 Install the ONNX-free build with `bash install.sh --native`. The installer
 provisions Potion and native English F32 MiniLM and opens both loaders before
-publishing the executable. For v1.13.0, the installer uses Python 3 to read
+publishing the executable. For v1.13.0 and v1.13.1, the installer uses Python 3 to read
 the staged binary's `doctor` report. To build manually from a checkout, run:
 
 ```bash
@@ -904,7 +926,11 @@ The report identifies `source: "authenticated_retained_source"` and
 `vectors_reused: false`; `model_inference` is true for a nonempty generation.
 
 To repair a damaged **partial-quality** generation and complete quality coverage
-for every retained document in the same publication, add `--complete-quality`:
+in the same publication, build the default CLI from the [pinned checkout](#pinned-source-checkout)
+at `3dc7e029`. Check that `fsfs repair --help` lists
+`--repair-from-source --complete-quality` together. The 1.13.1 release supports
+source repair and separate `index --complete-quality` operations. Its source
+repair preserves partial membership.
 
 ```bash
 fsfs repair --repair-from-source --complete-quality --no-fast-only \
@@ -1401,6 +1427,16 @@ strictly controlled execution environments.
 
 ### Native inference from a change feed
 
+Use the [pinned checkout](#pinned-source-checkout) at `3dc7e029`. In a sibling
+app, use this dependency in place of the registry quickstart dependency.
+The `native` feature on crates.io selects the reranker. The change feed uses
+the distinct `native-runtime` feature.
+
+```toml
+[dependencies]
+frankensearch = { path = "../frankensearch/frankensearch", default-features = false, features = ["native-runtime"] }
+```
+
 For a host with its own change log and CPU pool, enable `native-runtime` with
 default features disabled. This selects Quill, native MiniLM embeddings and
 MS MARCO reranking without ONNX, a file watcher or a FrankenTorch session.
@@ -1725,6 +1761,8 @@ backend. Coverage describes the candidates actually served by each tier.
 For native generation readers that need current authorization checks and
 lexical statistics computed exclusively from readable documents, use
 [`NativeGenerationSnapshot::visibility_scope`](docs/native-visibility-scopes.md).
+Use the `quill` feature from the [pinned checkout](#pinned-source-checkout)
+at `3dc7e029`. The registry's 0.8.0 exposes Quill without this method.
 This API accepts caller-authorized document IDs and a fallible current-rights
 revision provider, builds a private Quill corpus, and uses exact retrieval over
 the retained vector owners. It checks rights again before delivering each phase
@@ -1927,6 +1965,10 @@ and the [**frankensearch 0.8.0**](https://crates.io/crates/frankensearch/0.8.0)
 crate family, including [**frankensearch-fsfs 1.13.0**](https://crates.io/crates/frankensearch-fsfs/1.13.0).
 The `v1.13.0` and `crates-v0.8.0` tags both point to `d1b9da15`.
 Later fixes on main require a source build until the next corresponding release.
+On December 14 GitHub shipped [fsfs 1.13.1](https://github.com/Dicklesworthstone/frankensearch/releases/tag/v1.13.1)
+at `8bb81d0c`. The [December 15 inventory](#choose-the-right-build) distinguishes
+those signed binaries from the November crates. The [packaging contract](docs/fsfs-packaging-release-install-contract.md)
+records which targets were exercised.
 The [changelog](CHANGELOG.md) lists every member, source revision and semantic
 index rebuild requirement. A crate publication or git tag does not establish
 cross-platform binary qualification.
