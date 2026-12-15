@@ -315,6 +315,85 @@ fn workflow_artifact_manifest_is_reproducible() {
 }
 
 #[test]
+fn profiler_children_search_the_isolated_fixture_without_profiler_tools() {
+    use std::{fs, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let run = root.path().join("run with spaces");
+    let fixture = run.join("profile-fixture");
+    fs::create_dir_all(fixture.join("corpus")).unwrap();
+    fs::write(
+        fixture.join("corpus/retry.md"),
+        "Recover a dropped connection with exponential backoff and bounded retry attempts.",
+    )
+    .unwrap();
+    fs::write(
+        fixture.join("fsfs.toml"),
+        "[pressure]\ndegradation_override = \"force_lexical_only\"\n",
+    )
+    .unwrap();
+    let fsfs = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fsfs"));
+        command
+            .current_dir(&run)
+            .env_clear()
+            .env("HOME", root.path())
+            .env("USERPROFILE", root.path());
+        command
+    };
+    let indexed = fsfs()
+        .args([
+            "index",
+            "./profile-fixture/corpus",
+            "--config",
+            "./profile-fixture/fsfs.toml",
+            "--index-dir",
+            "./profile-fixture/index",
+            "--offline",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(indexed.status.success(), "{indexed:?}");
+    let workflow = ProfileWorkflow::for_dataset_profile("small sample");
+    let mut observed = 0;
+    for artifact in workflow.artifact_manifest("run with spaces") {
+        let (wrapper, child) = artifact.replay_command.rsplit_once(" fsfs ").unwrap();
+        assert!(wrapper.contains("'./profiles/small sample/"));
+        let result = fsfs()
+            .args(child.split_ascii_whitespace())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let reply: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["data"]["hits"][0]["path"], "retry.md", "{reply}");
+        assert_eq!(reply["data"]["skip_reason"], "lexical_only");
+        observed += 1;
+    }
+    assert_eq!(observed, 3);
+    let invalid = fsfs()
+        .args(["--mode", "benchmark", "--profile", "small"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+}
+
+#[test]
+fn profile_labels_stay_inside_one_output_directory() {
+    let workflow = ProfileWorkflow::for_dataset_profile("../it's $HOME;%p");
+    for step in workflow.steps {
+        assert!(
+            step.artifact_path
+                .starts_with("profiles/~2E~2E~2Fit~27s ~24HOME~3B~25p/")
+        );
+        assert!(!step.command.contains("$HOME"));
+        assert!(!step.command.contains("../"));
+    }
+}
+
+#[test]
 fn self_calibrating_profile_report_exposes_recommendation_artifacts() {
     let report = SelfCalibratingProfileReport::from_input(SelfCalibratingProfileInput {
         run_id: "e2e-self-cal".to_owned(),

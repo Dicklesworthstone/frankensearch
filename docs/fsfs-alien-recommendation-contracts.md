@@ -69,7 +69,7 @@ Prioritized hotspot candidates and target gains:
 Isomorphism proof checklist requirements (per lever):
 
 - baseline comparator explicitly names incumbent behavior (discovery/classification/catalog/queue/embed gate)
-- replay command: `fsfs profile replay --lane ingest --lever-id <id> --compare baseline`
+- Run `cargo test -p frankensearch-fsfs --test benchmark_baseline_matrix -- --nocapture` on each revision and compare the same inputs.
 - invariants include:
   - deterministic scope/classification outcomes
   - monotonic catalog/changelog sequencing
@@ -78,9 +78,35 @@ Isomorphism proof checklist requirements (per lever):
 
 Rollback guardrails (per optimization class):
 
-- rollback command: `fsfs profile rollback --lever-id <id> --restore baseline`
+- Identify the source change with the owner. After an approved restoration, rerun the baseline matrix and check the affected invariants. A lever ID alone cannot identify a commit.
 - abort triggers include class-specific reason codes (scope regressions, idempotency violations, queue starvation/unbounded growth, embed/degrade policy regressions)
 - required recovery reason code: `opt.rollback.completed`
+
+### Profile a local search
+
+Use a fresh run directory and put the `fsfs` binary you want to measure on
+`PATH`. The following fixture exercises a single offline lexical search,
+including process startup. It needs no model downloads. Keep it separate
+from production indexes and from the ingest comparison above.
+
+```sh
+mkdir profile-run && cd profile-run
+mkdir -p profile-fixture/corpus
+printf '%s\n' 'Recover a dropped connection with exponential backoff and bounded retry attempts.' > profile-fixture/corpus/retry.md
+printf '%s\n' '[pressure]' 'degradation_override = "force_lexical_only"' > profile-fixture/fsfs.toml
+fsfs index ./profile-fixture/corpus --config ./profile-fixture/fsfs.toml --index-dir ./profile-fixture/index --offline --format json
+fsfs search retry --limit 1 --config ./profile-fixture/fsfs.toml --index-dir ./profile-fixture/index --offline --no-daemon --format json
+```
+
+Check for `retry.md` and `skip_reason="lexical_only"`. Run the commands from
+`ProfileWorkflow::for_dataset_profile("small").artifact_manifest("profile-run")`
+inside that same directory. The label selects the output folder. Changing it
+does not resize the corpus. The [standalone flamegraph executable](https://github.com/flamegraph-rs/flamegraph),
+[heaptrack](https://github.com/KDE/heaptrack) and `strace` are optional and
+need the host's profiling permissions. A missing tool or failed invocation
+leaves that measurement unavailable. Check the query result, exit status and
+nonempty files under `profiles/small/` before using a measurement. Use a
+fresh directory for another run to avoid mixing traces.
 
 ## Query Latency Optimization Track (`bd-2hz.9.4`)
 

@@ -76,8 +76,26 @@ pub struct ProfileWorkflow {
     pub steps: Vec<ProfileStep>,
 }
 
+// Profile labels are data. Keep spaces readable and encode separators, shell
+// syntax, heaptrack's '%' placeholders and dot components without collisions.
+fn profile_directory(label: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut name = String::new();
+    for byte in label.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b' ') {
+            name.push(char::from(byte));
+        } else {
+            write!(name, "~{byte:02X}").expect("writing to a String cannot fail");
+        }
+    }
+    name
+}
+
 impl ProfileWorkflow {
-    /// Build the default profiling workflow for a dataset profile.
+    /// Run each command from the run directory prepared as described in
+    /// `docs/fsfs-alien-recommendation-contracts.md`. The label selects an
+    /// output directory. All profilers see the same isolated, offline query.
     #[must_use]
     pub fn for_dataset_profile(dataset_profile: &str) -> Self {
         let normalized = dataset_profile.trim();
@@ -87,6 +105,10 @@ impl ProfileWorkflow {
             normalized
         };
 
+        let root = format!("profiles/{}", profile_directory(normalized));
+        let child = "fsfs search retry --limit 1 --config ./profile-fixture/fsfs.toml \
+                     --index-dir ./profile-fixture/index --offline --no-daemon --format json";
+        let prepare = format!("mkdir -p './{root}'");
         Self {
             schema_version: PROFILING_WORKFLOW_SCHEMA_VERSION.to_owned(),
             dataset_profile: normalized.to_owned(),
@@ -95,25 +117,22 @@ impl ProfileWorkflow {
                     kind: ProfileKind::Flamegraph,
                     label: "cpu.hotspots".to_owned(),
                     command: format!(
-                        "cargo flamegraph -p frankensearch-fsfs --test benchmark_baseline_matrix -- --profile {normalized}"
+                        "{prepare} && flamegraph -o './{root}/flamegraph.svg' -- {child}"
                     ),
-                    artifact_path: format!("profiles/{normalized}/flamegraph.svg"),
+                    artifact_path: format!("{root}/flamegraph.svg"),
                 },
                 ProfileStep {
                     kind: ProfileKind::Heap,
                     label: "heap.allocations".to_owned(),
-                    command: format!(
-                        "heaptrack target/release/fsfs --mode benchmark --profile {normalized}"
-                    ),
-                    artifact_path: format!("profiles/{normalized}/heaptrack.out"),
+                    command: format!("{prepare} && heaptrack -o './{root}/heaptrack' {child}"),
+                    // The compression suffix depends on the installed tool.
+                    artifact_path: format!("{root}/heaptrack.*"),
                 },
                 ProfileStep {
                     kind: ProfileKind::Syscall,
                     label: "syscalls.io".to_owned(),
-                    command: format!(
-                        "strace -ff -ttT -o profiles/{normalized}/syscall target/release/fsfs --mode benchmark --profile {normalized}"
-                    ),
-                    artifact_path: format!("profiles/{normalized}/syscall.*"),
+                    command: format!("{prepare} && strace -ff -ttT -o './{root}/syscall' {child}"),
+                    artifact_path: format!("{root}/syscall.*"),
                 },
             ],
         }
@@ -121,10 +140,8 @@ impl ProfileWorkflow {
 
     /// Materialize deterministic artifact entries for a run.
     ///
-    /// The replay command is the step's own profiler invocation: re-running
-    /// it is the only deterministic reproduction of the artifact. No
-    /// fsfs-profile subcommand exists, so this field must never name one
-    /// (bd-rh0t).
+    /// Execute each replay command with `run_id` as the working directory.
+    /// Artifact paths are relative to its parent.
     #[must_use]
     pub fn artifact_manifest(&self, run_id: &str) -> Vec<ProfileArtifact> {
         self.steps
@@ -1156,7 +1173,7 @@ pub struct IsomorphismProofChecklistItem {
 pub struct RollbackGuardrail {
     /// Optimization lever protected by this guardrail.
     pub lever_id: String,
-    /// Rollback command to execute when abort conditions are met.
+    /// Manual recovery guidance followed by the non-mutating verification command.
     pub rollback_command: String,
     /// Reason codes that force rollback.
     pub abort_reason_codes: Vec<String>,
@@ -1262,11 +1279,10 @@ pub fn crawl_ingest_optimization_track() -> CrawlIngestOptimizationTrack {
         .iter()
         .map(|hotspot| RollbackGuardrail {
             lever_id: hotspot.lever_id.clone(),
-            // No fsfs-profile subcommand exists (bd-rh0t): rolling a lever
-            // back is a source-level revert followed by the deterministic
-            // baseline proof that the regression is gone.
+            // A lever ID cannot identify a commit. Never execute a rollback
+            // from a generated suggestion.
             rollback_command: format!(
-                "git revert <commit-of-{}> && \
+                "# Review {} with the owner before any git revert. Verify the restored baseline with\n\
                  cargo test -p frankensearch-fsfs --test benchmark_baseline_matrix -- --nocapture",
                 hotspot.lever_id
             ),
@@ -1715,8 +1731,10 @@ mod tests {
                 artifact.artifact_path
             );
             assert!(
-                artifact.replay_command.contains("--profile tiny"),
-                "replay command re-runs the step's own profiler lane: {}",
+                artifact.replay_command.contains("'./profiles/tiny/")
+                    && artifact.replay_command.contains(" fsfs search retry ")
+                    && !artifact.replay_command.contains("--profile"),
+                "replay must target the tiny profile and a supported search: {}",
                 artifact.replay_command
             );
             assert!(

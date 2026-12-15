@@ -6766,13 +6766,18 @@ mod tests {
     fn profiling_payloads_advertise_no_fictional_fsfs_commands() {
         use crate::profiling::{ProfileWorkflow, crawl_ingest_optimization_track};
 
-        let workflow = ProfileWorkflow::for_dataset_profile("small");
+        let workflow = ProfileWorkflow::for_dataset_profile("small sample");
         for artifact in workflow.artifact_manifest("census-run") {
-            assert!(
-                !artifact.replay_command.starts_with("fsfs"),
-                "profile artifact replay must be the step's own real invocation: {}",
-                artifact.replay_command
-            );
+            let (wrapper, child) = artifact
+                .replay_command
+                .rsplit_once(" fsfs ")
+                .expect("profiler must invoke fsfs");
+            assert!(wrapper.contains("'./profiles/small sample/"));
+            let args = child.split_ascii_whitespace();
+            let input = parse_cli_args(args.clone()).expect("wrapped search must parse");
+            assert_eq!(input.command, CliCommand::Search);
+            assert_eq!(input.query.as_deref(), Some("retry"));
+            assert!(parse_cli_args(args.chain(["--mode", "benchmark"])).is_err());
         }
         let track = crawl_ingest_optimization_track();
         for item in &track.proof_checklist {
@@ -6782,6 +6787,16 @@ mod tests {
             );
         }
         for guardrail in &track.rollback_guardrails {
+            assert_eq!(
+                guardrail
+                    .rollback_command
+                    .lines()
+                    .filter(|line| !line.starts_with('#'))
+                    .collect::<Vec<_>>(),
+                [
+                    "cargo test -p frankensearch-fsfs --test benchmark_baseline_matrix -- --nocapture"
+                ]
+            );
             assert!(
                 !guardrail.rollback_command.contains("fsfs profile"),
                 "rollback guardrail must not name a fictional subcommand"
