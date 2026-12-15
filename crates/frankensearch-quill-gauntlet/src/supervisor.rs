@@ -80,7 +80,7 @@ fn invalid(reason: String) -> GauntletError {
 }
 
 /// Canonicalize a value to the F0 wire form: UTF-8 JSON, canonical
-/// (lexicographic) key order via `serde_json`'s `BTreeMap`-backed objects,
+/// (lexicographic) key order independent of workspace feature unification,
 /// exact integers, no trailing newline.
 ///
 /// Every F2 struct keeps to the JSON subset where `serde_json`'s output is
@@ -88,9 +88,12 @@ fn invalid(reason: String) -> GauntletError {
 /// sorted maps. ASCII is enforced on every free-text field at construction,
 /// so escaping differences cannot arise.
 fn canonical_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, GauntletError> {
-    let json = serde_json::to_value(value)
+    let mut json = serde_json::to_value(value)
         .map_err(|error| invalid(format!("cannot canonicalize v4 object: {error}")))?;
     reject_non_canonical_value(&json)?;
+    // fsfs enables serde_json/preserve_order in workspace builds. A map
+    // inside a receipt array must hash exactly as in a standalone build.
+    json.sort_all_objects();
     serde_json::to_vec(&json)
         .map_err(|error| invalid(format!("cannot serialize canonical v4 bytes: {error}")))
 }
@@ -3509,6 +3512,19 @@ mod f3_store_tests {
             );
         }
         assert!(!root.path().join("v4").exists());
+    }
+
+    #[test]
+    fn f3_nested_receipt_maps_have_one_wire_order_across_cargo_features() {
+        let raw = br#"[{"z":1,"a":{"second":2,"first":1}}]"#;
+        let canonical = br#"[{"a":{"first":1,"second":2},"z":1}]"#;
+        let json: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        assert_eq!(canonical_json_bytes(&json).unwrap().as_slice(), canonical);
+        assert!(decode_canonical::<serde_json::Value>(raw).is_err());
+        assert_eq!(
+            decode_canonical::<serde_json::Value>(canonical).unwrap(),
+            json
+        );
     }
 
     /// Golden canonical bytes: the wire form is hand-verifiable sorted-key
