@@ -1512,12 +1512,15 @@ impl SignedSourceBuildV4 {
                 "source and build require independent signing keys".to_owned(),
             ));
         }
-        if self.source_receipt.signed_at_ns > self.build_receipt.signed_at_ns
-            || self.build_receipt.signed_at_ns > execution.nonce_issued_at_ns
-            || execution.started_at_ns < execution.nonce_issued_at_ns
-            || execution_receipt.signed_at_ns < execution.started_at_ns
-            || completion_receipt.signed_at_ns < execution_receipt.signed_at_ns
-        {
+        let timeline = [
+            self.source_receipt.signed_at_ns,
+            self.build_receipt.signed_at_ns,
+            execution.nonce_issued_at_ns,
+            execution.started_at_ns,
+            execution_receipt.signed_at_ns,
+            completion_receipt.signed_at_ns,
+        ];
+        if !timeline.is_sorted() {
             return Err(invalid("receipt chain is out of issuance order".to_owned()));
         }
         if source != &execution.source_identity_sha256
@@ -3172,6 +3175,33 @@ mod f3_store_tests {
             .publish_atomic("chains", &id, &bytes)
             .expect("historical index");
         assert!(store.load_verified_chain(roots, &id).is_err());
+    }
+
+    #[test]
+    fn f3_rejects_an_authentic_build_signed_after_nonce_issuance() {
+        let (mut authority, mut roots) = test_authority(73);
+        let spec = sh_spec("exit 0", Duration::from_secs(10), 4096);
+        let (mut prefix, execution) =
+            super::tests::signed_fixture_execution(&mut authority, &mut roots, &spec);
+        let start = authority.sign_execution(&execution, now_ns()).unwrap();
+        let termination =
+            supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).unwrap();
+        let completion = completion_from(&execution, &termination);
+        let end = authority
+            .sign_completion(&execution, &completion, now_ns())
+            .unwrap();
+        let builder = SupervisorSigningAuthority::generate().unwrap();
+        let mut key = builder.trust_root_key(0);
+        key.roles = vec![BUILD_SERVICE_ROLE.to_owned()];
+        roots.keys.insert(builder.key_id().to_owned(), key);
+        // Equal timestamps are valid on a coarse clock. A build signed even
+        // one nanosecond after nonce issuance must fail with the same key.
+        let issued = execution.nonce_issued_at_ns;
+        prefix.build_receipt = builder.sign_build(&prefix.snapshots, issued).unwrap();
+        prefix.verify(&roots, &execution, &start, &end).unwrap();
+        prefix.build_receipt = builder.sign_build(&prefix.snapshots, issued + 1).unwrap();
+        let error = prefix.verify(&roots, &execution, &start, &end).unwrap_err();
+        assert!(error.to_string().contains("out of issuance order"));
     }
 
     #[test]
