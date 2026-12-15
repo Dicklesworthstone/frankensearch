@@ -10,6 +10,153 @@ use frankensearch_fsfs::{
     PolicyDecisionExplanation, PolicyDomain, RankingExplanation, TraceLink, validate_envelope,
 };
 
+fn assert_explanation_wire_rejects_drift(
+    schema: &jsonschema::Validator,
+    envelope: &serde_json::Value,
+) {
+    for (pointer, replacement) in [
+        ("/data/policy_decisions/0/decision", serde_json::json!(true)),
+        (
+            "/data/policy_decisions/0/domain",
+            serde_json::json!("other"),
+        ),
+        (
+            "/data/policy_decisions/0/confidence_per_mille",
+            serde_json::json!(1001),
+        ),
+        (
+            "/data/ranking/components/0/terms/0/doc_freq",
+            serde_json::json!(-1),
+        ),
+        ("/data/ranking/fusion/rrf/k", serde_json::json!("60")),
+    ] {
+        let mut bad = envelope.clone();
+        *bad.pointer_mut(pointer).unwrap() = replacement;
+        assert!(!schema.is_valid(&bad), "accepted invalid {pointer}");
+    }
+    let mut missing = envelope.clone();
+    missing["data"]["ranking"]
+        .as_object_mut()
+        .unwrap()
+        .remove("components");
+    assert!(!schema.is_valid(&missing));
+    let mut unknown = envelope.clone();
+    unknown["data"]["ranking"]["fusion"]["bonus"] = serde_json::json!(42);
+    assert!(!schema.is_valid(&unknown));
+}
+
+fn lexical_corpus(dir: &std::path::Path) {
+    use std::fs;
+
+    fs::create_dir(dir.join("corpus")).unwrap();
+    fs::write(
+        dir.join("corpus/retry.md"),
+        "Recover a dropped connection with bounded exponential backoff and retry attempts.",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("corpus/bread.md"),
+        "Knead the dough and wait for it to rise.",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("fsfs.toml"),
+        "[pressure]\ndegradation_override = \"force_lexical_only\"\n[storage]\ndisk_budget_bytes = 33554432\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn explanation_wire_retains_the_actual_lexical_plan_on_cli_and_stream() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    lexical_corpus(dir);
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_fsfs"))
+            .current_dir(dir)
+            .env_clear()
+            .env("HOME", dir)
+            .env("USERPROFILE", dir)
+            .args(args)
+            .args([
+                "--index-dir",
+                "./index",
+                "--config",
+                "./fsfs.toml",
+                "--offline",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    let schema = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/fsfs-explanation-wire-v2.schema.json");
+    let validator =
+        jsonschema::draft202012::new(&parse(&std::fs::read_to_string(schema).unwrap())).unwrap();
+    run(&["index", "./corpus", "--format", "json"]);
+    let page = parse(&run(&[
+        "search",
+        "retry",
+        "--limit",
+        "1",
+        "--no-daemon",
+        "--explain",
+        "--format",
+        "json",
+    ]));
+    let envelope = parse(&run(&["explain", "R0", "--format", "json"]));
+    validator.validate(&envelope).unwrap();
+    let data = &envelope["data"];
+    validator.validate(data).unwrap();
+    assert_eq!(data["ranking"], page["data"]["explanations"]["retry.md"]);
+    let decision = &data["policy_decisions"][0];
+    assert_eq!(decision["metadata"]["skip_reason"], "lexical_only");
+    assert_eq!(decision["metadata"]["quality_enabled"], "false");
+    assert_eq!(
+        decision["reason_code"],
+        page["data"]["execution_plan"]["reason_code"]
+    );
+    assert_eq!(data["ranking"]["rank_movement"], serde_json::Value::Null);
+    assert!(
+        data["ranking"]["fusion"]["rrf"]["lexical"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+    assert_eq!(
+        data["ranking"]["components"][0]["terms"][0]["term"],
+        "retry"
+    );
+    assert_explanation_wire_rejects_drift(&validator, &envelope);
+    for format in ["table", "toon"] {
+        let text = run(&["explain", "R0", "--format", format]);
+        assert!(
+            text.contains(decision["reason_code"].as_str().unwrap()),
+            "{text}"
+        );
+        assert!(text.contains("lexical_only"), "{text}");
+    }
+    let stream = run(&[
+        "search",
+        "retry",
+        "--limit",
+        "1",
+        "--no-daemon",
+        "--explain",
+        "--stream",
+        "--format",
+        "jsonl",
+    ]);
+    let frames: Vec<_> = stream.lines().map(parse).collect();
+    let explained: Vec<_> = frames.iter().filter(|f| f["event"] == "explain").collect();
+    assert_eq!(explained.len(), 1);
+    validator.validate(explained[0]).unwrap();
+    assert_eq!(explained[0]["payload"]["explanation"], *data);
+    assert_eq!(frames.last().unwrap()["payload"]["status"], "completed");
+}
+
 fn assert_golden_json<T: serde::Serialize>(name: &str, value: &T) {
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
     let golden_path = dir.join(format!("{name}.golden.json"));

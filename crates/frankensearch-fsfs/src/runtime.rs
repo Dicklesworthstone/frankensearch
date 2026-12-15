@@ -570,7 +570,8 @@ const FSFS_TUI_INTERACTIVE_RESULT_LIMIT: usize = 500;
 // v47: retain raw vector scores and per-hit code-navigation priors.
 // v48: quoted path operands and glob/exclusion filters.
 // v49: Full requests can be fast-only by policy. Name that on Initial.
-const FSFS_SEARCH_CACHE_SCHEMA_VERSION: &str = "fsfs.search.cache.v49";
+// v50: replay the executed plan in follow-up explanations.
+const FSFS_SEARCH_CACHE_SCHEMA_VERSION: &str = "fsfs.search.cache.v50";
 const FSFS_SEARCH_CACHE_DIR_NAME: &str = "query_cache";
 // A retained older daemon must not attest results from the previous ranking
 // policy even when its generation and configured search options still match.
@@ -616,8 +617,9 @@ const FSFS_SEARCH_CACHE_DIR_NAME: &str = "query_cache";
 // v44 / stream v42: retain raw vector scores and per-hit code-navigation priors.
 // v45 / stream v43: apply the complete path filter before ranking.
 // v46 / stream v44: attest the effective fast-only reason.
-const FSFS_SEARCH_SERVE_SCHEMA_VERSION: &str = "fsfs.search.serve.v46";
-const FSFS_SEARCH_SERVE_STREAM_VERSION: &str = "fsfs.search.serve.stream.v44";
+// v47 / stream v45: retain the plan for explanation wire v2.
+const FSFS_SEARCH_SERVE_SCHEMA_VERSION: &str = "fsfs.search.serve.v47";
+const FSFS_SEARCH_SERVE_STREAM_VERSION: &str = "fsfs.search.serve.stream.v45";
 const FSFS_SEARCH_SERVE_ERROR_MESSAGE_MAX_CHARS: usize = 512;
 #[cfg(unix)]
 const FSFS_DAEMON_SOCKET_HASH_PREFIX_LEN: usize = 16;
@@ -3934,6 +3936,10 @@ struct ExplainSession {
     generated_at_ms: u64,
     query: String,
     phase: SearchOutputPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution_plan: Option<crate::explanation_payload::SearchPlanEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skip_reason: Option<String>,
     rrf_k: f64,
     hits: Vec<ExplainSessionHit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4119,6 +4125,8 @@ impl ExplainSession {
             generated_at_ms: pressure_timestamp_ms(),
             query: query.to_owned(),
             phase,
+            execution_plan: None,
+            skip_reason: None,
             rrf_k,
             hits,
             vector_generation_id: None,
@@ -12546,9 +12554,11 @@ impl FsfsRuntime {
                 "search",
                 StreamEvent::<SearchHitPayload>::Explain(Box::new(
                     crate::stream_protocol::StreamExplainEvent {
-                        explanation: FsfsExplanationPayload::new(
-                            payload.query.clone(),
+                        explanation: FsfsExplanationPayload::for_search(
+                            &payload.query,
                             ranking.clone(),
+                            payload.execution_plan.as_ref(),
+                            payload.skip_reason.as_deref(),
                         ),
                     },
                 )),
@@ -13071,7 +13081,12 @@ impl FsfsRuntime {
         };
         fusion.remap_hash_control_ranks();
         ranking.fusion = Some(fusion);
-        let payload = FsfsExplanationPayload::new(session.query.clone(), ranking);
+        let payload = FsfsExplanationPayload::for_search(
+            &session.query,
+            ranking,
+            session.execution_plan.as_ref(),
+            session.skip_reason.as_deref(),
+        );
         let mut warnings = if session.vector_generation_is_hash {
             let generation = session.vector_generation_id.as_deref().unwrap_or("hash");
             vec![OutputWarning::new(
@@ -13206,6 +13221,8 @@ impl FsfsRuntime {
         };
         let mut session = ExplainSession::from_fused(query, phase, self.config.search.rrf_k, fused);
         if let Some(payload) = payload {
+            session.execution_plan.clone_from(&payload.execution_plan);
+            session.skip_reason.clone_from(&payload.skip_reason);
             session.semantic_blend.clone_from(&payload.semantic_blend);
             session.rerank_model = payload
                 .rerank
@@ -13303,7 +13320,12 @@ impl FsfsRuntime {
         hit: &SearchHitPayload,
         ranking: &RankingExplanation,
     ) -> String {
-        let explanation = FsfsExplanationPayload::new(payload.query.clone(), ranking.clone());
+        let explanation = FsfsExplanationPayload::for_search(
+            &payload.query,
+            ranking.clone(),
+            payload.execution_plan.as_ref(),
+            payload.skip_reason.as_deref(),
+        );
         let Some(fusion) = &ranking.fusion else {
             return explanation.to_toon();
         };
@@ -17043,6 +17065,7 @@ impl FsfsRuntime {
         }
         let fusion_elapsed_ms = fusion_start.elapsed().as_millis();
 
+        payload.execution_plan = Some((&plan).into());
         let initial_artifact = SearchPhaseArtifact {
             phase: SearchOutputPhase::Initial,
             fused: fused_initial.clone(),
@@ -17245,6 +17268,9 @@ impl FsfsRuntime {
                             }),
                         hits: blend_hits,
                     });
+                    refined_payload
+                        .execution_plan
+                        .clone_from(&payload.execution_plan);
                     let refined_artifact = SearchPhaseArtifact {
                         phase: SearchOutputPhase::Refined,
                         fused: fused_refined,
@@ -17311,6 +17337,9 @@ impl FsfsRuntime {
                     failed_payload
                         .recovery_plans
                         .clone_from(&payload.recovery_plans);
+                    failed_payload
+                        .execution_plan
+                        .clone_from(&payload.execution_plan);
                     failed_payload.zero_signal.clone_from(&payload.zero_signal);
                     self.attach_quality_failure_recovery(&mut failed_payload, &error);
                     hit_lines.annotate(&mut failed_payload);
@@ -17366,6 +17395,9 @@ impl FsfsRuntime {
                     failed_payload
                         .recovery_plans
                         .clone_from(&payload.recovery_plans);
+                    failed_payload
+                        .execution_plan
+                        .clone_from(&payload.execution_plan);
                     failed_payload.zero_signal.clone_from(&payload.zero_signal);
                     if !failed_payload.vector_generation_is_hash
                         && let Some(plan) = self.unproven_quality_recovery_plan()
@@ -31407,6 +31439,12 @@ fn render_explain_table(
     lines.push(format!("Result ID: {requested_result_id}"));
     lines.push(format!("Result: {}", payload.ranking.doc_id));
     lines.push(format!("Query: {}", payload.query));
+    for decision in &payload.policy_decisions {
+        lines.push(format!(
+            "Policy: {} [{}]",
+            decision.summary, decision.reason_code
+        ));
+    }
     lines.push(String::new());
     lines.push(format!("Lexical (BM25): {lexical_score}"));
     let lexical_terms = payload
@@ -41093,6 +41131,7 @@ mod tests {
             "fsfs.search.serve.v39",
             "fsfs.search.serve.v40",
             "fsfs.search.serve.v45",
+            "fsfs.search.serve.v46",
         ] {
             response.schema_version = old_schema.to_owned();
             assert!(
@@ -41864,6 +41903,10 @@ mod tests {
                     fast_only.then_some("fast_only")
                 );
                 assert!(!phases[0].hits.is_empty());
+                let plan = phases[0].execution_plan.as_ref().unwrap();
+                assert_eq!(plan.quality_enabled, !fast_only);
+                assert!(plan.reason_code.starts_with("query.execution.mode."));
+                assert!(plan.quality_reason_code.starts_with("query.stage.quality."));
                 assert_eq!(
                     initial.get_or_insert_with(|| phases[0].hits.clone()),
                     &phases[0].hits
@@ -41871,6 +41914,7 @@ mod tests {
                 if !fast_only {
                     assert_eq!(phases[1].phase, SearchOutputPhase::Refined);
                     assert_eq!(phases[1].skip_reason, None);
+                    assert_eq!(phases[1].execution_plan.as_ref(), Some(plan));
                 }
             }
             assert_eq!(cache.len(), 2);
@@ -43457,6 +43501,7 @@ mod tests {
             "fsfs.search.serve.stream.v37",
             "fsfs.search.serve.stream.v38",
             "fsfs.search.serve.stream.v43",
+            "fsfs.search.serve.stream.v44",
             "fsfs.search.serve.stream.v17",
             "fsfs.search.serve.stream.v16",
             "fsfs.search.serve.stream.v15",
@@ -61877,6 +61922,9 @@ mod tests {
             let mut explain = search.clone();
             explain.cli_input.command = CliCommand::Explain;
             explain.cli_input.format = OutputFormat::Json;
+            let executed = payload.execution_plan.as_ref().unwrap();
+            // A follow-up invocation cannot substitute its own planning flags.
+            explain.config.search.fast_only = !search.config.search.fast_only;
             for (index, hit) in payload.hits.iter().enumerate() {
                 explain.cli_input.result_id = Some(format!("R{index}"));
                 let mut output = Vec::new();
@@ -61885,6 +61933,20 @@ mod tests {
                     .await
                     .expect("explain R<n>");
                 let printed: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                let data = &printed["data"];
+                assert_eq!(data["schema_version"], "fsfs.explanation.wire.v2");
+                let decision = &data["policy_decisions"][0];
+                assert_eq!(decision["domain"], "query_execution");
+                assert_eq!(decision["reason_code"], executed.reason_code);
+                assert_eq!(decision["decision"], executed.mode);
+                assert_eq!(
+                    decision["metadata"]["skip_reason"].as_str(),
+                    payload.skip_reason.as_deref()
+                );
+                assert_eq!(
+                    decision["metadata"]["quality_reason_code"],
+                    executed.quality_reason_code
+                );
                 let attached = explained
                     .iter()
                     .find(|explained| explained.path == hit.path)
@@ -74417,6 +74479,7 @@ mod tests {
                 "fsfs.search.cache.v46",
                 // A Full request subject to fast-only policy had no skip reason.
                 "fsfs.search.cache.v48",
+                "fsfs.search.cache.v49",
             ] {
                 old_record["schema_version"] = old_schema.into();
                 fs::write(&cache_path, serde_json::to_vec(&old_record).unwrap()).unwrap();

@@ -1,4 +1,46 @@
-# fsfs Explanation Payload Contract v1
+# fsfs explanation payloads and CLI output
+
+## Reading a live explanation
+
+Use the [wire v2 schema](../schemas/fsfs-explanation-wire-v2.schema.json)
+for the current source build. It accepts the successful `fsfs explain R0
+--format json` envelope, its `data` value, or an entire `event="explain"`
+stream frame. The outer CLI envelope still has `v=1`, and the query stream
+still uses `fsfs.stream.query.v1`. The nested explanation identifies itself
+as `fsfs.explanation.wire.v2`. Check that tag before interpreting a recording.
+Older binaries can report `fsfs.explanation.payload.v1` on live output that
+differs from the v1 fixture envelope described below.
+
+| Command | Where to read the evidence |
+|---|---|
+| `fsfs search retry --explain --format json` | `data.explanations[path]` is a ranking. Validate it against `$defs/ranking`. Read the shared plan and optional outcome at `data.execution_plan` and `data.skip_reason`. |
+| `fsfs explain R0 --format json` | `data.ranking` and `data.policy_decisions` describe the saved hit. The follow-up command uses the search's plan even when invoked with different flags. |
+| `fsfs search retry --explain --stream --format jsonl` | On a complete generation, read `payload.explanation` in each explain frame after the returned ranking. For a legacy store, run search and follow-up explain separately. |
+
+For direct and daemon-backed searches, the planner records its selected mode,
+reason code, intent confidence in thousandths, and quality-stage directive.
+The query-execution decision uses that intent confidence. Its metadata records
+`quality_enabled` as a string boolean, `quality_reason_code`, and the actual
+`skip_reason` when present. An enabled stage can still time out. A saved
+session without plan evidence yields an empty decision list. A follow-up
+command cannot infer a historical decision from today's settings.
+
+Live `trace` and `ranking.rank_movement` are null. Each component carries a
+bounded confidence and numeric score breakdown. Lexical components can
+include per-field `terms` with optional document frequency and IDF.
+`fusion.rrf` records the lexical and joint vector contributions before
+reranking. Raw lexical fallback tails omit that object. Fusion ranks are
+zero-based. A missing lexical rank or score is null. Absent semantic or
+hash-control inputs are omitted, and a hash-control generation uses only
+the hash fields for vector evidence.
+
+Run the offline CLI and stream checks from the repository root.
+
+```bash
+cargo test --locked -p frankensearch-fsfs --test explanation_payload_contract
+```
+
+## Version 1 fixture contract
 
 Issue: `bd-2hz.5.4`  
 Parent: `bd-2hz.5`
@@ -21,9 +63,9 @@ and specifies the fsfs-facing payload surface.
 - `SHOULD`: expected default unless explicitly justified
 - `MUST NOT`: forbidden behavior
 
-## Payload Envelope Requirements
+## Version 1 envelope requirements
 
-Each explanation payload MUST include:
+The v1 decision fixture carries `kind` and `v`. Its payload includes
 
 - `schema_version` (`fsfs.explanation.payload.v1`)
 - `query` (normalized query text used for planning/execution)
@@ -49,7 +91,7 @@ Optional ranking fields:
 
 Each component row MUST include:
 
-- source enum (`lexical_bm25|semantic_fast|semantic_quality|rerank`)
+- source enum (`lexical_bm25|semantic_fast|semantic_quality|semantic_blend|graph|rerank|hash_control|hash_control_blend`)
 - summary string
 - raw and normalized scores
 - RRF contribution and blend weight

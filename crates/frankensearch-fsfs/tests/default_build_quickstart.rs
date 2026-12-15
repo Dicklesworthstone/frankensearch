@@ -875,7 +875,7 @@ mod loader_only {
         let mut records = matching_records();
         assert_eq!(records.len(), 1, "the real query must persist one answer");
         let (cache_path, cache_bytes, record) = records.pop().unwrap();
-        assert_eq!(record["schema_version"], "fsfs.search.cache.v49");
+        assert_eq!(record["schema_version"], "fsfs.search.cache.v50");
         assert_eq!(record["key"]["fast_model"], "potion-multilingual-128m");
         assert_eq!(record["key"]["pressure_profile"], "performance");
         assert_eq!(record["key"]["degradation_override"], "auto");
@@ -3124,7 +3124,7 @@ mod loader_only {
                     let mut raw = String::new();
                     socket.read_to_string(&mut raw).unwrap();
                     let response: Value = serde_json::from_str(&raw).unwrap();
-                    assert_eq!(response["schema_version"], "fsfs.search.serve.v46");
+                    assert_eq!(response["schema_version"], "fsfs.search.serve.v47");
                     assert_eq!(response["policy"]["pressure_profile"], "performance");
                     assert_eq!(response["policy"]["degradation_override"], "auto");
                     use frankensearch_embed::model_manifest::ModelArtifactManifestV1;

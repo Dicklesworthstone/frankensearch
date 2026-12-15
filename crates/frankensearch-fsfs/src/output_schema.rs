@@ -461,6 +461,10 @@ pub struct SearchPayload {
     /// Why the semantic lane did not fully participate, when that is known.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub skip_reason: Option<String>,
+    /// Actual planner evidence, shared across hits and retained on replay.
+    /// A stage can be enabled here and still fail during execution.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub execution_plan: Option<crate::explanation_payload::SearchPlanEvidence>,
     /// Published embedder identity for the searched primary FSVI tier.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub vector_generation_id: Option<String>,
@@ -634,6 +638,7 @@ impl SearchPayload {
             recovery_plans: BTreeMap::new(),
             index_freshness: None,
             skip_reason: None,
+            execution_plan: None,
             vector_generation_id: None,
             vector_generation_is_hash: false,
             rerank: None,

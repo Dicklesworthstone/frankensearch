@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://frankensearch.dev/schemas/fsfs-explanation-wire-v2.schema.json",
+  "title": "fsfs explain success envelope, stream explain frame or nested explanation",
+  "oneOf": [
+    { "$ref": "#/$defs/envelope" },
+    { "$ref": "#/$defs/frame" },
+    { "$ref": "#/$defs/explanation" }
+  ],
+  "$defs": {
+    "text": { "type": "string", "minLength": 1 },
+    "reason": { "type": "string", "pattern": "^[a-z0-9]+\\.[a-z0-9_]+\\.[a-z0-9_.-]+$" },
+    "confidence": { "type": "integer", "minimum": 0, "maximum": 1000 },
+    "count": { "type": "integer", "minimum": 0 },
+    "time": { "type": "string", "format": "date-time" },
+    "envelope": {
+      "type": "object", "additionalProperties": false,
+      "required": ["v", "ts", "ok", "data", "meta"],
+      "properties": {
+        "v": { "const": 1 },
+        "ts": { "$ref": "#/$defs/time" },
+        "ok": { "const": true },
+        "data": { "$ref": "#/$defs/explanation" },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["code", "message"],
+            "properties": {
+              "code": { "$ref": "#/$defs/text" },
+              "message": { "$ref": "#/$defs/text" }
+            }
+          }
+        },
+        "meta": {
+          "type": "object", "additionalProperties": false,
+          "required": ["command", "format"],
+          "properties": {
+            "command": { "const": "explain" },
+            "format": { "enum": ["json", "jsonl", "toon"] },
+            "duration_ms": { "$ref": "#/$defs/count" },
+            "request_id": { "$ref": "#/$defs/text" }
+          }
+        }
+      }
+    },
+    "frame": {
+      "type": "object", "additionalProperties": false,
+      "required": ["v", "schema_version", "stream_id", "seq", "ts", "command", "event", "payload"],
+      "properties": {
+        "v": { "const": 1 },
+        "schema_version": { "const": "fsfs.stream.query.v1" },
+        "stream_id": { "$ref": "#/$defs/text" },
+        "seq": { "$ref": "#/$defs/count" },
+        "ts": { "$ref": "#/$defs/time" },
+        "command": { "const": "search" },
+        "event": { "const": "explain" },
+        "payload": {
+          "type": "object", "additionalProperties": false,
+          "required": ["explanation"],
+          "properties": { "explanation": { "$ref": "#/$defs/explanation" } }
+        }
+      }
+    },
+    "explanation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "query", "trace", "ranking", "policy_decisions"],
+      "properties": {
+        "schema_version": { "const": "fsfs.explanation.wire.v2" },
+        "query": { "$ref": "#/$defs/text" },
+        "trace": { "type": "null" },
+        "ranking": { "$ref": "#/$defs/ranking" },
+        "policy_decisions": {
+          "type": "array", "maxItems": 1, "items": { "$ref": "#/$defs/policy" }
+        }
+      }
+    },
+    "policy": {
+      "type": "object", "additionalProperties": false,
+      "required": ["domain", "decision", "reason_code", "confidence_per_mille", "summary", "metadata"],
+      "properties": {
+        "domain": { "const": "query_execution" },
+        "decision": { "enum": ["HybridRrf", "FastSemanticOnly", "HashControlOnly", "LexicalOnly", "Empty"] },
+        "reason_code": { "$ref": "#/$defs/reason" },
+        "confidence_per_mille": { "$ref": "#/$defs/confidence" },
+        "summary": { "$ref": "#/$defs/text" },
+        "metadata": {
+          "type": "object", "additionalProperties": false,
+          "required": ["confidence_source", "quality_enabled", "quality_reason_code"],
+          "properties": {
+            "confidence_source": { "const": "query_intent" },
+            "quality_enabled": { "enum": ["true", "false"] },
+            "quality_reason_code": { "$ref": "#/$defs/reason" },
+            "skip_reason": { "$ref": "#/$defs/text" }
+          }
+        }
+      }
+    },
+    "ranking": {
+      "type": "object", "additionalProperties": false,
+      "required": ["doc_id", "phase", "final_score", "reason_code", "confidence_per_mille", "rank_movement", "fusion", "components"],
+      "properties": {
+        "doc_id": { "$ref": "#/$defs/text" },
+        "phase": { "enum": ["Initial", "Refined"] },
+        "final_score": { "type": "number" },
+        "reason_code": { "$ref": "#/$defs/reason" },
+        "confidence_per_mille": { "$ref": "#/$defs/confidence" },
+        "rank_movement": { "type": "null" },
+        "fusion": { "$ref": "#/$defs/fusion" },
+        "components": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/component" } }
+      }
+    },
+    "fusion": {
+      "type": "object", "additionalProperties": false,
+      "required": ["fused_score", "lexical_rank", "lexical_score", "in_both_sources"],
+      "properties": {
+        "fused_score": { "type": "number" },
+        "prior_boost": { "type": "number", "exclusiveMinimum": 0 },
+        "lexical_rank": { "type": ["integer", "null"], "minimum": 0 },
+        "lexical_score": { "type": ["number", "null"] },
+        "semantic_rank": { "$ref": "#/$defs/count" },
+        "semantic_score": { "type": "number" },
+        "hash_rank": { "$ref": "#/$defs/count" },
+        "hash_score": { "type": "number" },
+        "vector_generation_is_hash": { "const": true },
+        "in_both_sources": { "type": "boolean" },
+        "rrf": {
+          "type": "object", "additionalProperties": false,
+          "required": ["k", "lexical", "vector"],
+          "properties": {
+            "k": { "type": "number", "minimum": 0 },
+            "lexical": { "type": "number", "minimum": 0 },
+            "vector": { "type": "number", "minimum": 0 }
+          }
+        }
+      },
+      "if": { "required": ["vector_generation_is_hash"] },
+      "then": { "properties": { "semantic_rank": false, "semantic_score": false } },
+      "else": { "properties": { "hash_rank": false, "hash_score": false } }
+    },
+    "component": {
+      "type": "object", "additionalProperties": false,
+      "required": ["source", "summary", "raw_score", "normalized_score", "rrf_contribution", "weight", "confidence_per_mille"],
+      "properties": {
+        "source": { "enum": ["lexical_bm25", "semantic_fast", "semantic_quality", "semantic_blend", "graph", "rerank", "hash_control", "hash_control_blend"] },
+        "summary": { "$ref": "#/$defs/text" },
+        "raw_score": { "type": "number" },
+        "normalized_score": { "type": "number" },
+        "rrf_contribution": { "type": "number", "minimum": 0 },
+        "weight": { "type": "number", "minimum": 0 },
+        "confidence_per_mille": { "$ref": "#/$defs/confidence" },
+        "terms": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/term" } }
+      },
+      "if": { "required": ["terms"] },
+      "then": { "properties": { "source": { "const": "lexical_bm25" } } }
+    },
+    "term": {
+      "type": "object", "additionalProperties": false,
+      "required": ["term", "field", "score"],
+      "properties": {
+        "term": { "$ref": "#/$defs/text" },
+        "field": { "$ref": "#/$defs/text" },
+        "score": { "type": "number" },
+        "doc_freq": { "$ref": "#/$defs/count" },
+        "idf": { "type": "number" }
+      }
+    }
+  }
+}

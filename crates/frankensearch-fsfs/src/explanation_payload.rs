@@ -22,7 +22,33 @@ use crate::query_execution::{DegradationTransition, FusedCandidate, QueryExecuti
 use crate::query_planning::{QueryBudgetProfile, QueryIntentDecision, RetrievalBudget};
 
 pub const EXPLANATION_PAYLOAD_SCHEMA_VERSION: &str = "fsfs.explanation.payload.v1";
+/// Runtime data has nullable fields, per-term contributions and joint RRF.
+/// The v1 fixture envelope remains a separate contract.
+pub const EXPLANATION_WIRE_VERSION: &str = "fsfs.explanation.wire.v2";
 const SUBSYSTEM: &str = "fsfs_explanation";
+
+/// Capture once per query. A later explain command may have different flags,
+/// model availability or pressure, so it must never rerun the planner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchPlanEvidence {
+    pub mode: String,
+    pub reason_code: String,
+    pub intent_confidence_per_mille: u16,
+    pub quality_enabled: bool,
+    pub quality_reason_code: String,
+}
+
+impl From<&crate::query_planning::QueryExecutionPlan> for SearchPlanEvidence {
+    fn from(plan: &crate::query_planning::QueryExecutionPlan) -> Self {
+        Self {
+            mode: format!("{:?}", plan.mode),
+            reason_code: plan.reason_code.to_owned(),
+            intent_confidence_per_mille: normalize_confidence(plan.intent.confidence_per_mille),
+            quality_enabled: plan.quality_stage.enabled,
+            quality_reason_code: plan.quality_stage.reason_code.to_owned(),
+        }
+    }
+}
 
 /// Top-level fsfs explanation payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,6 +63,45 @@ pub struct FsfsExplanationPayload {
 }
 
 impl FsfsExplanationPayload {
+    pub(crate) fn for_search(
+        query: &str,
+        ranking: RankingExplanation,
+        plan: Option<&SearchPlanEvidence>,
+        skip_reason: Option<&str>,
+    ) -> Self {
+        let mut payload = Self::new(query, ranking);
+        payload.schema_version = EXPLANATION_WIRE_VERSION.to_owned();
+        // Pre-evidence sessions must not acquire today's policy retroactively.
+        if let Some(plan) = plan {
+            let mut metadata = BTreeMap::from([
+                (
+                    "quality_enabled".to_owned(),
+                    plan.quality_enabled.to_string(),
+                ),
+                (
+                    "quality_reason_code".to_owned(),
+                    plan.quality_reason_code.clone(),
+                ),
+                ("confidence_source".to_owned(), "query_intent".to_owned()),
+            ]);
+            let mut summary = format!("planned {} ({})", plan.mode, plan.quality_reason_code);
+            if let Some(reason) = skip_reason {
+                metadata.insert("skip_reason".to_owned(), reason.to_owned());
+                summary.push_str(", skip_reason=");
+                summary.push_str(reason);
+            }
+            payload.policy_decisions.push(PolicyDecisionExplanation {
+                domain: PolicyDomain::QueryExecution,
+                decision: plan.mode.clone(),
+                reason_code: plan.reason_code.clone(),
+                confidence_per_mille: plan.intent_confidence_per_mille,
+                summary,
+                metadata,
+            });
+        }
+        payload
+    }
+
     #[must_use]
     pub fn new(query: impl Into<String>, ranking: RankingExplanation) -> Self {
         Self {

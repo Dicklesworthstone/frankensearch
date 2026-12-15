@@ -49,8 +49,9 @@ The following capabilities MUST be semantically identical in CLI and TUI.
 ### 4. Explainability Semantics
 
 - Explanation payload meaning MUST be identical (same component names and interpretation).
-- Explanation payload exports MUST conform to `schemas/fsfs-explanation-payload-v1.schema.json`
-  and `docs/fsfs-explanation-payload-contract.md`.
+- Live CLI and stream explanations follow `schemas/fsfs-explanation-wire-v2.schema.json`.
+  The v1 contract and decision fixtures retain `schemas/fsfs-explanation-payload-v1.schema.json`.
+  See [the transport mapping](fsfs-explanation-payload-contract.md) for nested fields.
 - Rank movement semantics MUST be identical (`promoted`, `demoted`, `stable` with same thresholds).
 - Decision/fallback reasons MUST be emitted from the same canonical reason-code set.
 
