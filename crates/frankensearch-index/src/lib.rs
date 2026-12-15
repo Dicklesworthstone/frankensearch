@@ -74,7 +74,7 @@ pub mod warmup;
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
@@ -5711,7 +5711,7 @@ pub(crate) fn snapshot_parent_or_current(path: &Path) -> &Path {
 fn open_readonly_noatime_nofollow(path: &Path) -> Result<File, FsviAdmissionError> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    OpenOptions::new()
+    fs::OpenOptions::new()
         .read(true)
         .custom_flags(
             libc::O_NOATIME | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY,
@@ -8467,7 +8467,7 @@ mod tests {
             .collect();
         let original_bytes = owner.bytes.to_vec();
 
-        OpenOptions::new()
+        fs::OpenOptions::new()
             .write(true)
             .open(&path)
             .expect("open path for truncation")
@@ -8486,7 +8486,7 @@ mod tests {
         );
 
         fs::write(&path, &original_bytes).expect("restore original pathname bytes");
-        let mut extended = OpenOptions::new()
+        let mut extended = fs::OpenOptions::new()
             .append(true)
             .open(&path)
             .expect("open path for extension");
@@ -8700,7 +8700,7 @@ mod tests {
 
         let expected_bytes = fs::read(&path).expect("read expected image");
         let timestamp = UNIX_EPOCH + Duration::from_secs(1_600_000_123);
-        let file = OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .read(true)
             .open(&path)
             .expect("open fixture to freeze timestamps");
@@ -9939,7 +9939,7 @@ mod tests {
                 &completed_sibling,
                 &binding,
                 |temporary_path| {
-                    let mut corrupted = OpenOptions::new()
+                    let mut corrupted = fs::OpenOptions::new()
                         .write(true)
                         .truncate(true)
                         .open(temporary_path)?;
