@@ -3074,7 +3074,8 @@ mod tests {
                 .blocking_threads(0, 1)
                 .build()
                 .unwrap();
-            let inspector = runtime.task_inspector(Default::default());
+            let inspector =
+                runtime.task_inspector(asupersync::observability::TaskInspectorConfig::default());
             for fail in [false, true] {
                 let cx = runtime.request_cx_with_budget(Budget::INFINITE);
                 let admission = Arc::new(AsyncMutex::new(()));
@@ -3168,7 +3169,8 @@ mod tests {
                 .blocking_threads(0, 1)
                 .build()
                 .unwrap();
-            let inspector = runtime.task_inspector(Default::default());
+            let inspector =
+                runtime.task_inspector(asupersync::observability::TaskInspectorConfig::default());
             let pool = BlockingPool::new(0, 1);
             let cx = runtime.request_cx_with_budget(Budget::INFINITE);
             let admission = Arc::new(AsyncMutex::new(()));
@@ -4402,10 +4404,10 @@ mod tests {
         eprintln!("[native_reranker] missing-dir load error OK: {err:?}");
     }
 
-    fn rerank_token_fixture(document: &RerankDocument) -> SearchResult<(Vec<i64>, Vec<i64>)> {
+    fn rerank_token_fixture(document: &RerankDocument) -> (Vec<i64>, Vec<i64>) {
         let marker = i64::from(document.doc_id.parse::<u16>().unwrap());
         let length = document.text.parse::<usize>().unwrap();
-        Ok((vec![marker; length], vec![marker + 100; length]))
+        (vec![marker; length], vec![marker + 100; length])
     }
 
     fn rerank_fixture_logits(batch: &[(Vec<i64>, Vec<i64>)]) -> Vec<f32> {
@@ -4435,7 +4437,7 @@ mod tests {
         let output = rerank_native_batches(
             &docs,
             || Ok(()),
-            rerank_token_fixture,
+            |document| Ok(rerank_token_fixture(document)),
             |batch| {
                 observed.push(batch.iter().map(|(ids, _)| ids.len()).collect::<Vec<_>>());
                 Ok(rerank_fixture_logits(batch))
@@ -4472,10 +4474,10 @@ mod tests {
             |document| {
                 encoded.set(encoded.get() + 1);
                 assert!(encoded.get() - consumed.get() <= 5);
-                rerank_token_fixture(document)
+                Ok(rerank_token_fixture(document))
             },
             |batch| {
-                first_forward.get_or_insert(encoded.get());
+                first_forward.get_or_insert_with(|| encoded.get());
                 forwards += 1;
                 assert_eq!(batch.len(), 4);
                 assert_eq!(batch.iter().map(|(ids, _)| ids.len()).sum::<usize>(), 2048);
@@ -4507,7 +4509,7 @@ mod tests {
                     if tokenizer_failure && document.doc_id == "5" {
                         return Err(rerank_err("test", "tokenizer failure sentinel"));
                     }
-                    rerank_token_fixture(document)
+                    Ok(rerank_token_fixture(document))
                 },
                 |batch| {
                     forwards.set(forwards.get() + 1);
@@ -4543,7 +4545,7 @@ mod tests {
                 || Ok(()),
                 |document| {
                     encoded.set(encoded.get() + 1);
-                    let (ids, mut types) = rerank_token_fixture(document)?;
+                    let (ids, mut types) = rerank_token_fixture(document);
                     if malformed == 0 {
                         return Ok((Vec::new(), Vec::new()));
                     }
@@ -4597,7 +4599,7 @@ mod tests {
                     if cancel_at == 1 && document.doc_id == "4" {
                         cancelled.set(true);
                     }
-                    rerank_token_fixture(document)
+                    Ok(rerank_token_fixture(document))
                 },
                 |batch| {
                     forwards.set(forwards.get() + 1);

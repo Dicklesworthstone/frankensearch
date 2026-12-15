@@ -322,7 +322,8 @@ mod native_loading {
             let cx = runtime.request_cx_with_budget(Budget::INFINITE);
             let started = Arc::new(AtomicBool::new(false));
             let retired = Arc::new(AtomicBool::new(false));
-            let inspector = runtime.task_inspector(Default::default());
+            let inspector =
+                runtime.task_inspector(asupersync::observability::TaskInspectorConfig::default());
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             runtime.block_on(async {
                 let before: Vec<_> = inspector
