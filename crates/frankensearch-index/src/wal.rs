@@ -927,6 +927,54 @@ fn open_legacy_wal(path: &Path) -> SearchResult<Option<(fs::File, LegacyWalHeade
     Ok(Some((file, parsed)))
 }
 
+/// A stale WAL beside an empty seed can have exactly the generation that
+/// the successor would adopt. Preserve it before publishing, while holding
+/// the incumbent publication and map locks. Never move a live seed WAL.
+pub(crate) fn quarantine_seed_collision(
+    path: &Path,
+    seed: &crate::VectorMetadata,
+    successor: u8,
+) -> SearchResult<()> {
+    let Some((file, header)) = open_legacy_wal(path)? else {
+        return Ok(());
+    };
+    if seed.record_count != 0
+        || !header.reserved_zero
+        || !generation_is_stale(seed.compaction_gen, header.generation)
+        || generation_is_stale(successor, header.generation)
+    {
+        return Ok(());
+    }
+    header.check_layout(path, seed.dimension, seed.quantization)?;
+    let live = acquire_wal_writer_lock(path, file)?;
+    // An appender may have changed the header between the first read and
+    // lock acquisition. Recheck the selected file and generation under lock.
+    let Some((current, confirmed)) = open_legacy_wal(path)? else {
+        return Err(wal_corrupted(
+            path,
+            "seed WAL disappeared before quarantine",
+        ));
+    };
+    if confirmed.generation != header.generation
+        || !confirmed.reserved_zero
+        || stable_file_identity(&live.file.metadata()?)
+            != stable_file_identity(&current.metadata()?)
+    {
+        return Err(wal_corrupted(path, "seed WAL changed before quarantine"));
+    }
+    confirmed.check_layout(path, seed.dimension, seed.quantization)?;
+    // Make the seed durable first. After the second sync even a crash before
+    // the main rename leaves the foreign WAL out of the live namespace.
+    #[cfg(unix)]
+    crate::sync_parent_directory(path)?;
+    let quarantine = stage_quarantine_path(path, "stale")?;
+    fs::rename(path, &quarantine)?;
+    #[cfg(unix)]
+    crate::sync_parent_directory(path)?;
+    warn!(path = %path.display(), quarantine = %quarantine.display(), "preserved stale seed WAL");
+    Ok(())
+}
+
 /// Check the exact header that would survive a crash between the main rename
 /// and WAL cleanup. Hold the incumbent's publication and map locks throughout.
 pub(crate) fn check_replacement_wal(
@@ -1036,7 +1084,7 @@ fn quarantine_torn_wal_header(path: &Path, cause: SearchError) -> SearchResult<(
     if other_wal_version(&header).is_some() || legacy_header_crc_matches(&header) {
         return Err(cause);
     }
-    let quarantine = stage_quarantine_path(path)?;
+    let quarantine = stage_quarantine_path(path, "corrupt")?;
     fs::rename(path, &quarantine)?;
     drop(live);
     #[cfg(unix)]
@@ -1050,12 +1098,12 @@ fn quarantine_torn_wal_header(path: &Path, cause: SearchError) -> SearchResult<(
     Ok(())
 }
 
-/// Reserve the first free `<sidecar>.corrupt.<n>` sibling.
+/// Reserve the first free `<sidecar>.<reason>.<n>` sibling.
 ///
 /// `create_new` is what makes this no-clobber: an earlier quarantine copy is
 /// never overwritten, so repeated recoveries accumulate evidence instead of
 /// destroying it.
-fn stage_quarantine_path(path: &Path) -> SearchResult<PathBuf> {
+fn stage_quarantine_path(path: &Path, reason: &str) -> SearchResult<PathBuf> {
     let file_name = path
         .file_name()
         .ok_or_else(|| SearchError::InvalidConfig {
@@ -1067,7 +1115,7 @@ fn stage_quarantine_path(path: &Path) -> SearchResult<PathBuf> {
     let directory = snapshot_parent_or_current(path).to_path_buf();
     for attempt in 0..u16::MAX {
         let mut candidate_name = file_name.clone();
-        candidate_name.push(format!(".corrupt.{attempt}"));
+        candidate_name.push(format!(".{reason}.{attempt}"));
         let candidate = directory.join(candidate_name);
         match OpenOptions::new()
             .write(true)

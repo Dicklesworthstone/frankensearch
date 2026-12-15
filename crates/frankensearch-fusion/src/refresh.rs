@@ -4972,8 +4972,8 @@ mod tests {
     /// Guard for the r2 flow change: classification no longer deletes a
     /// stale WAL beside an EMPTY v1 seed, so the bootstrap rebuild must not
     /// let that leftover sidecar resurrect foreign rows into the new
-    /// generation (`TwoTierIndexBuilder::finish` removes sidecars of tiers it
-    /// rewrites).
+    /// generation. A log that would become live again must be quarantined
+    /// byte-for-byte before the replacement becomes visible.
     #[test]
     fn bootstrap_over_empty_seed_with_stale_wal_does_not_resurrect_foreign_rows() {
         asupersync::test_utils::run_test_with_cx(|cx| async move {
@@ -4984,6 +4984,10 @@ mod tests {
             // Empty v1 seed (from make_worker) + transplanted stale WAL.
             let fast_path = dir.join(VECTOR_INDEX_FAST_FILENAME);
             transplant_stale_wal("r2-bootstrap", &fast_path, 256);
+            let wal = frankensearch_index::wal::wal_path_for(&fast_path);
+            let foreign = std::fs::read(&wal).expect("donor bytes");
+            let earlier = wal.with_extension("wal.stale.0");
+            std::fs::write(&earlier, b"previous quarantine").expect("reserve first slot");
 
             submit(&queue, "doc-1", "First document");
             let embedded = worker
@@ -5003,7 +5007,41 @@ mod tests {
                 !frankensearch_index::wal::wal_path_for(&fast_path).exists(),
                 "the write path must have cleared the dead sidecar during rebuild"
             );
+            assert_eq!(std::fs::read(earlier).unwrap(), b"previous quarantine");
+            assert_eq!(
+                std::fs::read(wal.with_extension("wal.stale.1")).unwrap(),
+                foreign
+            );
+            let reopened = VectorIndex::open_read_only(&fast_path).expect("reopen bootstrap");
+            assert_eq!(reopened.wal_record_count(), 0);
+            assert_eq!(reopened.record_count(), 1);
         });
+    }
+
+    #[test]
+    fn colliding_foreign_wal_on_a_nonempty_main_still_blocks_replacement() {
+        let dir = temp_index_dir("replacement-collision");
+        let fast = dir.join(VECTOR_INDEX_FAST_FILENAME);
+        let mut old = VectorIndex::create(&fast, "stub-fast", 4).unwrap();
+        old.write_record("survivor", &[1.0, 0.0, 0.0, 0.0]).unwrap();
+        old.finish().unwrap();
+        transplant_stale_wal("nonempty", &fast, 4);
+        let wal = frankensearch_index::wal::wal_path_for(&fast);
+        let before = std::fs::read(&wal).unwrap();
+        let original = std::fs::read(&fast).unwrap();
+        let staged = dir.join("replacement.idx");
+        let generation = VectorIndex::peek_compaction_gen(&fast).unwrap();
+        VectorIndex::create(&staged, "stub-fast", 4)
+            .unwrap()
+            .with_generation(frankensearch_index::next_generation(generation))
+            .finish()
+            .unwrap();
+        let error = VectorIndex::install_replacement(&fast, &staged).unwrap_err();
+        assert_invalid_config(&error, "replacement_path", &wal.display().to_string());
+        assert!(invalid_config_reason(&error).contains("would become active"));
+        assert_eq!(std::fs::read(&wal).unwrap(), before);
+        assert_eq!(std::fs::read(&fast).unwrap(), original);
+        assert!(staged.exists());
     }
 
     // ─── C4-write r3: crash-state fail-closed reopen at the refresh seam ──

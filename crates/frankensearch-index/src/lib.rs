@@ -2780,7 +2780,8 @@ impl VectorIndex {
         if let Some(incumbent) = &incumbent {
             let mut file = incumbent.file();
             file.seek(SeekFrom::Start(0))?;
-            let destination_gen = read_legacy_header(&path, file)?.0.compaction_gen;
+            let destination = read_legacy_header(&path, file)?.0;
+            let destination_gen = destination.compaction_gen;
             let required = next_generation(destination_gen);
             let replacement_gen = replacement.metadata.compaction_gen;
             if replacement_gen != required {
@@ -2791,6 +2792,9 @@ impl VectorIndex {
                      VectorIndex::peek_compaction_gen(destination)?)) so the rename \
                      atomically invalidates any surviving destination WAL"
                 )));
+            }
+            if destination.record_count == 0 {
+                wal::quarantine_seed_collision(&wal_path, &destination, replacement_gen)?;
             }
             wal::check_replacement_wal(&wal_path, &replacement.metadata)?;
         } else {

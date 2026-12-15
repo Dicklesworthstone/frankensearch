@@ -15229,11 +15229,12 @@ mod tests {
         // path and are covered by the index-crate classified tests.)
         struct ZeroEmbedder {
             dimension: usize,
+            output_dimension: usize,
         }
 
         impl Embedder for ZeroEmbedder {
             fn embed<'a>(&'a self, _cx: &'a Cx, _text: &'a str) -> SearchFuture<'a, Vec<f32>> {
-                let dim = self.dimension;
+                let dim = self.output_dimension;
                 Box::pin(async move { Ok(vec![0.0; dim]) })
             }
 
@@ -15261,8 +15262,11 @@ mod tests {
         asupersync::test_utils::run_test_with_cx(|cx| async move {
             let (_index_dir, index) = build_test_index(4);
             for exact_override in [false, true] {
-                for dimension in [4, 3] {
-                    let embedder = Arc::new(ZeroEmbedder { dimension });
+                for (dimension, output_dimension) in [(4, 4), (3, 3), (4, 3)] {
+                    let embedder = Arc::new(ZeroEmbedder {
+                        dimension,
+                        output_dimension,
+                    });
                     let mut searcher = TwoTierSearcher::new(
                         Arc::clone(&index),
                         embedder,
@@ -15291,7 +15295,7 @@ mod tests {
                             },
                         )
                         .await;
-                    if dimension == 3 {
+                    if output_dimension == 3 {
                         assert!(phases.is_empty());
                         assert!(matches!(
                             outcome,
@@ -15315,17 +15319,49 @@ mod tests {
             }
 
             let (_quality_dir, quality_index) = build_test_index_with_quality(4);
+            // A declared mismatch fails admission before the first phase.
+            let incompatible = TwoTierSearcher::new(
+                Arc::clone(&quality_index),
+                Arc::new(StubEmbedder::new("fast", 4)),
+                TwoTierConfig::default(),
+            )
+            .with_quality_embedder(Arc::new(ZeroEmbedder {
+                dimension: 3,
+                output_dimension: 3,
+            }));
+            let query = "find a document with quality refinement";
+            assert!(matches!(
+                incompatible
+                    .search(
+                        &cx,
+                        query,
+                        2,
+                        |_| None,
+                        |_| panic!("declared quality width mismatch reached a callback"),
+                    )
+                    .await,
+                Err(SearchError::DimensionMismatch {
+                    expected: 4,
+                    found: 3,
+                })
+            ));
+
+            // A producer advertising the right width can still return a
+            // malformed vector. That failure belongs to refinement.
             let searcher = TwoTierSearcher::new(
                 quality_index,
                 Arc::new(StubEmbedder::new("fast", 4)),
                 TwoTierConfig::default(),
             )
-            .with_quality_embedder(Arc::new(ZeroEmbedder { dimension: 3 }));
+            .with_quality_embedder(Arc::new(ZeroEmbedder {
+                dimension: 4,
+                output_dimension: 3,
+            }));
             let mut phases = Vec::new();
             let metrics = searcher
                 .search(
                     &cx,
-                    "find a document with quality refinement",
+                    query,
                     2,
                     |_| None,
                     |phase| match phase {
