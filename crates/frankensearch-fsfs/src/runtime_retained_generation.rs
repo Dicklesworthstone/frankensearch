@@ -1842,11 +1842,13 @@ mod retained_quill_receipt_tests {
 
     async fn assert_search(cx: &Cx, reader: &mut RetainedSearchReader) {
         let payloads = reader.search(cx, "alpha", 10).await.unwrap();
-        assert!(
+        let has_path = |expected: &str| {
             payloads
                 .iter()
-                .any(|payload| payload.hits.iter().any(|hit| hit.path == "alpha.txt"))
-        );
+                .any(|payload| payload.hits.iter().any(|hit| hit.path == expected))
+        };
+        assert!(has_path("alpha.txt"));
+        assert!(!has_path("other/alpha.txt"));
     }
 
     #[test]
