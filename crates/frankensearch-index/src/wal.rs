@@ -2756,10 +2756,11 @@ mod tests {
         let before = [fs::read(&main).unwrap(), fs::read(&wal).unwrap()];
         let writer = acquire_wal_writer_lock(&wal, fs::File::open(&wal).unwrap()).unwrap();
         assert!(publish_seed_replacement(dir.path()).is_err());
+        // Windows may deny reads through another handle until the writer unlocks.
+        drop(writer);
         assert_eq!([fs::read(&main).unwrap(), fs::read(&wal).unwrap()], before);
         let quarantine = wal.with_extension("wal.stale.0");
         assert!(!quarantine.exists());
-        drop(writer);
         publish_seed_replacement(dir.path()).unwrap();
         assert_eq!(fs::read(&quarantine).unwrap(), before[1]);
         let reopened = crate::VectorIndex::open_read_only(&main).unwrap();
