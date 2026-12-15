@@ -1,6 +1,333 @@
 # Bridge Plan: frankensearch
 
-## Current release continuation — November 24, 2026
+## Reality check — December 15, 2026
+
+**The signed Linux product delivers two-tier local search. The audited
+source has a build blocker in the Quill-enabled Rust facade.** Restore
+the facade and the fusion tests first (`bd-0hu77.11`, `bd-jcpz7`).
+Separately, both evaluation tools can report a Refined score even when
+the server never refined. Correct that measurement before tuning ranking.
+The largest engineering task remains moving ordinary readers and writers
+to one immutable generation authority. Quill is already the default.
+Full interchangeability and a competitive advantage remain open questions.
+
+### What a user can obtain
+
+| Channel checked on December 15 | Evidence and boundary |
+|---|---|
+| [GitHub v1.13.1](https://github.com/Dicklesworthstone/frankensearch/releases/tag/v1.13.1) | Published December 14 at 23:09 UTC from `8bb81d0c`. Six versioned archives, full Linux x86-64 GNU and Apple Silicon plus four lite variants. No Windows archive. Executed both Linux x86-64 profiles here. |
+| [Registry facade](https://index.crates.io/fr/an/frankensearch) and [CLI crate](https://index.crates.io/fr/an/frankensearch-fsfs) | Latest observed non-yanked versions were 0.8.0 and 1.13.0. The November 21 bundle tag resolves to `d1b9da15`, 725 commits behind the audit. The local PATH executable also reported 1.13.0. All product results below use the downloaded binary by path. |
+| Source `bd7ba778df9fe1a1fd8fb19066d7ab6ba0d6a2cc` | Matched remote main at inspection. The four commits after the binary tag add retained exact views, visibility-scoped retrieval, revocable source fetch and completing partial quality during source repair. A matching package version string does not establish availability. |
+
+Verified Minisign signatures for the GNU archive and metadata with
+`minisign.pub`. Archive SHA-256
+`041e88fd6a54694bb98b8326d36f2fb86d9d5ee8cfc8deffadb499b4c46eb0c9`.
+Extracted ELF SHA-256
+`592e7968642cedf746dd57d8294354a3ff76bf7c6ad6dbd54cf9c15cfd47fa14`
+matched the signed metadata. The repository executable quickstart passed
+12 command outcomes and 22 controls with this ELF, including warm network
+tracing. Its supplied-binary receipt correctly records unknown build origin.
+The signature check is independent. This checker forces the legacy layout.
+
+Verified both signatures for the x86-64 musl lite archive and its metadata.
+Archive SHA-256
+`e99812d048a3f89ec189ae80ff8f82ae3565e2615de08ed6cca553cd249cc7c5`.
+ELF SHA-256
+`15c1b544bd94468a97824d1adfe43e1ebd133c54d808b145feb8494939006b27`.
+The same `fsfs version` output accompanies a different contract. With an
+empty model root, lite built a durable keyword-only index of the five files.
+It ranked retry.md first, returned `lexical_only`, refused required quality
+with exit 78 and explicitly skipped reranking with zero candidates scored.
+The remaining observations use GNU full unless stated otherwise.
+
+### Reproducible discrepancies
+
+Use a fresh complete store, the registered Potion and ONNX MiniLM cache,
+offline mode and an isolated home. Put “Transient network errors” on the first
+line of `retry.md` and “Recover from a dropped connection with exponential
+backoff and bounded retries. Use jitter to prevent a retry storm.” on line two.
+Include unrelated bread, task, permanent-error and storage notes. Index twice.
+Use the query “how to handle a dropped connection” and judge `retry.md` relevant.
+These tiny fixtures test reporting behavior only.
+
+1. **Major proof gap.** Set `[search] fast_only = true`. Run the real
+   `fsfs serve` request at limit 100 and both product evaluators' `ablate`
+   commands with that config and one judgment. The server returned Initial
+   only. Both commands exited zero and printed Refined nDCG@10, MRR@10 and
+   Recall@100 of 1.0000. With an empty model directory the hybrid request
+   returned `embedder_unavailable`. The code evaluator exited zero and printed
+   a significant −1.0000 Refined-minus-lexical nDCG difference.
+   [BEIR](https://github.com/Dicklesworthstone/frankensearch/blob/bd7ba778df9fe1a1fd8fb19066d7ab6ba0d6a2cc/docs/quality_harness/fsfs_beir_product_eval.py#L84-L107) accepts error replies
+   in `Serve.ask` and substitutes Initial in `ablate`. The
+   [code evaluator](https://github.com/Dicklesworthstone/frankensearch/blob/bd7ba778df9fe1a1fd8fb19066d7ab6ba0d6a2cc/docs/quality_harness/fsfs_code_product_eval.py#L106-L140) does likewise.
+   Each `compare` run on these same inputs counted zero of one missing on
+   the full arm and one of one missing on the fast arm, then reported perfect
+   Refined scores on both. BEIR `rerank` reported one reason of `none`, a
+   perfect reranked score and R@100 on a request limited to ten hits.
+   Both scripts are unchanged between `6e52bc1b` (the September window
+   comparison in `bd-oowfm`) and this audit. The historical runs would need
+   their per-request records to determine whether any score was affected.
+2. **Major automation gap.** With `--fast-only`, direct JSON, default-daemon
+   JSON and direct JSONL returned Initial without the documented
+   `fast_only` reason. In one stdio process under that same file policy,
+   explicit `mode=fast_only` supplied the reason and `mode=full` omitted it.
+   With a named socket, the first stream and confirmed cache hit omitted it.
+   On that socket `--no-fast-only` attempted refinement and reported a
+   500 ms timeout. The named daemon acknowledged the stop request.
+   The winning document was the same. In [runtime.rs](https://github.com/Dicklesworthstone/frankensearch/blob/bd7ba778df9fe1a1fd8fb19066d7ab6ba0d6a2cc/crates/frankensearch-fsfs/src/runtime.rs#L15846-L15885), compare
+   `requested_search_mode` (14561), `annotate_search_payload` (15846),
+   and `plan.quality_stage.enabled` (17042). A quality policy can suppress
+   a stage without changing the requested mode. A consumer cannot infer why
+   the phase is absent from the count of frames.
+3. **Major integration gap.** The [minimum library example](https://github.com/Dicklesworthstone/frankensearch/blob/bd7ba778df9fe1a1fd8fb19066d7ab6ba0d6a2cc/README.md#L1575-L1643) calls
+   `asupersync::test_utils`, available through the facade's dev dependency.
+   The locked normal/build hybrid tree enables only `proc-macros` on
+   asupersync 0.6.2. The example and the cited real-model integration test
+   construct a searcher with no lexical reader (`searcher.rs:805`). A
+   separate lexical lookup cannot establish a joint ranking. The current
+   `HybridIndexParts::into_searcher` attaches both arms. The 0.8.0 tag has
+   the parts and no such helper. Treat this as a source and dependency
+   finding until a clean external consumer executes the literal example.
+4. **Minor delivery gap.** The README still describes the November binary
+   line. It also documents `native-runtime` absent from the 0.8.0 feature
+   list, and the new source-repair completion option after the binary tag.
+   A reader needs to know which artifact to install for each example.
+
+To reproduce the first discrepancy, use absolute paths for the full binary
+(`BIN`), a fresh store (`STORE`), the five-file tree (`TREE`), and the
+registered model directory (`FRANKENSEARCH_MODEL_DIR`). From the repository
+root, set `CFG` to a TOML file containing `[search]` and `fast_only = true`
+on successive lines. Set `JUDGED` to a JSONL file containing this single row.
+
+```json
+{"id":"test","query":"how to handle a dropped connection","relevant":["retry.md"]}
+```
+
+```sh
+export FRANKENSEARCH_OFFLINE=true FSFS_GENERATION_RETENTION=off
+"$BIN" index "$TREE" --index-dir "$STORE" --offline --format json
+printf '%s\n' '{"query":"how to handle a dropped connection","limit":100}' |
+  "$BIN" serve --index-dir "$STORE" --config "$CFG" --format jsonl
+python3 -B docs/quality_harness/fsfs_code_product_eval.py ablate \
+  --fsfs "$BIN" --tree "$TREE" --index-dir "$STORE" --config "$CFG" --queries "$JUDGED"
+```
+
+Compare the actual `payloads[].phase` array with the printed stage labels.
+Holding the store fixed, repeat with fast-only disabled, then with a new empty
+model directory. For BEIR use query ID `q1` and the same query in
+`queries.jsonl`, with a positive `q1`, `retry`, `1` row in `qrels/test.tsv`.
+Use `--dataset` in place of the code-specific tree and judgments.
+
+### Vision checklist and ownership
+
+WORKING is scoped to a fresh executable observation on this host. PARTIAL
+means a specific part of the goal remains unmet. UNPROVEN identifies a
+claim that cannot be made with the available evidence. Implemented paths
+identified by inspection or older receipts are called out separately.
+The sources are the [README](https://github.com/Dicklesworthstone/frankensearch/blob/bd7ba778df9fe1a1fd8fb19066d7ab6ba0d6a2cc/README.md), [architecture](https://github.com/Dicklesworthstone/frankensearch/blob/bd7ba778df9fe1a1fd8fb19066d7ab6ba0d6a2cc/docs/architecture.md),
+[Quill plan](https://github.com/Dicklesworthstone/frankensearch/blob/bd7ba778df9fe1a1fd8fb19066d7ab6ba0d6a2cc/COMPREHENSIVE_PLAN_FOR_THE_QUILL_LEXICAL_ENGINE.md)
+§§3, 14–18, and the packaging and native contracts. Prior assessments below
+retain their original dates and evidence.
+
+| # | User outcome and test | Result and evidence | Work remaining |
+|---|---|---|---|
+| 1 | Obtain an authenticated, semantic-capable installation | PARTIAL across targets. Signed GNU full and musl lite ran on x86-64. The profile matrix is two full and four lite. | `bd-fsfs-cross-platform-semantic-installer-46z3u`, `bd-dsbym`, `bd-0hu77.4`. Exercise each installed artifact on its host, including rollback and missing-model refusal. |
+| 2 | Verify real models and refuse missing ones offline | WORKING in the tested paths. Empty cache gave exit 78, `embedder_unavailable`. The negative suite also rejected corrupt bytes. | `bd-p6z6`, `bd-p6z6.3`, `bd-p6z6.4` cover acquire, retry and recovery breadth. |
+| 3 | Publish both tiers, reuse unchanged work and retain producer identity | WORKING on five files. Durable publication, Potion 256 and MiniLM 384, zero semantic deferrals, all five unchanged on repeat. | `bd-fsfs-cli-upgrade-reuse-rsqq7` needs distinct executables and source, artifact and producer drift controls. |
+| 4 | Serve hybrid Initial then Refined | WORKING. Both JSONL phases put retry.md first with lexical and semantic ranks zero for “how to recover from transient network errors”. | `bd-q4rg`, `bd-2g2l` cover persisted facade and fresh-process conformance separately. |
+| 5 | Run independent quality search and preserve Initial on optional failure | WORKING with deadline sensitivity. Required quality timed out twice at 500 ms. At 3000 ms “how do I bake a loaf” ranked bread.md first. At 50 ms a hybrid request emitted Initial, refinement_failed with the same winner and one completed terminal. Later direct and stdio requests at limit 100 did refine with a 50 ms budget. | `bd-3fy9`, `bd-fsfs-current-product-envelope-lz056`. Measure cold failures and warm successes separately. Use the observed phase to classify each request. |
+| 6 | Apply filters, exclusions, zero limits and planning rules | WORKING on exercised controls. Path filter restricted hits. Exclusion-only `-retry` returned three surviving files. Limit zero reported both zero-k codes and scored zero rerank documents. Punctuation reported low confidence. | `bd-async-filter-2c68s`, `bd-quality-policy-1x3k7` for library coverage, refills and policy parity. |
+| 7 | Tell agents why a phase was omitted | PARTIAL. CLI, environment and file policies all suppressed refinement silently on JSON. Explicit stdio fast mode did supply the reason. | `bd-0hu77.2`. Compare cold, forwarded and cached execution with a fixed query, generation and effective policy. |
+| 8 | Explain and optionally rerank actual hits | WORKING. `explain R0` reported retry.md, term evidence and RRF contributions. MS MARCO applied to five candidates at limit two. | Verify reranker application on each evaluated request under `bd-0hu77.1`. Corpus-specific benefit remains open. |
+| 9 | Keep a warm daemon and replay complete answers | WORKING for the observed stream. A second identical request announced `daemon_cache_hit`, replayed both phases and terminated once. Stop acknowledged the store socket. | `bd-8utj`, `bd-jbfg`. Refuse incompatible cached producers and prove invalidation across generations. |
+| 10 | Search while a watcher publishes changes | WORKING on Linux. A planted acornjupiter file changed FSFS-CURRENT. At the six-second observation both daemon and direct readers ranked added.md first with lexical rank zero. Host pressure later paused indexing. The test deliberately bounded watch with a 55-second timeout (124). | `bd-pz8va`, `bd-fsfs-identity-bound-watch-staging-t9m9m`. Exercise pressure, cancellation, ignore and handoff races. No latency claim. |
+| 11 | Maintain one selected catalog, keyword and vector set | PARTIAL proof. Malformed tail refused with exit 2 and identical selection digest. Repeated-ID append published one document. Current hybrid ranked it first, explicit `--previous --index-dir` excluded it. Flush confirmed durability without changing generation. | `bd-immutable-generation-lifecycle-migration-rgcvv`, `bd-generation-retention-roots-xnmxi`. Physical deletion, compaction and reclamation were not exercised here. |
+| 12 | Diagnose and recover a trusted generation | PARTIAL. Status identified both producers. Doctor reported zero failures and one disk warning. Receipt inspection performed no selection write. Wrong digest returned index_corrupted with the pointer unchanged. | `bd-xomn.2`, `bd-3fy9`. Exercise damage, interrupted publication and delivery failure with a fresh reader. |
+| 13 | One authority for all real writers, tiers and readers | PARTIAL. Both published vector files began with FSVI version 1 bytes. The ordinary receipt reports cooperative_local. Separate v2 admission and native receipt dispatch exist in index/src/lib.rs and fsfs/src/runtime.rs. | `bd-xomn.1`–`.4`, `bd-fixed-generation-root-publisher-ycng6`, `bd-generation-antirollback-floor-ynwdi`, `bd-retained-composite-generation-snapshot-cdny8`, `bd-raw-vector-api-retirement-8sc8a`. |
+| 14 | Embed the engine from a normal application | REGRESSED on source with Quill. The visibility module fails type checking. The documented program also lacks a normal runtime setup and a joint hybrid query. | `bd-0hu77.11`, `bd-0hu77.3`, `bd-8nqz`. Prove the exact public consumer separately from v2 migration. |
+| 15 | Run native inference, change feeds, scoped search and repair | PARTIAL. The visibility tests could not run. See native_runtime_feed.rs, native_ann/generation/visibility_tests.rs and runtime/authority_recovery_tests.rs. Released parser rejected `repair --repair-from-source --complete-quality` before I/O. Removing the completion flag reached missing-receipt I/O. | `bd-0hu77.11` then `.10`, `bd-2ba5`, `bd-6kafg`, `bd-fos-ucr-29-r7n`, `bd-0hu77.4`. Test actual model hosts and revocation at delivery. |
+| 16 | Select exact vector search, optional ANN and native-only profiles | Implemented. two_tier.rs, search.rs and native_hnsw provide distinct paths. Locked default fsfs tree includes Quill and ort. semantic-native includes Quill and reranking and excludes ort/fastembed. | `bd-kcek`, `bd-exact-residual-vector-scan-iusa0`. Compare against exact search with identity, exclusions, recall, tail and RSS fixed. |
+| 17 | Publish safe CASS and storage integration | PARTIAL. storage/src/pipeline.rs and the opt-in Tantivy CASS reader exist. No fresh external semantic consumer receipt here. | `bd-cass-semantic-cross-repo-receipt-91k2`, `bd-cass-total-lexical-contract-jxyq`. Test real Unicode schema and revision/rebuild paths. |
+| 18 | Match the entire used Tantivy surface | PARTIAL. Real Quill BM25, segments and delta processing. The current oracle is 0.27.0. A bounded witness covers only a subset of plan §15. | `bd-qwkq`, `bd-quill-union-horizon-exactness-salej`, `bd-y7vz`, `bd-quill-e6-gauntlet-scale-rm3q`, `bd-quill-flip-conformance-release-gate-0r2p`. |
+| 19 | Demonstrate competitive lexical performance | UNPROVEN. All ten [manifest](https://github.com/Dicklesworthstone/frankensearch/blob/bd7ba778df9fe1a1fd8fb19066d7ab6ba0d6a2cc/docs/contracts/quill-perf-gates.toml) activation flags are false. The generated plan defines 120 canonical cells. | `bd-h6eh`, E8 and E8-H. Keep the September owner decision on Quill as default independent of performance certification. |
+| 20 | Demonstrate current relevance and responsiveness | PARTIAL. The three committed timing receipts are from September 3. The 253 code judgments exist, but the tools can score an absent phase. | `bd-0hu77.1`, E6.6/7 and `bd-fsfs-current-product-envelope-lz056`. Report coverage alongside judgments and cost. |
+| 21 | Interact through the terminal and observe operations | WORKING for dashboard refresh. Noninteractive `tui` returned selected six-file status. In a 142×42 PTY, an idle acornjupiter query showed tui-successor.md. A second process republished that ID. The snippet changed to “pomegranate growth recorded by the second editor” without further input. The dashboard exited cleanly. | Check an invalid successor and quality-only mode alongside migration. Ops remains simulator-fed per `bd-p6k61`. Distributed architecture `bd-3w1.19` explicitly calls for design only. |
+| 22 | Reproduce a qualified release | REGRESSED. The federated test fixture does not compile. Executable smoke and source-gate evidence have different scope. November host receipts predate this tree. | `bd-jcpz7`, `bd-dthvz`, `bd-dsbym` and the validation record below. Repeat on the exact source, workers and artifacts before claiming release readiness. |
+
+### Would finishing the existing backlog deliver the vision?
+
+No. Before this audit the tracked graph contained 1,499 issues, including
+1,351 closed, 91 open, 47 in progress, six explicitly blocked and four
+deferred. Existing E6 work checks interchange between lexical engines.
+Even a perfectly conforming engine would leave the Python comparisons above
+misleading. The broad facade, policy and release tasks also lacked explicit
+checks for the other three reproductions. A closed issue, a registered
+benchmark or a source-only API cannot tell a new user what will run.
+
+The audit added 14 open records without changing the 1,499 existing ones.
+`bd-0hu77` groups five implementation and test pairs and a product campaign
+(`.9` after `.5`). The normal application, channel verification and native
+consumer checks (`.7`, `.8`, `.10`) all require the facade build fix (`.11`).
+`bd-dthvz` covers formatting and failure propagation. `bd-jcpz7` records
+the compilation failure found during remote verification. Five reviews checked
+score denominators and request depth, dependency boundaries, real process
+and cache controls, feasibility on each profile and the exported graph.
+The last pass required no changes. After the remote diagnostics arrived
+the build tasks and their dependencies were checked again.
+`br dep cycles` found zero active cycles
+and reported two archived, closed-only cycles. `br ready` listed 11 starts
+including seven new ones. The broader `bv --robot-triage` view counted 49
+actionable records and ranked `bd-0hu77.11` first. `bv --robot-plan` identified
+`bd-quill-e8-perf-doctrine-x4e4.15.1` as unblocking six tasks. That work can
+proceed independently of correcting quality measurement.
+
+### Order of work
+
+| Order and scope | Change and exit condition |
+|---|---|
+| 0 · P0, public library | `bd-0hu77.11`. Restore exact ID membership checking, the phase import and clean test builds. Execute all visibility and source-window tests. Verify retained source delivery and revocation externally under `.10`. |
+| 0 · P0, one test fixture | `bd-jcpz7`. Use the existing document ID type in `scored_shard`. Execute the overflow, cancellation, source attribution and serialization tests individually and as part of the workspace. |
+| 1 · P1, bounded to the two evaluation tools | `bd-0hu77.1` then `.5`. Validate transport, expected stage and actual application before scoring. Replay the tiny cases with both implementations. Show exactly which invalid runs now fail, which valid rankings are unchanged and which delivered-result scores remain available. |
+| 1 · P1, runtime and clients | `bd-0hu77.2` then `.6`. Resolve one effective skip reason after policy precedence. Carry it through stream framing, daemon cache and direct output. Test actual request processing over a named socket so direct fallback cannot satisfy the check. Keep forced quality, lexical-only and real refinement errors distinct. |
+| 1 · Independent consumer and release work | `bd-0hu77.3` then `.7`, `.4` then `.8`. Build exactly the public recipe as an external app with only normal dependencies. Require joint retrieval and a fresh reopen. Separately match source features, registry manifests, signed assets and host-tested examples. Repair the existing instructions without implying new releases. |
+| 2 · P0, existing multi-component work, start in parallel | Keep authority, exact retrieval and native qualification moving under rows 11–19. Test smallest failing cases first, then persisted dual-backend and at-scale differentials. Keep a mismatch register through restart, refill, Unicode, deletes, filters and ties. Record independent actual host results for native models, signed packages and the portable compile guard. |
+| 3 · Evidence and release decisions | After the corresponding reporting checks pass, repeat the judged comparisons. Run the product latency and watch campaign independently of the lexical gauntlet. Resolve formatting under `bd-dthvz` and run the unchanged quality gate and shipping probes on the exact candidate. Keep missing platforms or unavailable models explicit. |
+
+### What would establish one coherent search result?
+
+For each of index, append, watch, delete, compact, repair and model
+migration, start from a known generation G and attempt G+1. Bind the
+authority digest, catalog document identities, lexical revision, vector
+producers, coverage, ANN provenance and policy to one retained read.
+Inject cancellation before sealing, between seal and selection, and after
+selection before acknowledgement. Kill and restart at those boundaries.
+Check what a fresh process selects and what a retained reader may still
+serve. Retry the same operation after losing its acknowledgement. Require
+one logical application and a typed resolution of any uncertain outcome.
+Test unavailable or lagging external floors separately from cooperative
+local stores. Neither profile can stand in for the other.
+
+Hold the old reader across retention, then release it and verify reclamation
+against current, previous and recovery roots.
+
+Separately, for the explicit [native visibility API](https://github.com/Dicklesworthstone/frankensearch/blob/bd7ba778df9fe1a1fd8fb19066d7ab6ba0d6a2cc/docs/native-visibility-scopes.md),
+exercise publication while a host changes its rights revision. Revoke between
+Initial and Refined, between retrieval and fetch and before delivering a
+second UTF-8 window. Require no further page or fallback on stale or
+unavailable rights. Check complete, partial, empty and all-visible scopes.
+Change hidden documents while holding readable source, vectors and topology
+fixed. Check exact results and explanations against a readable-only corpus,
+including lexical statistics. Log only opaque IDs, decisions and counts.
+The host owns any copies it already received. Ordinary filters, CLI and
+daemon replay do not expose this authorization contract.
+
+### When can a ranking or speed claim be made?
+
+1. Freeze query IDs, judgments, corpus revision, producer hashes, build
+   profiles, timeouts, stage expectations and cutoffs before each run.
+   For each arm and all N requests, require the mutually exclusive counts for
+   valid Refined (including empty), intentional Initial only, failed
+   refinement, and invalid or unanswered requests to sum to N. Keep reranker
+   application as a separate count. Record an explicit reason for each miss.
+2. For strict stage comparisons require every expected observation on both
+   sides. For service quality report the score of the final page actually
+   delivered to each query, assigning zero to no answer, divided in aggregate
+   by N. Publish coverage and error rates alongside it. For a missing
+   bounded score in [0,1], report the sensitivity interval
+   `[observed_sum/N, (observed_sum + missing)/N]`. Subtract opposite endpoints
+   to bound possible differences between arms. This bound only describes
+   missing observations. It cannot supply a significance test.
+3. Re-run the 253 frozen code judgments on their intended revision and the
+   three BEIR test splits against separately built prefix and windowed
+   indexes. All 253 IDs and query strings are distinct. The 605 relevance
+   pairs reference 164 unique paths, all tracked at both `be75d713` and
+   `bd7ba778`. That checks paths only. These labels come from files touched
+   by historical fixes and may omit other relevant results. The harness
+   selects 582 Rust paths at `be75d713`, while the README describes 579
+   files. Retain a materialized file list and actual indexing dispositions
+   before calling a new corpus identical.
+   Include repeated identical arms, default and explicitly extended
+   deadlines and live lexical and hybrid controls. Pair by query ID. Declare
+   metrics, margins, minimum sample sizes and multiple-comparison policy in
+   advance. For example, `bd-yen0x` reports a historical Refined-minus-lexical
+   nDCG@10 difference of −0.010 with interval [−0.045, +0.025]. It supports
+   the narrower statement that the comparison did not detect a difference.
+   An interval crossing zero alone cannot establish equivalence.
+   Retain the original receipts even if a new result reverses the conclusion.
+4. Measure complete-generation cold and warm paths, ingestion, watch-to-hit,
+   index size, peak memory, time to Initial, time to final and failure rates.
+   Keep the existing calibrated A/A noise bounds, required sample counts,
+   frozen QG thresholds and hardware classes for Quill. Require the pinned
+   Tantivy incumbent in the same invocation with matched durability, lifecycle
+   and resources. Publish losses and blocked cells. A faster self-comparison
+   is maintenance. A bounded correctness witness cannot activate a speed gate.
+
+### Validation at the audited revision
+
+**The Quill-enabled facade failed to compile.** The remote command
+`cargo test --locked -p frankensearch --features quill --test integration --no-run`
+failed while compiling `frankensearch` as a library, before building the
+integration test. The compiler reported one error.
+[Visibility membership](https://github.com/Dicklesworthstone/frankensearch/blob/bd7ba778df9fe1a1fd8fb19066d7ab6ba0d6a2cc/frankensearch/src/native_ann/builder/visibility.rs#L267-L279)
+queries a `BTreeSet<String>` with a `&CompactString` (E0277). This line is
+in the public library, enabled by `quill`, including through `lexical` and
+`hybrid`. It first appears in `f2ccb5b5` after the signed binary tag.
+Borrow the existing document ID as `&str` and preserve the eligibility
+check.
+
+`cargo test --locked -p frankensearch --lib --features quill visibility_`
+exited 101 with the same error and six further diagnostics before any tests
+ran. [visibility_tests.rs](https://github.com/Dicklesworthstone/frankensearch/blob/bd7ba778df9fe1a1fd8fb19066d7ab6ba0d6a2cc/frankensearch/src/native_ann/generation/visibility_tests.rs#L325-L341)
+lacks the `NativeSearchPhase` import (one E0425 and five E0433 diagnostics).
+Two unused-import warnings also need checking under the strict lint gate.
+
+**The fusion library test target failed compilation.** On a remote worker,
+`cargo test --locked -p frankensearch-core -p frankensearch-index -p frankensearch-fusion -p frankensearch-quill --lib --quiet`
+produced E0308 at [federated.rs:3210](https://github.com/Dicklesworthstone/frankensearch/blob/bd7ba778df9fe1a1fd8fb19066d7ab6ba0d6a2cc/crates/frankensearch-fusion/src/federated.rs#L3210)
+before the wrapper exited 137 at its 30-minute deadline. In the test helper
+`scored_shard`, `doc_id.to_owned()` produces a String. The field expects
+[DocId](https://github.com/Dicklesworthstone/frankensearch/blob/bd7ba778df9fe1a1fd8fb19066d7ab6ba0d6a2cc/crates/frankensearch-core/src/types.rs#L17), an alias for
+CompactString. The neighboring fixtures already use `doc_id.into()`.
+Commit `e5d57aa9` introduced this line. The release tag `8bb81d0c` contains
+the same line and type alias. These findings concern test compilation.
+The four-crate command supplied no passing test count.
+
+The separate three-crate run completed remotely with exit zero using
+`cargo test --locked -p frankensearch-core -p frankensearch-index -p frankensearch-quill --lib`.
+Totals below use the top-level summaries only. Subprocess helpers do not
+count a second time.
+
+| Library | Passed | Failed | Ignored |
+|---|---:|---:|---:|
+| Core | 1,258 | 0 | 1 |
+| Index | 1,053 | 0 | 15 |
+| Quill | 977 | 0 | 4 |
+| Total | 3,288 | 0 | 20 |
+
+The ignored cases include a subprocess helper, physical filesystem tests,
+measurement probes and a million-ID scale test. The result covers neither
+the full differential corpus nor cross-platform behavior.
+
+The signed executable quickstart, direct installer contract, 28 installer
+release tests and 23 installer proxy tests passed. Feature matrix validation
+accepted 12 lane definitions. That checks the manifest only. The CLI has
+real dispatch paths in `crates/frankensearch-fsfs/src/runtime.rs`. A structural
+scan of the crate source roots found no `todo!()` or `unimplemented!()`
+macros. Neither observation substitutes for exercising a specific command.
+
+**Full release gate unverified.** Two remote attempts to launch the stock
+quality gate failed worker admission for disk or CPU capacity. With just
+`fmt,installer` selected locally, the remote-only Cargo shim refused the
+gate's bypass environment. The installer contract passed when run directly.
+Repeated `cargo fmt --check` printed 16 diffs yet returned zero on this host.
+Direct pinned `rustfmt --edition 2024 --check` returned one on the five
+affected files (repair_trailer.rs, authority_diagnostics_tests.rs,
+in_memory.rs, mrl.rs and two_tier.rs). No formatting, source, thresholds
+or reference outputs were changed by this audit. UBS has no scanner for
+the changed Markdown and JSONL. Validation of these changes used Git diff
+checks, JSON parsing, record comparison and the dependency tools.
+
+## Historical release continuation — November 24, 2026
 
 The latest combined source `ebae5455e9ea2fe48920e5bf789c4622cd7d4d34`
 passes all eighteen stock quality-gate labels, terminal 0, no skip allowances,
