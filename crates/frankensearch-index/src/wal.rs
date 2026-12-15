@@ -933,15 +933,26 @@ fn open_legacy_wal(path: &Path) -> SearchResult<Option<(fs::File, LegacyWalHeade
 pub(crate) fn quarantine_seed_collision(
     path: &Path,
     seed: &crate::VectorMetadata,
-    successor: u8,
+    successor: &crate::VectorMetadata,
 ) -> SearchResult<()> {
+    // An empty rebuild or a change of vector space is not a bootstrap.
+    // The caller still checks every surviving WAL before installation.
+    if seed.record_count != 0
+        || successor.record_count == 0
+        || successor.dimension != seed.dimension
+        || successor.quantization != seed.quantization
+        || successor.embedder_id != seed.embedder_id
+        || (!seed.embedder_revision.is_empty()
+            && successor.embedder_revision != seed.embedder_revision)
+    {
+        return Ok(());
+    }
     let Some((file, header)) = open_legacy_wal(path)? else {
         return Ok(());
     };
-    if seed.record_count != 0
-        || !header.reserved_zero
+    if !header.reserved_zero
         || !generation_is_stale(seed.compaction_gen, header.generation)
-        || generation_is_stale(successor, header.generation)
+        || generation_is_stale(successor.compaction_gen, header.generation)
     {
         return Ok(());
     }
@@ -2721,6 +2732,39 @@ mod tests {
             Err(SearchError::IndexCorrupted { .. })
         ));
         assert_eq!(fs::read(&path).unwrap(), header);
+    }
+
+    #[test]
+    fn standalone_installation_cannot_claim_tier_bootstrap_by_stamping_a_nonce() {
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().join("index.fsvi");
+        let staged = directory.path().join("new.fsvi");
+        crate::VectorIndex::create(&main, "model", 2)
+            .unwrap()
+            .with_generation(1)
+            .finish()
+            .unwrap();
+        let mut candidate = crate::VectorIndex::create(&staged, "model", 2)
+            .unwrap()
+            .with_generation(2)
+            .with_publication_nonce(1);
+        candidate.write_record("new", &[1.0, 0.0]).unwrap();
+        candidate.finish().unwrap();
+        let wal = wal_path_for(&main);
+        append_wal_batch(
+            &wal,
+            &[make_entry("preserve", 1.0, 2)],
+            2,
+            Quantization::F16,
+            3,
+            false,
+        )
+        .unwrap();
+        let snapshot = || [&main, &staged, &wal].map(|path| fs::read(path).unwrap());
+        let before = snapshot();
+        let error = crate::VectorIndex::install_replacement(&main, &staged).unwrap_err();
+        assert!(error.to_string().contains("would become active"));
+        assert_eq!(snapshot(), before);
     }
 
     #[test]

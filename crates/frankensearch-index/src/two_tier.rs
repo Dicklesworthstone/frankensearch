@@ -3286,7 +3286,7 @@ impl TwoTierIndexBuilder {
         }
 
         // Build each tier at a staging path and route through
-        // install_replacement with a carried-forward generation: publishing
+        // install_staged_main with a carried-forward generation: publishing
         // over a live directory with a plain in-place build left the
         // destination's WAL sidecar adoptable by the fresh generation
         // (bd-zhjv8 finding 1 — acknowledged appends from the superseded
@@ -3301,7 +3301,7 @@ impl TwoTierIndexBuilder {
         // revision). Each tier is written at a sibling staging path and
         // installed over the canonical name through `StagedTier::install`, which
         // carries the successor compaction generation and the shared
-        // publication nonce so `install_replacement`'s generation authority
+        // publication nonce so the generation change at the rename
         // atomically invalidates any surviving destination sidecar
         // (bd-zhjv8, bd-miio8; supersedes the r3 retire-before-publish
         // ordering — see `stage_tier`).
@@ -3443,7 +3443,7 @@ struct StagedTier {
 
 impl StagedTier {
     fn install(self) -> SearchResult<()> {
-        VectorIndex::install_replacement(&self.canonical_path, &self.staging_path).map(drop)
+        VectorIndex::install_staged_main(&self.canonical_path, &self.staging_path, true).map(drop)
     }
 }
 
@@ -3455,12 +3455,14 @@ impl StagedTier {
 /// 1. Reserve a unique sibling staging file and retain its cleanup ownership.
 /// 2. FULLY write the replacement there, never at the canonical name, carrying
 ///    `next_generation(destination)` and the caller's publication nonce.
-/// 3. After all tiers are prepared, [`VectorIndex::install_replacement`] validates
+/// 3. After all tiers are prepared, [`StagedTier::install`] validates
 ///    and atomically renames it over the canonical main. The generation
 ///    byte is the authority: the rename installs the new data AND
 ///    invalidates any surviving destination WAL (whose records bind to the
 ///    superseded generation), so sidecar retirement happens safely AFTER
-///    publication.
+///    publication. When populating a compatible empty seed, a foreign WAL
+///    that is already stale but would become live after the rename is
+///    preserved under a quarantine name first. A live WAL never qualifies.
 ///
 /// This deliberately supersedes the bd-9xuj C4-write r3
 /// retire-before-publish ordering (`write_tier_with_durable_wal_retirement`,

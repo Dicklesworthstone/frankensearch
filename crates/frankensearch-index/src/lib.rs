@@ -2742,6 +2742,17 @@ impl VectorIndex {
     /// An error syncing or cleaning up after publication can leave the new
     /// generation selected.
     pub fn install_replacement(path: &Path, replacement_path: &Path) -> SearchResult<Self> {
+        Self::install_staged_main(path, replacement_path, false)
+    }
+
+    // Only the tier builder can recover an empty seed under the incumbent
+    // locks. A standalone installation must preserve both
+    // inputs on a WAL collision, even if it carries a publication nonce.
+    fn install_staged_main(
+        path: &Path,
+        replacement_path: &Path,
+        tier_publication: bool,
+    ) -> SearchResult<Self> {
         let base = if path.is_relative() || replacement_path.is_relative() {
             std::env::current_dir()?
         } else {
@@ -2793,8 +2804,8 @@ impl VectorIndex {
                      atomically invalidates any surviving destination WAL"
                 )));
             }
-            if destination.record_count == 0 {
-                wal::quarantine_seed_collision(&wal_path, &destination, replacement_gen)?;
+            if tier_publication && destination.record_count == 0 {
+                wal::quarantine_seed_collision(&wal_path, &destination, &replacement.metadata)?;
             }
             wal::check_replacement_wal(&wal_path, &replacement.metadata)?;
         } else {
