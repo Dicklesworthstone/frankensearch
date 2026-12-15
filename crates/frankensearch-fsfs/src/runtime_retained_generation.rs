@@ -978,7 +978,7 @@ impl FsfsRuntime {
         root: &Path,
         target_root: &Path,
         source_policy: IndexSourcePolicy,
-        on_candidate: impl FnMut(IndexCandidate),
+        mut on_candidate: impl FnMut(IndexCandidate),
     ) -> SearchResult<()> {
         // Creating `generations` takes over routing from the legacy index. Run
         // normal discovery under the root's writer lease before that boundary.
@@ -993,7 +993,10 @@ impl FsfsRuntime {
             target_root,
             root,
             source_policy,
-            on_candidate,
+            |candidate| {
+                on_candidate(candidate);
+                Ok(())
+            },
         ))
         .await?;
         source.check()?;

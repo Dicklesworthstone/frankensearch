@@ -1059,6 +1059,16 @@ const SECRET_TOKEN_SHAPES: &[SecretTokenShape] = &[
 
 const REDACTED: &str = "[REDACTED]";
 
+pub(crate) fn private_key_start(text: &str) -> Option<usize> {
+    text.match_indices("-----BEGIN ").find_map(|(start, _)| {
+        let header = &text.as_bytes()[start..];
+        header[..header.len().min(48)]
+            .windows(b"PRIVATE KEY".len())
+            .any(|part| part == b"PRIVATE KEY")
+            .then_some(start)
+    })
+}
+
 /// Mask credential tokens and private-key material in displayed text.
 ///
 /// Search snippets reach users and agents, and the scope-privacy contract
@@ -1095,13 +1105,8 @@ pub fn mask_secret_tokens(text: &str) -> Cow<'_, str> {
             }
         }
     }
-    for (start, _) in text.match_indices("-----BEGIN ") {
-        let header = text.get(start..).unwrap_or_default();
-        let header_line = header.get(..header.len().min(48)).unwrap_or(header);
-        if header_line.contains("PRIVATE KEY") {
-            spans.push((start, text.len()));
-            break;
-        }
+    if let Some(start) = private_key_start(text) {
+        spans.push((start, text.len()));
     }
     if spans.is_empty() {
         return Cow::Borrowed(text);

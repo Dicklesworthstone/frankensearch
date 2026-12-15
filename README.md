@@ -364,6 +364,12 @@ fsfs index ./my-project
 fsfs search "how does retry backoff work" --limit 5
 ```
 
+With a checkout build, run `fsfs index ./my-project --privacy-preflight --format json`
+to review the scope before writing an index. This works without models. It reports
+counts by decision and reason without printing paths or text. Review skipped and
+deferred files and set exclusions before indexing. The [privacy scan](docs/fsfs-corpus-privacy-preflight.md)
+is advisory and does not change what a later indexing command will read.
+
 Plain `fsfs index <path>` is a one-shot operation: it seals the generation and
 exits. Use `fsfs watch <path>` or `fsfs index <path> --watch` only when you
 explicitly want a long-running incremental watcher. A new index uses the

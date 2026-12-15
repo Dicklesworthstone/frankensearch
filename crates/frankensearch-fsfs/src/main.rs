@@ -146,7 +146,22 @@ fn main() {
     let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let mut error_context = ProcessErrorContext::from_args(&args, stdout_is_tty);
 
-    if let Err(error) = run(args, &mut error_context) {
+    // A parser/configuration failure can contain a literal path, pattern
+    // or source line. Do not echo any of those in preflight diagnostics.
+    let preflight = args.iter().any(|arg| arg == "--privacy-preflight");
+    if let Err(mut error) = run(args, &mut error_context) {
+        if preflight {
+            error_context.query.clear();
+            error_context.command = "index".into();
+            error_context.stream = false;
+            error_context.search_recovery = None;
+            error = SearchError::InvalidConfig {
+                field: "index.privacy_preflight".into(),
+                value: String::new(),
+                reason: "privacy preflight failed. Check flags, discovery rules and read access."
+                    .into(),
+            };
+        }
         let mut stdout = std::io::stdout().lock();
         let mut stderr = std::io::stderr().lock();
         let code = report_process_error(
@@ -246,7 +261,10 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
     // Initialize tracing subscriber before anything else that emits events.
     // CLI flags are already parsed, so we can derive verbosity.
     let verbosity = Verbosity::from_flags(cli_input.verbose, cli_input.quiet);
-    init_subscriber(verbosity, cli_input.no_color);
+    let preflight = cli_input.privacy_preflight;
+    if !preflight {
+        init_subscriber(verbosity, cli_input.no_color);
+    }
 
     let home_dir =
         frankensearch_core::platform_dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
@@ -290,7 +308,7 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
     // Keep rejected overrides visible at the command that requested them,
     // including profile limits on background indexing (bd-k7x34), and
     // settings whose value changes nothing (bd-tu4yb).
-    if !cli_input.quiet {
+    if !cli_input.quiet && !preflight {
         for warning in loaded.warnings.iter().filter(|warning| {
             warning.reason_code == "override.rejected.locked_field"
                 || warning.reason_code == frankensearch_fsfs::config::CONFIG_NO_EFFECT_WARNING_CODE
@@ -465,6 +483,7 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
         });
 
     if !updates_disabled
+        && !preflight
         && !cli_quiet
         && command != CliCommand::Update
         && !authority_startup_io_suppressed

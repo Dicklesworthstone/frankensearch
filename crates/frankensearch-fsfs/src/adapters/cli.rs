@@ -305,6 +305,8 @@ pub struct CliInput {
     pub watch: bool,
     /// Whether `--full` was requested (for index command).
     pub full_reindex: bool,
+    /// Report aggregate privacy decisions before any index or model is opened.
+    pub privacy_preflight: bool,
     /// Complete durable quality work from one selected retained generation.
     pub complete_quality: bool,
     /// Add a fast tier to one selected native quality-only authority.
@@ -852,6 +854,30 @@ impl CliInput {
                 field: "cli.authority_repair".into(),
                 value: primary.unwrap_or_default().into(),
                 reason: reason.into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_privacy_preflight(&self) -> SearchResult<()> {
+        if self.privacy_preflight
+            && (self.command != CliCommand::Index
+                || self.watch
+                || self.overrides.allow_background_indexing == Some(true)
+                || self.full_reindex
+                || self.complete_quality
+                || self.complete_fast
+                || self.migrate_model
+                || self.authority_selection_requested()
+                || self.retained_selection_requested()
+                || self.recover_source.is_some()
+                || self.acquire_models
+                || self.daemon)
+        {
+            return Err(SearchError::InvalidConfig {
+                field: "cli.privacy_preflight".into(),
+                value: "--privacy-preflight".into(),
+                reason: "use index --privacy-preflight without watch, rebuild, recovery or generation selection".into(),
             });
         }
         Ok(())
@@ -1462,6 +1488,10 @@ where
             }
             "--force" | "--full" => {
                 input.full_reindex = true;
+                idx += 1;
+            }
+            "--privacy-preflight" => {
+                input.privacy_preflight = true;
                 idx += 1;
             }
             "--complete-quality" => {
@@ -2117,6 +2147,17 @@ where
         .transpose()?;
     normalize_stream_settings(&mut input)?;
     apply_daemon_settings(&mut input, daemon_preference);
+    // Never let a missing option value swallow the dry-run flag and start a write.
+    if command == CliCommand::Index
+        && !input.privacy_preflight
+        && tokens.iter().any(|token| token == "--privacy-preflight")
+    {
+        return Err(SearchError::InvalidConfig {
+            field: "cli.privacy_preflight".into(),
+            value: "--privacy-preflight".into(),
+            reason: "expected --privacy-preflight as a standalone flag".into(),
+        });
+    }
     validate_required_args(&input)?;
     if daemon_preference == Some(false) && input.daemon_socket.is_some() {
         return Err(SearchError::InvalidConfig {
@@ -2161,6 +2202,7 @@ fn apply_daemon_settings(input: &mut CliInput, daemon_preference: Option<bool>) 
 }
 
 fn validate_required_args(input: &CliInput) -> SearchResult<()> {
+    input.validate_privacy_preflight()?;
     input.validate_authority_selection()?;
     input.validate_quality_only()?;
     input.validate_retained_selection()?;
@@ -2526,6 +2568,7 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--output"
                 | "--force"
                 | "--full"
+                | "--privacy-preflight"
                 | "--complete-quality"
                 | "--complete-fast"
                 | "--authority-check-models"

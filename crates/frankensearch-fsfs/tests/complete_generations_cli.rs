@@ -291,6 +291,131 @@ fn json_output(output: &Output, success: bool) -> Value {
 }
 
 #[test]
+fn privacy_preflight_reports_only_aggregate_decisions_and_never_initializes_storage() {
+    let fixture = Fixture::new();
+    let empty = fixture.source.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let scan = || {
+        let mut command = fixture.lexical_discovery_command("index");
+        command.arg("--privacy-preflight");
+        let output = execute(&mut command);
+        for stream in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            for forbidden in [
+                "alpha.md",
+                "quokka_private_marker",
+                "PRIVATE KEY",
+                "contact@example.org",
+                "IOSFODNN7EXAMPLE",
+            ] {
+                assert!(!text.contains(forbidden), "leaked {forbidden}");
+            }
+            assert!(!text.contains(fixture.source.to_str().unwrap()));
+        }
+        assert!(!fixture.store.exists());
+        let result = json_output(&output, true);
+        assert_eq!(result["data"]["dry_run"], true);
+        assert_eq!(result["data"]["summary"]["raw_content_present"], false);
+        result["data"].clone()
+    };
+    let baseline = scan();
+    assert_eq!(baseline["summary"]["included"], 1);
+    assert_eq!(baseline["summary"]["skipped"], 0);
+    assert_eq!(baseline["summary"]["deferred"], 0);
+    assert_eq!(baseline, scan());
+    fs::write(fixture.source.join("new.md"), "ordinary project notes").unwrap();
+    assert_eq!(scan()["summary"]["included"], 2);
+    fs::write(
+        fixture.source.join("quokka_private_marker.md"),
+        "-----BEGIN PRIVATE KEY-----\nquokka_private_marker",
+    )
+    .unwrap();
+    fs::write(fixture.source.join("contact.md"), "contact@example.org").unwrap();
+    fs::write(fixture.source.join("bundle.generated.rs"), "generated").unwrap();
+    fs::write(
+        fixture.source.join("sample.md"),
+        concat!("AKIA", "IOSFODNN7EXAMPLE"),
+    )
+    .unwrap();
+    let changed = scan();
+    assert_eq!(changed["summary"]["included"], 2);
+    assert_eq!(changed["summary"]["skipped"], 3);
+    assert_eq!(changed["summary"]["deferred"], 1);
+    for reason in [
+        "privacy.secret.private_key",
+        "privacy.secret.token",
+        "privacy.personal_data.detected",
+    ] {
+        assert_eq!(changed["decisions"][reason]["count"], 1, "{changed}");
+        assert_eq!(changed["decisions"][reason]["decision"], "skip");
+    }
+    assert_eq!(
+        changed["decisions"]["privacy.artifact.generated"]["decision"],
+        "defer"
+    );
+    assert_eq!(changed, scan());
+    let sparse = fs::File::create(fixture.source.join("oversized.md")).unwrap();
+    sparse.set_len(10 * 1024 * 1024 + 1).unwrap();
+    let deferred = scan();
+    assert_eq!(deferred["summary"]["deferred"], 2);
+    assert_eq!(
+        deferred["decisions"]["privacy.artifact.oversized_binary"]["count"],
+        1
+    );
+    let mut empty_fixture = Fixture::new();
+    empty_fixture.source = empty;
+    let mut command = empty_fixture.lexical_discovery_command("index");
+    let empty_result = json_output(&execute(command.arg("--privacy-preflight")), true);
+    assert_eq!(empty_result["data"]["summary"]["included"], 0);
+    assert_eq!(empty_result["data"]["decisions"], serde_json::json!({}));
+    assert!(!empty_fixture.store.exists());
+}
+
+#[test]
+fn privacy_preflight_leaves_existing_generation_and_alias_untouched() {
+    let mut fixture = Fixture::new();
+    let mut index = fixture.lexical_discovery_command("index");
+    json_output(&execute(&mut index), true);
+    let before = generation_files(&fixture.store);
+    assert!(!before.is_empty());
+    let alias = fixture.source.join("existing-index");
+    std::os::unix::fs::symlink(&fixture.store, &alias).unwrap();
+    let store = std::mem::replace(&mut fixture.store, alias);
+    let mut scan = fixture.lexical_discovery_command("index");
+    let report = json_output(&execute(scan.arg("--privacy-preflight")), true);
+    assert_eq!(report["data"]["summary"]["included"], 1);
+    assert_eq!(fs::read_link(&fixture.store).unwrap(), store);
+    assert_eq!(generation_files(&store), before);
+}
+
+#[test]
+fn privacy_preflight_prunes_before_read_and_rejects_invalid_overrides() {
+    let fixture = Fixture::for_source_permissions();
+    let (private, _) = add_permission_source(&fixture, true);
+    let blocked = UnreadableSource::new(private);
+    let mut command = fixture.lexical_discovery_command("index");
+    command.arg("--privacy-preflight");
+    let failed = execute(&mut command);
+    json_output(&failed, false);
+    assert!(!String::from_utf8_lossy(&failed.stdout).contains("restricted"));
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("restricted"));
+    let report = json_output(&execute(command.args(["--exclude", "restricted"])), true);
+    assert_eq!(report["data"]["summary"]["included"], 1);
+    assert_eq!(report["data"]["summary"]["skipped"], 0);
+    blocked.restore();
+    for flags in [
+        &["--privacy-preflight", "--full"][..],
+        &["--privacy-preflight", "--watch"],
+        &["--privacy-preflight", "--exclude", ","],
+        &["--exclude", "--privacy-preflight"],
+    ] {
+        let mut invalid = fixture.lexical_discovery_command("index");
+        assert!(!execute(invalid.args(flags)).status.success());
+        assert!(!fixture.store.exists());
+    }
+}
+
+#[test]
 fn named_socket_refusal_keeps_search_off_the_direct_route() {
     for (layout, field) in [
         ("0", "cli.daemon_socket"),

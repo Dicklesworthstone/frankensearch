@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -193,6 +193,100 @@ pub struct CorpusPrivacyPreflightReport {
     pub destructive_cleanup_allowed: bool,
     pub decisions: Vec<CorpusPreflightFileDecision>,
     pub summary: CorpusPreflightSummary,
+}
+
+/// An aggregate scan can represent an empty corpus and ordinary, unflagged
+/// files. It never manufactures file evidence, paths or content fingerprints.
+#[derive(Debug, Serialize)]
+pub(crate) struct CorpusPrivacyScan {
+    kind: &'static str,
+    v: u32,
+    dry_run: bool,
+    redaction_profile: String,
+    pub(crate) summary: CorpusPreflightSummary,
+    pub(crate) decisions: BTreeMap<String, DecisionCount>,
+    #[serde(skip)]
+    rules: Vec<CorpusPreflightRule>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DecisionCount {
+    pub(crate) decision: CorpusPreflightDecision,
+    pub(crate) count: u32,
+}
+
+impl CorpusPrivacyScan {
+    pub(crate) fn new() -> Self {
+        let contract = corpus_privacy_preflight_contract_definition();
+        Self {
+            kind: "fsfs_corpus_privacy_scan",
+            v: contract.v,
+            dry_run: true,
+            redaction_profile: contract.redaction_profile,
+            summary: CorpusPreflightSummary {
+                included: 0,
+                skipped: 0,
+                deferred: 0,
+                overrides_applied: 0,
+                false_positive_suppressions: 0,
+                raw_content_present: false,
+                destructive_cleanup_allowed: false,
+            },
+            decisions: BTreeMap::new(),
+            rules: contract.rule_matrix,
+        }
+    }
+
+    pub(crate) fn signal(&mut self, signal: CorpusPreflightSignal) -> std::io::Result<()> {
+        // Use the default rule. An exception needs explicit approval and
+        // cannot be inferred from e.g. a file being named "fixture".
+        let rule = self
+            .rules
+            .iter()
+            .find(|rule| {
+                rule.signal == signal && rule.default_decision != CorpusPreflightDecision::Include
+            })
+            .ok_or_else(|| std::io::Error::other("missing privacy rule"))?;
+        self.record(rule.default_decision, rule.reason_code.clone(), 1)
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        decision: CorpusPreflightDecision,
+        reason: String,
+        count: usize,
+    ) -> std::io::Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let overflow = || std::io::Error::other("privacy scan count exceeds u32");
+        let count = u32::try_from(count).map_err(|_| overflow())?;
+        let total = match decision {
+            CorpusPreflightDecision::Include => &mut self.summary.included,
+            CorpusPreflightDecision::Skip => &mut self.summary.skipped,
+            CorpusPreflightDecision::Defer => &mut self.summary.deferred,
+        };
+        *total = total.checked_add(count).ok_or_else(overflow)?;
+        let row = self
+            .decisions
+            .entry(reason)
+            .or_insert(DecisionCount { decision, count: 0 });
+        row.count = row.count.checked_add(count).ok_or_else(overflow)?;
+        Ok(())
+    }
+}
+
+/// Flag common email-shaped tokens for review. This is deliberately a
+/// heuristic and does not establish that other text is free of personal data.
+pub(crate) fn contains_email(text: &str) -> bool {
+    text.split_whitespace().any(|word| {
+        word.split_once('@').is_some_and(|(name, domain)| {
+            !name.is_empty()
+                && domain.split_once('.').is_some_and(|(host, tail)| {
+                    !host.is_empty() && tail.starts_with(|c: char| c.is_ascii_alphabetic())
+                })
+        })
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

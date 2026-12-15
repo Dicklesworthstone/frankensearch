@@ -172,6 +172,10 @@ impl FsfsRuntime {
         shutdown: Option<&ShutdownCoordinator>,
         initialize_store: bool,
     ) -> SearchResult<()> {
+        // Discovery must precede even the first generation-store probe.
+        if self.cli_input.privacy_preflight {
+            return Box::pin(self.run_privacy_preflight(cx, shutdown)).await;
+        }
         if self.cli_input.authority_selection_requested() {
             self.cli_input.validate_authority_selection()?;
             if mode != InterfaceMode::Cli {

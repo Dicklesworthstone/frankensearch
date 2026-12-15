@@ -641,6 +641,10 @@ impl DiscoveryConfig {
         }
     }
 
+    pub(crate) const fn max_file_size_bytes(&self) -> u64 {
+        self.max_file_size_mb.saturating_mul(1024 * 1024) as u64
+    }
+
     /// Evaluate a file candidate for inclusion and ingestion class assignment.
     #[must_use]
     #[allow(clippy::too_many_lines)]
@@ -736,7 +740,7 @@ impl DiscoveryConfig {
         }
 
         let filename = lower_filename(candidate.path);
-        let max_bytes = self.max_file_size_mb.saturating_mul(1024 * 1024) as u64;
+        let max_bytes = self.max_file_size_bytes();
         let mut utility_score = 50_i32;
 
         if candidate.byte_len > max_bytes {
@@ -3979,7 +3983,7 @@ fn is_low_value_extension(extension: &str) -> bool {
     matches!(extension, "log" | "tmp" | "bak" | "old" | "map")
 }
 
-fn is_generated_or_minified_filename(filename: &str) -> bool {
+pub(crate) fn is_generated_or_minified_filename(filename: &str) -> bool {
     filename.ends_with(".min.js")
         || filename.ends_with(".bundle.js")
         || filename.ends_with(".generated.rs")

@@ -8566,6 +8566,9 @@ impl FsfsRuntime {
         cx: &Cx,
         shutdown: Option<&ShutdownCoordinator>,
     ) -> SearchResult<()> {
+        if self.cli_input.privacy_preflight {
+            return Box::pin(self.run_privacy_preflight(cx, shutdown)).await;
+        }
         if self.cli_input.authority_selection_requested() {
             let _cancellation_scope =
                 Self::bind_foreground_cli_cancellation(cx, self.cli_input.command, shutdown)?;
@@ -22768,7 +22771,10 @@ impl FsfsRuntime {
             &target_root,
             &index_root,
             source_policy,
-            |candidate| candidates.push(candidate),
+            |candidate| {
+                candidates.push(candidate);
+                Ok(())
+            },
         ))
         .await?;
         source_root.check()?;
@@ -28830,6 +28836,76 @@ impl FsfsRuntime {
         Ok(())
     }
 
+    async fn run_privacy_preflight(
+        &self,
+        cx: &Cx,
+        shutdown: Option<&ShutdownCoordinator>,
+    ) -> SearchResult<()> {
+        self.cli_input.validate_privacy_preflight()?;
+        let _scope = Self::bind_foreground_cli_cancellation(cx, CliCommand::Index, shutdown)?;
+        let scan = Box::pin(self.scan_corpus_privacy(cx)).await?;
+        let mut stdout = std::io::stdout().lock();
+        if self.cli_input.format == OutputFormat::Table {
+            writeln!(
+                stdout,
+                "Privacy preflight (dry run)   include {}   skip {}   defer {}",
+                scan.summary.included, scan.summary.skipped, scan.summary.deferred
+            )?;
+            for (reason, row) in &scan.decisions {
+                writeln!(stdout, "{:>8}  {:?}  {reason}", row.count, row.decision)?;
+            }
+        } else {
+            let format = self.cli_input.format;
+            let meta = meta_for_format("index", format);
+            let envelope = OutputEnvelope::success(scan, meta, iso_timestamp_now());
+            emit_envelope(&envelope, format, &mut stdout)?;
+            if format != OutputFormat::Jsonl {
+                writeln!(stdout)?;
+            }
+        }
+        stdout.flush().map_err(SearchError::Io)
+    }
+
+    async fn scan_corpus_privacy(
+        &self,
+        cx: &Cx,
+    ) -> SearchResult<crate::privacy::CorpusPrivacyScan> {
+        use crate::privacy::{CorpusPreflightDecision, CorpusPrivacyScan};
+
+        let target = self.resolve_target_root()?;
+        let source = IndexSourceRoot::open(&target)?;
+        let requested = self.resolve_index_root(&target)?;
+        // Exclude both spellings of a store alias without opening, migrating
+        // or creating a store. A fresh corpus normally has no store yet.
+        let index = match fs::canonicalize(&requested) {
+            Ok(path) => path,
+            Err(error) if error.kind() == ErrorKind::NotFound => requested.clone(),
+            Err(error) => return Err(error.into()),
+        };
+        let mut discovery = self.clone();
+        discovery.legacy_index_alias = Some(requested);
+        let mut control = IndexRunControl::new(&self.config)?;
+        let mut scan = CorpusPrivacyScan::new();
+        let max_bytes = self.config.discovery.max_file_size_bytes();
+        let stats = discovery
+            .discover_index_candidates(
+                cx,
+                &mut control,
+                &target,
+                &index,
+                IndexSourcePolicy::RequireReadable,
+                |candidate| inspect_privacy_candidate(cx, &candidate, max_bytes, &mut scan),
+            )
+            .await?;
+        source.check()?;
+        scan.record(
+            CorpusPreflightDecision::Skip,
+            "privacy.discovery.excluded".into(),
+            stats.skipped_files,
+        )?;
+        Ok(scan)
+    }
+
     async fn discover_index_candidates(
         &self,
         cx: &Cx,
@@ -28837,7 +28913,7 @@ impl FsfsRuntime {
         target_root: &Path,
         index_root: &Path,
         source_policy: IndexSourcePolicy,
-        mut on_candidate: impl FnMut(IndexCandidate),
+        mut on_candidate: impl FnMut(IndexCandidate) -> SearchResult<()>,
     ) -> SearchResult<IndexDiscoveryStats> {
         self.refuse_foreign_target_root(target_root)?;
         let root_decision = self.config.discovery.evaluate_root(target_root, None);
@@ -28969,11 +29045,13 @@ impl FsfsRuntime {
                 .to_str()
                 .is_none()
             {
-                warn!(
-                    path = %entry_path.display(),
-                    reason_code = REASON_DISCOVERY_FILE_NON_UTF8_PATH,
-                    "fsfs skips a file whose name is not valid UTF-8; rename it to index it"
-                );
+                if !self.cli_input.privacy_preflight {
+                    warn!(
+                        path = %entry_path.display(),
+                        reason_code = REASON_DISCOVERY_FILE_NON_UTF8_PATH,
+                        "fsfs skips a file whose name is not valid UTF-8; rename it to index it"
+                    );
+                }
                 skipped_files = skipped_files.saturating_add(1);
                 reason_codes.insert(REASON_DISCOVERY_FILE_NON_UTF8_PATH.to_owned());
                 continue;
@@ -29017,7 +29095,7 @@ impl FsfsRuntime {
                 follow_symlinks: self.config.discovery.follow_symlinks,
                 observed_stamp,
                 stamp,
-            });
+            })?;
         }
 
         Ok(IndexDiscoveryStats {
@@ -29067,7 +29145,8 @@ impl FsfsRuntime {
     /// An explicit CLI request wins over the configured default, including an
     /// explicit false that keeps `index` as a one-shot operation.
     fn watch_requested(&self, command: CliCommand) -> bool {
-        !self.cli_input.complete_quality
+        !self.cli_input.privacy_preflight
+            && !self.cli_input.complete_quality
             && !self.cli_input.complete_fast
             && !self.cli_input.migrate_model
             && (command == CliCommand::Watch
@@ -31289,6 +31368,7 @@ Native rollback: rollback --authority-receipt CURRENT --authority-target-receipt
                  --authority-allow-damaged-current permits control-manifest-only admission of the current head; the target must still fully admit.
                  --authority-max-image-bytes N bounds the combined current, history and target images. A new recovery receipt is saved before publication.
 Index flags:  --watch --force/--full --roots <a,b> --exclude <glob,glob> --index-dir <dir>
+              --privacy-preflight reports aggregate privacy decisions without writing an index.
               --quality-only builds a standalone quality tier without a fast producer.
               Online interactive table runs can offer the missing quality model before building; offline and machine output never prompt.
               Quality-only indexing and watching require complete generations; search them with --quality-only.
@@ -36105,6 +36185,61 @@ fn classify_file_for_ingest(path: &Path, bytes: &[u8]) -> FileClassificationDeci
     let path_for_contract = path.to_string_lossy();
     FileClassificationContractDefinition::default()
         .classify_bytes(path_for_contract.as_ref(), bytes)
+}
+
+fn inspect_privacy_candidate(
+    cx: &Cx,
+    candidate: &IndexCandidate,
+    max_bytes: u64,
+    scan: &mut crate::privacy::CorpusPrivacyScan,
+) -> SearchResult<()> {
+    use crate::privacy::{CorpusPreflightDecision as Decision, CorpusPreflightSignal as Signal};
+    use crate::redaction::{
+        DataClass, classify_path, is_hard_deny_path, mask_secret_tokens, private_key_start,
+    };
+
+    let path = &candidate.file_path;
+    if is_hard_deny_path(&path.to_string_lossy())
+        || classify_path(&candidate.file_key).contains(&DataClass::PrivateKey)
+    {
+        scan.signal(Signal::SensitivePath)?;
+    } else if path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| {
+            crate::config::is_generated_or_minified_filename(&name.to_ascii_lowercase())
+        })
+    {
+        scan.signal(Signal::GeneratedArtifact)?;
+    } else if candidate.ingestion_class == IngestionClass::MetadataOnly {
+        scan.record(Decision::Defer, "privacy.metadata_only".into(), 1)?;
+    } else if is_pdf_file(path) {
+        // Do not invoke a PDF extractor or pass an uninspected document.
+        scan.record(Decision::Defer, "privacy.pdf.needs_review".into(), 1)?;
+    } else {
+        let bytes = read_index_source(cx, candidate)?;
+        let classification = classify_file_for_ingest(path, &bytes);
+        if candidate.byte_len > max_bytes
+            && classification.detected_type == crate::file_classification::DetectedType::Binary
+        {
+            scan.signal(Signal::OversizedBinary)?;
+        } else if !file_classification_allows_index(&classification) {
+            scan.record(Decision::Skip, "privacy.classification.rejected".into(), 1)?;
+        } else if let Ok(text) = std::str::from_utf8(&bytes) {
+            if private_key_start(text).is_some() {
+                scan.signal(Signal::PrivateKey)?;
+            } else if matches!(mask_secret_tokens(text), std::borrow::Cow::Owned(_)) {
+                scan.signal(Signal::CredentialToken)?;
+            } else if crate::privacy::contains_email(text) {
+                scan.signal(Signal::PersonalData)?;
+            } else {
+                scan.record(Decision::Include, "privacy.no_signal".into(), 1)?;
+            }
+        } else {
+            scan.record(Decision::Defer, "privacy.encoding.needs_review".into(), 1)?;
+        }
+    }
+    Ok(())
 }
 
 fn file_classification_allows_index(decision: &FileClassificationDecision) -> bool {
@@ -42699,7 +42834,10 @@ mod tests {
                 root,
                 &root.join(".frankensearch"),
                 super::IndexSourcePolicy::RequireReadable,
-                |candidate| candidates.push(candidate),
+                |candidate| {
+                    candidates.push(candidate);
+                    Ok(())
+                },
             )
             .await
             .unwrap();
@@ -57236,6 +57374,7 @@ mod tests {
                     super::IndexSourcePolicy::RequireReadable,
                     |_| {
                         seen.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
                     },
                 ));
                 poll_fn(|task| {
