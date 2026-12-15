@@ -117,6 +117,10 @@ name = "basic_search"
 required-features = ["hash"]
 
 [[example]]
+name = "hybrid_search"
+required-features = ["hybrid"]
+
+[[example]]
 name = "streaming_search"
 required-features = ["hash"]
 

@@ -1573,76 +1573,60 @@ intent and contextual relevance matters.
 
 ## Library Integration Quickstart (Rust)
 
-If you want to embed `frankensearch` directly in your Rust app, this is the
-minimum end-to-end flow:
+Run [hybrid_search.rs](frankensearch/examples/hybrid_search.rs) from the
+repository root with the pinned nightly toolchain. The standard installer
+provisions the two models. If needed, install them with the full `fsfs` binary
+first. Set `FRANKENSEARCH_MODEL_DIR` if your cache lives elsewhere.
 
-```rust,no_run
-use std::path::Path;
-use std::sync::Arc;
-
-use frankensearch::{
-    EmbedderStack, IndexBuilder, TwoTierConfig, TwoTierIndex, TwoTierSearcher,
-};
-
-asupersync::test_utils::run_test_with_cx(|cx| async move {
-    // 1) Resolve a verified semantic embedder. HashEmbedder is a control
-    // double, not a semantic engine; automatic detection refuses missing
-    // semantic models instead of substituting a control stack.
-    let stack = EmbedderStack::auto_detect_semantic_with(Some(Path::new("./models")))
-        .expect("production search needs a verified semantic embedder");
-
-    // 2) Build an index from documents
-    IndexBuilder::new("./my_index")
-        .with_embedder_stack(stack)
-        .add_document("doc-1", "Rust ownership and borrowing")
-        .add_document("doc-2", "Structured concurrency with asupersync")
-        .build(&cx)
-        .await
-        .expect("index build should succeed");
-
-    // 3) Open and search with the same semantic family
-    let stack = EmbedderStack::auto_detect_semantic_with(Some(Path::new("./models")))
-        .expect("search must use the same semantic family the index was built with");
-    let index = Arc::new(
-        TwoTierIndex::open(Path::new("./my_index"), TwoTierConfig::default()).unwrap(),
-    );
-    let mut searcher = TwoTierSearcher::new(index, stack.fast_arc(), TwoTierConfig::default());
-    if let Some(quality) = stack.quality_arc() {
-        searcher = searcher.with_quality_embedder(quality);
-    }
-
-    let (results, metrics) = searcher
-        .search_collect(&cx, "ownership rules", 10)
-        .await
-        .expect("search should succeed");
-
-    println!("results={} phase1_ms={:.2}", results.len(), metrics.phase1_total_ms);
-
-    #[cfg(feature = "quill")]
-    {
-        // `open_hybrid` opens every arm of the index directory and attaches
-        // the active lexical reader (blue-green roots resolve to their
-        // active engine dir; foreign or damaged layouts are typed errors).
-        use frankensearch::LexicalRead;
-
-        let parts = frankensearch::open_hybrid(
-            &cx,
-            "./my_index",
-            frankensearch::TwoTierConfig::default(),
-        )
-        .await
-        .expect("open hybrid index");
-        let lexical = parts.lexical.expect("lexical arm attached");
-        let lexical_hits = lexical
-            .search(&cx, "ownership", 10)
-            .await
-            .expect("search lexical arm");
-        assert!(!lexical_hits.is_empty());
-    }
-});
+```bash
+fsfs download-models potion-multilingual-128M
+fsfs download-models all-MiniLM-L6-v2
+cargo run --locked -p frankensearch --features hybrid --example hybrid_search -- ./demo-index
 ```
 
-Notes:
+Use a fresh path for the three-document demo. Run the same command again to
+reopen it. A successful search prints the BM25 and fast vector scores for
+`retry` in **Initial**, then its quality score in **Refined**. The example
+fails if the lexical reader, either model, a phase or a contribution is missing.
+
+For a standalone Rust 2024 app, use the linked file as `src/main.rs` and add
+these normal dependencies to `Cargo.toml`. Run `cargo run -- ./demo-index`
+from the app directory.
+
+```toml
+[dependencies]
+asupersync = { version = "=0.6.2", default-features = false, features = ["proc-macros"] }
+frankensearch = { version = "=0.8.0", features = ["hybrid"] }
+```
+
+The application supplies the runtime and its `Cx`. In 0.8.0, `open_hybrid`
+returns the vector index and an optional active lexical reader. Pass
+`parts.vectors` to `TwoTierSearcher::new`, require `parts.lexical` and attach
+it with `with_lexical`, then call `with_quality_embedder` on the same searcher.
+The application can display each phase as the callback receives it. The
+example collects both to check their order and scores.
+
+```rust,no_run
+use asupersync::{Cx, runtime::RuntimeBuilder};
+use frankensearch::{EmbedderStack, TwoTierConfig, TwoTierSearcher, open_hybrid};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = RuntimeBuilder::current_thread().build()?;
+    runtime.block_on(async {
+        let cx = Cx::current().ok_or("missing runtime context")?;
+        let stack = EmbedderStack::auto_detect_semantic_with(None)?;
+        let config = TwoTierConfig::default();
+        let parts = open_hybrid(&cx, "./demo-index", config.clone()).await?;
+        let searcher = TwoTierSearcher::new(parts.vectors, stack.fast_arc(), config)
+            .with_lexical(parts.lexical.ok_or("missing lexical index")?)
+            .with_quality_embedder(stack.quality_arc().ok_or("missing quality model")?);
+        searcher.search(&cx, "how to recover a dropped connection", 3,
+            |_| None, |phase| println!("{phase:?}")).await?;
+        Ok(())
+    })
+}
+```
+
 - Use `EmbedderStack::auto_detect_semantic_with` (or explicit `model2vec` + `fastembed`). All automatic stack detectors, including `auto_detect` and `auto_detect_with`, require a verified fast semantic model or an explicitly authorized lazy semantic download. Otherwise they return an availability error. Hash controls require an explicit `HashEmbedder` passed to `EmbedderStack::from_parts`; installing a semantic model later still requires rebuilding any hash-written index.
 - Enable `quill` for the native bulk-built lexical index; use `lexical-tantivy` only for the explicit Tantivy oracle/comparator lane during migration.
 - Enable `cass-compat` to interoperate with the external CASS tool's Tantivy
@@ -1651,7 +1635,7 @@ Notes:
   tokenizer. This adapter is opt-in.
 - Use `search_collect_with_text` or full `search(...)` when you need negation filtering (`-term`) and rerank text access.
 - Keep `TwoTierConfig` explicit in code for reproducible behavior across environments.
-- This path is proven with the real models, not doubles: the gate's `facade` stage runs `integration.rs::real_models_two_tier_search_yields_refined_through_the_public_api` (potion fast tier + MiniLM quality tier from the registered cache; INITIAL then REFINED with the quality tier searched). Reproduce locally with `FRANKENSEARCH_REQUIRE_SEMANTIC_E2E=1 cargo test -p frankensearch --features hybrid --test integration -- real_models`.
+- The source tree also provides `HybridIndexParts::into_searcher` for producer validation and automatic attachment. Check `parts.lexical` first if the reader is required. The `facade` gate checks vector and hybrid retrieval with the registered models. Reproduce it with `FRANKENSEARCH_REQUIRE_SEMANTIC_E2E=1 cargo test -p frankensearch --features hybrid --test integration -- real_models`.
 
 ### Direct quality-only async search
 
@@ -1662,7 +1646,9 @@ an async caller can request the quality tier directly:
 # use std::path::Path;
 # use std::sync::Arc;
 # use frankensearch::{EmbedderStack, TwoTierConfig, TwoTierIndex, TwoTierSearcher};
-# asupersync::test_utils::run_test_with_cx(|cx| async move {
+# let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+# runtime.block_on(async {
+#     let cx = asupersync::Cx::current().unwrap();
 #     let stack = EmbedderStack::auto_detect_semantic_with(Some(Path::new("./models"))).unwrap();
 #     let index = Arc::new(TwoTierIndex::open(Path::new("./my_index"), TwoTierConfig::default()).unwrap());
 #     let mut searcher = TwoTierSearcher::new(index, stack.fast_arc(), TwoTierConfig::default());

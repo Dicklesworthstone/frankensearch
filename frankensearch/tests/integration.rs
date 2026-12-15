@@ -2,7 +2,8 @@
 //!
 //! End-to-end tests for the default `hash` feature plus semantic test doubles
 //! for the two-tier path. Hash is an explicit control fixture, not semantic
-//! search. All tests use default features only.
+//! search. The final section also exercises installed models with the
+//! semantic features and checks joint retrieval when Quill is enabled.
 //!
 //! Coverage:
 //! 1. Basic two-tier flow (`IndexBuilder` → `TwoTierSearcher`)
@@ -1089,6 +1090,8 @@ fn real_models_two_tier_search_yields_refined_through_the_public_api() {
     runtime.block_on(async move {
         let cx = Cx::current().expect("runtime installs caller context");
         let dir = temp_dir("real-models-two-tier");
+        #[cfg(feature = "quill")]
+        let hybrid_stack = stack.clone();
         let mut builder = IndexBuilder::new(dir.path()).with_embedder_stack(stack);
         for (id, text) in TEST_CORPUS {
             builder = builder.add_document(*id, *text);
@@ -1148,5 +1151,42 @@ fn real_models_two_tier_search_yields_refined_through_the_public_api() {
             refined_ids.iter().any(|id| id == "doc-003"),
             "the Raft/fault-tolerance document must be in the refined top 5: {refined_ids:?}"
         );
+
+        #[cfg(feature = "quill")]
+        {
+            let parts = frankensearch::open_hybrid(&cx, dir.path(), TwoTierConfig::default())
+                .await
+                .expect("reopen both retrieval arms");
+            assert!(parts.lexical.is_some(), "hybrid build must publish Quill");
+            let hybrid = parts
+                .into_searcher(&cx, &hybrid_stack)
+                .expect("validate producers");
+            let mut phases = Vec::new();
+            let metrics = hybrid
+                .search(
+                    &cx,
+                    "how Raft consensus algorithms ensure fault tolerance",
+                    5,
+                    |_| None,
+                    |phase| phases.push(phase),
+                )
+                .await
+                .expect("hybrid search with registered models");
+            let [
+                SearchPhase::Initial { results: first, .. },
+                SearchPhase::Refined { results: last, .. },
+            ] = phases.as_slice()
+            else {
+                panic!("expected progressive hybrid results, got {phases:?}");
+            };
+            assert!(first.iter().any(|hit| hit.doc_id == "doc-003"
+                && hit.lexical_score.is_some()
+                && hit.fast_score.is_some()));
+            assert!(
+                last.iter()
+                    .any(|hit| hit.doc_id == "doc-003" && hit.quality_score.is_some())
+            );
+            assert!(metrics.phase2_vectors_searched > 0, "{metrics:?}");
+        }
     });
 }

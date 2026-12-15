@@ -29,7 +29,9 @@
 //! use frankensearch::prelude::*;
 //! use frankensearch::{EmbedderStack, IndexBuilder, open_hybrid};
 //!
-//! asupersync::test_utils::run_test_with_cx(|cx| async move {
+//! let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+//! runtime.block_on(async {
+//!     let cx = asupersync::Cx::current().expect("runtime context");
 //!     let stack = EmbedderStack::auto_detect_semantic_with(Some(Path::new("./models")))
 //!         .expect("production search needs a verified semantic embedder");
 //!
