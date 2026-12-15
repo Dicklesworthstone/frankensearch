@@ -3895,11 +3895,12 @@ mod generation_tests {
             let cached_full = cold.payloads;
             assert_eq!(cache.len(), 1);
 
-            for mode in ["fast", "fast_only"] {
+            let mut policy_only = request("full");
+            policy_only["fast_only"] = true.into();
+            for message in [request("fast"), request("fast_only"), policy_only] {
                 let fast_before = fast_calls.load(Ordering::SeqCst);
                 let quality_before = quality_calls.load(Ordering::SeqCst);
-                let frames =
-                    raw_stream_exchange(&cx, &runtime, &mut resources, request(mode)).await;
+                let frames = raw_stream_exchange(&cx, &runtime, &mut resources, message).await;
                 assert_completed_stream(&frames);
                 assert!(fast_calls.load(Ordering::SeqCst) > fast_before);
                 assert_eq!(quality_calls.load(Ordering::SeqCst), quality_before);

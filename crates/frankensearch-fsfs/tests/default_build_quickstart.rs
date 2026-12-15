@@ -606,13 +606,22 @@ mod loader_only {
                 .exists(),
             "CLI must prevent quality generation even with both models installed"
         );
-        for (label, extra_args, env) in [
+        let fast_config = root.join("fast-requested.toml");
+        fs::write(&fast_config, "[search]\nfast_only = true\n").unwrap();
+        for (label, path, extra_args, env) in [
             (
                 "cli",
+                &config,
                 vec!["--fast-only"],
                 vec![("FRANKENSEARCH_FAST_ONLY", "false")],
             ),
-            ("env", vec![], vec![("FRANKENSEARCH_FAST_ONLY", "true")]),
+            (
+                "env",
+                &config,
+                vec![],
+                vec![("FRANKENSEARCH_FAST_ONLY", "true")],
+            ),
+            ("file", &fast_config, vec![], vec![]),
         ] {
             let mut args = vec![
                 "search",
@@ -620,7 +629,7 @@ mod loader_only {
                 "--index-dir",
                 full_index.to_str().unwrap(),
                 "--config",
-                config.to_str().unwrap(),
+                path.to_str().unwrap(),
                 "--no-daemon",
                 "--format",
                 "jsonl",
@@ -645,6 +654,7 @@ mod loader_only {
                 "{label} must skip quality on an existing two-tier index"
             );
             assert_eq!(envelopes[0]["data"]["phase"], "initial");
+            assert_eq!(envelopes[0]["data"]["skip_reason"], "fast_only", "{label}");
             assert!(envelopes[0]["data"].get("zero_signal").is_none());
             assert!(
                 envelopes[0]["data"]["hits"]
@@ -865,7 +875,7 @@ mod loader_only {
         let mut records = matching_records();
         assert_eq!(records.len(), 1, "the real query must persist one answer");
         let (cache_path, cache_bytes, record) = records.pop().unwrap();
-        assert_eq!(record["schema_version"], "fsfs.search.cache.v48");
+        assert_eq!(record["schema_version"], "fsfs.search.cache.v49");
         assert_eq!(record["key"]["fast_model"], "potion-multilingual-128m");
         assert_eq!(record["key"]["pressure_profile"], "performance");
         assert_eq!(record["key"]["degradation_override"], "auto");
@@ -1416,6 +1426,20 @@ mod loader_only {
         assert_eq!(warm["cached"], true, "{warm}");
         assert_eq!(warm["payloads"], cold["payloads"]);
         assert_eq!(warm["policy"], cold["policy"]);
+
+        let full = serde_json::json!({
+            "query": query, "limit": 3, "mode": "full", "fast_only": true,
+        })
+        .to_string();
+        for cached in [false, true] {
+            let reply = request(&full);
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["mode"], "full");
+            assert_eq!(reply["cached"], cached);
+            assert_eq!(reply["payloads"].as_array().unwrap().len(), 1);
+            assert_eq!(reply["payloads"][0]["skip_reason"], "fast_only");
+            assert_eq!(reply["payloads"][0]["hits"], cold["payloads"][0]["hits"]);
+        }
 
         // Resident immutable weights remain an authenticated producer after
         // the install path disappears. A new CLI process has no such proof.
@@ -3100,7 +3124,7 @@ mod loader_only {
                     let mut raw = String::new();
                     socket.read_to_string(&mut raw).unwrap();
                     let response: Value = serde_json::from_str(&raw).unwrap();
-                    assert_eq!(response["schema_version"], "fsfs.search.serve.v45");
+                    assert_eq!(response["schema_version"], "fsfs.search.serve.v46");
                     assert_eq!(response["policy"]["pressure_profile"], "performance");
                     assert_eq!(response["policy"]["degradation_override"], "auto");
                     use frankensearch_embed::model_manifest::ModelArtifactManifestV1;

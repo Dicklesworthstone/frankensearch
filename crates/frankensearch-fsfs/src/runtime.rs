@@ -569,7 +569,8 @@ const FSFS_TUI_INTERACTIVE_RESULT_LIMIT: usize = 500;
 // v46: quality-only evidence retains the raw similarity supplied to RRF.
 // v47: retain raw vector scores and per-hit code-navigation priors.
 // v48: quoted path operands and glob/exclusion filters.
-const FSFS_SEARCH_CACHE_SCHEMA_VERSION: &str = "fsfs.search.cache.v48";
+// v49: Full requests can be fast-only by policy. Name that on Initial.
+const FSFS_SEARCH_CACHE_SCHEMA_VERSION: &str = "fsfs.search.cache.v49";
 const FSFS_SEARCH_CACHE_DIR_NAME: &str = "query_cache";
 // A retained older daemon must not attest results from the previous ranking
 // policy even when its generation and configured search options still match.
@@ -614,8 +615,9 @@ const FSFS_SEARCH_CACHE_DIR_NAME: &str = "query_cache";
 // v43 / stream v41: quality-only evidence retains the actual similarity.
 // v44 / stream v42: retain raw vector scores and per-hit code-navigation priors.
 // v45 / stream v43: apply the complete path filter before ranking.
-const FSFS_SEARCH_SERVE_SCHEMA_VERSION: &str = "fsfs.search.serve.v45";
-const FSFS_SEARCH_SERVE_STREAM_VERSION: &str = "fsfs.search.serve.stream.v43";
+// v46 / stream v44: attest the effective fast-only reason.
+const FSFS_SEARCH_SERVE_SCHEMA_VERSION: &str = "fsfs.search.serve.v46";
+const FSFS_SEARCH_SERVE_STREAM_VERSION: &str = "fsfs.search.serve.stream.v44";
 const FSFS_SEARCH_SERVE_ERROR_MESSAGE_MAX_CHARS: usize = 512;
 #[cfg(unix)]
 const FSFS_DAEMON_SOCKET_HASH_PREFIX_LEN: usize = 16;
@@ -7621,6 +7623,17 @@ impl FsfsRuntime {
         self.config.search.fast_only || self.quality_work_deferred()
     }
 
+    /// Full requests retain their mode for planning, cache identity and the
+    /// serve echo. Describe the effective policy on Started and Initial only.
+    const fn search_output_mode(&self, mode: SearchExecutionMode) -> SearchExecutionMode {
+        match mode {
+            SearchExecutionMode::Full if self.quality_disabled_by_policy() => {
+                SearchExecutionMode::FastOnly
+            }
+            _ => mode,
+        }
+    }
+
     const fn reranking_enabled_by_policy(&self) -> bool {
         self.config.search.rerank && !self.quality_work_deferred()
     }
@@ -12276,6 +12289,7 @@ impl FsfsRuntime {
         stream_id: &str,
         mode: SearchExecutionMode,
     ) -> StreamStartedEvent {
+        let mode = self.search_output_mode(mode);
         let mut event =
             StreamStartedEvent::new(stream_id, query, self.cli_input.format.to_string());
         if matches!(mode, SearchExecutionMode::LexicalOnly) {
@@ -16333,7 +16347,7 @@ impl FsfsRuntime {
                     SearchPayload::new(String::new(), SearchOutputPhase::Initial, 0, Vec::new()),
                     index_freshness,
                     resources,
-                    mode,
+                    self.search_output_mode(mode),
                 ),
             };
             Self::validate_bound_search_resources(resources, mode)?;
@@ -16999,7 +17013,7 @@ impl FsfsRuntime {
             .with_degradation_advice(resources.degradation_advice.clone()),
             index_freshness,
             resources,
-            mode,
+            self.search_output_mode(mode),
         );
         if parsed_query.has_negations() && parsed_query.is_positive_empty() {
             payload.skip_reason = Some("lexical_complement".to_owned());
@@ -41078,6 +41092,7 @@ mod tests {
             "fsfs.search.serve.v28",
             "fsfs.search.serve.v39",
             "fsfs.search.serve.v40",
+            "fsfs.search.serve.v45",
         ] {
             response.schema_version = old_schema.to_owned();
             assert!(
@@ -41805,6 +41820,73 @@ mod tests {
             assert_eq!(payloads[0].query, r"recover failed network requests\ ");
             assert!(!payloads[0].hits.is_empty());
             assert_eq!(state.query_input.value(), dashboard_query);
+        });
+    }
+
+    #[test]
+    fn fast_only_policy_names_initial_without_changing_full_requests_or_cache_hits() {
+        run_on_runtime_task(|cx| async move {
+            let root = tempfile::tempdir().unwrap();
+            let mut resources = disagreeing_blend_resources(root.path());
+            let mut config = FsfsConfig::default();
+            config.storage.index_dir = root.path().display().to_string();
+            config.search.fast_only = true;
+            let runtime = FsfsRuntime::new(config).with_cli_input(CliInput {
+                index_dir: Some(root.path().to_path_buf()),
+                ..CliInput::default()
+            });
+            let mut cache = std::collections::HashMap::new();
+            let query = "recover failed network requests";
+            let mut initial = None;
+            for (override_policy, cached) in [
+                (None, false),
+                (Some(false), false),
+                (Some(true), true),
+                (Some(false), true),
+            ] {
+                let request = serde_json::from_value(serde_json::json!({
+                    "query": query, "limit": 10, "mode": "full", "fast_only": override_policy,
+                }))
+                .unwrap();
+                let response = runtime
+                    .execute_search_serve_request(&cx, request, &mut resources, &mut cache, true)
+                    .await
+                    .unwrap();
+                let fast_only = override_policy.unwrap_or(true);
+                assert_eq!(response.mode, "full");
+                assert_eq!(response.cached, cached);
+                assert_eq!(response.policy.unwrap().fast_only, fast_only);
+                let phases = response.payloads;
+                assert_eq!(phases.len(), if fast_only { 1 } else { 2 });
+                assert_eq!(phases[0].phase, SearchOutputPhase::Initial);
+                assert_eq!(
+                    phases[0].skip_reason.as_deref(),
+                    fast_only.then_some("fast_only")
+                );
+                assert!(!phases[0].hits.is_empty());
+                assert_eq!(
+                    initial.get_or_insert_with(|| phases[0].hits.clone()),
+                    &phases[0].hits
+                );
+                if !fast_only {
+                    assert_eq!(phases[1].phase, SearchOutputPhase::Refined);
+                    assert_eq!(phases[1].skip_reason, None);
+                }
+            }
+            assert_eq!(cache.len(), 2);
+
+            let low_signal = serde_json::from_value(serde_json::json!({
+                "query": "???", "mode": "full",
+            }))
+            .unwrap();
+            let response = runtime
+                .execute_search_serve_request(&cx, low_signal, &mut resources, &mut cache, true)
+                .await
+                .unwrap();
+            assert_eq!(
+                response.payloads[0].skip_reason.as_deref(),
+                Some("query_low_confidence")
+            );
         });
     }
 
@@ -43374,6 +43456,7 @@ mod tests {
         for version in [
             "fsfs.search.serve.stream.v37",
             "fsfs.search.serve.stream.v38",
+            "fsfs.search.serve.stream.v43",
             "fsfs.search.serve.stream.v17",
             "fsfs.search.serve.stream.v16",
             "fsfs.search.serve.stream.v15",
@@ -74332,6 +74415,8 @@ mod tests {
                 "fsfs.search.cache.v45",
                 // Could replay results without their vector scores or ranking priors.
                 "fsfs.search.cache.v46",
+                // A Full request subject to fast-only policy had no skip reason.
+                "fsfs.search.cache.v48",
             ] {
                 old_record["schema_version"] = old_schema.into();
                 fs::write(&cache_path, serde_json::to_vec(&old_record).unwrap()).unwrap();
