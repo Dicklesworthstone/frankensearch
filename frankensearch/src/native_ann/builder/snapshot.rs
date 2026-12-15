@@ -195,6 +195,10 @@ impl NativeBuiltIndex {
     }
 
     /// Select retained source descriptors for whole-corpus, page, or exact-ID reads.
+    ///
+    /// # Errors
+    /// Fails on cancellation, invalid limits, an unreadable descriptor or a
+    /// mismatch between the receipt and the selected descriptor.
     pub fn select_source(
         cx: &Cx,
         directory: impl AsRef<Path>,

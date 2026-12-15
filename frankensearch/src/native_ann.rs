@@ -966,7 +966,8 @@ mod tests {
             .blocking_threads(0, 1)
             .build()
             .unwrap();
-        let inspector = runtime.task_inspector(Default::default());
+        let inspector =
+            runtime.task_inspector(asupersync::observability::TaskInspectorConfig::default());
         for worker in [NativeWorker::QUERY, NativeWorker::BUILD] {
             for fail in [false, true] {
                 let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);

@@ -401,7 +401,7 @@ fn visibility_empty_scopes_and_zero_limits_still_admit_identity_and_rights() {
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         let fixture =
             visibility_fixture(&cx, "visibility-empty", eligible_documents(), false).await;
-        for ids in [BTreeSet::new(), ["absent".to_owned()].into_iter().collect()] {
+        for ids in [BTreeSet::new(), BTreeSet::from(["absent".to_owned()])] {
             let scope = fixture
                 .snapshot
                 .visibility_scope(&cx, &ids, REVISION, fixture.rights.clone(), 0)
@@ -507,7 +507,7 @@ fn visibility_preserves_explicit_partial_and_quality_only_topologies() {
         .await;
         assert_eq!(phases.len(), 2);
         assert_eq!(phases[1]["candidates"][1], 1);
-        let fast_only_membership = ["a".to_owned()].into_iter().collect();
+        let fast_only_membership = BTreeSet::from(["a".to_owned()]);
         let scope = partial
             .snapshot
             .visibility_scope(

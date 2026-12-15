@@ -485,10 +485,11 @@ impl IndexBuilder {
     /// publication failure, or cancellation.
     #[cfg(any(feature = "quill", feature = "lexical-tantivy"))]
     pub async fn build_lexical(mut self, cx: &Cx) -> SearchResult<LexicalArmReceipt> {
-        let receipt = self
-            .publish_lexical_corpus(cx)
-            .await
-            .inspect_err(|error| export_error(self.config.metrics_exporter.as_ref(), error))?;
+        // Keep the Send-only progress callback out of shared borrows across await.
+        let receipt =
+            Self::publish_lexical_corpus(cx, &self.data_dir, self.lexical_backend, &self.documents)
+                .await
+                .inspect_err(|error| export_error(self.config.metrics_exporter.as_ref(), error))?;
         if let Some(callback) = self.on_progress.as_mut() {
             callback(IndexProgress {
                 completed: receipt.attempted,
@@ -508,26 +509,28 @@ impl IndexBuilder {
     }
 
     #[cfg(any(feature = "quill", feature = "lexical-tantivy"))]
-    async fn publish_lexical_corpus(&mut self, cx: &Cx) -> SearchResult<LexicalArmReceipt> {
+    async fn publish_lexical_corpus(
+        cx: &Cx,
+        data_dir: &Path,
+        backend: Option<IndexLexicalBackend>,
+        documents: &[IndexableDocument],
+    ) -> SearchResult<LexicalArmReceipt> {
         build_checkpoint(cx, "lexical index build")?;
-        if self.documents.is_empty() {
+        if documents.is_empty() {
             return Err(SearchError::InvalidConfig {
                 field: "documents".to_owned(),
                 value: "0".to_owned(),
                 reason: "at least one document is required".to_owned(),
             });
         }
-        let backend = self
-            .lexical_backend
-            .ok_or_else(|| SearchError::InvalidConfig {
-                field: "lexical_backend".to_owned(),
-                value: "none".to_owned(),
-                reason: "select a lexical writer for this build".to_owned(),
-            })?;
-        let path = self.data_dir.join("lexical");
-        require_lexical_only_root(&self.data_dir)?;
+        let backend = backend.ok_or_else(|| SearchError::InvalidConfig {
+            field: "lexical_backend".to_owned(),
+            value: "none".to_owned(),
+            reason: "select a lexical writer for this build".to_owned(),
+        })?;
+        let path = data_dir.join("lexical");
+        require_lexical_only_root(data_dir)?;
         has_lexical_directory(&path)?;
-        let documents = self.documents.as_slice();
         match backend {
             #[cfg(feature = "quill")]
             IndexLexicalBackend::Quill => {
@@ -536,13 +539,13 @@ impl IndexBuilder {
                     .expect("create_if_empty admits a Quill writer");
                 // A hybrid builder may have finished between inspection and
                 // writer admission. Recheck while holding its lexical lock.
-                require_lexical_only_root(&self.data_dir)?;
+                require_lexical_only_root(data_dir)?;
                 Box::pin(build_lexical_index(cx, &path, documents, writer)).await
             }
             #[cfg(feature = "lexical-tantivy")]
             IndexLexicalBackend::Tantivy => {
                 let writer = prepare_tantivy_lexical_index(&path, documents)?;
-                require_lexical_only_root(&self.data_dir)?;
+                require_lexical_only_root(data_dir)?;
                 Box::pin(build_tantivy_lexical_index(cx, &path, documents, writer)).await
             }
         }

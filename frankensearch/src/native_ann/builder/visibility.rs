@@ -766,18 +766,18 @@ mod tests {
     fn pending_revision_wakes_on_caller_cancellation_and_drops_uncooperative_provider() {
         let cx = Cx::for_testing();
         let provider = ParkedRevision::default();
-        let wakes = Arc::new(WakeCount::default());
-        let waker = Waker::from(Arc::clone(&wakes));
+        let counter = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&counter));
         let mut task = Context::from_waker(&waker);
         let mut lookup = Box::pin(require_current(&cx, REVISION, &provider));
 
         assert!(lookup.as_mut().poll(&mut task).is_pending());
         assert_eq!(provider.entered.load(Ordering::SeqCst), 1);
-        let wakes_before_cancel = wakes.0.load(Ordering::SeqCst);
+        let wakes_before_cancel = counter.0.load(Ordering::SeqCst);
         cx.cancel_fast(asupersync::CancelKind::User);
         // Check the wake before repolling: polling manually must not conceal a
         // missing cancellation wake registration around a parked provider.
-        assert!(wakes.0.load(Ordering::SeqCst) > wakes_before_cancel);
+        assert!(counter.0.load(Ordering::SeqCst) > wakes_before_cancel);
         assert!(matches!(
             lookup.as_mut().poll(&mut task),
             Poll::Ready(Err(SearchError::Cancelled { .. }))

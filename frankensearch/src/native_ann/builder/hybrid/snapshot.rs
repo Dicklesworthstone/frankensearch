@@ -339,6 +339,10 @@ impl NativeBuiltHybridIndex {
     }
 
     /// Select the original source streams without opening vectors, graphs or Quill.
+    ///
+    /// # Errors
+    /// Fails on cancellation, I/O errors, exceeded limits or invalid receipts
+    /// and descriptors anywhere in the chain to the original source.
     pub fn select_source(
         cx: &Cx,
         directory: impl AsRef<Path>,

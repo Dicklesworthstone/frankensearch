@@ -217,7 +217,7 @@ fn authority_delete_partial_hnsw_counts_live_quality_rows_after_covered_deletion
             .unwrap();
         let published = publish_native_generation(
             &cx,
-            NativeGenerationPublication {
+            &NativeGenerationPublication {
                 root: &fixture.root,
                 root_path: &fixture.root_path,
                 receipt_path: &fixture.receipt_path,
@@ -678,7 +678,7 @@ fn authority_delete_stale_publication_retains_typed_failure_and_durable_recovery
         // durable attempt is saved before the publisher observes the winner.
         let failure = match publish_native_generation(
             &cx,
-            NativeGenerationPublication {
+            &NativeGenerationPublication {
                 root: &fixture.root,
                 root_path: &fixture.root_path,
                 receipt_path: &receipt_path,

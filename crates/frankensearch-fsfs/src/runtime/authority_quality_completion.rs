@@ -521,7 +521,7 @@ fn publish_completion(
     }
     let published = publish_native_generation(
         cx,
-        NativeGenerationPublication {
+        &NativeGenerationPublication {
             root: &prepared.root,
             root_path: &prepared.receipt.root,
             receipt_path: &prepared.output_receipt,

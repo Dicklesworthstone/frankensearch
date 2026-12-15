@@ -90,7 +90,7 @@ impl FsfsRuntime {
         // a cancelled join after the durable authority write has completed.
         let published = rollback_native_generation(
             cx,
-            NativeGenerationRollback {
+            &NativeGenerationRollback {
                 current: &current,
                 target: &target,
                 receipt_path: &output_path,

@@ -188,7 +188,7 @@ impl NativePublicationError {
         receipt: &NativeGenerationReceipt,
         publication: &'static str,
         reason: &'static str,
-        attempt: Option<AttemptPermitV1>,
+        attempt: Option<&AttemptPermitV1>,
     ) -> Self {
         Self(Box::new(PublicationFailure {
             publication,
@@ -196,7 +196,7 @@ impl NativePublicationError {
             reason,
             receipt: Some(receipt.clone()),
             recovery_receipt: None,
-            attempt,
+            attempt: attempt.copied(),
             reconciliation: None,
             source: None,
         }))
@@ -324,17 +324,22 @@ pub fn recover_native_generation(
         .recovery_attempt()
         .map_err(|source| recovery_refused(receipt, None, "recovery_receipt_refused", source))?;
     checkpoint(cx, "native_ann.recovery.prepare").map_err(|source| {
-        recovery_refused(receipt, Some(attempt), "recovery_preflight_refused", source)
+        recovery_refused(
+            receipt,
+            Some(&attempt),
+            "recovery_preflight_refused",
+            source,
+        )
     })?;
     let layout =
         GenerationRootAnchorLayout::new(AUTHORITY_PUBLISHER_LOCK_BYTES_V1).map_err(|source| {
-            recovery_refused(receipt, Some(attempt), "root_admission_refused", source)
+            recovery_refused(receipt, Some(&attempt), "root_admission_refused", source)
         })?;
     let root = QualifiedGenerationRoot::admit(&receipt.root, layout).map_err(|source| {
-        recovery_refused(receipt, Some(attempt), "root_admission_refused", source)
+        recovery_refused(receipt, Some(&attempt), "root_admission_refused", source)
     })?;
     let writer = WriterIdentityV1::for_current_process().map_err(|source| {
-        recovery_refused(receipt, Some(attempt), "writer_admission_refused", source)
+        recovery_refused(receipt, Some(&attempt), "writer_admission_refused", source)
     })?;
     let publisher = root
         .authority_publisher(
@@ -345,16 +350,21 @@ pub fn recover_native_generation(
         .map_err(|source| {
             recovery_refused(
                 receipt,
-                Some(attempt),
+                Some(&attempt),
                 "publisher_admission_refused",
                 source,
             )
         })?;
     checkpoint(cx, "native_ann.recovery.reconcile").map_err(|source| {
-        recovery_refused(receipt, Some(attempt), "recovery_preflight_refused", source)
+        recovery_refused(
+            receipt,
+            Some(&attempt),
+            "recovery_preflight_refused",
+            source,
+        )
     })?;
     let outcome = publisher.reconcile(&attempt, None).map_err(|source| {
-        recovery_refused(receipt, Some(attempt), "reconciliation_failed", source)
+        recovery_refused(receipt, Some(&attempt), "reconciliation_failed", source)
     })?;
     let snapshot = match outcome {
         ReconcileOutcomeV1::Committed { .. } => {
@@ -365,7 +375,7 @@ pub fn recover_native_generation(
                         receipt,
                         "committed",
                         "snapshot_activation_deferred_or_refused",
-                        Some(attempt),
+                        Some(&attempt),
                     );
                     error.0.reconciliation = Some(outcome);
                     error.0.source = Some(Box::new(source));
@@ -385,7 +395,7 @@ pub fn recover_native_generation(
                 _ => "authority_repair_required",
             };
             let mut error =
-                NativePublicationError::outcome(receipt, "unknown", reason, Some(attempt));
+                NativePublicationError::outcome(receipt, "unknown", reason, Some(&attempt));
             error.0.reconciliation = Some(outcome);
             return Err(error);
         }
@@ -400,7 +410,7 @@ pub fn recover_native_generation(
 
 fn recovery_refused(
     receipt: &NativeGenerationReceipt,
-    attempt: Option<AttemptPermitV1>,
+    attempt: Option<&AttemptPermitV1>,
     reason: &'static str,
     source: impl Error + Send + Sync + 'static,
 ) -> NativePublicationError {
@@ -429,7 +439,7 @@ fn recovery_refused(
 /// retains its actual recovery path and exact publication knowledge.
 pub fn rollback_native_generation(
     cx: &Cx,
-    request: NativeGenerationRollback<'_>,
+    request: &NativeGenerationRollback<'_>,
 ) -> Result<NativePublishedGeneration, NativePublicationError> {
     let before = |source| NativePublicationError::before("rollback_preflight_refused", source);
     checkpoint(cx, "native_ann.rollback.prepare").map_err(before)?;
@@ -529,11 +539,13 @@ pub fn rollback_native_generation(
     hasher.update(writer.nonce);
     hasher.update(object_id);
     let fence = hasher.finalize().into();
-    let candidate = match &current {
-        Some(current) => predecessor.rollback_candidate(cx, current, object_id, fence),
-        None => predecessor.rollback_selected_predecessor_candidate(cx, object_id, fence),
-    }
-    .map_err(before)?;
+    let candidate = current
+        .as_ref()
+        .map_or_else(
+            || predecessor.rollback_selected_predecessor_candidate(cx, object_id, fence),
+            |current| predecessor.rollback_candidate(cx, current, object_id, fence),
+        )
+        .map_err(before)?;
     if candidate.owned_image_bytes() > budget {
         return Err(before(invalid(
             "rollback.budget",
@@ -647,7 +659,7 @@ fn fresh_nonce() -> SearchResult<[u8; 16]> {
 /// receipt, every failure retains its exact recovery path and commit knowledge.
 pub fn publish_native_generation(
     cx: &Cx,
-    request: NativeGenerationPublication<'_>,
+    request: &NativeGenerationPublication<'_>,
 ) -> Result<NativePublishedGeneration, NativePublicationError> {
     let before = |source| NativePublicationError::before("candidate_admission_refused", source);
     checkpoint(cx, "native_ann.publication.prepare").map_err(before)?;
@@ -684,7 +696,7 @@ pub fn publish_native_generation(
             request.idempotency_key,
         )
         .map_err(|error| NativePublicationError::before("attempt_admission_refused", error))?;
-    let receipt = receipt_from_build(&request, &attempt, preview.topology()).map_err(before)?;
+    let receipt = receipt_from_build(request, &attempt, preview.topology()).map_err(before)?;
     drop(preview);
     let encoded = receipt.encoded().map_err(before)?;
     for (role, component) in request.candidate.manifest().components().iter() {
@@ -980,7 +992,7 @@ fn publish_and_admit(
                     receipt,
                     "unknown",
                     "reconciliation_required",
-                    Some(permit),
+                    Some(&permit),
                 )
             };
             let reconciled = publisher
@@ -1011,7 +1023,7 @@ fn publish_and_admit(
                 receipt,
                 "unknown",
                 "reconciliation_required",
-                Some(permit),
+                Some(&permit),
             ));
         }
         PublicationOutcomeV1::Committed { .. } => result.activation,

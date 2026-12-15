@@ -465,7 +465,7 @@ fn selective_source_reads_validate_unrequested_rows_and_every_partition() {
         .unwrap();
         assert!(
             selected
-                .read_ids(&cx, &["a"].into_iter().collect())
+                .read_ids(&cx, &std::iter::once("a").collect())
                 .is_err()
         );
         assert!(selected.read_page(&cx, None, 1).is_err());

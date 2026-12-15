@@ -8,8 +8,9 @@ use crate::native_ann::{checkpoint, invalid};
 use crate::{Cx, IndexableDocument, SearchResult};
 use frankensearch_core::generation::ArtifactGenerationIdentityV1;
 
-/// A descriptor-selected cohort of immutable source streams. Each read verifies
-/// every stream, its exact membership and its order across partition boundaries.
+/// Immutable source streams selected by their descriptors.
+///
+/// Each read verifies every stream, its membership and its order across partitions.
 /// Exact-ID and page reads retain only matching rows plus bounded scan buffers.
 /// They still scan all source bytes, including partitions beyond the last match.
 pub struct NativeSourceSelection {
@@ -42,17 +43,29 @@ impl NativeSourceSelection {
     }
 
     /// Read all original documents in ID order.
+    ///
+    /// # Errors
+    /// Returns an error on cancellation, I/O or allocation failure, a limit
+    /// violation, or a mismatch in content, membership or partition order.
     pub fn read(&self, cx: &Cx) -> SearchResult<Vec<IndexableDocument>> {
         self.collect(cx, |_| true)
     }
 
     /// Read matching IDs in source order. Missing IDs are omitted.
+    ///
+    /// # Errors
+    /// Propagates the same failures as [`Self::read`], even for a corrupt row
+    /// outside the requested set.
     pub fn read_ids(&self, cx: &Cx, ids: &BTreeSet<&str>) -> SearchResult<Vec<IndexableDocument>> {
         self.collect(cx, |id| ids.contains(id))
     }
 
     /// Read at most `limit` rows strictly after `after_id`, in ID order.
     /// A missing cursor starts at the beginning. The cursor itself need not exist.
+    ///
+    /// # Errors
+    /// Propagates the same failures as [`Self::read`], including errors after
+    /// the last row of the requested page.
     pub fn read_page(
         &self,
         cx: &Cx,

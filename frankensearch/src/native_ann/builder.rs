@@ -206,7 +206,9 @@ impl TierPlan {
                         && field == "embedding"
                     {
                         let fingerprint = lower_hex(&Sha256::digest(document.id.as_bytes()).into());
-                        reason.push_str(&format!(" (source_id_sha256={fingerprint})"));
+                        reason.push_str(" (source_id_sha256=");
+                        reason.push_str(&fingerprint);
+                        reason.push(')');
                     }
                     error
                 })?;

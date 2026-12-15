@@ -753,7 +753,7 @@ fn publish_candidate(
     }
     let published = publish_native_generation(
         cx,
-        NativeGenerationPublication {
+        &NativeGenerationPublication {
             root: &base.root,
             root_path: &base.receipt.root,
             receipt_path: &base.output_receipt,

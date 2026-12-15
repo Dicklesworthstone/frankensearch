@@ -2019,7 +2019,7 @@ fn stage_prepared_and_publish(
     };
     let published = publish_native_generation(
         cx,
-        NativeGenerationPublication {
+        &NativeGenerationPublication {
             root,
             root_path,
             receipt_path,
@@ -3196,7 +3196,7 @@ fn rollback(cx: &Cx, options: &Options, output: &mut impl Write) -> Result<()> {
     let receipt_path = new_path(&options.receipt)?;
     let published = rollback_native_generation(
         cx,
-        NativeGenerationRollback {
+        &NativeGenerationRollback {
             current: &selected,
             target: &target,
             receipt_path: &receipt_path,

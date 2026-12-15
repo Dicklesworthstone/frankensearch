@@ -31,7 +31,12 @@ struct Snapshot {
 }
 
 /// Index original documents in a new directory and return the receipt selecting this publication.
+///
 /// The receipt binds the keyword index and retained sources without requiring an embedding model.
+///
+/// # Errors
+/// Fails on invalid or duplicate IDs, invalid generation or limits, unsupported
+/// platforms, an occupied destination, cancellation, I/O or verification failure.
 /// A failed build may leave an unselected directory.
 pub async fn build(
     cx: &Cx,
@@ -160,6 +165,10 @@ fn selected(
 }
 
 /// Recover the original documents for export or a subsequent semantic build, even after loss of Quill files.
+///
+/// # Errors
+/// Propagates selection failures and errors verifying or reading the entire
+/// retained source, including resource exhaustion and cancellation.
 pub fn recover_selected_source(
     cx: &Cx,
     directory: &Path,
@@ -171,6 +180,10 @@ pub fn recover_selected_source(
 }
 
 /// Select retained keyword source for complete, exact-ID, or paged reads.
+///
+/// # Errors
+/// Fails on cancellation, invalid limits, an inaccessible directory or a
+/// missing, malformed or mismatched keyword descriptor.
 pub fn select_source(
     cx: &Cx,
     directory: &Path,
@@ -183,6 +196,10 @@ pub fn select_source(
 }
 
 /// Open a read-only keyword index after verifying its publication and original document fields.
+///
+/// # Errors
+/// Returns selection, source verification, Quill, resource or cancellation
+/// errors. Opening fails if the lexical publication differs from the source.
 pub async fn open_selected(
     cx: &Cx,
     directory: &Path,
@@ -234,7 +251,7 @@ mod tests {
             let receipt = build(&cx, &directory, generation, input(), limits)
                 .await
                 .unwrap();
-            let mut wrong = receipt.clone();
+            let mut wrong = receipt;
             wrong.sha256[0] ^= 0xff;
             assert!(recover_selected_source(&cx, &directory, &wrong, limits.vectors).is_err());
             assert!(

@@ -196,6 +196,10 @@ impl NativeBuiltShardedHybridIndex {
     }
 
     /// Select every original partition and enforce the global input budget before reading rows.
+    ///
+    /// # Errors
+    /// Fails on cancellation, I/O errors, invalid manifests or receipts,
+    /// inconsistent partition membership or exceeded limits.
     pub fn select_source(
         cx: &Cx,
         directory: impl AsRef<Path>,
