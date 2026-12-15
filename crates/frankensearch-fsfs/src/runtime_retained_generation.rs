@@ -902,7 +902,9 @@ impl FsfsRuntime {
                 | DegradationOverrideMode::ForcePaused
         ) || complete_cli::complete_entry_exists(&root.join(COMPLETE_GENERATION_POINTER))?
             || (complete_cli::complete_entry_exists(&root.join("generations"))?
-                && !crate::generation_store::CompleteGenerationStore::legacy_migration_pending(root)?)
+                && !crate::generation_store::CompleteGenerationStore::legacy_migration_pending(
+                    root,
+                )?)
             || !Self::read_index_sentinel(root)?
                 .is_some_and(|sentinel| sentinel.generation_complete)
         {
@@ -985,7 +987,15 @@ impl FsfsRuntime {
         let source = IndexSourceRoot::open(target_root)?;
         let mut control = IndexRunControl::new(&self.config)?;
         control.checkpoint(cx, "index.discovery", true)?;
-        Box::pin(self.discover_index_candidates(cx, &mut control, target_root, root, source_policy, on_candidate)).await?;
+        Box::pin(self.discover_index_candidates(
+            cx,
+            &mut control,
+            target_root,
+            root,
+            source_policy,
+            on_candidate,
+        ))
+        .await?;
         source.check()?;
         Ok(())
     }
@@ -1007,11 +1017,19 @@ impl FsfsRuntime {
         if !has_predecessor && let Some(quality) = quality {
             retained_reuse::prepare_legacy_reuse(cx).await?;
             if let Some(evidence) = retained_reuse::admitted_legacy_evidence(cx, self, root)? {
-                let fast_admission = self.admit_workload_embedder(cx, Arc::clone(fast), WorkloadClass::Embed)?;
-                let quality_admission = self.admit_workload_embedder(cx, Arc::clone(quality), WorkloadClass::Embed)?;
+                let fast_admission =
+                    self.admit_workload_embedder(cx, Arc::clone(fast), WorkloadClass::Embed)?;
+                let quality_admission =
+                    self.admit_workload_embedder(cx, Arc::clone(quality), WorkloadClass::Embed)?;
                 let proven = retained_reuse::prove_legacy_seed_without_inference(
-                    cx, root, candidates, source_policy, &evidence, (&fast_admission, &quality_admission),
-                ).await?;
+                    cx,
+                    root,
+                    candidates,
+                    source_policy,
+                    &evidence,
+                    (&fast_admission, &quality_admission),
+                )
+                .await?;
                 producers.legacy_evidence = Some(evidence);
                 if proven {
                     return Ok(());
@@ -1108,15 +1126,28 @@ impl FsfsRuntime {
                         && (producers.probes_deferred
                             || !complete_cli::complete_entry_exists(&root.join("generations"))?)
                     {
-                        Box::pin(self.validate_first_migration_discovery(cx, root, &target_root, source_policy, |candidate| {
-                            if producers.probes_deferred {
-                                candidates.push(candidate);
-                            }
-                        })).await?;
+                        Box::pin(self.validate_first_migration_discovery(
+                            cx,
+                            root,
+                            &target_root,
+                            source_policy,
+                            |candidate| {
+                                if producers.probes_deferred {
+                                    candidates.push(candidate);
+                                }
+                            },
+                        ))
+                        .await?;
                     }
                     Box::pin(self.complete_legacy_probe_admission(
-                        cx, root, &candidates, source_policy, predecessor.is_some(), &mut producers,
-                    )).await?;
+                        cx,
+                        root,
+                        &candidates,
+                        source_policy,
+                        predecessor.is_some(),
+                        &mut producers,
+                    ))
+                    .await?;
                     let protect_legacy = predecessor.is_none()
                         && Self::read_index_sentinel(root)
                             .ok()
@@ -1814,7 +1845,7 @@ mod retained_quill_receipt_tests {
         assert!(
             payloads
                 .iter()
-                .any(|payload| { payload.hits.iter().any(|hit| hit.doc_id == "alpha.txt") })
+                .any(|payload| payload.hits.iter().any(|hit| hit.path == "alpha.txt"))
         );
     }
 
@@ -4409,7 +4440,9 @@ mod retained_delete_tests {
                     .unwrap()
                     .hits;
                 assert_eq!(
-                    hits.iter().map(|hit| hit.path.clone()).collect::<BTreeSet<_>>(),
+                    hits.iter()
+                        .map(|hit| hit.path.clone())
+                        .collect::<BTreeSet<_>>(),
                     expected
                 );
             }
@@ -5110,7 +5143,10 @@ mod retained_delete_tests {
                 .compact_retained_generation(&cx, &root)
                 .await
                 .unwrap();
-            assert!(matches!(publication, Some(GenerationPublication::Durable(_))));
+            assert!(matches!(
+                publication,
+                Some(GenerationPublication::Durable(_))
+            ));
             assert_eq!(stats["wal_records_merged"], 1);
             assert_eq!(stats["quality"]["wal_records_merged"], 1);
             assert_eq!(file_bytes(predecessor.path()), before);
@@ -5452,7 +5488,10 @@ mod retained_search_tests {
                     fs::read_dir(root.join("generations")).unwrap().count(),
                     allocations
                 );
-                assert_eq!(fs::read(first.path().join("FSFS-BUNDLE.json")).unwrap(), bundle);
+                assert_eq!(
+                    fs::read(first.path().join("FSFS-BUNDLE.json")).unwrap(),
+                    bundle
+                );
                 let phases = old.search(&cx, "sharedtoken", 10).await.unwrap();
                 assert_eq!(serde_json::to_value(&phases[0].hits).unwrap(), before);
             }
@@ -5472,7 +5511,11 @@ mod retained_search_tests {
             ));
             let mut fresh = runtime.open_retained_search(&cx, &root).await.unwrap();
             let phases = fresh.search(&cx, "sharedtoken", 10).await.unwrap();
-            let mut paths = phases[0].hits.iter().map(|hit| hit.path.as_str()).collect::<Vec<_>>();
+            let mut paths = phases[0]
+                .hits
+                .iter()
+                .map(|hit| hit.path.as_str())
+                .collect::<Vec<_>>();
             paths.sort_unstable();
             assert_eq!(paths, ["beta.md", "gamma.md"]);
             let mut input = runtime.cli_input.clone();
@@ -5485,10 +5528,16 @@ mod retained_search_tests {
                 .await
                 .unwrap();
             assert_eq!(deleted, 1);
-            assert!(matches!(publication, Some(GenerationPublication::Durable(_))));
+            assert!(matches!(
+                publication,
+                Some(GenerationPublication::Durable(_))
+            ));
             let phases = old.search(&cx, "sharedtoken", 10).await.unwrap();
             assert_eq!(serde_json::to_value(&phases[0].hits).unwrap(), before);
-            assert_eq!(fs::read(first.path().join("FSFS-BUNDLE.json")).unwrap(), bundle);
+            assert_eq!(
+                fs::read(first.path().join("FSFS-BUNDLE.json")).unwrap(),
+                bundle
+            );
         });
     }
 
