@@ -897,8 +897,15 @@ fn open_legacy_wal(path: &Path) -> SearchResult<Option<(fs::File, LegacyWalHeade
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    Ok(read_legacy_wal_header(path, &mut file)?.map(|header| (file, header)))
+}
+
+fn read_legacy_wal_header(
+    path: &Path,
+    file: &mut fs::File,
+) -> SearchResult<Option<LegacyWalHeader>> {
     let mut prefix = Vec::with_capacity(WAL_HEADER_SIZE);
-    Read::by_ref(&mut file)
+    Read::by_ref(file)
         .take(WAL_HEADER_SIZE as u64)
         .read_to_end(&mut prefix)?;
     if let Some(version) = other_wal_version(&prefix) {
@@ -924,7 +931,7 @@ fn open_legacy_wal(path: &Path) -> SearchResult<Option<(fs::File, LegacyWalHeade
         generation: header[11],
         reserved_zero: header[12..16] == [0; 4],
     };
-    Ok(Some((file, parsed)))
+    Ok(Some(parsed))
 }
 
 /// A stale WAL beside an empty seed can have exactly the generation that
@@ -957,23 +964,29 @@ pub(crate) fn quarantine_seed_collision(
         return Ok(());
     }
     header.check_layout(path, seed.dimension, seed.quantization)?;
-    let live = acquire_wal_writer_lock(path, file)?;
-    // An appender may have changed the header between the first read and
-    // lock acquisition. Recheck the selected file and generation under lock.
-    let Some((current, confirmed)) = open_legacy_wal(path)? else {
-        return Err(wal_corrupted(
-            path,
-            "seed WAL disappeared before quarantine",
-        ));
+    let mut live = acquire_wal_writer_lock(path, file)?;
+    // Re-read through the locked descriptor. A second handle can select
+    // another file, or be unable to read through an exclusive lock.
+    live.file.rewind()?;
+    let Some(confirmed) = read_legacy_wal_header(path, &mut live.file)? else {
+        return Err(wal_corrupted(path, "seed WAL truncated before quarantine"));
     };
-    if confirmed.generation != header.generation
-        || !confirmed.reserved_zero
-        || stable_file_identity(&live.file.metadata()?)
-            != stable_file_identity(&current.metadata()?)
-    {
+    if confirmed.generation != header.generation || !confirmed.reserved_zero {
         return Err(wal_corrupted(path, "seed WAL changed before quarantine"));
     }
     confirmed.check_layout(path, seed.dimension, seed.quantization)?;
+    // A symlink would preserve only the link. On Unix also reject hard
+    // links so another name cannot mutate the quarantined bytes.
+    let selected = fs::symlink_metadata(path)?;
+    if !selected.is_file()
+        || stable_file_identity(&selected).hard_links != 1
+        || !crate::locked_file_is_selected(&live.file, path)?
+    {
+        return Err(wal_corrupted(
+            path,
+            "seed WAL is aliased or no longer selected",
+        ));
+    }
     // Make the seed durable first. After the second sync even a crash before
     // the main rename leaves the foreign WAL out of the live namespace.
     #[cfg(unix)]
@@ -2732,6 +2745,74 @@ mod tests {
             Err(SearchError::IndexCorrupted { .. })
         ));
         assert_eq!(fs::read(&path).unwrap(), header);
+    }
+
+    #[test]
+    fn tier_bootstrap_preserves_a_busy_seed_log_until_the_writer_releases_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join(crate::VECTOR_INDEX_FAST_FILENAME);
+        let wal = wal_path_for(&main);
+        write_colliding_seed(&main, &wal);
+        let before = [fs::read(&main).unwrap(), fs::read(&wal).unwrap()];
+        let writer = acquire_wal_writer_lock(&wal, fs::File::open(&wal).unwrap()).unwrap();
+        assert!(publish_seed_replacement(dir.path()).is_err());
+        assert_eq!([fs::read(&main).unwrap(), fs::read(&wal).unwrap()], before);
+        let quarantine = wal.with_extension("wal.stale.0");
+        assert!(!quarantine.exists());
+        drop(writer);
+        publish_seed_replacement(dir.path()).unwrap();
+        assert_eq!(fs::read(&quarantine).unwrap(), before[1]);
+        let reopened = crate::VectorIndex::open_read_only(&main).unwrap();
+        assert_eq!(reopened.record_count(), 1);
+        assert_eq!(reopened.wal_record_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tier_bootstrap_refuses_aliases_instead_of_quarantining_a_link() {
+        for symlink in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let main = dir.path().join(crate::VECTOR_INDEX_FAST_FILENAME);
+            let wal = wal_path_for(&main);
+            let donor = dir.path().join("donor");
+            write_colliding_seed(&main, &donor);
+            if symlink {
+                std::os::unix::fs::symlink(&donor, &wal).unwrap();
+            } else {
+                fs::hard_link(&donor, &wal).unwrap();
+            }
+            let before = [fs::read(&main).unwrap(), fs::read(&donor).unwrap()];
+            let error = publish_seed_replacement(dir.path()).unwrap_err();
+            assert!(error.to_string().contains("aliased"), "{error}");
+            assert_eq!([fs::read(&main).unwrap(), fs::read(&wal).unwrap()], before);
+            assert_eq!(fs::read(&donor).unwrap(), before[1]);
+            assert_eq!(wal.is_symlink(), symlink);
+            assert!(!wal.with_extension("wal.stale.0").exists());
+        }
+    }
+
+    fn write_colliding_seed(main: &Path, wal: &Path) {
+        crate::VectorIndex::create(main, "fast-tier", 2)
+            .unwrap()
+            .with_generation(1)
+            .finish()
+            .unwrap();
+        append_wal_batch(
+            wal,
+            &[make_entry("foreign", 1.0, 2)],
+            2,
+            Quantization::F16,
+            3,
+            false,
+        )
+        .unwrap();
+    }
+
+    fn publish_seed_replacement(dir: &Path) -> SearchResult<()> {
+        let mut builder =
+            crate::TwoTierIndex::create(dir, frankensearch_core::TwoTierConfig::default())?;
+        builder.add_fast_record("new", &[1.0, 0.0])?;
+        builder.finish().map(drop)
     }
 
     #[test]
