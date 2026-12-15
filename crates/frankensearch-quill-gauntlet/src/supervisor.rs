@@ -208,7 +208,12 @@ fn decode_hex_exact(text: &str, expected_len: usize, what: &str) -> Result<Vec<u
 }
 
 fn validate_bounded_ascii_label(label: &str, what: &str) -> Result<(), GauntletError> {
-    if label.is_empty() || label.len() > MAX_BOUNDED_LABEL_BYTES || !label.is_ascii() {
+    if label.trim().is_empty()
+        || label.len() > MAX_BOUNDED_LABEL_BYTES
+        || !label
+            .bytes()
+            .all(|byte| byte.is_ascii() && !byte.is_ascii_control())
+    {
         return Err(invalid(format!(
             "{what} must be non-empty bounded ASCII (at most {MAX_BOUNDED_LABEL_BYTES} bytes)"
         )));
@@ -580,6 +585,18 @@ pub struct ArtifactStoreV4CompletionObject {
 }
 
 impl ArtifactStoreV4CompletionObject {
+    // Authentication preserves adverse data, including a zero-exit leader
+    // with a surviving child. Neither consumer may treat it as a clean run.
+    fn permits_pass(&self) -> bool {
+        self.terminal_outcome == TerminalOutcome::Succeeded
+            && self.exit_code == Some(0)
+            && self.termination_signal.is_none()
+            && !self.process_tree_escape_detected
+            && !self.stdout.truncated
+            && !self.stderr.truncated
+            && self.artifact_index.values().all(|entry| !entry.truncated)
+    }
+
     /// Canonical bytes + F0 domain identity.
     ///
     /// # Errors
@@ -2159,7 +2176,7 @@ fn no_claim(reason_code: &str) -> PromotionOutput {
 /// # Errors
 ///
 /// Returns [`GauntletError`] only for structurally malformed inputs (an
-/// empty required-coverage set on a qualification claim, malformed
+/// empty required-coverage set on an admitted claim, malformed
 /// identities). POLICY failures are typed `NoClaim` outputs, not errors, so
 /// callers cannot confuse a rejection with an infrastructure fault.
 pub fn evaluate_consumer_claim(
@@ -2193,15 +2210,40 @@ pub fn evaluate_consumer_claim(
         return Ok(no_claim("private_local_policy_not_satisfied"));
     }
 
+    // The F0 schema requires complete coverage for admission itself.
+    if claim != ConsumerClaim::DiagnosticAttempt && admission == AdmissionState::Admitted {
+        if coverage.required.is_empty() {
+            return Err(invalid(
+                "an admitted claim must name its coverage".to_owned(),
+            ));
+        }
+        for label in &coverage.required {
+            validate_bounded_ascii_label(label, "required coverage label")?;
+            let Some((machine_profile, digest)) = coverage.witnessed.get(label) else {
+                return Ok(no_claim(match claim {
+                    ConsumerClaim::ReplacementQualified => "qualification_coverage_incomplete",
+                    _ => "evidence_coverage_incomplete",
+                }));
+            };
+            if machine_profile != &chain.execution.machine_profile {
+                return Ok(no_claim(match claim {
+                    ConsumerClaim::ReplacementQualified => {
+                        "qualification_coverage_cross_worker_mix"
+                    }
+                    _ => "evidence_coverage_cross_worker_mix",
+                }));
+            }
+            validate_identity_hex(digest, "coverage witness digest")?;
+        }
+    }
+
     match claim {
         ConsumerClaim::DiagnosticAttempt => Ok(no_claim("diagnostic_attempt_is_never_a_claim")),
         ConsumerClaim::AdmittedCampaignEvidence => {
             if admission != AdmissionState::Admitted {
                 return Ok(no_claim("evidence_not_admitted"));
             }
-            if decision == DecisionState::Pass
-                && chain.completion.terminal_outcome != TerminalOutcome::Succeeded
-            {
+            if decision == DecisionState::Pass && !chain.completion.permits_pass() {
                 // A failed terminal completion cannot carry a Pass; the
                 // authentic failure stays recordable as what it is.
                 return Ok(no_claim("pass_requires_successful_terminal_completion"));
@@ -2209,41 +2251,24 @@ pub fn evaluate_consumer_claim(
             Ok(PromotionOutput::RecordedEvidence { decision })
         }
         ConsumerClaim::ReplacementQualified => {
-            if coverage.required.is_empty() {
-                return Err(invalid(
-                    "a qualification claim must name its required coverage".to_owned(),
-                ));
-            }
             if admission != AdmissionState::Admitted {
                 return Ok(no_claim("qualification_requires_admitted_evidence"));
             }
             if decision != DecisionState::Pass {
                 return Ok(no_claim("qualification_requires_a_pass_decision"));
             }
-            if chain.completion.terminal_outcome != TerminalOutcome::Succeeded {
+            if !chain.completion.permits_pass() {
                 return Ok(no_claim("qualification_requires_successful_completion"));
             }
             if chain.completion.durability_sha256.is_none() {
                 return Ok(no_claim("qualification_requires_durable_evidence"));
             }
-            for label in &coverage.required {
-                match coverage.witnessed.get(label) {
-                    None => {
-                        return Ok(no_claim("qualification_coverage_incomplete"));
-                    }
-                    Some((machine_profile, digest)) => {
-                        if machine_profile != &chain.execution.machine_profile {
-                            return Ok(no_claim("qualification_coverage_cross_worker_mix"));
-                        }
-                        validate_identity_hex(digest, "coverage witness digest")?;
-                    }
-                }
-            }
-            if release_authority.is_none() {
+            let Some(authority) = release_authority else {
                 return Ok(no_claim(
                     "qualification_requires_explicit_release_authority",
                 ));
-            }
+            };
+            validate_bounded_ascii_label(&authority.authority_label, "release authority")?;
             Ok(PromotionOutput::Qualified)
         }
     }
@@ -4147,6 +4172,104 @@ mod f4_consumer_policy_tests {
             .expect("evaluate");
             assert_eq!(output, PromotionOutput::RecordedEvidence { decision });
         }
+    }
+
+    #[test]
+    fn f4_admission_requires_coverage_and_qualification_requires_a_named_authority() {
+        let fixture = verified_fixture(79, "exit 0");
+        let evaluate = |claim, coverage: &CoverageWitnessSet, authority: &ReleaseAuthority| {
+            evaluate_consumer_claim(
+                ConsumerMode::FixturePublic,
+                claim,
+                &fixture.chain,
+                &fixture.binding,
+                AdmissionState::Admitted,
+                DecisionState::Pass,
+                coverage,
+                Some(authority),
+                None,
+            )
+        };
+        let mut coverage = complete_coverage(&fixture.chain);
+        let unnamed = ReleaseAuthority {
+            authority_label: "  ".to_owned(),
+        };
+        assert!(evaluate(ConsumerClaim::ReplacementQualified, &coverage, &unnamed).is_err());
+        let claim = ConsumerClaim::AdmittedCampaignEvidence;
+        coverage.witnessed.get_mut("quality").unwrap().0 = "other-host".to_owned();
+        assert_eq!(
+            evaluate(claim, &coverage, &release()).unwrap(),
+            no_claim("evidence_coverage_cross_worker_mix")
+        );
+        coverage.witnessed.remove("quality");
+        assert_eq!(
+            evaluate(claim, &coverage, &release()).unwrap(),
+            no_claim("evidence_coverage_incomplete")
+        );
+        coverage.required.clear();
+        assert!(evaluate(claim, &coverage, &release()).is_err());
+    }
+
+    #[test]
+    fn f4_success_label_cannot_mask_an_incomplete_exit_or_truncated_evidence() {
+        let fixture = verified_fixture(81, "printf done");
+        let clean = fixture.chain.completion();
+        assert!(clean.permits_pass());
+        for fault in [
+            "no-code", "nonzero", "signal", "stdout", "stderr", "artifact",
+        ] {
+            let mut altered = clean.clone();
+            match fault {
+                "no-code" => altered.exit_code = None,
+                "nonzero" => altered.exit_code = Some(3),
+                "signal" => altered.termination_signal = Some(9),
+                "stdout" => altered.stdout.truncated = true,
+                "stderr" => altered.stderr.truncated = true,
+                _ => {
+                    let mut artifact = altered.stdout.clone();
+                    artifact.truncated = true;
+                    altered.artifact_index.insert("report".to_owned(), artifact);
+                }
+            }
+            assert!(!altered.permits_pass(), "{fault}");
+        }
+    }
+
+    #[test]
+    fn f4_surviving_child_is_authenticated_but_cannot_pass_or_qualify() {
+        let fixture = verified_fixture(80, "sleep 30 & exit 0");
+        let completion = fixture.chain.completion();
+        assert_eq!(completion.terminal_outcome, TerminalOutcome::Succeeded);
+        assert!(completion.process_tree_escape_detected);
+        let evaluate = |claim, decision| {
+            evaluate_consumer_claim(
+                ConsumerMode::FixturePublic,
+                claim,
+                &fixture.chain,
+                &fixture.binding,
+                AdmissionState::Admitted,
+                decision,
+                &complete_coverage(&fixture.chain),
+                Some(&release()),
+                None,
+            )
+            .unwrap()
+        };
+        let record = ConsumerClaim::AdmittedCampaignEvidence;
+        assert_eq!(
+            evaluate(record, DecisionState::Pass),
+            no_claim("pass_requires_successful_terminal_completion")
+        );
+        assert_eq!(
+            evaluate(ConsumerClaim::ReplacementQualified, DecisionState::Pass),
+            no_claim("qualification_requires_successful_completion")
+        );
+        assert_eq!(
+            evaluate(record, DecisionState::Miss),
+            PromotionOutput::RecordedEvidence {
+                decision: DecisionState::Miss
+            }
+        );
     }
 
     /// The full replacement ladder qualifies — and every single missing rung
