@@ -2349,7 +2349,12 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let fifo = directory.join("pipe.fec");
-            rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RWUSR).unwrap();
+            rustix::fs::mkfifoat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            )
+            .unwrap();
             // No writer is attached: a blocking open would hang before
             // the descriptor's file type could be rejected.
             assert!(matches!(
