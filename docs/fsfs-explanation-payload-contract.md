@@ -28,7 +28,14 @@ command cannot infer a historical decision from today's settings.
 
 Live `trace` and `ranking.rank_movement` are null. Each component carries a
 bounded confidence and numeric score breakdown. Lexical components can
-include per-field `terms` with optional document frequency and IDF.
+include per-field `terms`. Each entry names the analyzed `term`, its
+`field` and its `score`, with optional `doc_freq` and `idf`. A field can
+appear with zero contribution. For example, a filename match can give
+`title` a positive score while `content` has a score of zero. Check the
+scores to identify contributors. The hit's snippet is display text and
+may omit the matching term. The wire format supplies no source offsets
+or mapping from normalized characters back to file bytes.
+
 `fusion.rrf` records the lexical and joint vector contributions before
 reranking. Raw lexical fallback tails omit that object. Fusion ranks are
 zero-based. A missing lexical rank or score is null. Absent semantic or
