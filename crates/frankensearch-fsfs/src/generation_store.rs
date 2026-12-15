@@ -3138,13 +3138,15 @@ mod tests {
                                 let mut count = entered.lock().unwrap();
                                 *count += 1;
                                 ready.notify_all();
-                                let (count, _) = ready
+                                let (arrivals, _) = ready
                                     .wait_timeout_while(count, Duration::from_secs(5), |count| {
                                         *count < 2
                                     })
                                     .unwrap();
+                                let total = *arrivals;
+                                drop(arrivals);
                                 assert_eq!(
-                                    *count, 2,
+                                    total, 2,
                                     "a second file must start before the first finishes"
                                 );
                             }
@@ -3255,9 +3257,10 @@ mod tests {
             let finished = AtomicBool::new(false);
             let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _ = map_inventory_files(&cx, &paths, |file, _| {
-                    if file.relative == "artifact-1" {
-                        panic!("inventory worker panic fixture");
-                    }
+                    assert_ne!(
+                        file.relative, "artifact-1",
+                        "inventory worker panic fixture"
+                    );
                     std::thread::sleep(Duration::from_millis(10));
                     finished.store(true, Ordering::Release);
                     Ok(())

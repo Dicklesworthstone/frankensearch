@@ -1804,7 +1804,7 @@ mod retained_quill_receipt_tests {
     fn reader_runtime(receipts: bool) -> FsfsRuntime {
         let mut config = FsfsConfig::default();
         config.storage.generation_digest_receipts = receipts;
-        config.storage.db_path = "{index_dir}/catalog.sqlite".to_owned();
+        "{index_dir}/catalog.sqlite".clone_into(&mut config.storage.db_path);
         config.indexing.offline = true;
         config.pressure.degradation_override = DegradationOverrideMode::ForceLexicalOnly;
         config.search.rerank = false;

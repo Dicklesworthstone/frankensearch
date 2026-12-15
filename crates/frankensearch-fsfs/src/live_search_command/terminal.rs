@@ -698,7 +698,7 @@ mod tests {
             "--tui".into(),
         ])
         .unwrap();
-        assert!(options.tui);
+        assert_eq!(options.output, super::super::LiveOutput::Terminal);
         assert!(!options.hybrid);
         assert!(options.watch_source.is_none());
         for suffix in [vec!["--tui"], vec!["--format", "jsonl"]] {

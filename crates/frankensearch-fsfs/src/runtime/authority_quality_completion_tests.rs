@@ -638,27 +638,27 @@ fn authority_quality_completion_preflight_enforces_limits_policy_and_cancellatio
                 "zero-batch" => runtime.config.indexing.embedding_batch_size = 0,
                 "oversized-batch" => runtime.config.indexing.embedding_batch_size = 100_001,
                 "zero-new-documents" => {
-                    runtime.cli_input.authority_max_new_quality_documents = Some(0)
+                    runtime.cli_input.authority_max_new_quality_documents = Some(0);
                 }
                 "oversized-new-documents" => {
-                    runtime.cli_input.authority_max_new_quality_documents = Some(100_001)
+                    runtime.cli_input.authority_max_new_quality_documents = Some(100_001);
                 }
                 "fast-only" => runtime.config.search.fast_only = true,
                 "paused" => {
                     runtime.config.pressure.degradation_override =
-                        DegradationOverrideMode::ForcePaused
+                        DegradationOverrideMode::ForcePaused;
                 }
                 "deferred" => {
                     runtime.config.pressure.degradation_override =
-                        DegradationOverrideMode::ForceEmbedDeferred
+                        DegradationOverrideMode::ForceEmbedDeferred;
                 }
                 "metadata" => {
                     runtime.config.pressure.degradation_override =
-                        DegradationOverrideMode::ForceMetadataOnly
+                        DegradationOverrideMode::ForceMetadataOnly;
                 }
                 "lexical" => {
                     runtime.config.pressure.degradation_override =
-                        DegradationOverrideMode::ForceLexicalOnly
+                        DegradationOverrideMode::ForceLexicalOnly;
                 }
                 "hard-pause" => runtime.config.pressure.hard_pause_requested = true,
                 "quality-circuit" => runtime.config.pressure.quality_circuit_open = true,

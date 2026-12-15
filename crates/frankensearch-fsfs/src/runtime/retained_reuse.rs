@@ -2595,7 +2595,7 @@ mod copy_tests {
             fs::write(&source, b"original").unwrap();
             let mut stats = CopyStats::default();
             let mut batch = CopyBatch::new(&mut stats);
-            for index in 0..MAX_COPY_VERIFICATIONS + 1 {
+            for index in 0..=MAX_COPY_VERIFICATIONS {
                 batch
                     .copy_file(&cx, &source, &parent.path().join(format!("copy-{index}")))
                     .unwrap();

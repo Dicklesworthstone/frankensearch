@@ -45480,7 +45480,7 @@ mod tests {
             // would suppress daemon spawning for every later test on this thread.
             let _suppression = super::DaemonSpawnSuppression::armed();
             cx.cancel_fast(asupersync::CancelKind::User);
-            let outcome = runtime.run_search_command(&cx).await;
+            let outcome = Box::pin(runtime.run_search_command(&cx)).await;
 
             match outcome {
                 Err(frankensearch_core::SearchError::Cancelled { phase, .. }) => {
@@ -46920,7 +46920,7 @@ mod tests {
                 runtime.cli_input.expand = false;
                 runtime.cli_input.daemon = false;
                 runtime.cli_input.format = OutputFormat::Json;
-                runtime.run_search_command(&cx).await.unwrap();
+                Box::pin(runtime.run_search_command(&cx)).await.unwrap();
 
                 let mut resources = runtime.prepare_search_serve_resources(&cx).await.unwrap();
                 let request = FsfsRuntime::parse_search_serve_request(
@@ -46980,18 +46980,17 @@ mod tests {
                 runtime.cli_input.expand = true;
                 runtime.cli_input.format = OutputFormat::Jsonl;
                 let mut output = Vec::new();
-                runtime
-                    .run_search_stream_with_query_expansion(
-                        &cx,
-                        QUERY,
-                        3,
-                        "diagnostic-canary",
-                        &mut output,
-                        None,
-                        async { Ok(stream_expansion_fixture(QUERY, Some(VARIANT))) },
-                    )
-                    .await
-                    .unwrap();
+                Box::pin(runtime.run_search_stream_with_query_expansion(
+                    &cx,
+                    QUERY,
+                    3,
+                    "diagnostic-canary",
+                    &mut output,
+                    None,
+                    async { Ok(stream_expansion_fixture(QUERY, Some(VARIANT))) },
+                ))
+                .await
+                .unwrap();
                 let output = String::from_utf8(output).unwrap();
                 assert!(output.contains(QUERY), "the user's stream keeps its query");
                 assert!(output.contains("original.md"));
@@ -52089,18 +52088,17 @@ mod tests {
                 );
                 Ok(stream_expansion_fixture(query, Some("beta")))
             };
-            runtime
-                .run_search_stream_with_query_expansion(
-                    &cx,
-                    query,
-                    2,
-                    "expanded-stream",
-                    &mut transport,
-                    None,
-                    expansion,
-                )
-                .await
-                .unwrap();
+            Box::pin(runtime.run_search_stream_with_query_expansion(
+                &cx,
+                query,
+                2,
+                "expanded-stream",
+                &mut transport,
+                None,
+                expansion,
+            ))
+            .await
+            .unwrap();
             let frames = decode_visible_stream(&writer);
             let expanded_at = frames
                 .iter()
@@ -52191,25 +52189,24 @@ mod tests {
                         generate.then_some("how should related beta documents rank"),
                     ))
                 };
-                runtime
-                    .run_search_stream_with_query_expansion(
-                        &cx,
-                        query,
-                        limit,
-                        "expanded-once",
-                        &mut transport,
-                        Some(super::SearchStreamResources {
-                            resources: &mut resources,
-                            flags: SearchExecutionFlags {
-                                include_snippets: false,
-                                persist_explain_session: false,
-                            },
-                            requested_mode: SearchExecutionMode::Full,
-                        }),
-                        expansion,
-                    )
-                    .await
-                    .unwrap();
+                Box::pin(runtime.run_search_stream_with_query_expansion(
+                    &cx,
+                    query,
+                    limit,
+                    "expanded-once",
+                    &mut transport,
+                    Some(super::SearchStreamResources {
+                        resources: &mut resources,
+                        flags: SearchExecutionFlags {
+                            include_snippets: false,
+                            persist_explain_session: false,
+                        },
+                        requested_mode: SearchExecutionMode::Full,
+                    }),
+                    expansion,
+                ))
+                .await
+                .unwrap();
                 let frames = decode_visible_stream(&writer);
                 let phases = if generate { 2 } else { 1 };
                 if limit > 0 {
@@ -52392,25 +52389,24 @@ mod tests {
             let writer = FlushVisibleWriter::default();
             let mut transport = writer.clone();
             let query = "how do indexed alpha documents rank";
-            runtime
-                .run_search_stream_with_query_expansion(
-                    &cx,
-                    query,
-                    1,
-                    "expanded-timeout",
-                    &mut transport,
-                    Some(super::SearchStreamResources {
-                        resources: &mut resources,
-                        flags: SearchExecutionFlags {
-                            include_snippets: false,
-                            persist_explain_session: false,
-                        },
-                        requested_mode: SearchExecutionMode::Full,
-                    }),
-                    async { Ok(stream_expansion_fixture(query, None)) },
-                )
-                .await
-                .unwrap();
+            Box::pin(runtime.run_search_stream_with_query_expansion(
+                &cx,
+                query,
+                1,
+                "expanded-timeout",
+                &mut transport,
+                Some(super::SearchStreamResources {
+                    resources: &mut resources,
+                    flags: SearchExecutionFlags {
+                        include_snippets: false,
+                        persist_explain_session: false,
+                    },
+                    requested_mode: SearchExecutionMode::Full,
+                }),
+                async { Ok(stream_expansion_fixture(query, None)) },
+            ))
+            .await
+            .unwrap();
             assert_eq!(quality.calls.load(Ordering::SeqCst), 1);
             let frames = decode_visible_stream(&writer);
             assert_eq!(frames.iter().filter(|frame| matches!(
@@ -52444,28 +52440,27 @@ mod tests {
             let writer = FlushVisibleWriter::default();
             let mut transport = writer.clone();
             let expanded = AtomicBool::new(false);
-            let error = runtime
-                .run_search_stream_with_query_expansion(
-                    &cx,
-                    "alpha -secret",
-                    2,
-                    "expanded-exclusion",
-                    &mut transport,
-                    Some(super::SearchStreamResources {
-                        resources: &mut resources,
-                        flags: SearchExecutionFlags {
-                            include_snippets: false,
-                            persist_explain_session: false,
-                        },
-                        requested_mode: SearchExecutionMode::Full,
-                    }),
-                    async {
-                        expanded.store(true, Ordering::SeqCst);
-                        Ok(stream_expansion_fixture("alpha -secret", Some("beta")))
+            let error = Box::pin(runtime.run_search_stream_with_query_expansion(
+                &cx,
+                "alpha -secret",
+                2,
+                "expanded-exclusion",
+                &mut transport,
+                Some(super::SearchStreamResources {
+                    resources: &mut resources,
+                    flags: SearchExecutionFlags {
+                        include_snippets: false,
+                        persist_explain_session: false,
                     },
-                )
-                .await
-                .unwrap_err();
+                    requested_mode: SearchExecutionMode::Full,
+                }),
+                async {
+                    expanded.store(true, Ordering::SeqCst);
+                    Ok(stream_expansion_fixture("alpha -secret", Some("beta")))
+                },
+            ))
+            .await
+            .unwrap_err();
             assert!(
                 matches!(error, SearchError::InvalidConfig { field, .. } if field == "cli.search_query")
             );

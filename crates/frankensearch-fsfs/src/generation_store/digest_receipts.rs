@@ -616,7 +616,7 @@ mod tests {
                 ("ctime", |r| r.files[0].stamp.changed.0 -= 1),
                 ("future", |r| r.files[0].read_seconds += 60),
                 ("expired", |r| {
-                    r.files[0].read_seconds -= TRUST_WINDOW.as_secs() + 1
+                    r.files[0].read_seconds -= TRUST_WINDOW.as_secs() + 1;
                 }),
                 ("invalid nanos", |r| r.files[0].read_nanos = 1_000_000_000),
                 ("duplicate", |r| r.files.push(r.files[0].clone())),

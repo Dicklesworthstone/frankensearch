@@ -123,6 +123,12 @@ pauses new builds, not native change registration. Failed query/output or timeou
 can follow a successful publication: they never roll it back or delete its files.
 ";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveOutput {
+    JsonLines,
+    Terminal,
+}
+
 #[derive(Debug, Clone)]
 struct Options {
     root: PathBuf,
@@ -138,7 +144,7 @@ struct Options {
     config_path: Option<PathBuf>,
     watch_source: Option<PathBuf>,
     collect_superseded: bool,
-    tui: bool,
+    output: LiveOutput,
 }
 
 impl Options {
@@ -157,7 +163,7 @@ impl Options {
         let mut config_path = None;
         let mut watch_source = None;
         let mut collect_superseded = false;
-        let mut tui = false;
+        let mut output = LiveOutput::JsonLines;
         let mut seen = HashSet::new();
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
@@ -196,7 +202,7 @@ impl Options {
                 continue;
             }
             if flag == "--tui" {
-                tui = true;
+                output = LiveOutput::Terminal;
                 continue;
             }
             if flag == "--collect-superseded" {
@@ -270,7 +276,7 @@ impl Options {
                 "--config requires --hybrid; lexical mode never loads configuration",
             ));
         }
-        if tui {
+        if output == LiveOutput::Terminal {
             if !cfg!(unix) {
                 return Err(invalid("--tui requires the Unix terminal backend"));
             }
@@ -315,7 +321,7 @@ impl Options {
             config_path,
             watch_source,
             collect_superseded,
-            tui,
+            output,
         })
     }
 }
@@ -470,7 +476,7 @@ async fn execute_with_runtime<W: Write + Send>(
 fn run(options: Options) -> SearchResult<u64> {
     // Refuse redirected terminal mode before configuration or a source build
     // can run. A headless caller continues to use the unchanged NDJSON path.
-    if options.tui {
+    if options.output == LiveOutput::Terminal {
         #[cfg(unix)]
         terminal::preflight()?;
         #[cfg(not(unix))]
@@ -505,7 +511,7 @@ fn run(options: Options) -> SearchResult<u64> {
             Cx::current().ok_or_else(|| invalid("runtime did not install a request context"))?;
         let cx = request_pool.context(current);
         let scope = request_shutdown.cancellation_scope(&cx);
-        if options.tui {
+        if options.output == LiveOutput::Terminal {
             #[cfg(unix)]
             return Box::pin(terminal::execute(&scope, &options, app_runtime)).await;
             #[cfg(not(unix))]
@@ -608,6 +614,7 @@ mod tests {
         assert_eq!(options.refresh, LiveSearchRefreshConfig::default());
         assert_eq!(options.max_updates, None);
         assert_eq!(options.timeout, None);
+        assert_eq!(options.output, LiveOutput::JsonLines);
         assert!(!options.once);
         assert!(!options.hybrid);
         assert!(options.config_path.is_none());

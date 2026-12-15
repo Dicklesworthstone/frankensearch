@@ -1932,7 +1932,7 @@ impl RerankProbe {
 }
 
 impl frankensearch_core::Reranker for RerankProbe {
-    fn id(&self) -> &str {
+    fn id(&self) -> &'static str {
         "fsfs-authority-reranker"
     }
 
@@ -2093,6 +2093,7 @@ fn lexical_authority_reranks_a_filtered_window_without_embedding_models() {
             assert!(documents[0].iter().all(|doc| {
                 doc.doc_id.starts_with("allowed-") && doc.text.contains(RERANK_QUERY)
             }));
+            drop(documents);
         }
 
         let mut wire = RerankTransport::default();
@@ -2242,6 +2243,7 @@ fn authority_rerank_promotes_filtered_candidates_and_preserves_retrieval_evidenc
                     && document.text.contains("retry")
                     && !document.text.contains("foreign")
             }));
+            drop(observed);
             assert_eq!(
                 fixture.fast.calls(),
                 usize::from(mode != "quality"),

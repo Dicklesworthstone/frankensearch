@@ -3154,10 +3154,14 @@ mod generation_tests {
                 }
                 (key, payloads)
             };
-            let ((_, snapshot), _) = runtime
-                .snapshot_complete_daemon_request(&cx, &shared, CACHE_TEST_REQUEST, false, true)
-                .await
-                .unwrap();
+            let request = runtime.snapshot_complete_daemon_request(
+                &cx,
+                &shared,
+                CACHE_TEST_REQUEST,
+                false,
+                true,
+            );
+            let ((_, snapshot), _) = Box::pin(request).await.unwrap();
             assert_eq!(snapshot, HashMap::from([(key.clone(), payloads)]));
             let calls = producer.calls.load(Ordering::SeqCst);
             let warm = complete_cache_exchange(&cx, &runtime, &shared, &bound).await;
@@ -3171,10 +3175,9 @@ mod generation_tests {
                 (serde_json::to_vec(&streamed).unwrap(), true),
                 (CACHE_TEST_REQUEST.to_vec(), false),
             ] {
-                let ((_, snapshot), _) = runtime
-                    .snapshot_complete_daemon_request(&cx, &shared, &bytes, false, enabled)
-                    .await
-                    .unwrap();
+                let request =
+                    runtime.snapshot_complete_daemon_request(&cx, &shared, &bytes, false, enabled);
+                let ((_, snapshot), _) = Box::pin(request).await.unwrap();
                 assert!(
                     snapshot.is_empty(),
                     "this route never uses the answer cache"
@@ -3313,16 +3316,19 @@ mod generation_tests {
                 crate::runtime::set_test_reranker(Some(provider));
                 let _reset = ResetReranker;
                 let conflicting = br#"{"query":"sharedtoken","mode":"quality_only","fast_only":true,"rerank":true,"limit":10}"#;
-                let ((_, rejected_cache), _) = runtime
-                    .snapshot_complete_daemon_request(&cx, &shared, conflicting, false, true)
-                    .await
-                    .unwrap();
+                let request = runtime.snapshot_complete_daemon_request(
+                    &cx,
+                    &shared,
+                    conflicting,
+                    false,
+                    true,
+                );
+                let ((_, rejected_cache), _) = Box::pin(request).await.unwrap();
                 assert!(rejected_cache.is_empty());
                 assert!(runtime.reranker.get().is_none());
-                let ((snapshot, cache), _) = runtime
-                    .snapshot_complete_daemon_request(&cx, &shared, &bytes, false, true)
-                    .await
-                    .unwrap();
+                let request =
+                    runtime.snapshot_complete_daemon_request(&cx, &shared, &bytes, false, true);
+                let ((snapshot, cache), _) = Box::pin(request).await.unwrap();
                 assert!(!Arc::ptr_eq(
                     &snapshot.reader.runtime.reranker,
                     &runtime.reranker
@@ -3508,10 +3514,14 @@ mod generation_tests {
                     complete_cache_fixture(&cx, directory.path()).await;
                 let cold = complete_cache_exchange(&cx, &runtime, &shared, &bound).await;
                 assert_eq!(cold["ok"], true, "{cold}");
-                let ((mut replacement, expected_cache), _) = runtime
-                    .snapshot_complete_daemon_request(&cx, &shared, CACHE_TEST_REQUEST, false, true)
-                    .await
-                    .unwrap();
+                let request = runtime.snapshot_complete_daemon_request(
+                    &cx,
+                    &shared,
+                    CACHE_TEST_REQUEST,
+                    false,
+                    true,
+                );
+                let ((mut replacement, expected_cache), _) = Box::pin(request).await.unwrap();
                 assert_eq!(expected_cache.len(), 1);
                 let next_pointer = if publish_generation {
                     let root = replacement.store.root().to_path_buf();

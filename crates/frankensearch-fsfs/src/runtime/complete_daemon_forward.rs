@@ -2055,15 +2055,13 @@ mod generation_tests {
                 // Forwarded fast-only admission is distinct from the common
                 // executor's Full mode plus fast_only policy. Projecting the
                 // admission mode or daemon's original policy misses this key.
-                let ((_, snapshot), _) = runtime
-                    .snapshot_complete_daemon_request(&cx, &shared, &bytes, false, true)
-                    .await
-                    .unwrap();
+                let request =
+                    runtime.snapshot_complete_daemon_request(&cx, &shared, &bytes, false, true);
+                let ((_, snapshot), _) = Box::pin(request).await.unwrap();
                 assert_eq!(snapshot, HashMap::from([(key.clone(), payloads.clone())]));
-                let ((_, disabled), _) = runtime
-                    .snapshot_complete_daemon_request(&cx, &shared, &bytes, false, false)
-                    .await
-                    .unwrap();
+                let request =
+                    runtime.snapshot_complete_daemon_request(&cx, &shared, &bytes, false, false);
+                let ((_, disabled), _) = Box::pin(request).await.unwrap();
                 assert!(disabled.is_empty());
             }
             let mut expanding = client.clone();
@@ -2071,10 +2069,9 @@ mod generation_tests {
             let expanded = make_request(&expanding, &root, "sharedtoken", 10).unwrap();
             for request in [&explained, &expanded] {
                 for bytes in wire_requests(request) {
-                    let ((_, snapshot), _) = runtime
-                        .snapshot_complete_daemon_request(&cx, &shared, &bytes, false, true)
-                        .await
-                        .unwrap();
+                    let request =
+                        runtime.snapshot_complete_daemon_request(&cx, &shared, &bytes, false, true);
+                    let ((_, snapshot), _) = Box::pin(request).await.unwrap();
                     assert!(
                         snapshot.is_empty(),
                         "this route never uses the answer cache"

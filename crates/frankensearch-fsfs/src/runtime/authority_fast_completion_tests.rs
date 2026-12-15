@@ -328,14 +328,14 @@ fn authority_fast_completion_preflight_refuses_before_loading_or_staging() {
                 "fast-only" => runtime.config.search.fast_only = true,
                 "deferred" => {
                     runtime.config.pressure.degradation_override =
-                        DegradationOverrideMode::ForceEmbedDeferred
+                        DegradationOverrideMode::ForceEmbedDeferred;
                 }
                 "paused" => {
                     runtime.config.pressure.degradation_override =
-                        DegradationOverrideMode::ForcePaused
+                        DegradationOverrideMode::ForcePaused;
                 }
                 "profile" => {
-                    runtime.config.pressure.profile = crate::config::PressureProfile::Degraded
+                    runtime.config.pressure.profile = crate::config::PressureProfile::Degraded;
                 }
                 "hard-pause" => runtime.config.pressure.hard_pause_requested = true,
                 "quality-circuit" => runtime.config.pressure.quality_circuit_open = true,
@@ -388,7 +388,7 @@ fn authority_fast_completion_refuses_changed_quality_and_incompatible_fast_input
                 }
                 "kind" => {
                     changed.identity =
-                        EmbeddingIdentityBundleV1::explicit_test_model("nonsemantic-fast", 2)
+                        EmbeddingIdentityBundleV1::explicit_test_model("nonsemantic-fast", 2);
                 }
                 _ => unreachable!(),
             }

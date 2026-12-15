@@ -137,16 +137,15 @@ async fn run_append<W: io::Write>(
     output: &mut W,
 ) -> (SearchResult<()>, Vec<EmbedderTierTag>) {
     let mut loads = Vec::new();
-    let result = runtime
-        .run_authority_append_with_writer_and_loader(cx, output, |tier| {
-            loads.push(tier);
-            let provider: Arc<dyn Embedder> = match tier {
-                EmbedderTierTag::Fast => fixture.fast.clone(),
-                EmbedderTierTag::Quality => fixture.quality.clone(),
-            };
-            ready(Ok(provider))
-        })
-        .await;
+    let append = runtime.run_authority_append_with_writer_and_loader(cx, output, |tier| {
+        loads.push(tier);
+        let provider: Arc<dyn Embedder> = match tier {
+            EmbedderTierTag::Fast => fixture.fast.clone(),
+            EmbedderTierTag::Quality => fixture.quality.clone(),
+        };
+        ready(Ok(provider))
+    });
+    let result = Box::pin(append).await;
     (result, loads)
 }
 
@@ -655,28 +654,28 @@ fn authority_append_refuses_invalid_input_limits_and_pause_before_models_or_stag
             match case {
                 "source-budget" => runtime.cli_input.authority_max_source_bytes = Some(1),
                 "final-source-budget" => {
-                    runtime.cli_input.authority_max_source_bytes = Some(retained_bytes + 32)
+                    runtime.cli_input.authority_max_source_bytes = Some(retained_bytes + 32);
                 }
                 "image-budget" => runtime.cli_input.authority_max_image_bytes = Some(1),
                 "backward" => {
                     runtime.cli_input.authority_source_high =
-                        Some(selected.metadata().commit_range.high - 1)
+                        Some(selected.metadata().commit_range.high - 1);
                 }
                 "paused" => {
                     runtime.config.pressure.degradation_override =
-                        DegradationOverrideMode::ForcePaused
+                        DegradationOverrideMode::ForcePaused;
                 }
                 "metadata-only" => {
                     runtime.config.pressure.degradation_override =
-                        DegradationOverrideMode::ForceMetadataOnly
+                        DegradationOverrideMode::ForceMetadataOnly;
                 }
                 "lexical-only" => {
                     runtime.config.pressure.degradation_override =
-                        DegradationOverrideMode::ForceLexicalOnly
+                        DegradationOverrideMode::ForceLexicalOnly;
                 }
                 "embed-deferred" => {
                     runtime.config.pressure.degradation_override =
-                        DegradationOverrideMode::ForceEmbedDeferred
+                        DegradationOverrideMode::ForceEmbedDeferred;
                 }
                 "configured-fast-only" => runtime.config.search.fast_only = true,
                 _ => {}
@@ -765,8 +764,8 @@ fn authority_append_refuses_either_drifted_producer_before_any_inference_or_work
             );
             let mut loads = Vec::new();
             let mut output = Vec::new();
-            let result = runtime
-                .run_authority_append_with_writer_and_loader(&cx, &mut output, |tier| {
+            let append =
+                runtime.run_authority_append_with_writer_and_loader(&cx, &mut output, |tier| {
                     loads.push(tier);
                     let provider: Arc<dyn Embedder> = if tier == bad_tier {
                         changed.clone()
@@ -776,8 +775,8 @@ fn authority_append_refuses_either_drifted_producer_before_any_inference_or_work
                         fixture.fast.clone()
                     };
                     ready(Ok(provider))
-                })
-                .await;
+                });
+            let result = Box::pin(append).await;
             assert!(result.is_err());
             assert!(loads.contains(&bad_tier));
             assert_eq!(changed.calls(), 0);
@@ -897,22 +896,21 @@ fn authority_append_does_not_follow_a_winner_published_during_model_loading() {
         let runtime = append_runtime(&fixture, "loser", &input);
         let mut published = None;
         let mut output = Vec::new();
-        let result = runtime
-            .run_authority_append_with_writer_and_loader(&cx, &mut output, |_| {
-                assert!(published.is_none());
-                published = Some(publish(
-                    &cx,
-                    &fixture.root,
-                    &fixture.root_path,
-                    &winner_path,
-                    &built,
-                    Topology::Fast,
-                    Some(&original),
-                    0x94,
-                ));
-                ready(Ok(fixture.fast.clone() as Arc<dyn Embedder>))
-            })
-            .await;
+        let append = runtime.run_authority_append_with_writer_and_loader(&cx, &mut output, |_| {
+            assert!(published.is_none());
+            published = Some(publish(
+                &cx,
+                &fixture.root,
+                &fixture.root_path,
+                &winner_path,
+                &built,
+                Topology::Fast,
+                Some(&original),
+                0x94,
+            ));
+            ready(Ok(fixture.fast.clone() as Arc<dyn Embedder>))
+        });
+        let result = Box::pin(append).await;
         let error = result.unwrap_err();
         assert!(output.is_empty());
         let winner = published.expect("loader ran after original selection admission");
@@ -1285,14 +1283,15 @@ fn authority_source_replacement_can_remove_omitted_documents_without_loading_mod
             runtime.cli_input.authority_replace_source = true;
 
             let mut output = Vec::new();
-            runtime
-                .run_authority_append_with_writer_and_loader(&cx, &mut output, |_| {
+            let append =
+                runtime.run_authority_append_with_writer_and_loader(&cx, &mut output, |_| {
                     ready(Err(SearchError::EmbedderUnavailable {
                         model: "uninstalled".to_owned(),
                         reason: "the retained inventory can be reduced without a producer"
                             .to_owned(),
                     }))
-                })
+                });
+            Box::pin(append)
                 .await
                 .expect("publish an unchanged subset without installed models");
 

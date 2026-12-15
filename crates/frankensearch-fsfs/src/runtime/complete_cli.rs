@@ -6057,7 +6057,7 @@ mod tests {
                     .is_some()
             );
             let historical =
-                path.with_file_name(format!("{}.json", FsfsRuntime::search_cache_key_hash(&key),));
+                path.with_file_name(format!("{}.json", FsfsRuntime::search_cache_key_hash(&key)));
             fs::rename(&path, &historical).unwrap();
             assert!(
                 reader

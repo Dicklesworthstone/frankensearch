@@ -1284,16 +1284,15 @@ async fn repair_from_source<W: io::Write>(
     output: &mut W,
 ) -> (SearchResult<()>, Vec<EmbedderTierTag>) {
     let mut loads = Vec::new();
-    let result = runtime
-        .run_authority_repair_with_writer_and_loader(cx, output, |tier| {
-            loads.push(tier);
-            let provider: Arc<dyn Embedder> = match tier {
-                EmbedderTierTag::Fast => fixture.fast.clone(),
-                EmbedderTierTag::Quality => fixture.quality.clone(),
-            };
-            ready(Ok(provider))
-        })
-        .await;
+    let repair = runtime.run_authority_repair_with_writer_and_loader(cx, output, |tier| {
+        loads.push(tier);
+        let provider: Arc<dyn Embedder> = match tier {
+            EmbedderTierTag::Fast => fixture.fast.clone(),
+            EmbedderTierTag::Quality => fixture.quality.clone(),
+        };
+        ready(Ok(provider))
+    });
+    let result = Box::pin(repair).await;
     (result, loads)
 }
 
@@ -1738,7 +1737,7 @@ fn authority_repair_from_source_refuses_bounds_and_policy_before_loading_or_stag
                     }
                     "fast-only" => runtime.config.search.fast_only = true,
                     "quality-profile" => {
-                        runtime.config.pressure.profile = crate::config::PressureProfile::Degraded
+                        runtime.config.pressure.profile = crate::config::PressureProfile::Degraded;
                     }
                     "quality-circuit" => runtime.config.pressure.quality_circuit_open = true,
                     _ => unreachable!(),
@@ -1890,8 +1889,8 @@ fn authority_repair_from_source_never_publishes_mismatched_drifting_or_failed_pr
                 let mut runtime = source_repair_runtime(&fixture, case);
                 runtime.cli_input.complete_quality = complete_quality;
                 let mut output = Vec::new();
-                let result = runtime
-                    .run_authority_repair_with_writer_and_loader(&cx, &mut output, |tier| {
+                let repair =
+                    runtime.run_authority_repair_with_writer_and_loader(&cx, &mut output, |tier| {
                         let provider: Arc<dyn Embedder> = match tier {
                             EmbedderTierTag::Fast => primary.clone(),
                             EmbedderTierTag::Quality => {
@@ -1904,8 +1903,8 @@ fn authority_repair_from_source_never_publishes_mismatched_drifting_or_failed_pr
                             }
                         };
                         ready(Ok(provider))
-                    })
-                    .await;
+                    });
+                let result = Box::pin(repair).await;
                 cx.set_cancel_requested(false);
                 assert!(result.is_err(), "{case}");
                 if case == "cancelled-inference" {
@@ -1958,8 +1957,8 @@ fn authority_repair_from_source_keeps_its_original_parent_when_publication_races
             let winner_path = fixture.parent.path().join("winner.json");
             let mut published = None;
             let mut output = Vec::new();
-            let error = runtime
-                .run_authority_repair_with_writer_and_loader(&cx, &mut output, |tier| {
+            let repair =
+                runtime.run_authority_repair_with_writer_and_loader(&cx, &mut output, |tier| {
                     if published.is_none() {
                         published = Some(publish(
                             &cx,
@@ -1977,9 +1976,8 @@ fn authority_repair_from_source_keeps_its_original_parent_when_publication_races
                         EmbedderTierTag::Quality => fixture.quality.clone(),
                     };
                     ready(Ok(provider))
-                })
-                .await
-                .unwrap_err();
+                });
+            let error = Box::pin(repair).await.unwrap_err();
             assert!(output.is_empty());
             let rendered = output_error_from(&error);
             let knowledge = rendered.authority_publication.as_ref().unwrap();

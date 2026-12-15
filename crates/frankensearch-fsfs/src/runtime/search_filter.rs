@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn glob_alternatives_exclusions_and_language_filters_share_one_scope() {
         let filter = parse(
-            r#"lang:rust ext:toml glob:src/** glob:Cargo.toml -glob:**/vendor/** -path:generated/ -ext:bak"#,
+            "lang:rust ext:toml glob:src/** glob:Cargo.toml -glob:**/vendor/** -path:generated/ -ext:bak",
         );
         for path in [
             "/projects/foo/src/lib.RS",

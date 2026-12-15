@@ -90,13 +90,13 @@ fn authority_doctor_binds_migration_to_the_checked_partial_producers() {
         assert!(String::from_utf8(output).unwrap().contains(&args.join(" ")));
         let work = fixture.parent.path().join("checked-work");
         let next = fixture.parent.path().join("checked.json");
-        let argv = args.iter().skip(1).map(|value| match value.as_str() {
+        let command = args.iter().skip(1).map(|value| match value.as_str() {
             "CURRENT_RECEIPT" => fixture.receipt_path.to_str().unwrap(),
             "NEW_WORK_DIR" => work.to_str().unwrap(),
             "NEW_RECEIPT" => next.to_str().unwrap(),
             argument => argument,
         });
-        runtime.cli_input = crate::adapters::cli::parse_cli_args(argv).unwrap();
+        runtime.cli_input = crate::adapters::cli::parse_cli_args(command).unwrap();
         assert_eq!(runtime.cli_input.authority_max_source_bytes, Some(8192));
         assert_eq!(
             runtime.cli_input.authority_max_image_bytes,
@@ -105,16 +105,14 @@ fn authority_doctor_binds_migration_to_the_checked_partial_producers() {
         runtime.cli_input.format = OutputFormat::Json;
         let mut output = Vec::new();
         let different_fast = replacement(EmbedderTierTag::Fast);
-        let error = runtime
-            .migrate_authority_with_loader(&cx, &mut output, |tier| {
-                let model: Arc<dyn Embedder> = match tier {
-                    EmbedderTierTag::Fast => different_fast.clone(),
-                    EmbedderTierTag::Quality => quality.clone(),
-                };
-                ready(Ok(model))
-            })
-            .await
-            .unwrap_err();
+        let migration = runtime.migrate_authority_with_loader(&cx, &mut output, |tier| {
+            let model: Arc<dyn Embedder> = match tier {
+                EmbedderTierTag::Fast => different_fast.clone(),
+                EmbedderTierTag::Quality => quality.clone(),
+            };
+            ready(Ok(model))
+        });
+        let error = Box::pin(migration).await.unwrap_err();
         assert!(matches!(error, SearchError::InvalidConfig { .. }));
         assert!(output.is_empty() && !work.exists() && !next.exists());
         assert_eq!(
@@ -129,8 +127,7 @@ fn authority_doctor_binds_migration_to_the_checked_partial_producers() {
             ),
             (0, 0, 0)
         );
-        runtime
-            .migrate_authority_with_loader(&cx, &mut output, load)
+        Box::pin(runtime.migrate_authority_with_loader(&cx, &mut output, load))
             .await
             .unwrap();
         let result = payload(&output);
@@ -196,8 +193,7 @@ fn authority_doctor_rejects_selection_drift_during_and_after_preview() {
         let mut migrate = migration_runtime(&fixture);
         migrate.cli_input.authority_receipt = Some(winner_path);
         migrate.cli_input.authority_migration_sha256 = Some(digest);
-        let error = migrate
-            .migrate_authority_with_loader(&cx, &mut output, load)
+        let error = Box::pin(migrate.migrate_authority_with_loader(&cx, &mut output, load))
             .await
             .unwrap_err();
         assert!(matches!(error, SearchError::InvalidConfig { .. }));
@@ -304,17 +300,15 @@ fn authority_migration_reuses_only_unchanged_tiers_and_reopens_exact_source() {
             };
             let mut output = Vec::new();
             let mut loads = Vec::new();
-            runtime
-                .migrate_authority_with_loader(&cx, &mut output, |tier| {
-                    loads.push(tier);
-                    let provider: Arc<dyn Embedder> = match tier {
-                        EmbedderTierTag::Fast => fast.clone(),
-                        EmbedderTierTag::Quality => quality.clone(),
-                    };
-                    ready(Ok(provider))
-                })
-                .await
-                .unwrap();
+            let migration = runtime.migrate_authority_with_loader(&cx, &mut output, |tier| {
+                loads.push(tier);
+                let provider: Arc<dyn Embedder> = match tier {
+                    EmbedderTierTag::Fast => fast.clone(),
+                    EmbedderTierTag::Quality => quality.clone(),
+                };
+                ready(Ok(provider))
+            });
+            Box::pin(migration).await.unwrap();
             let mut expected = vec![fixture.receipt.tier];
             if fixture.receipt.quality_identity.is_some() {
                 expected.push(EmbedderTierTag::Quality);
@@ -425,22 +419,21 @@ fn authority_migration_refusals_do_not_stage_or_publish() {
             let fast = Arc::new(fast);
             let mut output = Vec::new();
             let mut loads = 0;
-            let result = runtime
-                .migrate_authority_with_loader(&cx, &mut output, |tier| {
-                    loads += 1;
-                    let provider: Arc<dyn Embedder> = match tier {
-                        EmbedderTierTag::Fast => fast.clone(),
-                        EmbedderTierTag::Quality if case == "missing" => {
-                            return ready(Err(SearchError::EmbedderUnavailable {
-                                model: "quality".into(),
-                                reason: "missing".into(),
-                            }));
-                        }
-                        EmbedderTierTag::Quality => fixture.quality.clone(),
-                    };
-                    ready(Ok(provider))
-                })
-                .await;
+            let migration = runtime.migrate_authority_with_loader(&cx, &mut output, |tier| {
+                loads += 1;
+                let provider: Arc<dyn Embedder> = match tier {
+                    EmbedderTierTag::Fast => fast.clone(),
+                    EmbedderTierTag::Quality if case == "missing" => {
+                        return ready(Err(SearchError::EmbedderUnavailable {
+                            model: "quality".into(),
+                            reason: "missing".into(),
+                        }));
+                    }
+                    EmbedderTierTag::Quality => fixture.quality.clone(),
+                };
+                ready(Ok(provider))
+            });
+            let result = Box::pin(migration).await;
             assert!(result.is_err(), "{case}");
             if matches!(case, "budget" | "quality-disabled") {
                 assert_eq!(loads, 0);
@@ -475,22 +468,21 @@ fn authority_migration_never_rebases_after_a_concurrent_publication() {
         let runtime = migration_runtime(&fixture);
         let mut output = Vec::new();
         let mut published = None;
-        let result = runtime
-            .migrate_authority_with_loader(&cx, &mut output, |tier| {
-                assert_eq!(tier, EmbedderTierTag::Fast);
-                published = Some(publish(
-                    &cx,
-                    &fixture.root,
-                    &fixture.root_path,
-                    &fixture.parent.path().join("winner.json"),
-                    &winner,
-                    Topology::Fast,
-                    Some(&previous),
-                    0x96,
-                ));
-                ready(Ok(replacement(tier) as Arc<dyn Embedder>))
-            })
-            .await;
+        let migration = runtime.migrate_authority_with_loader(&cx, &mut output, |tier| {
+            assert_eq!(tier, EmbedderTierTag::Fast);
+            published = Some(publish(
+                &cx,
+                &fixture.root,
+                &fixture.root_path,
+                &fixture.parent.path().join("winner.json"),
+                &winner,
+                Topology::Fast,
+                Some(&previous),
+                0x96,
+            ));
+            ready(Ok(replacement(tier) as Arc<dyn Embedder>))
+        });
+        let result = Box::pin(migration).await;
         let error = crate::output_schema::output_error_from(&result.unwrap_err());
         assert_eq!(
             error.authority_publication.unwrap()["publication"],

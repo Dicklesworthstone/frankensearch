@@ -1050,13 +1050,14 @@ impl CompleteWatchSession {
         let previous_reconcile = self.last_reconcile;
         self.last_reconcile = now;
         let force_rebuild = initial || pending.as_ref().is_some_and(|window| window.force_rebuild);
-        let attempted = match self
-            .runtime
-            .admit_storage_write(cx, &self.store_root, "complete_watch")
-        {
-            Ok(()) => Box::pin(self.attempt(cx, force_rebuild, pending.as_ref())).await,
-            Err(error) => Err(error),
-        };
+        let attempted =
+            match self
+                .runtime
+                .admit_storage_write(cx, &self.store_root, "complete_watch")
+            {
+                Ok(()) => Box::pin(self.attempt(cx, force_rebuild, pending.as_ref())).await,
+                Err(error) => Err(error),
+            };
         // Even an unsuccessful attempt can leave an unselected candidate. The
         // next admission must observe its storage before allocating again.
         self.storage.invalidate();
@@ -2108,7 +2109,9 @@ mod lifecycle_tests {
             let other_runtime = runtime.clone().with_cli_input(input);
             let mut session = CompleteWatchSession::open(&other_runtime, &cx, &root).unwrap();
             controlled_notifications(&mut session);
-            let error = session.attempt(&cx, true, None).await.unwrap_err();
+            let error = Box::pin(session.attempt(&cx, true, None))
+                .await
+                .unwrap_err();
             assert!(
                 matches!(&error, SearchError::InvalidConfig { field, reason, .. }
                 if field == "cli.index.target"
@@ -3031,7 +3034,9 @@ mod lifecycle_tests {
             let before = fs::read(root.join(COMPLETE_GENERATION_POINTER)).unwrap();
             // Call the actual attempt after the external publication, as when
             // a writer wins after advance's check but before store.begin().
-            let error = session.attempt(&cx, true, None).await.unwrap_err();
+            let error = Box::pin(session.attempt(&cx, true, None))
+                .await
+                .unwrap_err();
             assert!(matches!(error, SearchError::InvalidConfig { field, .. }
                 if field == "complete_generation.watch_selection_changed"));
             assert_eq!(
@@ -3936,7 +3941,7 @@ mod lifecycle_tests {
                 let other_runtime = runtime.clone().with_cli_input(input);
                 let other = session(&other_runtime, &cx, &root);
                 assert!(matches!(
-                    other.attempt(&cx, true, None).await,
+                    Box::pin(other.attempt(&cx, true, None)).await,
                     Err(SearchError::InvalidConfig { field, .. }) if field == "cli.index.target"
                 ));
                 assert_eq!(candidate_count(&root), allocated);

@@ -676,7 +676,7 @@ fn authority_delete_stale_publication_retains_typed_failure_and_durable_recovery
         let receipt_path = fixture.parent.path().join("loser.json");
         // Preparing this original expected pair does not reserve the head. The
         // durable attempt is saved before the publisher observes the winner.
-        let failure = match publish_native_generation(
+        let Err(failure) = publish_native_generation(
             &cx,
             &NativeGenerationPublication {
                 root: &fixture.root,
@@ -692,9 +692,8 @@ fn authority_delete_stale_publication_retains_typed_failure_and_durable_recovery
                 max_image_bytes: IMAGE_BUDGET,
                 reconcile_unknown: true,
             },
-        ) {
-            Ok(_) => panic!("a stale expected authority pair cannot replace the winner"),
-            Err(error) => error,
+        ) else {
+            panic!("a stale expected authority pair cannot replace the winner");
         };
         assert_eq!(failure.publication(), "not_committed");
         assert_eq!(failure.serving(), "not_activated");
