@@ -19,34 +19,46 @@ Steps (BEIR layout: corpus.jsonl, queries.jsonl, qrels/test.tsv):
 latency (set `[search] rerank_timeout_ms` in CFG high enough for the stage to finish;
 the reason codes show whether it applied). `compare` runs the same queries against
 indexes built with different configurations (a fast model, say) and pairs each arm's
-Initial and Refined payloads with the first arm's; it counts queries whose Refined
-payload was missing (scored as their Initial), so set `[search] quality_timeout_ms`
-high enough that host load does not decide which arm refines. Metrics: nDCG@10 (BEIR graded formula, as
-in beir_eval.py), MRR@10, Recall@100; paired bootstrap over queries, 10,000 resamples,
+Initial and Refined payloads with the first arm's. Strict comparisons require complete
+phases. Use --delivered for a separate fallback-inclusive service report. Request
+records go to stderr. Metrics include nDCG@10, MRR@10 and recall at request depth.
+The paired bootstrap uses 10,000 resamples,
 seed 20260922, 95% percentile interval. Decide comparisons before running; do not
 retune on held-out judgments.
 """
 import argparse
+from collections import Counter
+import hashlib
 import json
 import math
 import os
 import random
+import re
+import select
+import selectors
+import shutil
 import subprocess
+import sys
 import time
 
 
 def load(dataset):
     queries = {}
-    for line in open(os.path.join(dataset, "queries.jsonl")):
-        o = json.loads(line)
-        queries[o["_id"]] = o["text"]
+    with open(os.path.join(dataset, "queries.jsonl")) as f:
+        for line in f:
+            o = json.loads(line)
+            if o["_id"] in queries:
+                raise SystemExit("duplicate query ID")
+            queries[o["_id"]] = o["text"]
     qrels = {}
     with open(os.path.join(dataset, "qrels", "test.tsv")) as f:
         next(f)
         for line in f:
             q, doc, rel = line.rstrip("\n").split("\t")
             if int(rel) > 0:
-                qrels.setdefault(q, {})[doc] = int(rel)
+                if doc in qrels.setdefault(q, {}):
+                    raise SystemExit("duplicate positive judgment")
+                qrels[q][doc] = int(rel)
     qids = sorted(qrels, key=lambda q: (len(q), q))
     return queries, qids, qrels
 
@@ -68,55 +80,205 @@ def recall(ranked, rel, k=100):
 
 def bootstrap(a, b, n=10000, seed=20260922):
     rnd = random.Random(seed)
-    diffs = [x - y for x, y in zip(a, b)]
+    diffs = [x - y for x, y in zip(a, b, strict=True)]
     m = len(diffs)
     means = sorted(sum(diffs[rnd.randrange(m)] for _ in range(m)) / m for _ in range(n))
     return sum(diffs) / m, means[int(0.025 * n)], means[int(0.975 * n) - 1]
 
 
+class InvalidRun(Exception):
+    """A failed protocol or measurement requirement. Never include query text."""
+
+
+def emit(**record):
+    print(json.dumps(record, sort_keys=True), file=sys.stderr, flush=True)
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def fingerprint(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
+
+
 class Serve:
+    timeout = 120
+    max_frame = 16 * 1024 * 1024
+
     def __init__(self, fsfs, index_dir, config):
         self.proc = subprocess.Popen(
             [fsfs, "serve", "--index-dir", index_dir, "--config", config, "--format", "jsonl"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
         )
+        self.ready = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, *_):
+        try:
+            self.proc.stdin.close()
+            try:
+                status = self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=10)
+                raise InvalidRun("shutdown_timeout") from None
+            if exc_type is None and (status or self.proc.stdout.read(1)):
+                raise InvalidRun("bad_exit_or_extra_reply")
+        finally:
+            self.proc.stdout.close()
+
+    def frame(self, deadline):
+        buf = bytearray()
+        with selectors.DefaultSelector() as reader:
+            reader.register(self.proc.stdout, selectors.EVENT_READ)
+            while True:
+                if time.monotonic() >= deadline or not reader.select(deadline - time.monotonic()):
+                    raise InvalidRun("response_timeout")
+                chunk = os.read(self.proc.stdout.fileno(), 65536)
+                if not chunk:
+                    raise InvalidRun("truncated_reply")
+                buf.extend(chunk)
+                if len(buf) > self.max_frame:
+                    raise InvalidRun("oversized_reply")
+                if b"\n" in chunk:
+                    break
+        if not buf.endswith(b"\n") or buf.count(b"\n") != 1:
+            raise InvalidRun("extra_reply")
+        try:
+            obj = json.loads(buf)
+        except (ValueError, RecursionError):
+            raise InvalidRun("bad_json") from None
+        if not isinstance(obj, dict):
+            raise InvalidRun("invalid_envelope")
+        return obj
 
     def ask(self, request):
-        started = time.time()
-        self.proc.stdin.write(json.dumps(request) + "\n")
-        self.proc.stdin.flush()
-        while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                raise SystemExit("fsfs serve exited early")
-            reply = json.loads(line)
-            if "payloads" in reply or reply.get("ok") is False:
-                return reply, time.time() - started
+        if not self.ready:
+            hello = self.frame(time.monotonic() + self.timeout)
+            if hello.get("ok") is False and isinstance(hello.get("error"), dict):
+                raise InvalidRun(code(hello["error"].get("code")))
+            if hello.get("event") != "ready" or hello.get("ok") is not True:
+                raise InvalidRun("missing_ready")
+            self.ready = True
+        data = (json.dumps(request, ensure_ascii=False) + "\n").encode()
+        if len(data) > self.max_frame:
+            raise InvalidRun("request_too_large")
+        started = time.monotonic()
+        deadline = started + self.timeout
+        with selectors.DefaultSelector() as writer:
+            writer.register(self.proc.stdin, selectors.EVENT_WRITE)
+            view = memoryview(data)
+            while view:
+                if time.monotonic() >= deadline or not writer.select(deadline - time.monotonic()):
+                    raise InvalidRun("request_timeout")
+                # A writable pipe accepts at least PIPE_BUF bytes without blocking.
+                written = self.proc.stdin.write(view[:select.PIPE_BUF])
+                if not written:
+                    raise InvalidRun("incomplete_request")
+                view = view[written:]
+        reply = self.frame(deadline)
+        return reply, time.monotonic() - started
 
-    def close(self):
-        self.proc.stdin.close()
-        self.proc.wait(timeout=60)
+
+def code(value):
+    if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", value):
+        return value
+    return "unknown"
 
 
-def phase(reply, name):
-    for payload in reply.get("payloads", []):
-        if payload.get("phase") == name:
-            return [os.path.basename(h["path"]).rsplit(".", 1)[0] for h in payload.get("hits", [])], payload
-    return None, None
+def observe(reply, request, doc_id):
+    """Return the actual rankings, accounting class and stage evidence."""
+    if (reply.get("query") != request["query"] or reply.get("mode") != request["mode"]
+            or reply.get("request_id") != request.get("request_id")):
+        raise InvalidRun("wrong_query_or_mode")
+    if reply.get("ok") is False and isinstance(reply.get("error"), dict):
+        if reply.get("payloads"):
+            raise InvalidRun("error_with_results")
+        return {}, "error", {"reason": code(reply["error"].get("code"))}
+    payloads = reply.get("payloads")
+    if (reply.get("ok") is not True or reply.get("error") or not isinstance(payloads, list)
+            or not all(isinstance(p, dict) for p in payloads)):
+        raise InvalidRun("invalid_envelope")
+    phases = [p.get("phase") for p in payloads]
+    lexical = request["mode"] == "lexical_only"
+    allowed = [["initial"]]
+    if not lexical:
+        allowed.extend([["initial", "refined"], ["initial", "refinement_failed"]])
+    if phases not in allowed:
+        raise InvalidRun("invalid_phase_order")
+    rankings = {}
+    for p in payloads:
+        hits = p.get("hits")
+        if (p.get("query") != request["query"] or not isinstance(hits, list)
+                or type(p.get("returned_hits")) is not int
+                or len(hits) > request["limit"] or p.get("returned_hits") != len(hits)):
+            raise InvalidRun("invalid_payload")
+        ids = []
+        for hit in hits:
+            path = hit.get("path") if isinstance(hit, dict) else None
+            if not isinstance(path, str) or not path:
+                raise InvalidRun("invalid_hit")
+            ids.append(doc_id(path))
+        if len(ids) != len(set(ids)) or any(not key for key in ids):
+            raise InvalidRun("invalid_document_ids")
+        rankings[p["phase"]] = ids
+    last = payloads[-1]
+    if phases[-1] == "refined" and (last.get("quality_timeout") is not None
+                                   or last.get("skip_reason") is not None):
+        raise InvalidRun("contradictory_refinement")
+    rerank = last.get("rerank")
+    if rerank is None:
+        rerank = {}
+    if not isinstance(rerank, dict):
+        raise InvalidRun("invalid_rerank")
+    applied = rerank.get("status") == "applied"
+    if applied and (not request["rerank"] or phases[-1] != "refined" or not last["hits"]
+                    or rerank.get("reason_code") != "query.stage.rerank.applied"
+                    or type(rerank.get("reranked_hits")) is not int or rerank["reranked_hits"] <= 0):
+        raise InvalidRun("unexpected_rerank")
+    outcome = "lexical" if lexical else phases[-1]
+    if request["rerank"] and outcome == "refined" and not applied:
+        outcome = "rerank_skipped"
+    reason = last.get("skip_reason") or rerank.get("reason_code") or outcome
+    if last.get("quality_timeout") is not None:
+        reason = "quality_timeout"
+    policy = reply.get("policy")
+    if policy is not None and not isinstance(policy, dict):
+        raise InvalidRun("invalid_policy")
+    model_keys = ("embedding_contracts", "fast_model", "quality_model")
+    return rankings, outcome, {
+        "phases": phases, "hits": [len(r) for r in rankings.values()],
+        "reason": code(reason), "rerank_applied": applied, "cached": reply.get("cached"),
+        "policy_sha256": fingerprint(policy),
+        "models_sha256": fingerprint([(policy or {}).get(k) for k in model_keys]),
+        "producer_sha256": fingerprint([last.get("vector_generation_id"), rerank.get("model")]),
+    }
 
 
-def report(label, runs, qids, qrels):
+def report(label, runs, qids, qrels, depth):
     n = len(qids)
+    if not n or len(runs) != n or depth < 10:
+        raise InvalidRun("invalid_denominator_or_depth")
     per = {
         "ndcg10": [ndcg(r, qrels[q]) for r, q in zip(runs, qids)],
         "mrr10": [mrr(r, qrels[q]) for r, q in zip(runs, qids)],
-        "recall100": [recall(r, qrels[q]) for r, q in zip(runs, qids)],
+        "recall": [recall(r, qrels[q], depth) for r, q in zip(runs, qids)],
     }
-    print(f"{label:12} nDCG@10 {sum(per['ndcg10'])/n:.4f}  MRR@10 {sum(per['mrr10'])/n:.4f}  R@100 {sum(per['recall100'])/n:.4f}")
+    print(f"{label:12} N={n} nDCG@10 {sum(per['ndcg10'])/n:.4f}  MRR@10 {sum(per['mrr10'])/n:.4f}  R@{depth} {sum(per['recall'])/n:.4f}")
     return per
 
 
 def compare(label, a, b):
+    if len(a) < 2:
+        print(f"  {label}: single-query control, no inference")
+        return
     mean, lo, hi = bootstrap(a, b)
     verdict = "significant" if lo > 0 or hi < 0 else "not significant"
     print(f"  {label}: {mean:+.4f} [{lo:+.4f}, {hi:+.4f}] {verdict}")
@@ -125,81 +287,146 @@ def compare(label, a, b):
 def materialize(args):
     os.makedirs(args.out, exist_ok=True)
     count = 0
-    for line in open(os.path.join(args.dataset, "corpus.jsonl")):
-        o = json.loads(line)
-        body = (o.get("title", "").strip() + "\n\n" + o.get("text", "").strip()).strip() + "\n"
-        with open(os.path.join(args.out, f"{o['_id']}.txt"), "w") as f:
-            f.write(body)
-        count += 1
+    with open(os.path.join(args.dataset, "corpus.jsonl")) as corpus:
+        for line in corpus:
+            o = json.loads(line)
+            body = (o.get("title", "").strip() + "\n\n" + o.get("text", "").strip()).strip() + "\n"
+            with open(os.path.join(args.out, f"{o['_id']}.txt"), "w") as f:
+                f.write(body)
+            count += 1
     print(f"wrote {count} documents to {args.out}")
 
 
-def ablate(args):
-    queries, qids, qrels = load(args.dataset)
-    serve = Serve(args.fsfs, args.index_dir, args.config)
-    lexical, initial, refined = [], [], []
-    for q in qids:
-        reply, _ = serve.ask({"query": queries[q], "limit": 100, "mode": "lexical_only"})
-        lexical.append(phase(reply, "initial")[0] or [])
-        reply, _ = serve.ask({"query": queries[q], "limit": 100})
-        init = phase(reply, "initial")[0] or []
-        initial.append(init)
-        refined.append(phase(reply, "refined")[0] or init)
-    serve.close()
-    lex = report("lexical", lexical, qids, qrels)
-    ini = report("initial", initial, qids, qrels)
-    ref = report("refined", refined, qids, qrels)
-    compare("nDCG@10 initial - lexical", ini["ndcg10"], lex["ndcg10"])
-    compare("nDCG@10 refined - initial", ref["ndcg10"], ini["ndcg10"])
-    compare("nDCG@10 refined - lexical", ref["ndcg10"], lex["ndcg10"])
+def collect(serve, queries, qids, doc_id, label, lanes, depth, delivered):
+    """Keep the original interleaved order and exclude warm-up from all denominators."""
+    counts = {lane: Counter() for lane in lanes}
+    reasons = {lane: Counter() for lane in lanes}
+    results, times = {}, []
+    incomplete = False
+    order = [(None, "rerank")] if "rerank" in lanes else []
+    order.extend((q, lane) for q in qids for lane in lanes)
+    for q, lane in order:
+        lexical = lane == "lexical"
+        rerank = lane == "rerank"
+        request = dict(query=queries[q] if q is not None else "warm up the cross-encoder",
+                       mode="lexical_only" if lexical else "full", limit=depth, rerank=rerank)
+        meta = dict(arm=label, lane=lane, query_id=fingerprint(q) if q is not None else None,
+                    warmup=q is None, limit=depth, mode=request["mode"])
+        try:
+            reply, seconds = serve.ask(request)
+            rankings, outcome, detail = observe(reply, request, doc_id)
+        except (InvalidRun, OSError) as exc:
+            reason = str(exc) if isinstance(exc, InvalidRun) else "transport_failure"
+            emit(**meta, outcome="invalid", reason=reason, expected_per_lane=len(qids),
+                 completed={key: value.total() for key, value in counts.items()},
+                 unanswered={key: len(qids) - value.total() for key, value in counts.items()})
+            raise InvalidRun(reason) from None
+        emit(**meta, **detail, outcome=outcome, seconds=round(seconds, 6))
+        valid = outcome == ("lexical" if lexical else "refined")
+        if q is None:
+            if not valid and not delivered:
+                incomplete = True
+            continue
+        counts[lane][outcome] += 1
+        reasons[lane][detail["reason"]] += 1
+        incomplete |= not valid
+        if rerank:
+            times.append(seconds)
+        # No answer contributes zero only in the explicitly requested service report.
+        # Strict results are withheld for the entire comparison if any arm is incomplete.
+        if delivered:
+            results.setdefault("delivered_" + lane, []).append(
+                rankings.get("refined", rankings.get("initial", [])))
+        elif lexical:
+            results.setdefault("lexical", []).append(rankings.get("initial"))
+        elif rerank:
+            results.setdefault("reranked", []).append(rankings.get("refined"))
+        else:
+            if "rerank" not in lanes:
+                results.setdefault("initial", []).append(rankings.get("initial"))
+            results.setdefault("refined", []).append(rankings.get("refined"))
+    for lane in lanes:
+        emit(arm=label, lane=lane, expected=len(qids), counts=counts[lane], reasons=reasons[lane])
+    if times:
+        times.sort()
+        print(json.dumps({"rerank_reason_codes": reasons["rerank"],
+                          "reranked_request_s": {"p50": round(times[len(times) // 2], 3),
+                                                 "p95": round(times[int(0.95 * len(times))], 3)}}))
+    return results, incomplete
 
 
-def rerank(args):
-    queries, qids, qrels = load(args.dataset)
-    serve = Serve(args.fsfs, args.index_dir, args.config)
-    serve.ask({"query": "warm up the cross-encoder", "limit": 10, "rerank": True})
-    refined, reranked, codes, latency = [], [], {}, []
-    for q in qids:
-        reply, _ = serve.ask({"query": queries[q], "limit": 10})
-        refined.append(phase(reply, "refined")[0] or phase(reply, "initial")[0] or [])
-        reply, seconds = serve.ask({"query": queries[q], "limit": 10, "rerank": True})
-        latency.append(seconds)
-        ranked, payload = phase(reply, "refined")
-        code = ((payload or {}).get("rerank") or {}).get("reason_code", "none")
-        codes[code] = codes.get(code, 0) + 1
-        reranked.append(ranked if ranked is not None else (phase(reply, "initial")[0] or []))
-    serve.close()
-    latency.sort()
-    print(json.dumps({"rerank_reason_codes": codes,
-                      "reranked_request_s": {"p50": round(latency[len(latency) // 2], 3),
-                                             "p95": round(latency[int(0.95 * len(latency))], 3)}}))
-    ref = report("refined", refined, qids, qrels)
-    rr = report("reranked", reranked, qids, qrels)
-    compare("nDCG@10 reranked - refined", rr["ndcg10"], ref["ndcg10"])
-    compare("MRR@10 reranked - refined", rr["mrr10"], ref["mrr10"])
+def index_identity(index_dir):
+    pointer = os.path.join(index_dir, "FSFS-CURRENT")
+    if os.path.isfile(pointer):
+        return digest(pointer)
+    # A legacy root has no single authoritative selection. Label it explicitly.
+    return None
 
 
-def compare_arms(args):
-    queries, qids, qrels = load(args.dataset)
-    scored = []
-    for label, index_dir, config in args.arm:
-        serve = Serve(args.fsfs, index_dir, config)
-        initial, refined, missing = [], [], 0
-        for q in qids:
-            reply, _ = serve.ask({"query": queries[q], "limit": 100})
-            init = phase(reply, "initial")[0] or []
-            ref = phase(reply, "refined")[0]
-            missing += ref is None
-            initial.append(init)
-            refined.append(ref or init)
-        serve.close()
-        print(f"{label}: {missing} of {len(qids)} queries had no Refined payload")
-        scored.append((label, report(f"initial {label}", initial, qids, qrels),
-                       report(f"refined {label}", refined, qids, qrels)))
-    base_label, base_initial, base_refined = scored[0]
-    for label, initial, refined in scored[1:]:
-        compare(f"nDCG@10 initial {label} - {base_label}", initial["ndcg10"], base_initial["ndcg10"])
-        compare(f"nDCG@10 refined {label} - {base_label}", refined["ndcg10"], base_refined["ndcg10"])
+def evaluate(args, queries, qids, qrels, doc_id):
+    if (not qids or len(qids) != len(set(qids))
+            or any(not isinstance(q, str) or not q or not queries.get(q) or not qrels.get(q)
+                   for q in qids)):
+        raise InvalidRun("missing_or_duplicate_judgment")
+    depth = 10 if args.command == "rerank" else 100
+    lanes = {"ablate": ["lexical", "full"], "compare": ["full"],
+             "rerank": ["full", "rerank"]}[args.command]
+    if args.command == "compare":
+        arms = [(arm[0], args.fsfs, *arm[1:]) if len(arm) == 3 else tuple(arm)
+                for arm in args.arm]
+    else:
+        arms = [("product", args.fsfs, args.index_dir, args.config)]
+    if len({a[0] for a in arms}) != len(arms):
+        raise InvalidRun("duplicate_arm")
+    workload = fingerprint([(q, queries[q], qrels[q]) for q in qids])
+    results = {}
+    invalid = False
+    for label, binary, index_dir, config in arms:
+        selected = index_identity(index_dir)
+        emit(arm=label, requests=len(qids), delivered=args.delivered,
+             workload_sha256=workload, binary_sha256=digest(shutil.which(binary) or binary),
+             config_sha256=digest(config), selection_sha256=selected)
+        with Serve(binary, index_dir, config) as serve:
+            stages, incomplete = collect(serve, queries, qids, doc_id, label,
+                                         lanes, depth, args.delivered)
+            invalid |= incomplete
+            for stage, runs in stages.items():
+                results[label, stage] = runs
+        if selected != index_identity(index_dir):
+            raise InvalidRun("index_changed")
+    if invalid and not args.delivered:
+        raise InvalidRun("required_stage_missing_or_failed")
+    scores = {}
+    for (label, stage), runs in results.items():
+        title = f"{stage} {label}" if len(arms) > 1 else stage
+        scores[label, stage] = report(title, runs, qids, qrels, depth)
+    if args.delivered:
+        return
+    base = arms[0][0]
+    if args.command == "compare":
+        for label, *_ in arms[1:]:
+            for stage in ("initial", "refined"):
+                for metric, name in (("ndcg10", "nDCG@10"), ("recall", "R@100")):
+                    compare(f"{name} {stage} {label} - {base}",
+                            scores[label, stage][metric], scores[base, stage][metric])
+    elif args.command == "rerank":
+        for metric, name in (("ndcg10", "nDCG@10"), ("mrr10", "MRR@10")):
+            compare(f"{name} reranked - refined", scores[base, "reranked"][metric],
+                    scores[base, "refined"][metric])
+    else:
+        for a, b in (("initial", "lexical"), ("refined", "initial"), ("refined", "lexical")):
+            compare(f"nDCG@10 {a} - {b}", scores[base, a]["ndcg10"], scores[base, b]["ndcg10"])
+
+
+def run(args, queries, qids, qrels, doc_id):
+    try:
+        evaluate(args, queries, qids, qrels, doc_id)
+    except InvalidRun as exc:
+        emit(verdict="invalid", reason=str(exc))
+        raise SystemExit(2) from None
+    except (OSError, subprocess.TimeoutExpired):
+        emit(verdict="invalid", reason="io_or_shutdown_failure")
+        raise SystemExit(2) from None
 
 
 def main():
@@ -210,11 +437,13 @@ def main():
     m.add_argument("--out", required=True)
     for name in ("ablate", "rerank"):
         p = sub.add_parser(name)
+        p.add_argument("--delivered", action="store_true")
         p.add_argument("--fsfs", required=True)
         p.add_argument("--dataset", required=True)
         p.add_argument("--index-dir", required=True)
         p.add_argument("--config", required=True)
     c = sub.add_parser("compare")
+    c.add_argument("--delivered", action="store_true")
     c.add_argument("--fsfs", required=True)
     c.add_argument("--dataset", required=True)
     c.add_argument("--arm", nargs=3, action="append", required=True,
@@ -223,8 +452,9 @@ def main():
     args = parser.parse_args()
     if args.command == "compare" and len(args.arm) < 2:
         parser.error("compare needs at least two --arm")
-    commands = {"materialize": materialize, "ablate": ablate, "rerank": rerank, "compare": compare_arms}
-    commands[args.command](args)
+    if args.command == "materialize":
+        return materialize(args)
+    run(args, *load(args.dataset), lambda path: os.path.basename(path).rsplit(".", 1)[0])
 
 
 if __name__ == "__main__":

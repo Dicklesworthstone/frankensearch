@@ -70,10 +70,11 @@ def build(args):
         for bead in set(BEAD.findall(head + "\n" + message)):
             touched.setdefault(bead, set()).update(changed)
     titles = {}
-    for line in open(os.path.join(ROOT, ".beads", "issues.jsonl")):
-        bead = json.loads(line)
-        if bead.get("status") == "closed":
-            titles[bead["id"]] = bead["title"]
+    with open(os.path.join(ROOT, ".beads", "issues.jsonl")) as issues:
+        for line in issues:
+            bead = json.loads(line)
+            if bead.get("status") == "closed":
+                titles[bead["id"]] = bead["title"]
     rows = []
     for bead, files in sorted(touched.items()):
         if bead not in titles or not 1 <= len(files) <= 6:
@@ -91,58 +92,11 @@ def build(args):
 
 
 def load(path):
-    rows = [json.loads(line) for line in open(path)]
-    return rows, [row["id"] for row in rows], {row["id"]: {p: 1 for p in row["relevant"]} for row in rows}
-
-
-def ranked(reply, phase, tree):
-    for payload in reply.get("payloads", []):
-        if payload.get("phase") == phase:
-            return [os.path.relpath(hit["path"], tree) if os.path.isabs(hit["path"]) else hit["path"]
-                    for hit in payload.get("hits", [])]
-    return None
-
-
-def ablate(args):
-    rows, qids, qrels = load(args.queries)
-    serve = product.Serve(args.fsfs, args.index_dir, args.config)
-    lexical, initial, refined = [], [], []
-    for row in rows:
-        reply, _ = serve.ask({"query": row["query"], "limit": 100, "mode": "lexical_only"})
-        lexical.append(ranked(reply, "initial", args.tree) or [])
-        reply, _ = serve.ask({"query": row["query"], "limit": 100})
-        initial.append(ranked(reply, "initial", args.tree) or [])
-        refined.append(ranked(reply, "refined", args.tree) or initial[-1])
-    serve.close()
-    lex = product.report("lexical", lexical, qids, qrels)
-    ini = product.report("initial", initial, qids, qrels)
-    ref = product.report("refined", refined, qids, qrels)
-    product.compare("nDCG@10 initial - lexical", ini["ndcg10"], lex["ndcg10"])
-    product.compare("nDCG@10 refined - initial", ref["ndcg10"], ini["ndcg10"])
-    product.compare("nDCG@10 refined - lexical", ref["ndcg10"], lex["ndcg10"])
-
-
-def compare_arms(args):
-    rows, qids, qrels = load(args.queries)
-    scored = []
-    for label, fsfs, index_dir, config in args.arm:
-        serve = product.Serve(fsfs, index_dir, config)
-        initial, refined, missing = [], [], 0
-        for row in rows:
-            reply, _ = serve.ask({"query": row["query"], "limit": 100})
-            initial.append(ranked(reply, "initial", args.tree) or [])
-            phase = ranked(reply, "refined", args.tree)
-            missing += phase is None
-            refined.append(phase if phase is not None else initial[-1])
-        serve.close()
-        print(f"{label}: {missing} of {len(rows)} queries had no Refined payload")
-        scored.append((label, product.report(f"initial {label}", initial, qids, qrels),
-                       product.report(f"refined {label}", refined, qids, qrels)))
-    base_label, base_initial, base_refined = scored[0]
-    for label, initial, refined in scored[1:]:
-        for name, arm, base in (("initial", initial, base_initial), ("refined", refined, base_refined)):
-            product.compare(f"nDCG@10 {name} {label} - {base_label}", arm["ndcg10"], base["ndcg10"])
-            product.compare(f"R@100 {name} {label} - {base_label}", arm["recall100"], base["recall100"])
+    with open(path) as handle:
+        rows = [json.loads(line) for line in handle]
+    return ({row["id"]: row["query"] for row in rows},
+            [row["id"] for row in rows],
+            {row["id"]: {p: 1 for p in row["relevant"]} for row in rows})
 
 
 def main():
@@ -155,10 +109,12 @@ def main():
     b.add_argument("--rev", default="HEAD")
     b.add_argument("--out", required=True)
     a = sub.add_parser("ablate")
+    a.add_argument("--delivered", action="store_true")
     for flag in ("--fsfs", "--tree", "--index-dir", "--config"):
         a.add_argument(flag, required=True)
     a.add_argument("--queries", default=FROZEN)
     c = sub.add_parser("compare")
+    c.add_argument("--delivered", action="store_true")
     c.add_argument("--tree", required=True)
     c.add_argument("--queries", default=FROZEN)
     c.add_argument("--arm", nargs=4, action="append", required=True,
@@ -167,7 +123,13 @@ def main():
     args = parser.parse_args()
     if args.command == "compare" and len(args.arm) < 2:
         parser.error("compare needs at least two --arm")
-    {"materialize": materialize, "build": build, "ablate": ablate, "compare": compare_arms}[args.command](args)
+    if args.command in ("build", "materialize"):
+        return {"materialize": materialize, "build": build}[args.command](args)
+
+    def doc_id(path):
+        return os.path.relpath(path, args.tree) if os.path.isabs(path) else path
+
+    product.run(args, *load(args.queries), doc_id)
 
 
 if __name__ == "__main__":

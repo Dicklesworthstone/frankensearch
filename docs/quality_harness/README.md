@@ -16,7 +16,7 @@ validate actual serving paths before promoting an experimental default.
 
 Two scripts here drive a built `fsfs` binary through `fsfs serve`, so their
 numbers are the product's (Quill, both vector tiers, fusion, blending). They
-need only the Python standard library.
+use the Python 3.10+ standard library and POSIX pipes.
 
 - `fsfs_beir_product_eval.py`: BEIR prose (SciFact, NFCorpus, ArguAna, ...).
 - `fsfs_code_product_eval.py`: code search judged by this repo's history.
@@ -24,8 +24,32 @@ need only the Python standard library.
   relevant documents are the Rust files changed by commits naming the bead).
   Materialize the tree at a revision, index it, then `ablate` (lexical vs
   Initial vs Refined) or `compare` arms that each name their own binary, index
-  and config. At the default configuration on be75d713: lexical 0.569,
-  Initial 0.305, Refined 0.348 nDCG@10.
+  and config. The historical default run on be75d713 reported lexical 0.569,
+  Initial 0.305 and Refined 0.348 nDCG@10. Earlier scripts could substitute
+  Initial for an absent or empty Refined page. Those aggregates alone cannot
+  establish phase coverage.
+
+The default comparison requires successful replies matching the query and
+mode, ordered phases and actual reranker application where requested. An
+empty Refined ranking earns zero. Missing stages or service errors invalidate
+the comparison and return exit 2. The rerank comparison uses depth ten,
+including recall. The other commands request 100 hits.
+
+Use `--delivered` on an evaluation command to measure the page a user
+received. A failed refinement retains Initial. An explicit service error
+contributes zero in that report. All judged queries stay in the denominator.
+The delivered report omits significance tests. A malformed, truncated or
+unmatched response invalidates either mode. The v45 server echoes the query
+and mode and has no request ID, so the evaluator sends one request at a time.
+It limits each frame to 16 MiB and each request to 120 seconds.
+
+Save stderr separately as JSONL. It includes hashed query IDs, phase counts,
+policy and model fingerprints, warm-up status and reason codes. Use opaque
+arm labels. The selection digest covers FSFS-CURRENT when present. A null
+digest denotes a legacy root with no such pointer. Keep an independent
+corpus and index manifest for a decision run. Run the protocol checks from
+the repository root with
+`python3 -B -m unittest discover -s docs/quality_harness -p 'test_fsfs_product_eval.py'`.
 
 Both use the same metrics and paired bootstrap (10,000 resamples, seed
 20260922). Decide a comparison before running it, include a control arm that
