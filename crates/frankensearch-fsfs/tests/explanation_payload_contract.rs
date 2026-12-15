@@ -112,6 +112,8 @@ fn explanation_wire_retains_the_actual_lexical_plan_on_cli_and_stream() {
     validator.validate(data).unwrap();
     assert_eq!(data["ranking"], page["data"]["explanations"]["retry.md"]);
     let decision = &data["policy_decisions"][0];
+    assert_eq!(decision["decision"], "lexical_only");
+    assert_eq!(decision["reason_code"], "query.execution.mode.lexical_only");
     assert_eq!(decision["metadata"]["skip_reason"], "lexical_only");
     assert_eq!(decision["metadata"]["quality_enabled"], "false");
     assert_eq!(

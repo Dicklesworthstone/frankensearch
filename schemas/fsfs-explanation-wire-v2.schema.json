@@ -80,7 +80,7 @@
       "required": ["domain", "decision", "reason_code", "confidence_per_mille", "summary", "metadata"],
       "properties": {
         "domain": { "const": "query_execution" },
-        "decision": { "enum": ["HybridRrf", "FastSemanticOnly", "HashControlOnly", "LexicalOnly", "Empty"] },
+        "decision": { "enum": ["hybrid_rrf", "fast_semantic_only", "hash_control_only", "lexical_only", "empty"] },
         "reason_code": { "$ref": "#/$defs/reason" },
         "confidence_per_mille": { "$ref": "#/$defs/confidence" },
         "summary": { "$ref": "#/$defs/text" },

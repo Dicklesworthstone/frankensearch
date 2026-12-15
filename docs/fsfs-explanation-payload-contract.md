@@ -19,7 +19,8 @@ differs from the v1 fixture envelope described below.
 
 For direct and daemon-backed searches, the planner records its selected mode,
 reason code, intent confidence in thousandths, and quality-stage directive.
-The query-execution decision uses that intent confidence. Its metadata records
+The decision uses the planner's mode label (for example, `lexical_only`)
+and that intent confidence. Its metadata records
 `quality_enabled` as a string boolean, `quality_reason_code`, and the actual
 `skip_reason` when present. An enabled stage can still time out. A saved
 session without plan evidence yields an empty decision list. A follow-up

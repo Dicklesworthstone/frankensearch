@@ -1989,7 +1989,7 @@ const fn fallback_name(fallback: QueryFallbackPath) -> &'static str {
 }
 
 #[must_use]
-const fn mode_name(mode: QueryExecutionMode) -> &'static str {
+pub(crate) const fn mode_name(mode: QueryExecutionMode) -> &'static str {
     match mode {
         QueryExecutionMode::Empty => "empty",
         QueryExecutionMode::HybridRrf => "hybrid_rrf",

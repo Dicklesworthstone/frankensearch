@@ -41,7 +41,7 @@ pub struct SearchPlanEvidence {
 impl From<&crate::query_planning::QueryExecutionPlan> for SearchPlanEvidence {
     fn from(plan: &crate::query_planning::QueryExecutionPlan) -> Self {
         Self {
-            mode: format!("{:?}", plan.mode),
+            mode: crate::query_planning::mode_name(plan.mode).to_owned(),
             reason_code: plan.reason_code.to_owned(),
             intent_confidence_per_mille: normalize_confidence(plan.intent.confidence_per_mille),
             quality_enabled: plan.quality_stage.enabled,
