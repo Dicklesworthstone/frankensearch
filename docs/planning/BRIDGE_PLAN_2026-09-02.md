@@ -2,14 +2,30 @@
 
 ## Reality check — December 15, 2026
 
-**The signed Linux product delivers two-tier local search. The audited
-source has a build blocker in the Quill-enabled Rust facade.** Restore
-the facade and the fusion tests first (`bd-0hu77.11`, `bd-jcpz7`).
-Separately, both evaluation tools can report a Refined score even when
-the server never refined. Correct that measurement before tuning ranking.
+**The signed Linux product delivers two-tier local search. Release
+qualification remains open.** The audited source failed to build the
+Quill-enabled facade and the fusion tests. The corrected workspace passed
+the locked all-target check with one warning. Strict Clippy and the
+full release gate remain outstanding. Both product evaluators formerly awarded Refined
+scores to requests that never refined. The correction at `7ea3c39f` passed
+the signed-binary controls below. Historical campaign results still need
+their original phase records or a fresh run before use in a decision.
 The largest engineering task remains moving ordinary readers and writers
 to one immutable generation authority. Quill is already the default.
 Full interchangeability and a competitive advantage remain open questions.
+
+Across [the first 22 outcomes](#vision-checklist-and-ownership-at-the-baseline)
+and [21 further contracts](#contract-checks-beyond-the-quickstart), the
+baseline had **nine working within the tested scope, 21 partial, eight
+regressed, four unproven and one implemented by inspection**. These
+outcomes overlap. A working explanation for a person, for example, can
+still fail the schema a client relies on. The counts measure review
+coverage and cannot be interpreted as a completion percentage.
+
+For a release decision, start with the
+[candidate checks](#candidate-verification-after-the-baseline) and
+[required evidence](#what-counts-as-evidence-for-a-decision). For the
+next engineering session, use the [order of work](#order-of-work).
 
 ### What a user can obtain
 
@@ -40,7 +56,27 @@ It ranked retry.md first, returned `lexical_only`, refused required quality
 with exit 78 and explicitly skipped reranking with zero candidates scored.
 The remaining observations use GNU full unless stated otherwise.
 
-### Reproducible discrepancies
+### How much of the CLI ran?
+
+The signed GNU help and the 25 canonical names in
+`crates/frankensearch-fsfs/src/main.rs:997–1024` agree. The generated Bash
+completion also lists all 25, the download alias and one flag. It passed
+`bash -n`. The table distinguishes an observed command from the stronger
+claims its implementation still has to prove. The paths below are relative
+to that crate's `src` at the audited revision.
+
+| Commands | Source dispatch | Strongest observation here |
+|---|---|---|
+| help, version, completions, config | main.rs:235,334 and runtime.rs:8566 | Executed all four. Config validation accepted the 10,000 ms timeout, rejected 1 ms with exit 2. |
+| download-models | runtime.rs:9371 and run_download_command | Listed 11 IDs. Offline loader verification returned verified and loadable for potion-multilingual-128m and all-minilm-l6-v2. Shorthand potion-128M failed with exit 2. This tests an installed cache. |
+| index, watch, append-batch, flush | runtime.rs:9349–9463,22575 | Published and reopened actual data. The index function named scaffold enters the real pipeline. The watcher run had an explicit outer deadline. |
+| search, serve, daemon, explain | runtime.rs:9349–9391,19223 | Direct, stdio, socket, cache replay, explanation and named daemon stop ran. A separate compaction daemon also exists. Stopping a query server does not establish background compaction. |
+| status, doctor, tui | runtime.rs:8570,9349–9391 | Read a real store and observed a live terminal refresh. |
+| fetch, export, recover, repair | runtime/authority_diagnostics.rs:317–327 | Refusal paths. With an absent receipt, fetch and recover returned JSON io_error. Export with JSONL reported a plain I/O error. All three exited 1. The repair controls below isolate a version difference. Positive authenticated recovery remains open. |
+| rollback, delete, compact | runtime/authority_diagnostics.rs:316–319 and runtime.rs:18743,19096 | Inspected dispatch, publication leases and separate authority paths where applicable. No live rollback, removal or compaction was performed. |
+| update, uninstall | runtime.rs:8589,8959 | Inspected binary and user-directory handling. Tests exercise installer contracts separately. No installed binary or user data was replaced. |
+
+### Reproducible discrepancies at the baseline
 
 Use a fresh complete store, the registered Potion and ONNX MiniLM cache,
 offline mode and an isolated home. Put “Transient network errors” on the first
@@ -118,7 +154,47 @@ model directory. For BEIR use query ID `q1` and the same query in
 `queries.jsonl`, with a positive `q1`, `retry`, `1` row in `qrels/test.tsv`.
 Use `--dataset` in place of the code-specific tree and judgments.
 
-### Vision checklist and ownership
+### What changed when the evaluators were corrected
+
+Both commands now validate the server's readiness, echoed query and mode,
+ordered phases, returned hit counts, document identities and actual
+reranker status. V45 provides no request ID. Each adapter sends one request
+at a time and logs the hashed workload ID. The paired comparisons run only
+after all arms finish. The new `--delivered` option reports actual service
+outcomes with their full denominator and no significance claim. The strict
+path never substitutes a page. Neither mode can score a broken transport.
+
+I exercised the two programs against the **same signed GNU binary** using
+Python 3.14.4. All 19 exit and accounting checks passed. The code and BEIR
+controls use the same q1 query, with the BEIR basename convention. The
+normal controls used 10,000 ms quality and rerank timeouts, offline models
+and the isolated six-document complete store. This was the five-file
+fixture above after appending `newkey.md` with “amberquartz amberquartz”.
+The timeout controls used a
+longer query and one CPU. The separate parser suite passed nine tests.
+
+| Case | Invocations | Observed result |
+|---|---:|---|
+| Genuine full ablation | 2 | Both exited 0 with lexical, Initial and Refined. One query produced no inference. |
+| Fast-only ablation and full versus fast comparison | 4 | All exited 2. One arm lacked Refined. No partial verdict escaped. |
+| Empty model root | 2 | Exit 2 with `embedder_unavailable`. No apparent quality loss was printed. |
+| Invalid 1 ms config | 2 | Exit 2 before ready with `invalid_config`. Excluded from timeout evidence. |
+| Actual 50 ms timeout | 2 | Exit 2 after Initial and `refinement_failed` with `quality_timeout`. The independent raw response recorded 51 ms. |
+| Explicit delivered mode, fast-only | 2 | Exit 0 with `delivered_full` and lexical service scores. |
+| Reranking enabled and suppressed | 2 | Applied once after warm-up, R@10 at depth ten. Disabled without quality exited 2. |
+| Mixed, identical and no-answer controls | 3 | One completed refinement and one timeout, denominator two. Both identical arms refined twice, all four paired differences zero. Two explicit model errors yielded zero only in the delivered report. |
+
+Reproduce the parser tests with
+`python3 -B -m unittest discover -s docs/quality_harness -p 'test_fsfs_product_eval.py'`.
+Use the commands above with `--delivered` for the fallback report. For the
+deadline control, repeat “How should we handle a dropped connection and
+prevent premature reconnect attempts during network failures with regular
+delays?” twenty times with single spaces. Run on one available CPU with
+`[search]` and `quality_timeout_ms = 50`. Record the actual response.
+A quick machine may finish on time. Retain successful empty hit lists,
+which the parser test scores as zero, separately from missing pages.
+
+### Vision checklist and ownership at the baseline
 
 WORKING is scoped to a fresh executable observation on this host. PARTIAL
 means a specific part of the goal remains unmet. UNPROVEN identifies a
@@ -151,8 +227,154 @@ retain their original dates and evidence.
 | 18 | Match the entire used Tantivy surface | PARTIAL. Real Quill BM25, segments and delta processing. The current oracle is 0.27.0. A bounded witness covers only a subset of plan §15. | `bd-qwkq`, `bd-quill-union-horizon-exactness-salej`, `bd-y7vz`, `bd-quill-e6-gauntlet-scale-rm3q`, `bd-quill-flip-conformance-release-gate-0r2p`. |
 | 19 | Demonstrate competitive lexical performance | UNPROVEN. All ten [manifest](https://github.com/Dicklesworthstone/frankensearch/blob/bd7ba778df9fe1a1fd8fb19066d7ab6ba0d6a2cc/docs/contracts/quill-perf-gates.toml) activation flags are false. The generated plan defines 120 canonical cells. | `bd-h6eh`, E8 and E8-H. Keep the September owner decision on Quill as default independent of performance certification. |
 | 20 | Demonstrate current relevance and responsiveness | PARTIAL. The three committed timing receipts are from September 3. The 253 code judgments exist, but the tools can score an absent phase. | `bd-0hu77.1`, E6.6/7 and `bd-fsfs-current-product-envelope-lz056`. Report coverage alongside judgments and cost. |
-| 21 | Interact through the terminal and observe operations | WORKING for dashboard refresh. Noninteractive `tui` returned selected six-file status. In a 142×42 PTY, an idle acornjupiter query showed tui-successor.md. A second process republished that ID. The snippet changed to “pomegranate growth recorded by the second editor” without further input. The dashboard exited cleanly. | Check an invalid successor and quality-only mode alongside migration. Ops remains simulator-fed per `bd-p6k61`. Distributed architecture `bd-3w1.19` explicitly calls for design only. |
+| 21 | Interact through the terminal and observe operations | WORKING for dashboard refresh. Noninteractive `tui` returned selected six-file status. In a 142×42 PTY, an idle acornjupiter query showed tui-successor.md. A second process republished that ID. The snippet changed to “pomegranate growth recorded by the second editor” without further input. The dashboard exited cleanly. | Check an invalid successor and quality-only mode alongside migration. Ops remains experimental per `bd-p6k61`. Distributed architecture `bd-3w1.19` explicitly calls for design only. |
 | 22 | Reproduce a qualified release | REGRESSED. The federated test fixture does not compile. Executable smoke and source-gate evidence have different scope. November host receipts predate this tree. | `bd-jcpz7`, `bd-dthvz`, `bd-dsbym` and the validation record below. Repeat on the exact source, workers and artifacts before claiming release readiness. |
+
+### Contract checks beyond the quickstart
+
+These extend the checklist at the same source revision. Sizes are relative
+engineering scope. S is localized, M crosses a component boundary, L needs
+a host or format migration and XL spans independent releases or hosts.
+Coverage refers to the backlog before this review. A fixture can exercise
+real decision code while supplying no observation of a running product.
+
+| # | Goal, source and verdict | Existing coverage and smallest decisive test |
+|---|---|---|
+| 23 | **P0 L · PARTIAL** Authenticate four roles. The v4 threat model §Trust and the F0 schema name source, build, execution and completion. Gauntlet `supervisor.rs:1601–1640,1701–1756` stores and reopens just the last two signed objects. Source and build are hashes from execution. | NO_BEAD for the upstream roles. F3 closed on a two-receipt round trip. Require independent role and predecessor checks from storage before F4/F5 promotion. Retain a real signed Miss as a valid observation. A two-receipt chain cannot qualify. No inference about prior releases. |
+| 24 | **P0 M · REGRESSED** Identify the actual comparator. `docs/contracts/quill-perf-gates.toml:8` says 0.26.2. Cargo.lock:5445, the typed v14 contract and gauntlet `perf.rs:372` select registry Tantivy 0.27.0. The plan and ten unmeasured sentinels bind the former manifest. | NO_BEAD for this direction of change. Bind version, source and checksum together. Test the stale version and a different source carrying the same label. Preserve old digests and all targets. This precedes an E8 decision, independently of profiling. |
+| 25 | **P1 L · UNPROVEN** Upgrade and roll back real stores. Packaging contract version matrix versus fsfs `tests/migration_compat_corpus.rs:542–640`. The matrix sets Migrated, copies the digest, supplies 1.0 quality on both sides, assumes rollback, and has no soak observation. | PARTIAL. Installer and reuse tasks omit the host matrix. Execute real signed N−2, N−1 and candidate builds with populated data and config, restart twice, roll back, compare actual judgments and run the multi-GB soak. Refuse a copied observation or absolute nDCG change ≥0.01. |
+| 26 | **P1 M · PARTIAL** Explain a ranked result to a machine. The signed `explain R0` returned real terms. The v1 explanationDecision schema rejects its data for missing kind and v, null trace and rank movement, and additional rrf and terms. fsfs `explanation_payload.rs:29–60` starts with empty policy decisions. | NO_BEAD for wire parity. Test existing fixtures separately. Explicitly distinguish the envelope, version the wire contract and validate actual CLI, daemon and stream decisions against it. Reject out-of-range confidence and unknown fields. |
+| 27 | **P1 M · REGRESSED** Reopen CASS after analyzer change. Quill language contract §§3.3,4.6 promises ASCII and no rebuild. Quill `cass.rs:23–103` uses v11, lexical `cass_compat.rs:57` v9-unicode. `query.rs:7520` preserves kérlek. | PARTIAL. Existing field and consumer work does not cover the contradictory instructions. Preserve pre-Unicode fixtures and prove refusal, rebuild next to the original and reopen. Exercise native identity separately from the legacy key used in gauntlet `engine.rs:2607`. |
+| 28 | **P1 M · PARTIAL** Bound cross-process visibility. Quill language contract §visibility versus `index.rs:15647` and its aged second-batch test at 34588. Elapsed time is evaluated at boundaries. No background timer commits an idle writer. | NO_BEAD for the public idle case. Prove separate observations during idle, next admission, cancellation and explicit commit. State which clock and operation give the guarantee. The QG-3 comparator has separate work. |
+| 29 | **P1 L · UNPROVEN** Run native tuning and sharding on real models. Native CLI and sharded build, scope and recovery guides map to `native_cli/request_tuning.rs:24`, `native_ann/builder/sharded/hybrid.rs:118` and `scope/sharded.rs:49`. The real model tests in `models.rs:611` are ignored. | PARTIAL. After the facade build, qualify the opt-in binary with known model identities, one global lexical ranking, one embedding per tier, exact and HNSW reopen, retained scope during repartition and authenticated recovery. Reject wrong producers and a damaged last shard. |
+| 30 | **P2 M · PARTIAL** Replay native CLI instructions. The native guide supplies retry.rs and garden.md then uses unrelated IDs and a different topology for g1. The keyword guide says status only, while `native_cli/lexical.rs:470` checks explicit grants for fetch, activation and edits. | NO_BEAD for the recipe. Replay with one consistent fixture. Check empty selection, metadata-only reads, capped windows, granted and denied operations, explicit live replacement and stale scope refusal. |
+| 31 | **P2 M · PARTIAL** Use live search and watch safely. Live terminal guide says fixed query. `live_search_command.rs:93` supports editing. Retained batch guide omits `runtime/complete_watch/delta.rs:381`. | PARTIAL. Exercise a real terminal edit, a concurrent second reader, bounded catch-up and the separate collection consent. Distinguish legacy locks, ordinary automatic retention, opt-in reuse across upgrades and authorized network recovery. |
+| 32 | **P2 M · PARTIAL** Preflight corpus privacy. fsfs `privacy.rs:223,319,430` and `tests/schema_conformance.rs:528` implement report contracts. The preflight script checks JSON. No corresponding pre-index CLI scan was found. | NO_BEAD for the live scan. Match the actual indexing scope read-only. Add one benign file, one synthetic sensitive marker and one excluded file. Require exact count changes and no raw content or store mutation. |
+| 33 | **P2 M · PARTIAL** Retain actionable failure evidence. E2E artifact and observability contracts require evidence indexing and lint. The host gate at `scripts/quality-gate.sh:145` runs tests. Core `observability_lint.rs:353` has no production caller for coverage. | NO_BEAD for host enforcement. Persist a passing and failing run, replay by manifest, detect missing files, digest drift, missing components and misordered clocks. Keep this distinct from signed v4 provenance. |
+| 34 | **P2 S · REGRESSED** Replay profiling advice. `profiling.rs:98` emits a nested unsupported benchmark command. Signed CLI rejected that and both example profile replay and rollback commands in the recommendation contract with exit 2. | NO_BEAD for nested argv. Execute the actual child on a tiny isolated workload, require a nonzero query count and a usable report, and prove a misspelled option still fails. No mutation as a rollback suggestion. |
+| 35 | **P3 M · PARTIAL** Explain disk use. `lifecycle.rs:823–960` and the footprint advisor conformance test cover the five-domain report. | NO_BEAD for a measured store. Validate independently measured bytes and model-cache-only growth. Refuse incomplete domains. Keep recommendations read-only. |
+| 36 | **P2 M · PARTIAL** Use each package README. Four fsfs shortcuts failed on signed GNU. Several examples conflict with current public declarations. | PARTIAL. `.37/.38` under `bd-0hu77` cover the per-package recipes and isolated consumer checks beyond the root quickstart. |
+| 37 | **P2 M · UNPROVEN** Attribute the adaptive weighting effect in the Rust API. The September evidence and Python proxy have different implementations. | NO_BEAD for the Rust API attribution. `.39/.40` separate documentation and a real warmed library experiment. |
+| 38 | **P0 M · REGRESSED** Exercise numeric federation behavior after changing ID representation. | NO_BEAD before `bd-jcpz7`. Companion `.41` must observe the four overflow cases and the original four-library invocation. |
+| 39 | **P1 S · PARTIAL** Detect real formatting failures. The baseline wrapper and direct formatter disagreed. | NO_BEAD before `bd-dthvz`. Companion `.42` requires a failing drift control through the real host gate. |
+| 40 | **P2 L · PARTIAL** Trace every active implementation task to its crate and checks. The active registry and self-documentation policies fail outside this review. | NO_BEAD for current debt. `.43/.44` require explicit owner mappings, independently verified coverage and unchanged negative controls. |
+| 41 | **P0 S · REGRESSED** Build the Linux durability refusal test. The unchanged workspace check reported E0599 for Mode::RWUSR at `file_protector.rs:2352`. | NO_BEAD before `.45/.46`. Use the two defined owner bits. Exercise the real FIFO without a writer and require prompt InvalidInput, symlink and directory refusal and an unchanged valid sidecar match. |
+| 42 | **P1 M · PARTIAL** Enforce strict Clippy without losing reader-specific match-all semantics. Core `traits.rs:1910` has a literal default and an instance-bound signature. | NO_BEAD before `.47/.48`. Test the default star, CASS empty syntax, scoped forwarding and real exclusion-only refills. Establish whether external adapters borrow from the instance before changing the public lifetime. |
+| 43 | **P0 S · REGRESSED** Compile the Linux retained-reader test. Since `9b939cd4`, the assertion at `runtime_retained_generation.rs:1817` refers to a field missing from the public payload. | NO_BEAD before `.49/.50`. Compare the exact path on the public hit, the ID on the live tracker and actual receipt directory permissions on selected, historical and read-only opens. |
+
+### How to test a complete user journey
+
+Run the following cases on one identified build per channel. A success on
+the signed CLI does not settle a source-only case. The new work for goals
+23–28 is under `bd-0hu77` as pairs .12/.13, .14/.15, .16/.17, .18/.19,
+.20/.21 and .22/.23 in row order. Goal 29 is an independent real-host
+probe .24 after .11. Goals 30–35 map to .25/.26, .27/.28, .29/.30,
+.31/.32, .33/.34 and .35/.36. Each second item verifies the first.
+
+| Goals | Prior coverage, priority and scope | Boundary and independent observation |
+|---|---|---|
+| 1–3, 22, 25 | Partial · P1 L | Resolve channel, binary and producer identities before testing. Exercise fresh and warm acquisition, missing artifacts, same-version drift and changed executable on one retained store. Compare actual outputs at both restarts. The historical ARM certificate at 31acc37c and November host gate apply only to their recorded inputs. |
+| 4–6, 8–10 | Yes for engine work · P1 L | Follow `runtime.rs:16135`, query planning and `complete_daemon_forward_stream.rs:1387`. Compare direct, cold and cached paths with one pinned generation. Drop the writer mid-frame. Require exactly one terminal on completed streams and no invented result on transport failure. Verify restart after source loss and stale producer or force-pause refusal without selection change. |
+| 7, 20, 26 | No for phase accounting or wire parity · P1 M | Match the supplied policy, resolved policy and actual stage. Replay a multi-query batch with an intentional skip, timeout, successful empty page, service refusal and true refinement. Verify score attribution and the reported reason independently. |
+| 11–13 | Yes for migration · P0 XL | Follow `native_cli/generation.rs:1990,2790,5091`, `authority_reindex.rs:88`, `runtime/authority_search.rs:392` and `generation_tests.rs:7371,9672,11440,12676`. Test repair by both owners, retained reads and partial coverage. A stale expected pair or absent tier must prevent silent rebasing. |
+| 14–16 | Partial · P0 S build then P1 L host checks | Build quill, lexical and hybrid without dev dependency unification. Use ordinary external clients for exact and HNSW, filters, ties, cancellation and revocation. Compare rankings, scope and fetch windows before and after publication. Prior evidence includes 36 lifecycle commands and 18 authority controls. Repeat for this candidate. |
+| 17–19 | Partial · P0 XL | Check persisted Unicode key policies, CASS, dynamic census, native IDs, merge and pruning, then run engine differentials and actual paired workloads. Match every decision to source, profile, inputs and a retained outcome including losses. |
+| 21, 31 | Partial · P2 M | Exercise terminal editing, idle publication, invalid successors, quality-only mode and concurrent readers under v45. Confirm one generation for buffered and streamed daemon expansion and rejection of a mismatched reply. See `complete_daemon_forward.rs:1609` and `complete_cli.rs:3438`. |
+
+The package examples expand goals 1 and 14. The signed CLI rejected the
+four shorthand examples in the fsfs crate README at 138–150 with exit 2.
+Full GNU reported no embedded models. Verify the normal-dependency examples
+for metadata maps, path arguments, lexical-first RRF arity, the protection
+codec, Storage::open and the actual reranker exports. Require a compiled
+example for each advertised feature combination and a named refusal for
+unsupported combinations. Do not add old commands solely to fit old prose.
+
+### What counts as evidence for a decision
+
+1. **Attribution.** Pin the source, resolved dependencies, executable,
+   feature closure, fixture and workload before observing outcomes. Resolve
+   four independently authenticated roles for a v4 claim. On replay,
+   recompute all links using the reader's own policy. Preserve a genuine
+   negative result even when consumer policy prohibits promotion. Refuse
+   copied build labels, missing roles and stale plan bindings. Changing just
+   the stale oracle string reproduces a retired digest, so the registry
+   source and checksum must also participate in validation.
+2. **Equivalence.** Gauntlet `comparator.rs:5814,6840` leaves CASS offsets,
+   snippets and hydration outside that observation. In
+   `replacement_authorization.rs:226,1299` the census and CASS are contract
+   checks. Mutate each promised field and change the candidate revision.
+   Require rejection in both cases. Replace the bounded same-seed replay at
+   `runner.rs:25588,25738` as decision evidence with a 10k PR and at least
+   250k nightly campaign using independent seeds and workers on one source.
+   Keep the small witnesses. Require exact ranks, only authorized score
+   tolerances, late winners, ties, deletes, reopen, persisted hybrid results
+   and a reviewed divergence register. Native CASS keys must distinguish
+   two conversations at ordinal zero and /a#7 from /a with conversation 7.
+3. **Competitive results.** The resolver at
+   `replacement_authorization.rs:661–780` checks one artifact per gate.
+   Require every applicable gate and profile, every mandatory target and
+   a winning decision, including a negative control that drops one profile.
+   QG-3 must observe every version in both topologies, beyond the last
+   update after commit (`perf_matrix.rs:3526,3666`). QG-4 needs precommit
+   lead and steady durable distributions beyond p99 (`perf_ratchet.rs:3466`).
+   QG-9 needs fresh-process nonresidency evidence and matching tab decoding
+   (`perf_matrix.rs:3935,9602`). Keep QG-5 at 1M with 5/20/50 percent
+   tombstones. Apple 8-versus-4 evaluation exists. M4 image evidence and
+   M5 availability still constrain measurements. The corrected ledger's
+   216 void rows among 341 and four untimed results cannot count as wins.
+4. **Support boundaries.** The dashboard and the separate experimental
+   Ops application have distinct proofs. Ops defaults to OpsStorage and
+   StorageDataSource, with MockDataSource for `--demo` (`ops/src/main.rs:149`).
+   Ingest replay, restart and PTY tests exercise materialization and scripted
+   states. No shipped fleet producer or human pilot was established. Keep
+   `bd-p6k61` deferred. If promoted, require one real producer, two clients,
+   reconnect, duplicate, lag and drop behavior plus a physical pilot.
+   `bd-3w1.19` provides distributed design and core types. A transport and
+   executable historical reads remain outside the shipped scope. Require
+   two-node catch-up, peer loss and divergent-manifest rejection if adopted.
+
+The schema sweep covered 30 schemas and 166 fixtures. All 97 positive
+examples were accepted. Of 69 negatives, 68 failed structural validation.
+The unreported metamorphic failure needs the separate Rust semantic check
+in `tests/schema_conformance.rs:763`. Its acceptance by JSON Schema alone
+is expected. Separate fixture evidence from shipped behavior for startup
+verification, playback, expected-loss telemetry, churn classification and
+per-segment snippet provenance. Test combining marks, absent text, contributor
+identity and a partial writer before making that stronger snippet claim.
+
+### Predeclare what would change the decision
+
+* Keep the E6 per-slice floor. Use at least 2,000 paired resamples,
+  lower 95% bound on ΔnDCG@10 ≥ −0.005 and review every individual drop
+  over 0.05. Keep exactness and performance gates separate. These are
+  lexical acceptance rules. The product campaign needs its own registered
+  margins. A valid quality win cannot offset a missing cell.
+* For the product, archive a per-ID table of actual phase pairs before
+  computing intervals. Report all four cells for Refined present or absent
+  on the two arms. Show one-sided missingness separately. A paired binary
+  comparison can use an exact two-sided binomial test over discordant
+  pairs under equal marginal availability. With no discordant pairs report
+  zero observed differences. Do not infer perfect reliability. For example,
+  zero failures in 253 independent trials still gives a one-sided 95%
+  upper failure probability of 1 − 0.05^(1/253), about 1.18%. Shared caches
+  and correlated queries make that example optimistic.
+* Freeze the primary contrast before collection. For the 253 code queries
+  retain the 10,000 paired resamples and seed 20260922 for comparability.
+  There are 17 connected components in the bipartite query-to-relevant-file
+  graph. The largest connects 229 of the 253 queries. Only 24 remain when
+  that group is removed. Report that sensitivity and the per-component
+  results, and collect an independent holdout before generalizing. Shared
+  paths alone do not prove correlated errors. A bootstrap over a few highly
+  unequal groups cannot establish generalization. Never treat 605 judgments
+  as independent queries. Use multiplicity control for secondary contrasts,
+  report all declared slices and forbid repeated sampling until a win.
+* Audit library NQC separately. The +0.0022 in SEARCH_QUALITY_FINDINGS is
+  a Python proxy result. Warm-up mechanics in fusion `normalize.rs:531`
+  and `sync_searcher.rs:498,716` do not establish that effect in Rust.
+  Run default and disabled on the same chronology with independent fresh
+  state, a declared warm-up prefix and untouched judgments. Report cold,
+  warmed and pooled outcomes, including losses. An fsfs ablation cannot
+  substitute for this library comparison.
 
 ### Would finishing the existing backlog deliver the vision?
 
@@ -164,7 +386,7 @@ misleading. The broad facade, policy and release tasks also lacked explicit
 checks for the other three reproductions. A closed issue, a registered
 benchmark or a source-only API cannot tell a new user what will run.
 
-The audit added 14 open records without changing the 1,499 existing ones.
+The first review added 14 open records without changing the 1,499 existing ones.
 `bd-0hu77` groups five implementation and test pairs and a product campaign
 (`.9` after `.5`). The normal application, channel verification and native
 consumer checks (`.7`, `.8`, `.10`) all require the facade build fix (`.11`).
@@ -181,13 +403,56 @@ actionable records and ranked `bd-0hu77.11` first. `bv --robot-plan` identified
 `bd-quill-e8-perf-doctrine-x4e4.15.1` as unblocking six tasks. That work can
 proceed independently of correcting quality measurement.
 
+### How the expanded review changed priorities
+
+The review extended the existing plan in three steps. First, it joined
+package installation, generation changes and user-visible reads into
+repeatable journeys. Second, it specified the evidence each decision
+requires, including tests that must fail when a role, revision or profile
+is missing. Third, it checked the assumptions behind paired estimates,
+found the 229-query component and added an independent holdout requirement
+for broader claims. The follow-up tasks retain the original scope and
+distinguish the library, CLI, gauntlet and deployment channels.
+
+The work graph went through five further checks.
+
+| Review | Change or result |
+|---|---|
+| Can a downstream check run yet? | Added the facade prerequisite for native guide and external package execution. Kept guide editing independent. New provenance checks apply to qualification decisions without preventing diagnostic work. |
+| Can another engineer replay a failure? | Added surfaces, counterexamples, independent checks, budgets where applicable and log requirements. The test matrix, dependency semantics and baseline budget policies passed. |
+| Do the tests describe the running interface? | Added v45 daemon expansion, independent evidence for absent versus empty phases, separate one-core deadline and invalid-config controls, and actual warm-up validation. |
+| Will repository policy catch the failures? | Registered placement for the reviewed work. The 134 pre-existing unmapped tasks and two expired conflicts produced 136 placement failures. Self-documentation reported 268 errors. Both checks pass for the scoped work. The separate format trace below also changed the acceptance criteria for `bd-dthvz` and `.42`. |
+| Does the exported graph retain every requirement? | Reconciled work IDs, blocking reasons, implementation and proof pairs, historical rows, open verification obligations and cycle checks. The final consistency pass required no additional scope. |
+
+### Which work is ready after refinement?
+
+The expanded review used the Beads path for both the initial plan and
+the revised plan. The short-list procedure for projects without Beads
+does not apply here. The 1,499 original records still match the baseline
+byte for byte. The review added 53 records in total, including the
+original 14. Filter on `reality-20261215`. The epic is `bd-0hu77`.
+Its 50 children and two related build issues have 31 blocking links.
+The export contains a reason for each prerequisite, distinct acceptance
+criteria and a test matrix for every record. No dependency target is
+missing. Only the evaluator correction `bd-0hu77.1` closed on evidence.
+
+| Final check | Observations |
+|---|---|
+| JSONL | 1,552 total. 1,352 closed, 143 open, 47 in progress, six explicitly blocked, four deferred. The 52 outstanding review records include 11 P0, 20 P1, 19 P2 and two P3. These counts include verification work. |
+| Readiness | `br --no-db ready --limit 0` returned 29 starts, 25 from this review. `bv --robot-triage` considers a broader 67 actionable. It ranked `bd-0hu77.11`, `bd-jcpz7` and `bd-0hu77.12` first. The first two have candidate edits. Start by reproducing the missing checks. |
+| Independence | `br --no-db dep cycles` found zero active cycles and hid two closed-only cycles. `bv --robot-insights` returned no cycles. The 21 tracks in `bv --robot-plan` still give `bd-quill-e8-perf-doctrine-x4e4.15.1` the greatest leverage at six unblocks. |
+| Cost | The automated forecast aggregated over 240,000 minutes, more than 500 eight-hour days, with mean confidence around 0.53. Its latest projected finish was just three days away. The estimate does not establish available staffing, hardware or a delivery date. |
+| Policy | The changed-scope placement check mapped all 51 applicable records. The open and in-progress documentation check passed on this review. The repository-wide debt above remains open under `.43/.44`. |
+
 ### Order of work
 
 | Order and scope | Change and exit condition |
 |---|---|
 | 0 · P0, public library | `bd-0hu77.11`. Restore exact ID membership checking, the phase import and clean test builds. Execute all visibility and source-window tests. Verify retained source delivery and revocation externally under `.10`. |
 | 0 · P0, one test fixture | `bd-jcpz7`. Use the existing document ID type in `scored_shard`. Execute the overflow, cancellation, source attribution and serialization tests individually and as part of the workspace. |
-| 1 · P1, bounded to the two evaluation tools | `bd-0hu77.1` then `.5`. Validate transport, expected stage and actual application before scoring. Replay the tiny cases with both implementations. Show exactly which invalid runs now fail, which valid rankings are unchanged and which delivered-result scores remain available. |
+| 0 · P0, workspace diagnostics | `.45/.46` cover the durability FIFO and `.49/.50` cover retained search hits. `.47/.48` cover the separate P1 lexical lifetime lint. Use the original locked workspace invocations and preserve the public reader contract. |
+| 0 · P0, evidence | `.12/.13` and `.14/.15` can proceed separately. Verify all four signing roles before relying on v4 admissions. Bind the actual oracle before any gate activation. |
+| 1 · P1, bounded to the two evaluation tools | `bd-0hu77.1` passed its controls. Keep `.5` for repeatable process-level proof and `.9` for the registered campaigns. Preserve the raw inputs and both accepted and refused outcomes. |
 | 1 · P1, runtime and clients | `bd-0hu77.2` then `.6`. Resolve one effective skip reason after policy precedence. Carry it through stream framing, daemon cache and direct output. Test actual request processing over a named socket so direct fallback cannot satisfy the check. Keep forced quality, lexical-only and real refinement errors distinct. |
 | 1 · Independent consumer and release work | `bd-0hu77.3` then `.7`, `.4` then `.8`. Build exactly the public recipe as an external app with only normal dependencies. Require joint retrieval and a fresh reopen. Separately match source features, registry manifests, signed assets and host-tested examples. Repair the existing instructions without implying new releases. |
 | 2 · P0, existing multi-component work, start in parallel | Keep authority, exact retrieval and native qualification moving under rows 11–19. Test smallest failing cases first, then persisted dual-backend and at-scale differentials. Keep a mismatch register through restart, refill, Unicode, deletes, filters and ties. Record independent actual host results for native models, signed packages and the portable compile guard. |
@@ -322,10 +587,115 @@ gate's bypass environment. The installer contract passed when run directly.
 Repeated `cargo fmt --check` printed 16 diffs yet returned zero on this host.
 Direct pinned `rustfmt --edition 2024 --check` returned one on the five
 affected files (repair_trailer.rs, authority_diagnostics_tests.rs,
-in_memory.rs, mrl.rs and two_tier.rs). No formatting, source, thresholds
-or reference outputs were changed by this audit. UBS has no scanner for
-the changed Markdown and JSONL. Validation of these changes used Git diff
-checks, JSON parsing, record comparison and the dependency tools.
+in_memory.rs, mrl.rs and two_tier.rs). These are baseline observations,
+before the code changes described in this review.
+
+### Candidate verification after the baseline
+
+The facade now borrows the document ID as `&str` at membership checks.
+The test module imports NativeSearchPhase, removes two redundant imports
+and checks both a short ID and a long Unicode ID against excluded near
+matches, including a decomposed spelling. The federation fixture converts
+its ID to the actual field type. The numeric assertions are unchanged.
+
+**Focused verification.** Commit `b0475409` contains both changes. While the
+federation fix was in the working tree, the remote
+`cargo check --locked -p frankensearch-fusion --tests` passed. The remote
+`cargo test --locked -p frankensearch-fusion --lib federated::tests`
+then ran 83 tests with zero failures, zero ignored and 1,272 filtered out.
+All four named overflow, cancellation and source-count cases passed.
+Repeats of the four-library command encountered host admission limits.
+Even the two-job retry on the worker that ran the 83 tests was refused
+before Cargo started because the worker could not reserve disk space.
+
+The facade's focused runs still lack a passing receipt. The integration
+and visibility retries encountered host admission limits. After about 30
+minutes the remote `cargo check --locked -p frankensearch --features quill --lib`
+lost its connection. Job recovery returned terminal exit 255, with no
+compiler verdict. Recheck the library, both test selectors and the
+external consumer on the source proposed for release.
+
+The structural scan covered Rust under `crates`, `frankensearch` and
+`tools`. A broad stub and placeholder search returned 265 lines. The two
+AST searches for `todo!` and `unimplemented!` returned no matches.
+For example, the integration stub embedders test protocol behavior, the
+shell uses a placeholder when no screen is registered and the Quill engine
+trait has a concrete QuillSubject implementation. The migration matrix is
+an example of assumed behavior that a macro scan misses.
+
+**Formatting evidence.** The first five files accounted for 16 differences.
+After those corrections, local `cargo fmt --all --check -v` exited 0 with
+no diff. Tracing execve and wait4 showed that the 2024 rustfmt child had
+received SIGKILL. The trace does not establish who sent the signal.
+An isolated deliberately misformatted crate exited 1 through both tools.
+The stock remote gate reported 69 additional differences in 14 files and
+failed its format stage. Individual local checks confirmed 60 differences
+in 13 files. The Quill index alone exited 137 locally and accounted for
+the remaining nine in the remote output. All 85 reported differences
+were addressed by hand. Individual checks passed locally on 23 of the 24
+Rust files in `b0475409`. For the large index, all 87 added and removed
+lines in the nine source hunks matched the remote formatter output in
+order. A subsequent remote `rustfmt --edition 2024 --check --config
+skip_children=true crates/frankensearch-quill/src/index.rs` exited 0.
+
+**Static checks.** UBS reported 11 critical findings on the initial 12
+source files. After explicit file handling in the Python tools, seven
+critical flags remain across those files and the new protocol tests.
+The same Rust flags occur at baseline, in panic assertions and a literal
+used to check authorization-error redaction. The other 14 formatting-only
+files reported no critical flags. The scans still report warnings. No
+scanner rule, release gate, benchmark threshold, golden or measured
+history was changed.
+
+**Stock gate.** A subsequent remote invocation of `scripts/quality-gate.sh`
+started at 06:47:43 UTC on an intermediate tree. The worker printed
+`rev=b4a493ae dirty=466`. Its diagnostics are useful for reproduction.
+It cannot identify or qualify the final source. In addition to the
+format failure, the all-target check exposed E0599 in the Linux FIFO
+fixture. Commit `9416e20c` uses the two owner bits present in the locked
+rustix 1.1.6. It preserves the writerless pipe and all refusal assertions.
+The file passed direct formatting and UBS reported zero critical findings.
+The workspace, hybrid and proxy Clippy checks all rejected the literal
+default in `LexicalRead::match_all_query` at
+`crates/frankensearch-core/src/traits.rs:1910`. The public return lifetime
+remains tied to the reader pending the adapter checks in goal 42.
+The 30-minute remote deadline ended the gate with exit 137 during
+the Windows compile check. It supplied no cross-target verdict and no
+workspace, proxy, installer, Quill, fsfs, facade, real-model, quickstart
+or lite test verdict. The separate results above retain their own scope.
+Two attempts to repeat the format and check stages on the corrected tree
+were refused before launch for CPU capacity. The focused Linux sidecar
+test exited 137 after 30 minutes compiling fsqlite-core. No test case
+executed. Its directory, symlink, FIFO, valid-file and unchanged-metrics
+assertions still need an observed result.
+
+**Workspace retry.** On the source with the FIFO correction,
+`cargo check -j 2 --locked --workspace --all-targets` progressed to the
+fsfs tests. It reported E0609 at `runtime_retained_generation.rs:1817`
+before the 30-minute deadline ended the job with exit 137. The test
+looked for `doc_id` on `SearchHitPayload`, which exposes `path`
+(`output_schema.rs:397–415`). Commit `b55f1d4d` checks the exact
+`alpha.txt` path and retains the internal live adapter's ID check.
+This file enters via `include!` in fsfs `lib.rs:73`. Direct rustfmt
+found nine additional formatting differences outside the assertion.
+All nine were corrected by hand and the file passed direct rustfmt and
+reported zero critical UBS findings. The Linux receipt test still needs
+to execute across the selected, historical, read-only and fallback opens.
+
+**Final compilation result.** The same locked two-job workspace check on
+the code in `b55f1d4d` exited 0 at 07:58 UTC. Cargo reported 7m 08s and
+one unused-function warning in the native binary. The only caller found
+for `publish_and_admit` at `native_cli/generation.rs:2065` is in
+`authority_repair_tests.rs:655`. The reindex implementation calls
+`publish_and_admit_with_reconciliation`. Check the test-only boundary
+under `bd-0hu77.11` and keep strict linting enabled.
+
+This checks workspace targets under the workspace's resolved features.
+The facade-only feature runs, executed Linux refusal and retained-reader
+tests, clean formatting through the gate, strict Clippy, portable build,
+real-model source tests and release qualification still need separate
+positive evidence. Do not infer a ranking, speed or migration result from
+the compiler check.
 
 ## Historical release continuation — November 24, 2026
 

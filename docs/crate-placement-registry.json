@@ -1,16 +1,99 @@
 {
   "version": "1.0.0",
   "generated_from": ".beads/issues.jsonl",
-  "last_updated": "2026-02-14",
+  "last_updated": "2026-12-15",
   "owners": {
     "fsfs-stream": "bd-2hz",
     "ops-stream": "bd-2yu",
     "storage-stream": "bd-3w1",
     "core-stream": "bd-3un",
     "beads-quality-stream": "bd-3qwe",
-    "composition-lane": "bd-ehuk"
+    "composition-lane": "bd-ehuk",
+    "delivery-review": "bd-0hu77"
   },
   "rules": [
+    {
+      "rule_id": "R-REVIEW-SIDECAR",
+      "id_pattern": "^bd-0hu77\\.(45|46)$",
+      "placement_status": "resolved",
+      "target_paths": ["crates/frankensearch-durability/src/file_protector.rs"],
+      "owner": "storage-stream",
+      "rationale": "The Linux FIFO witness belongs to the existing durability file protection tests."
+    },
+    {
+      "rule_id": "R-REVIEW-MATCH-ALL",
+      "id_pattern": "^bd-0hu77\\.(47|48)$",
+      "placement_status": "resolved",
+      "target_paths": ["crates/frankensearch-core/src/traits.rs", "crates/frankensearch-quill/src/index/cass_session.rs", "crates/frankensearch-fusion/src/searcher.rs", "frankensearch/src/native_ann/**"],
+      "owner": "core-stream",
+      "rationale": "LexicalRead defines the match-all query lifetime and its adapters preserve backend syntax."
+    },
+    {
+      "rule_id": "R-REVIEW-PLACEMENT",
+      "id_pattern": "^bd-0hu77\\.(43|44)$",
+      "placement_status": "resolved",
+      "target_paths": [".beads/issues.jsonl", "docs/crate-placement-registry.*", "scripts/check_bead_*.sh", "scripts/check_crate_placement_registry.sh"],
+      "owner": "beads-quality-stream",
+      "rationale": "Audit existing owners and evidence against the active graph using the unchanged lint policies."
+    },
+    {
+      "rule_id": "R-REVIEW-QUALITY",
+      "id_pattern": "^bd-0hu77\\.(1|5|9|39|40)$",
+      "placement_status": "resolved",
+      "target_paths": ["docs/quality_harness/**", "crates/frankensearch-fusion/src/**", "frankensearch/tests/**"],
+      "owner": "delivery-review",
+      "rationale": "The two product evaluators share the serving protocol. Library NQC comparisons run separately against fusion."
+    },
+    {
+      "rule_id": "R-REVIEW-PRODUCT",
+      "id_pattern": "^bd-0hu77\\.(2|6|1[6-9]|2[7-9]|30|3[3-6]|49|50)$",
+      "placement_status": "resolved",
+      "target_paths": ["crates/frankensearch-fsfs/**", "docs/fsfs-*.md", "docs/live-search*.md", "docs/tutorials/**", "schemas/fsfs-*.json", "scripts/**fsfs*.sh"],
+      "owner": "fsfs-stream",
+      "rationale": "The CLI owns delivered stages, migrations, explanations, live search and operator reports."
+    },
+    {
+      "rule_id": "R-REVIEW-CONSUMER",
+      "id_pattern": "^bd-0hu77\\.(3|4|7|8|10|11|2[4-6]|37|38)$",
+      "placement_status": "resolved",
+      "target_paths": ["README.md", "crates/*/README.md", "frankensearch/**", "docs/native-*.md", "scripts/**"],
+      "owner": "delivery-review",
+      "rationale": "Public examples and native scope, sharding and release-channel checks use the facade and external consumers."
+    },
+    {
+      "rule_id": "R-REVIEW-LEXICAL",
+      "id_pattern": "^bd-0hu77\\.(1[2-5]|2[0-3])$",
+      "placement_status": "resolved",
+      "target_paths": ["crates/frankensearch-quill*/**", "crates/frankensearch-lexical/**", "docs/contracts/**", "docs/artifactstore-v4-threat-model.md", "schemas/artifactstore-*.json", ".bench-history/QG-*.unmeasured.latest.json"],
+      "owner": "delivery-review",
+      "rationale": "Quill and its gauntlet own publication, CASS migration, oracle identity and signed evidence."
+    },
+    {
+      "rule_id": "R-REVIEW-HOST",
+      "id_pattern": "^bd-(0hu77\\.(31|32|42)|dthvz)$",
+      "placement_status": "resolved",
+      "target_paths": [
+        "scripts/quality-gate.sh",
+        "scripts/e2e/**",
+        "crates/frankensearch-core/src/observability_lint.rs",
+        "crates/frankensearch-durability/src/repair_trailer.rs",
+        "crates/frankensearch-index/src/**",
+        "crates/frankensearch-fsfs/src/runtime/authority_diagnostics_tests.rs",
+        "crates/frankensearch-quill/src/**",
+        "frankensearch/src/bin/**",
+        "frankensearch/src/native_ann/builder/**"
+      ],
+      "owner": "delivery-review",
+      "rationale": "Host evidence and format checks operate on the existing gate and the files identified by rustfmt."
+    },
+    {
+      "rule_id": "R-REVIEW-FUSION",
+      "id_pattern": "^bd-(jcpz7|0hu77\\.41)$",
+      "placement_status": "resolved",
+      "target_paths": ["crates/frankensearch-fusion/src/federated.rs"],
+      "owner": "core-stream",
+      "rationale": "The federated aggregation fixture and numeric regression checks live with the implementation."
+    },
     {
       "rule_id": "R-2HZ",
       "id_pattern": "^bd-2hz(?:\\.|$)",

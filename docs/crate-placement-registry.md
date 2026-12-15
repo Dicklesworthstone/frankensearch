@@ -32,6 +32,15 @@ Coverage requirement:
 
 | Rule | Bead Pattern | Status | Primary Placement Surface |
 |---|---|---|---|
+| R-REVIEW-SIDECAR | bd-0hu77 children 45–46 | resolved | Durability file protection tests |
+| R-REVIEW-MATCH-ALL | bd-0hu77 children 47–48 | resolved | Core lexical reader and forwarding adapters |
+| R-REVIEW-PLACEMENT | bd-0hu77 children 43–44 | resolved | Placement and verification of existing active work |
+| R-REVIEW-QUALITY | bd-0hu77 children 1, 5, 9, 39–40 | resolved | Product evaluators and library NQC |
+| R-REVIEW-PRODUCT | bd-0hu77 children 2, 6, 16–19, 27–30, 33–36, 49–50 | resolved | fsfs and its operator contracts |
+| R-REVIEW-CONSUMER | bd-0hu77 children 3–4, 7–8, 10–11, 24–26, 37–38 | resolved | Facade, native CLI and package examples |
+| R-REVIEW-LEXICAL | bd-0hu77 children 12–15, 20–23 | resolved | Quill, gauntlet and CASS contracts |
+| R-REVIEW-HOST | bd-dthvz and bd-0hu77 children 31–32, 42 | resolved | Host gate evidence and formatting |
+| R-REVIEW-FUSION | bd-jcpz7 and bd-0hu77.41 | resolved | Federated aggregation tests |
 | `R-2HZ` | `bd-2hz*` | resolved | `crates/frankensearch-fsfs/src/**` |
 | `R-2YU` | `bd-2yu*` | resolved | `crates/frankensearch-ops/src/**` |
 | `R-3W1` | `bd-3w1*` | resolved | `crates/frankensearch-storage/src/**`, `crates/frankensearch-durability/src/**` |
