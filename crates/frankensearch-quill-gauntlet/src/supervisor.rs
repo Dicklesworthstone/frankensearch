@@ -447,6 +447,21 @@ impl ArtifactStoreV4ExecutionObject {
         Ok((canonical, identity))
     }
 
+    fn validate_start(&self, signed_at_ns: i64) -> Result<(), GauntletError> {
+        if self.started_at_ns > self.nonce_expires_at_ns || signed_at_ns > self.nonce_expires_at_ns
+        {
+            return Err(invalid(
+                "nonce expired before execution start or signature".to_owned(),
+            ));
+        }
+        if self.started_at_ns < self.nonce_issued_at_ns || signed_at_ns < self.started_at_ns {
+            return Err(invalid(
+                "execution start precedes issuance or its receipt precedes start".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), GauntletError> {
         if self.schema_version != SUPERVISOR_AUTH_SCHEMA_VERSION {
             return Err(invalid(format!(
@@ -700,9 +715,72 @@ enum NonceState {
         source_identity_sha256: String,
         build_identity_sha256: String,
         command_digest_sha256: String,
+        issued_at_ns: i64,
         expires_at_ns: i64,
     },
+    Started {
+        execution_identity_sha256: String,
+        signed_at_ns: i64,
+    },
     Consumed,
+}
+
+impl NonceState {
+    fn check_issuance(
+        &self,
+        execution: &ArtifactStoreV4ExecutionObject,
+    ) -> Result<(), GauntletError> {
+        let Self::Issued {
+            source_identity_sha256,
+            build_identity_sha256,
+            command_digest_sha256,
+            issued_at_ns,
+            expires_at_ns,
+        } = self
+        else {
+            return Err(invalid("nonce reuse is a terminal quarantine".to_owned()));
+        };
+        if *source_identity_sha256 != execution.source_identity_sha256
+            || *build_identity_sha256 != execution.predecessor_build_identity_sha256
+            || *command_digest_sha256 != execution.command_digest_sha256
+        {
+            return Err(invalid(
+                "cross-build reuse of a nonce bound to another source, build or command".to_owned(),
+            ));
+        }
+        if execution.nonce_issued_at_ns != *issued_at_ns
+            || execution.nonce_expires_at_ns != *expires_at_ns
+        {
+            return Err(invalid(
+                "execution misstates the issued nonce window".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn start_signature(&self, identity: &str) -> Result<i64, GauntletError> {
+        match self {
+            Self::Started {
+                execution_identity_sha256,
+                signed_at_ns,
+            } if execution_identity_sha256 == identity => Ok(*signed_at_ns),
+            Self::Consumed => Err(invalid("nonce reuse is a terminal quarantine".to_owned())),
+            _ => Err(invalid("no signed start for this execution".to_owned())),
+        }
+    }
+}
+
+fn validate_terminal_time(
+    start_signature: i64,
+    completed: i64,
+    end_signature: i64,
+) -> Result<(), GauntletError> {
+    if !(start_signature..=end_signature).contains(&completed) {
+        return Err(invalid(
+            "completion is outside the signed execution window".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The supervisor's signing authority. The Ed25519 signing key lives ONLY
@@ -844,29 +922,29 @@ impl SupervisorSigningAuthority {
         let expires_at_ns = issued_at_ns
             .checked_add(lifetime_ns)
             .ok_or_else(|| invalid("nonce expiry overflows".to_owned()))?;
-        let previous = self.nonces.insert(
-            nonce_hex.clone(),
-            NonceState::Issued {
-                source_identity_sha256: source_identity_sha256.to_owned(),
-                build_identity_sha256: build_identity_sha256.to_owned(),
-                command_digest_sha256: command_digest_sha256.to_owned(),
-                expires_at_ns,
-            },
-        );
-        if previous.is_some() {
+        let std::collections::btree_map::Entry::Vacant(slot) = self.nonces.entry(nonce_hex.clone())
+        else {
             // 128 bits of fresh entropy colliding means the entropy source is
             // broken; treat it as the terminal Quarantine class F0 assigns to
             // duplicate nonces rather than continuing.
             return Err(invalid(
                 "duplicate nonce issuance: entropy failure is a terminal quarantine".to_owned(),
             ));
-        }
+        };
+        slot.insert(NonceState::Issued {
+            source_identity_sha256: source_identity_sha256.to_owned(),
+            build_identity_sha256: build_identity_sha256.to_owned(),
+            command_digest_sha256: command_digest_sha256.to_owned(),
+            issued_at_ns,
+            expires_at_ns,
+        });
         Ok((nonce_hex, expires_at_ns))
     }
 
     /// Sign an execution object. The nonce must be one this authority issued,
-    /// unconsumed, unexpired at the execution start, and bound to the same
-    /// source, build, and command digests.
+    /// unused, unexpired at start and signing, and bound to the same
+    /// source, build, command and issuance window. This fixes the exact
+    /// execution identity allowed to complete or record an absence.
     ///
     /// # Errors
     ///
@@ -881,47 +959,23 @@ impl SupervisorSigningAuthority {
         let state = self.nonces.get(&execution.nonce_hex).ok_or_else(|| {
             invalid("execution nonce was not issued by this supervisor".to_owned())
         })?;
-        match state {
-            NonceState::Consumed => {
-                return Err(invalid(
-                    "nonce reuse is a terminal quarantine, not a retryable path".to_owned(),
-                ));
-            }
-            NonceState::Issued {
-                source_identity_sha256,
-                build_identity_sha256,
-                command_digest_sha256,
-                expires_at_ns,
-            } => {
-                if *source_identity_sha256 != execution.source_identity_sha256
-                    || *build_identity_sha256 != execution.predecessor_build_identity_sha256
-                    || *command_digest_sha256 != execution.command_digest_sha256
-                {
-                    return Err(invalid(
-                        "nonce is bound to a different source/build/command; cross-build reuse fails closed"
-                            .to_owned(),
-                    ));
-                }
-                if execution.started_at_ns > *expires_at_ns {
-                    return Err(invalid(
-                        "nonce expired before execution start; expired nonces may not be used"
-                            .to_owned(),
-                    ));
-                }
-                if execution.nonce_expires_at_ns != *expires_at_ns {
-                    return Err(invalid(
-                        "execution object misstates the issued nonce expiry".to_owned(),
-                    ));
-                }
-            }
-        }
+        state.check_issuance(execution)?;
+        execution.validate_start(signed_at_ns)?;
         let (_, identity) = execution.identity()?;
-        self.sign_identity(
+        let receipt = self.sign_identity(
             "execution",
             &identity,
             EXECUTION_SUPERVISOR_ROLE,
             signed_at_ns,
-        )
+        )?;
+        self.nonces.insert(
+            execution.nonce_hex.clone(),
+            NonceState::Started {
+                execution_identity_sha256: identity,
+                signed_at_ns,
+            },
+        );
+        Ok(receipt)
     }
 
     /// Sign a completion, CONSUMING the nonce: a second signature for the
@@ -950,22 +1004,24 @@ impl SupervisorSigningAuthority {
                 "completion does not restate the execution nonce".to_owned(),
             ));
         }
-        let state = self.nonces.get_mut(&completion.nonce_hex).ok_or_else(|| {
+        let state = self.nonces.get(&completion.nonce_hex).ok_or_else(|| {
             invalid("completion nonce was not issued by this supervisor".to_owned())
         })?;
-        if *state == NonceState::Consumed {
-            return Err(invalid(
-                "nonce reuse is a terminal quarantine, not a retryable path".to_owned(),
-            ));
-        }
-        *state = NonceState::Consumed;
+        validate_terminal_time(
+            state.start_signature(&execution_identity)?,
+            completion.completed_at_ns,
+            signed_at_ns,
+        )?;
         let (_, identity) = completion.identity()?;
-        self.sign_identity(
+        let receipt = self.sign_identity(
             "completion",
             &identity,
             COMPLETION_ISSUER_ROLE,
             signed_at_ns,
-        )
+        )?;
+        self.nonces
+            .insert(completion.nonce_hex.clone(), NonceState::Consumed);
+        Ok(receipt)
     }
 
     /// Sign a typed completion ABSENCE, consuming the nonce so no signed
@@ -988,12 +1044,17 @@ impl SupervisorSigningAuthority {
             .nonces
             .get_mut(&execution.nonce_hex)
             .ok_or_else(|| invalid("absence nonce was not issued by this supervisor".to_owned()))?;
-        if *state == NonceState::Consumed {
-            return Err(invalid(
-                "nonce reuse is a terminal quarantine, not a retryable path".to_owned(),
-            ));
+        if matches!(state, NonceState::Issued { .. }) {
+            // An interruption can precede the start receipt. It must still
+            // bind the original issuance and cannot claim a future start.
+            state.check_issuance(execution)?;
+            execution.validate_start(execution.started_at_ns)?;
+            if witnessed_at_ns < execution.started_at_ns {
+                return Err(invalid("absence predates execution".to_owned()));
+            }
+        } else if witnessed_at_ns < state.start_signature(&execution_identity)? {
+            return Err(invalid("absence predates the signed start".to_owned()));
         }
-        *state = NonceState::Consumed;
         let mut absence = CompletionAbsenceV4 {
             schema_version: SUPERVISOR_AUTH_SCHEMA_VERSION,
             execution_identity_sha256: execution_identity,
@@ -1005,6 +1066,7 @@ impl SupervisorSigningAuthority {
         };
         let signature = self.signing_key.sign(&absence.signing_message()?);
         absence.signature_hex = lower_hex(&signature.to_bytes());
+        *state = NonceState::Consumed;
         Ok(absence)
     }
 
@@ -1446,11 +1508,12 @@ pub fn verify_execution_completion_chain(
             "completion nonce does not match the execution nonce".to_owned(),
         ));
     }
-    if execution.started_at_ns > execution.nonce_expires_at_ns {
-        return Err(invalid(
-            "execution started after its nonce expired".to_owned(),
-        ));
-    }
+    execution.validate_start(execution_receipt.signed_at_ns)?;
+    validate_terminal_time(
+        execution_receipt.signed_at_ns,
+        completion.completed_at_ns,
+        completion_receipt.signed_at_ns,
+    )?;
     Ok((execution, completion))
 }
 
@@ -1516,9 +1579,6 @@ impl SignedSourceBuildV4 {
             self.source_receipt.signed_at_ns,
             self.build_receipt.signed_at_ns,
             execution.nonce_issued_at_ns,
-            execution.started_at_ns,
-            execution_receipt.signed_at_ns,
-            completion_receipt.signed_at_ns,
         ];
         if !timeline.is_sorted() {
             return Err(invalid("receipt chain is out of issuance order".to_owned()));
@@ -1819,9 +1879,13 @@ impl ArtifactStoreV4ChainStore {
             &execution_identity,
         )?;
         absence.verify(trust_roots)?;
-        if absence.execution_identity_sha256 != execution_identity {
+        execution.validate_start(execution_receipt.signed_at_ns)?;
+        if absence.execution_identity_sha256 != execution_identity
+            || absence.nonce_hex != execution.nonce_hex
+            || absence.witnessed_at_ns < execution_receipt.signed_at_ns
+        {
             return Err(invalid(
-                "absence does not bind the execution identity".to_owned(),
+                "absence does not bind the signed execution, nonce and time".to_owned(),
             ));
         }
         self.publish_atomic("objects", &execution_identity, &execution_bytes)?;
@@ -2380,16 +2444,16 @@ mod tests {
         authority: &mut SupervisorSigningAuthority,
         trust_roots: &SupervisorTrustRoots,
         execution: &ArtifactStoreV4ExecutionObject,
+        execution_receipt: &SignedReceiptV4,
         completion: &ArtifactStoreV4CompletionObject,
     ) -> Result<(), GauntletError> {
-        let execution_receipt = authority.sign_execution(execution, now_ns())?;
         let completion_receipt = authority.sign_completion(execution, completion, now_ns())?;
         let (execution_bytes, _) = execution.identity()?;
         let (completion_bytes, _) = completion.identity()?;
         verify_execution_completion_chain(
             trust_roots,
             &execution_bytes,
-            &execution_receipt,
+            execution_receipt,
             &completion_bytes,
             &completion_receipt,
         )
@@ -2403,6 +2467,7 @@ mod tests {
         let (mut authority, trust_roots) = test_authority(1);
         let spec = sh_spec("printf out", Duration::from_secs(10), 1 << 20);
         let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        let start = authority.sign_execution(&execution, now_ns()).unwrap();
         let cancel = SupervisionCancel::new();
         let termination =
             supervise_execution(&spec, &sh_sha256(), &cancel).expect("supervise child");
@@ -2414,8 +2479,8 @@ mod tests {
             "stdout digest must cover the exact child bytes"
         );
         assert!(!termination.stdout.truncated);
-        let completion = completion_from(&execution, &termination);
-        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &completion)
+        let end = completion_from(&execution, &termination);
+        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &start, &end)
             .expect("full chain verifies");
     }
 
@@ -2426,13 +2491,14 @@ mod tests {
         let (mut authority, trust_roots) = test_authority(2);
         let spec = sh_spec("exit 3", Duration::from_secs(10), 1 << 20);
         let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        let start = authority.sign_execution(&execution, now_ns()).unwrap();
         let termination =
             supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
         assert_eq!(termination.terminal_outcome, TerminalOutcome::Failed);
         assert_eq!(termination.exit_code, Some(3));
         assert_eq!(termination.outcome_reason_code, "exited_nonzero");
-        let completion = completion_from(&execution, &termination);
-        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &completion)
+        let end = completion_from(&execution, &termination);
+        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &start, &end)
             .expect("failure evidence must authenticate exactly like success");
     }
 
@@ -2442,13 +2508,14 @@ mod tests {
         let (mut authority, trust_roots) = test_authority(3);
         let spec = sh_spec("kill -9 $$", Duration::from_secs(10), 1 << 20);
         let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        let start = authority.sign_execution(&execution, now_ns()).unwrap();
         let termination =
             supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
         assert_eq!(termination.terminal_outcome, TerminalOutcome::Failed);
         assert_eq!(termination.termination_signal, Some(9));
         assert_eq!(termination.outcome_reason_code, "terminated_by_signal");
-        let completion = completion_from(&execution, &termination);
-        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &completion)
+        let end = completion_from(&execution, &termination);
+        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &start, &end)
             .expect("signal death authenticates");
     }
 
@@ -2458,6 +2525,7 @@ mod tests {
         let (mut authority, trust_roots) = test_authority(4);
         let spec = sh_spec("sleep 30", Duration::from_secs(60), 1 << 20);
         let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        let start = authority.sign_execution(&execution, now_ns()).unwrap();
         let cancel = SupervisionCancel::new();
         let canceller = cancel.clone();
         let handle = std::thread::spawn(move || {
@@ -2468,8 +2536,8 @@ mod tests {
         handle.join().expect("join canceller");
         assert_eq!(termination.terminal_outcome, TerminalOutcome::Cancelled);
         assert!(termination.wall_clock < Duration::from_secs(20));
-        let completion = completion_from(&execution, &termination);
-        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &completion)
+        let end = completion_from(&execution, &termination);
+        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &start, &end)
             .expect("cancellation authenticates");
     }
 
@@ -2479,12 +2547,13 @@ mod tests {
         let (mut authority, trust_roots) = test_authority(5);
         let spec = sh_spec("sleep 30", Duration::from_millis(300), 1 << 20);
         let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        let start = authority.sign_execution(&execution, now_ns()).unwrap();
         let termination =
             supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
         assert_eq!(termination.terminal_outcome, TerminalOutcome::TimedOut);
         assert!(termination.wall_clock < Duration::from_secs(20));
-        let completion = completion_from(&execution, &termination);
-        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &completion)
+        let end = completion_from(&execution, &termination);
+        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &start, &end)
             .expect("timeout authenticates");
     }
 
@@ -2499,14 +2568,15 @@ mod tests {
             4096,
         );
         let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        let start = authority.sign_execution(&execution, now_ns()).unwrap();
         let termination =
             supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
         assert!(termination.stdout.truncated);
         assert_eq!(termination.stdout.byte_len, 4096);
         assert_eq!(termination.outcome_reason_code, "output_overflow");
         assert_eq!(termination.terminal_outcome, TerminalOutcome::Failed);
-        let completion = completion_from(&execution, &termination);
-        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &completion)
+        let end = completion_from(&execution, &termination);
+        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &start, &end)
             .expect("overflow evidence authenticates");
     }
 
@@ -2555,6 +2625,7 @@ mod tests {
         let (mut authority, trust_roots) = test_authority(7);
         let spec = sh_spec("sleep 30 & exit 0", Duration::from_secs(30), 4096);
         let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        let start = authority.sign_execution(&execution, now_ns()).unwrap();
         let termination =
             supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
         assert_eq!(termination.terminal_outcome, TerminalOutcome::Succeeded);
@@ -2568,8 +2639,8 @@ mod tests {
              out the escapee's lifetime (observed: {:?})",
             termination.wall_clock
         );
-        let completion = completion_from(&execution, &termination);
-        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &completion)
+        let end = completion_from(&execution, &termination);
+        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &start, &end)
             .expect("escape evidence authenticates without being erased");
     }
 
@@ -2630,17 +2701,118 @@ mod tests {
         let (mut authority, trust_roots) = test_authority(10);
         let spec = sh_spec("exit 0", Duration::from_secs(10), 4096);
         let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        let start = authority.sign_execution(&execution, now_ns()).unwrap();
         let termination =
             supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
-        let completion = completion_from(&execution, &termination);
-        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &completion)
+        let end = completion_from(&execution, &termination);
+        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &start, &end)
             .expect("first completion verifies");
-        let replay = authority.sign_completion(&execution, &completion, now_ns());
+        let replay = authority.sign_completion(&execution, &end, now_ns());
         let reason = format!("{:?}", replay.expect_err("replay must be refused"));
         assert!(
             reason.contains("nonce reuse"),
             "refusal names the replay: {reason}"
         );
+    }
+
+    #[test]
+    fn f2_nonce_binds_the_issued_window_and_one_exact_execution() {
+        let (mut authority, _) = test_authority(75);
+        let spec = sh_spec("exit 0", Duration::from_secs(10), 4096);
+        let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        let issued = execution.nonce_issued_at_ns;
+        let expires = execution.nonce_expires_at_ns;
+        let mut shifted = execution.clone();
+        shifted.nonce_issued_at_ns -= 1;
+        assert!(authority.sign_execution(&shifted, issued).is_err());
+        assert!(
+            authority
+                .sign_absence(&shifted, "interrupted", issued)
+                .is_err()
+        );
+        let mut early = execution.clone();
+        early.started_at_ns = issued - 1;
+        assert!(authority.sign_execution(&early, issued).is_err());
+        assert!(authority.sign_execution(&execution, issued - 1).is_err());
+        assert!(authority.sign_execution(&execution, expires + 1).is_err());
+        authority.sign_execution(&execution, issued).unwrap();
+        assert!(authority.sign_execution(&execution, issued).is_err());
+
+        let mut other = execution.clone();
+        other.job_identity.push_str("-other");
+        assert!(authority.sign_execution(&other, issued).is_err());
+        let termination =
+            supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).unwrap();
+        let wrong = completion_from(&other, &termination);
+        assert!(authority.sign_completion(&other, &wrong, now_ns()).is_err());
+        assert!(
+            authority
+                .sign_absence(&other, "interrupted", now_ns())
+                .is_err()
+        );
+        let mut end = completion_from(&execution, &termination);
+        end.stdout.sha256.clear();
+        assert!(
+            authority
+                .sign_completion(&execution, &end, now_ns())
+                .is_err()
+        );
+        // Rejections left the original start usable exactly once.
+        let valid = completion_from(&execution, &termination);
+        authority
+            .sign_completion(&execution, &valid, now_ns())
+            .unwrap();
+        assert!(
+            authority
+                .sign_absence(&execution, "interrupted", now_ns())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn f2_even_authentic_receipts_must_bracket_completion() {
+        let (mut authority, roots) = test_authority(76);
+        let spec = sh_spec("exit 0", Duration::from_secs(10), 4096);
+        let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        let start_ns = execution.nonce_issued_at_ns;
+        let start = authority.sign_execution(&execution, start_ns).unwrap();
+        let termination =
+            supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).unwrap();
+        let mut end = completion_from(&execution, &termination);
+        let (execution_bytes, _) = execution.identity().unwrap();
+        for completed in [start_ns - 1, start_ns + 1] {
+            end.completed_at_ns = completed;
+            assert!(
+                authority
+                    .sign_completion(&execution, &end, start_ns)
+                    .is_err()
+            );
+            // Emulate a previously issued receipt without using the fixed signer.
+            let (bytes, id) = end.identity().unwrap();
+            let signed = authority
+                .sign_identity("completion", &id, COMPLETION_ISSUER_ROLE, start_ns)
+                .unwrap();
+            let error = verify_execution_completion_chain(
+                &roots,
+                &execution_bytes,
+                &start,
+                &bytes,
+                &signed,
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("outside the signed execution window")
+            );
+        }
+        end.completed_at_ns = start_ns;
+        let signed = authority
+            .sign_completion(&execution, &end, start_ns)
+            .unwrap();
+        let (bytes, _) = end.identity().unwrap();
+        verify_execution_completion_chain(&roots, &execution_bytes, &start, &bytes, &signed)
+            .unwrap();
     }
 
     /// An expired nonce may not start an execution, and a lifetime beyond 15
@@ -2810,12 +2982,12 @@ mod tests {
         let (mut authority, trust_roots) = test_authority(15);
         let spec = sh_spec("printf log-line", Duration::from_secs(10), 4096);
         let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
-        let termination =
-            supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
-        let completion = completion_from(&execution, &termination);
         let execution_receipt = authority
             .sign_execution(&execution, now_ns())
             .expect("sign execution");
+        let termination =
+            supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
+        let completion = completion_from(&execution, &termination);
         let completion_receipt = authority
             .sign_completion(&execution, &completion, now_ns())
             .expect("sign completion");
@@ -2863,15 +3035,15 @@ mod tests {
         let other_spec = sh_spec("printf run-b", Duration::from_secs(10), 4096);
         let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
         let other_execution = fixture_execution(&mut authority, &other_spec, &sh_sha256());
-        let termination = supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new())
-            .expect("supervise the first run");
-        let completion = completion_from(&execution, &termination);
         let execution_receipt = authority
             .sign_execution(&execution, now_ns())
             .expect("sign the first execution");
         let other_receipt = authority
             .sign_execution(&other_execution, now_ns())
             .expect("sign the other execution");
+        let termination = supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new())
+            .expect("supervise the first run");
+        let completion = completion_from(&execution, &termination);
         let completion_receipt = authority
             .sign_completion(&execution, &completion, now_ns())
             .expect("sign the first completion");
@@ -2907,13 +3079,11 @@ mod tests {
         let (mut authority, trust_roots) = test_authority(17);
         let spec = sh_spec("exit 0", Duration::from_secs(10), 4096);
         let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        let execution_receipt = authority.sign_execution(&execution, now_ns()).unwrap();
         let termination =
             supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
         let mut completion = completion_from(&execution, &termination);
         completion.durability_sha256 = None;
-        let execution_receipt = authority
-            .sign_execution(&execution, now_ns())
-            .expect("sign execution");
         let completion_receipt = authority
             .sign_completion(&execution, &completion, now_ns())
             .expect("sign completion");
@@ -2999,6 +3169,7 @@ mod tests {
         spec.environment
             .insert("F2_ALLOWED".to_owned(), "yes".to_owned());
         let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        let start = authority.sign_execution(&execution, now_ns()).unwrap();
         let termination =
             supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
         assert_eq!(
@@ -3006,8 +3177,8 @@ mod tests {
             lower_hex(&Sha256::digest(b"yes|")),
             "the child sees the allowlisted variable and nothing else"
         );
-        let completion = completion_from(&execution, &termination);
-        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &completion)
+        let end = completion_from(&execution, &termination);
+        sign_and_verify_chain(&mut authority, &trust_roots, &execution, &start, &end)
             .expect("chain verifies");
     }
 }
@@ -3035,12 +3206,10 @@ mod f3_store_tests {
         let spec = sh_spec("printf f3", Duration::from_secs(10), 4096);
         let (prefix, execution) =
             super::tests::signed_fixture_execution(&mut authority, &mut trust_roots, &spec);
+        let execution_receipt = authority.sign_execution(&execution, now_ns()).unwrap();
         let termination =
             supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
         let completion = completion_from(&execution, &termination);
-        let execution_receipt = authority
-            .sign_execution(&execution, now_ns())
-            .expect("sign execution");
         let completion_receipt = authority
             .sign_completion(&execution, &completion, now_ns())
             .expect("sign completion");
@@ -3634,12 +3803,10 @@ mod f4_consumer_policy_tests {
         let (mut authority, mut trust_roots) = test_authority(seed);
         let spec = sh_spec(script, Duration::from_secs(10), 4096);
         let (prefix, execution) = signed_fixture_execution(&mut authority, &mut trust_roots, &spec);
+        let execution_receipt = authority.sign_execution(&execution, now_ns()).unwrap();
         let termination =
             supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
         let completion = completion_from(&execution, &termination);
-        let execution_receipt = authority
-            .sign_execution(&execution, now_ns())
-            .expect("sign execution");
         let completion_receipt = authority
             .sign_completion(&execution, &completion, now_ns())
             .expect("sign completion");
@@ -4090,13 +4257,11 @@ mod f4_consumer_policy_tests {
         let (mut authority, mut trust_roots) = test_authority(54);
         let spec = sh_spec("exit 0", Duration::from_secs(10), 4096);
         let (prefix, execution) = signed_fixture_execution(&mut authority, &mut trust_roots, &spec);
+        let execution_receipt = authority.sign_execution(&execution, now_ns()).unwrap();
         let termination =
             supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
         let mut completion = completion_from(&execution, &termination);
         completion.durability_sha256 = None;
-        let execution_receipt = authority
-            .sign_execution(&execution, now_ns())
-            .expect("sign execution");
         let completion_receipt = authority
             .sign_completion(&execution, &completion, now_ns())
             .expect("sign completion");
