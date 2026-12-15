@@ -1780,6 +1780,106 @@ impl ArtifactStoreV4SourceBuildSnapshots {
     pub(crate) fn binding(&self) -> Result<ArtifactStoreV4SourceBuildBinding, GauntletError> {
         ArtifactStoreV4SourceBuildBinding::new(&self.source, &self.build)
     }
+
+    /// Bind the build service's actual argv before signing or issuing a nonce.
+    /// Only its digest is stored, so private arguments stay out of receipts.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a missing program, embedded NULs or a second command declaration.
+    pub fn with_build_command(mut self, argv: &[String]) -> Result<Self, GauntletError> {
+        if argv.first().is_none_or(String::is_empty)
+            || argv.iter().any(|arg| arg.contains('\0'))
+            || self
+                .build
+                .inputs
+                .iter()
+                .any(|input| input.kind == ArtifactStoreV4BuildInputKind::BuildCommand)
+        {
+            return Err(GauntletError::InvalidPreparedArtifact {
+                reason: "invalid or duplicate supervised build command".to_owned(),
+            });
+        }
+        let digest = Sha256::digest(serde_json::to_vec(argv)?);
+        self.build.inputs.push(ArtifactStoreV4BuildInput {
+            key: "build-command/argv-sha256".to_owned(),
+            kind: ArtifactStoreV4BuildInputKind::BuildCommand,
+            canonical_bytes: digest.to_vec(),
+            sha256: lower_hex(&Sha256::digest(digest)),
+        });
+        self.build.inputs.sort_by(|a, b| a.key.cmp(&b.key));
+        self.build = ArtifactStoreV4BuildSnapshot::new(
+            self.source.identity_sha256.clone(),
+            self.build.inputs,
+        )?;
+        Ok(self)
+    }
+
+    /// Stronger than historical F1 integrity. The stored Build must have a
+    /// single command, lock and executable, with the lock from this Source.
+    pub(crate) fn supervised_executable_sha256(&self) -> Result<String, GauntletError> {
+        use ArtifactStoreV4BuildInputKind as Kind;
+
+        self.binding()?;
+        let invalid = || GauntletError::InvalidPreparedArtifact {
+            reason: "missing, ambiguous or mismatched supervised build input".to_owned(),
+        };
+        let unique = |kind| {
+            let mut matches = self.build.inputs.iter().filter(|input| input.kind == kind);
+            let input = matches.next().ok_or_else(invalid)?;
+            if matches.next().is_some() {
+                return Err(invalid());
+            }
+            Ok(input)
+        };
+        let lock = unique(Kind::CargoLock)?;
+        let source_lock = self
+            .source
+            .entries
+            .iter()
+            .find(|entry| entry.relative_path == "Cargo.lock")
+            .ok_or_else(invalid)?;
+        if source_lock.kind != ArtifactStoreV4SourceEntryKind::File
+            || !source_lock
+                .inclusion_reasons
+                .contains(&ArtifactStoreV4SourceInclusionReason::CargoLock)
+            || source_lock.sha256 != lock.sha256
+            || usize::try_from(source_lock.byte_len).ok() != Some(lock.canonical_bytes.len())
+            || lock.canonical_bytes.is_empty()
+        {
+            return Err(GauntletError::InvalidPreparedArtifact {
+                reason: "supervised build Cargo.lock differs from source".to_owned(),
+            });
+        }
+        let command = unique(Kind::BuildCommand)?;
+        if command.key != "build-command/argv-sha256" || command.canonical_bytes.len() != 32 {
+            return Err(invalid());
+        }
+        let image = unique(Kind::Executable)?;
+        // A detached builder can hash its output before launch. The existing
+        // F1 running-image collector records a structured witness instead.
+        if image.key == "executable/build-output-sha256" && image.canonical_bytes.len() == 32 {
+            return Ok(lower_hex(&image.canonical_bytes));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RunningImage {
+            path: String,
+            sha256: String,
+            byte_len: u64,
+            verification: GauntletExecutableVerification,
+        }
+        let witness: RunningImage = serde_json::from_slice(&image.canonical_bytes)?;
+        if image.key != "executable/linux-procfs-running-image"
+            || witness.verification != GauntletExecutableVerification::ProcfsRunningImage
+            || witness.path != "/proc/self/exe"
+            || !is_lower_sha256(&witness.sha256)
+            || witness.byte_len == 0
+        {
+            return Err(invalid());
+        }
+        Ok(witness.sha256)
+    }
 }
 
 /// File-kind witness for one compiler-visible source input.
@@ -2052,6 +2152,7 @@ fn resolve_source_symlink_target(
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactStoreV4BuildInputKind {
     CargoLock,
+    BuildCommand,
     RegistryChecksum,
     GitDependency,
     Toolchain,

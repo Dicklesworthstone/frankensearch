@@ -35,7 +35,10 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::GauntletError;
+use crate::{
+    ArtifactStore, ArtifactStoreV4SourceBuildBinding, ArtifactStoreV4SourceBuildSnapshots,
+    ArtifactStoreV4SourceSnapshot, GauntletError,
+};
 
 /// Frozen object-identity domains (F0: UTF-8 domain bytes + one NUL byte).
 pub const ARTIFACTSTORE_V4_EXECUTION_DOMAIN: &str = "frankensearch.artifactstore.v4.execution";
@@ -48,6 +51,10 @@ pub const ARTIFACTSTORE_V4_ABSENCE_DOMAIN: &str = "frankensearch.artifactstore.v
 
 /// Wire schema version for every F2 object in this module.
 pub const SUPERVISOR_AUTH_SCHEMA_VERSION: u32 = 1;
+/// Index v1 carried only execution and completion receipts.
+const CHAIN_INDEX_SCHEMA_VERSION: u32 = 2;
+pub const SOURCE_PUBLISHER_ROLE: &str = "source_publisher";
+pub const BUILD_SERVICE_ROLE: &str = "build_service";
 
 /// F0: nonce lifetime is at most 15 minutes.
 pub const MAX_NONCE_LIFETIME_NS: i64 = 15 * 60 * 1_000_000_000;
@@ -301,7 +308,7 @@ impl SupervisorTrustRoots {
 #[serde(deny_unknown_fields)]
 pub struct SignedReceiptV4 {
     pub schema_version: u32,
-    /// Frozen object kind: `execution` or `completion`.
+    /// Frozen object kind: `source`, `build`, `execution` or `completion`.
     pub object_kind: String,
     /// The signed object's 32-byte identity, lower hex.
     pub object_identity_sha256: String,
@@ -761,6 +768,44 @@ impl SupervisorSigningAuthority {
                 COMPLETION_ISSUER_ROLE.to_owned(),
             ],
         }
+    }
+
+    /// Sign the source publisher's independently captured F1 snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a malformed snapshot or a stale content address.
+    pub fn sign_source(
+        &self,
+        source: &ArtifactStoreV4SourceSnapshot,
+        signed_at_ns: i64,
+    ) -> Result<SignedReceiptV4, GauntletError> {
+        source.validate()?;
+        self.sign_identity(
+            "source",
+            &source.identity_sha256,
+            SOURCE_PUBLISHER_ROLE,
+            signed_at_ns,
+        )
+    }
+
+    /// Sign the build service's output after checking its source, lock and image.
+    ///
+    /// # Errors
+    ///
+    /// Rejects incomplete or inconsistent build inputs.
+    pub fn sign_build(
+        &self,
+        snapshots: &ArtifactStoreV4SourceBuildSnapshots,
+        signed_at_ns: i64,
+    ) -> Result<SignedReceiptV4, GauntletError> {
+        snapshots.supervised_executable_sha256()?;
+        self.sign_identity(
+            "build",
+            &snapshots.build().identity_sha256,
+            BUILD_SERVICE_ROLE,
+            signed_at_ns,
+        )
     }
 
     /// Issue one single-use non-zero 128-bit nonce bound to the source,
@@ -1431,6 +1476,71 @@ pub enum AuthenticationClass {
     UnauthenticatedLegacy,
 }
 
+/// Untrusted source and build evidence supplied by two independent issuers.
+#[derive(Debug, Clone)]
+pub struct SignedSourceBuildV4 {
+    pub snapshots: ArtifactStoreV4SourceBuildSnapshots,
+    pub source_receipt: SignedReceiptV4,
+    pub build_receipt: SignedReceiptV4,
+}
+
+impl SignedSourceBuildV4 {
+    /// Verify the prefix against an authenticated execution. Hashing all four
+    /// receipts into the index pins the precise issuers and signing windows.
+    fn verify(
+        &self,
+        roots: &SupervisorTrustRoots,
+        execution: &ArtifactStoreV4ExecutionObject,
+        execution_receipt: &SignedReceiptV4,
+        completion_receipt: &SignedReceiptV4,
+    ) -> Result<String, GauntletError> {
+        let image = self.snapshots.supervised_executable_sha256()?;
+        let source = &self.snapshots.source().identity_sha256;
+        let build = &self.snapshots.build().identity_sha256;
+        self.source_receipt
+            .verify(roots, "source", SOURCE_PUBLISHER_ROLE, source)?;
+        self.build_receipt
+            .verify(roots, "build", BUILD_SERVICE_ROLE, build)?;
+        let publisher = &self.source_receipt.key_id;
+        let builder = &self.build_receipt.key_id;
+        if publisher == builder
+            || [execution_receipt, completion_receipt]
+                .iter()
+                .any(|receipt| &receipt.key_id == publisher || &receipt.key_id == builder)
+        {
+            return Err(invalid(
+                "source and build require independent signing keys".to_owned(),
+            ));
+        }
+        if self.source_receipt.signed_at_ns > self.build_receipt.signed_at_ns
+            || self.build_receipt.signed_at_ns > execution.nonce_issued_at_ns
+            || execution.started_at_ns < execution.nonce_issued_at_ns
+            || execution_receipt.signed_at_ns < execution.started_at_ns
+            || completion_receipt.signed_at_ns < execution_receipt.signed_at_ns
+        {
+            return Err(invalid("receipt chain is out of issuance order".to_owned()));
+        }
+        if source != &execution.source_identity_sha256
+            || build != &execution.predecessor_build_identity_sha256
+            || image != execution.executable_sha256
+        {
+            return Err(invalid(
+                "execution does not bind the signed source, build and executable".to_owned(),
+            ));
+        }
+        let receipts = canonical_json_bytes(&[
+            &self.source_receipt,
+            &self.build_receipt,
+            execution_receipt,
+            completion_receipt,
+        ])?;
+        Ok(domain_identity(
+            "frankensearch.artifactstore.v4.receipt-set",
+            &receipts,
+        ))
+    }
+}
+
 /// The store's chain index: one record binding the full object graph by
 /// complete identities (never paths or labels). Its publication is the
 /// chain's commit point.
@@ -1438,6 +1548,7 @@ pub enum AuthenticationClass {
 #[serde(deny_unknown_fields)]
 pub struct ArtifactStoreV4ChainIndex {
     pub schema_version: u32,
+    pub receipt_set_sha256: String,
     pub source_identity_sha256: String,
     pub build_identity_sha256: String,
     pub execution_identity_sha256: String,
@@ -1455,13 +1566,14 @@ impl ArtifactStoreV4ChainIndex {
     /// Returns [`GauntletError`] when a field violates its structural
     /// contract or the index cannot serialize canonically.
     pub fn identity(&self) -> Result<(Vec<u8>, String), GauntletError> {
-        if self.schema_version != SUPERVISOR_AUTH_SCHEMA_VERSION {
+        if self.schema_version != CHAIN_INDEX_SCHEMA_VERSION {
             return Err(invalid(format!(
                 "unknown chain-index schema version {} fails closed",
                 self.schema_version
             )));
         }
         for (identity, what) in [
+            (&self.receipt_set_sha256, "chain receipt set"),
             (&self.source_identity_sha256, "chain source identity"),
             (&self.build_identity_sha256, "chain build identity"),
             (&self.execution_identity_sha256, "chain execution identity"),
@@ -1484,10 +1596,32 @@ impl ArtifactStoreV4ChainIndex {
 /// therefore earned, never asserted by the caller.
 #[derive(Debug)]
 pub struct VerifiedV4Chain {
-    pub authentication: AuthenticationClass,
-    pub index: ArtifactStoreV4ChainIndex,
-    pub execution: ArtifactStoreV4ExecutionObject,
-    pub completion: ArtifactStoreV4CompletionObject,
+    authentication: AuthenticationClass,
+    index: ArtifactStoreV4ChainIndex,
+    execution: ArtifactStoreV4ExecutionObject,
+    completion: ArtifactStoreV4CompletionObject,
+}
+
+impl VerifiedV4Chain {
+    #[must_use]
+    pub const fn authentication(&self) -> AuthenticationClass {
+        self.authentication
+    }
+
+    #[must_use]
+    pub const fn index(&self) -> &ArtifactStoreV4ChainIndex {
+        &self.index
+    }
+
+    #[must_use]
+    pub const fn execution(&self) -> &ArtifactStoreV4ExecutionObject {
+        &self.execution
+    }
+
+    #[must_use]
+    pub const fn completion(&self) -> &ArtifactStoreV4CompletionObject {
+        &self.completion
+    }
 }
 
 /// Result of one content-addressed publication step.
@@ -1499,7 +1633,8 @@ enum PublishOutcome {
 
 /// Content-addressed store for v4 execution/completion chains.
 ///
-/// Layout under the root: `objects/<identity>` (raw canonical object bytes),
+/// Layout under the root: `v4/sources` and `v4/builds` (F1 snapshots),
+/// `objects/<identity>` (execution and completion bytes),
 /// `receipts/<object-identity>` (canonical receipt bytes),
 /// `absences/<execution-identity>` (canonical absence bytes), and
 /// `chains/<chain-identity>` (canonical index bytes; published LAST as the
@@ -1601,6 +1736,7 @@ impl ArtifactStoreV4ChainStore {
     pub fn publish_verified_chain(
         &self,
         trust_roots: &SupervisorTrustRoots,
+        prefix: &SignedSourceBuildV4,
         execution: &ArtifactStoreV4ExecutionObject,
         execution_receipt: &SignedReceiptV4,
         completion: &ArtifactStoreV4CompletionObject,
@@ -1615,8 +1751,15 @@ impl ArtifactStoreV4ChainStore {
             &completion_bytes,
             completion_receipt,
         )?;
+        let receipt_set_sha256 = prefix.verify(
+            trust_roots,
+            execution,
+            execution_receipt,
+            completion_receipt,
+        )?;
         let index = ArtifactStoreV4ChainIndex {
-            schema_version: SUPERVISOR_AUTH_SCHEMA_VERSION,
+            schema_version: CHAIN_INDEX_SCHEMA_VERSION,
+            receipt_set_sha256,
             source_identity_sha256: execution.source_identity_sha256.clone(),
             build_identity_sha256: execution.predecessor_build_identity_sha256.clone(),
             execution_identity_sha256: execution_identity.clone(),
@@ -1625,6 +1768,14 @@ impl ArtifactStoreV4ChainStore {
             terminal_outcome: completion.terminal_outcome,
         };
         let (index_bytes, chain_identity) = index.identity()?;
+        ArtifactStore::new(&self.root).persist_v4_source_build_snapshots(&prefix.snapshots)?;
+        for receipt in [&prefix.source_receipt, &prefix.build_receipt] {
+            self.publish_atomic(
+                "receipts",
+                &receipt.object_identity_sha256,
+                &canonical_json_bytes(receipt)?,
+            )?;
+        }
         self.publish_atomic("objects", &execution_identity, &execution_bytes)?;
         self.publish_atomic("objects", &completion_identity, &completion_bytes)?;
         self.publish_atomic(
@@ -1687,8 +1838,8 @@ impl ArtifactStoreV4ChainStore {
     /// Verified reload: the ONLY constructor of [`VerifiedV4Chain`].
     ///
     /// Binds, fail-closed and in order: the chain index's content address,
-    /// both objects' content addresses recomputed from their exact stored
-    /// bytes, both receipts under the frozen roles and trust roots, the
+    /// all four content addresses recomputed from their exact stored
+    /// bytes, all four receipts under the frozen roles and trust roots, the
     /// nonce, and the full source/build/execution/completion graph — all
     /// BEFORE any policy sees the data. The result is authentication only:
     /// `VerifiedReceiptChain` never implies admission, decision, or release.
@@ -1711,6 +1862,22 @@ impl ArtifactStoreV4ChainStore {
             ));
         }
         let index: ArtifactStoreV4ChainIndex = decode_canonical(&index_bytes)?;
+        index.identity()?;
+        let snapshots = ArtifactStore::new(&self.root).load_v4_source_build_snapshots(
+            &ArtifactStoreV4SourceBuildBinding {
+                source_identity_sha256: index.source_identity_sha256.clone(),
+                build_identity_sha256: index.build_identity_sha256.clone(),
+            },
+        )?;
+        let prefix = SignedSourceBuildV4 {
+            snapshots,
+            source_receipt: decode_canonical(
+                &self.read_entry("receipts", &index.source_identity_sha256)?,
+            )?,
+            build_receipt: decode_canonical(
+                &self.read_entry("receipts", &index.build_identity_sha256)?,
+            )?,
+        };
 
         let execution_bytes = self.read_entry("objects", &index.execution_identity_sha256)?;
         let execution_recomputed =
@@ -1739,11 +1906,18 @@ impl ArtifactStoreV4ChainStore {
             &completion_bytes,
             &completion_receipt,
         )?;
+        let receipt_set = prefix.verify(
+            trust_roots,
+            &execution,
+            &execution_receipt,
+            &completion_receipt,
+        )?;
         // The object and index field names deliberately differ
         // (predecessor_build_identity vs build_identity): the index is a
         // separate record, not a mirror.
         #[allow(clippy::suspicious_operation_groupings)]
-        if execution.source_identity_sha256 != index.source_identity_sha256
+        if receipt_set != index.receipt_set_sha256
+            || execution.source_identity_sha256 != index.source_identity_sha256
             || execution.predecessor_build_identity_sha256 != index.build_identity_sha256
             || execution.nonce_hex != index.nonce_hex
             || completion.terminal_outcome != index.terminal_outcome
@@ -1785,7 +1959,10 @@ pub fn v4_chain_shape_rejection(bytes: &[u8]) -> Option<String> {
     let is_receipt_shaped = object.contains_key("object_identity_sha256")
         && object.contains_key("signature_hex")
         && object.contains_key("role");
-    if (has_nonce && has_chain_marker) || is_receipt_shaped {
+    let is_snapshot = object.contains_key("identity_sha256")
+        && (object.contains_key("entries")
+            || (object.contains_key("inputs") && object.contains_key("source_identity_sha256")));
+    if (has_nonce && has_chain_marker) || is_receipt_shaped || is_snapshot {
         return Some(
             "v4 chain-shaped bytes may not enter a legacy reader: route them \
              through the ArtifactStore v4 verified-reload path"
@@ -2056,8 +2233,97 @@ mod tests {
         spec: &SupervisedLaunchSpec,
         executable_sha256: &str,
     ) -> ArtifactStoreV4ExecutionObject {
-        let source = test_identity("source");
-        let build = test_identity("build");
+        bound_execution(
+            authority,
+            spec,
+            executable_sha256,
+            test_identity("source"),
+            test_identity("build"),
+        )
+    }
+
+    pub(super) fn signed_fixture_execution(
+        authority: &mut SupervisorSigningAuthority,
+        roots: &mut SupervisorTrustRoots,
+        spec: &SupervisedLaunchSpec,
+    ) -> (SignedSourceBuildV4, ArtifactStoreV4ExecutionObject) {
+        use crate::{
+            ArtifactStoreV4BuildInput, ArtifactStoreV4BuildInputKind as Kind,
+            ArtifactStoreV4BuildSnapshot, ArtifactStoreV4SourceInclusionReason as Reason,
+        };
+
+        let workspace = tempfile::tempdir().expect("source workspace");
+        let lock = b"version = 4\n";
+        std::fs::write(workspace.path().join("Cargo.lock"), lock).expect("lock");
+        std::fs::write(workspace.path().join("script.sh"), &spec.args[1]).expect("script");
+        let source = ArtifactStoreV4SourceSnapshot::capture_selected(
+            workspace.path(),
+            BTreeMap::from([
+                ("Cargo.lock".to_owned(), vec![Reason::CargoLock]),
+                ("script.sh".to_owned(), vec![Reason::Tracked]),
+            ]),
+            4096,
+        )
+        .expect("capture source");
+        let input = |key: &str, kind, canonical_bytes: Vec<u8>| ArtifactStoreV4BuildInput {
+            key: key.to_owned(),
+            kind,
+            sha256: lower_hex(&Sha256::digest(&canonical_bytes)),
+            canonical_bytes,
+        };
+        let image = std::fs::read(sh_path()).expect("shell bytes");
+        let build = ArtifactStoreV4BuildSnapshot::new(
+            source.identity_sha256.clone(),
+            vec![
+                input("cargo-lock", Kind::CargoLock, lock.to_vec()),
+                input(
+                    "executable/build-output-sha256",
+                    Kind::Executable,
+                    Sha256::digest(&image).to_vec(),
+                ),
+            ],
+        )
+        .expect("capture build");
+        let snapshots = ArtifactStoreV4SourceBuildSnapshots::new(source, build)
+            .expect("bind build to source")
+            .with_build_command(&["sh".to_owned(), "script.sh".to_owned()])
+            .expect("bind build command");
+        let publisher = SupervisorSigningAuthority::generate().expect("publisher");
+        let builder = SupervisorSigningAuthority::generate().expect("builder");
+        for (issuer, role) in [
+            (&publisher, SOURCE_PUBLISHER_ROLE),
+            (&builder, BUILD_SERVICE_ROLE),
+        ] {
+            let mut key = issuer.trust_root_key(0);
+            key.roles = vec![role.to_owned()];
+            roots.keys.insert(issuer.key_id().to_owned(), key);
+        }
+        let prefix = SignedSourceBuildV4 {
+            source_receipt: publisher
+                .sign_source(snapshots.source(), now_ns())
+                .expect("source signature"),
+            build_receipt: builder
+                .sign_build(&snapshots, now_ns())
+                .expect("build signature"),
+            snapshots,
+        };
+        let execution = bound_execution(
+            authority,
+            spec,
+            &sh_sha256(),
+            prefix.snapshots.source().identity_sha256.clone(),
+            prefix.snapshots.build().identity_sha256.clone(),
+        );
+        (prefix, execution)
+    }
+
+    fn bound_execution(
+        authority: &mut SupervisorSigningAuthority,
+        spec: &SupervisedLaunchSpec,
+        executable_sha256: &str,
+        source: String,
+        build: String,
+    ) -> ArtifactStoreV4ExecutionObject {
         let command = spec.command_digest();
         let issued_at_ns = now_ns();
         let (nonce_hex, expires_at_ns) = authority
@@ -2762,9 +3028,10 @@ mod f3_store_tests {
     }
 
     fn publish_fixture_chain(seed: u8) -> PublishedChain {
-        let (mut authority, trust_roots) = test_authority(seed);
+        let (mut authority, mut trust_roots) = test_authority(seed);
         let spec = sh_spec("printf f3", Duration::from_secs(10), 4096);
-        let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        let (prefix, execution) =
+            super::tests::signed_fixture_execution(&mut authority, &mut trust_roots, &spec);
         let termination =
             supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
         let completion = completion_from(&execution, &termination);
@@ -2779,12 +3046,26 @@ mod f3_store_tests {
         let chain_identity = store
             .publish_verified_chain(
                 &trust_roots,
+                &prefix,
                 &execution,
                 &execution_receipt,
                 &completion,
                 &completion_receipt,
             )
             .expect("publish verified chain");
+        assert_eq!(
+            chain_identity,
+            store
+                .publish_verified_chain(
+                    &trust_roots,
+                    &prefix,
+                    &execution,
+                    &execution_receipt,
+                    &completion,
+                    &completion_receipt,
+                )
+                .expect("idempotent publication")
+        );
         PublishedChain {
             store,
             trust_roots,
@@ -2815,6 +3096,155 @@ mod f3_store_tests {
             loaded.index.terminal_outcome,
             published.completion.terminal_outcome
         );
+    }
+
+    #[test]
+    fn f3_rechecks_both_prefix_objects_receipts_and_roles_on_every_read() {
+        let published = publish_fixture_chain(71);
+        let store = &published.store;
+        let roots = &published.trust_roots;
+        let reload = |trust| store.load_verified_chain(trust, &published.chain_identity);
+        let chain = reload(roots).expect("four receipts");
+        for (kind, role, identity) in [
+            (
+                "sources",
+                SOURCE_PUBLISHER_ROLE,
+                &chain.index.source_identity_sha256,
+            ),
+            (
+                "builds",
+                BUILD_SERVICE_ROLE,
+                &chain.index.build_identity_sha256,
+            ),
+        ] {
+            let receipt_path = store.child_dir("receipts").join(identity);
+            let receipt: SignedReceiptV4 =
+                decode_canonical(&std::fs::read(&receipt_path).expect("read")).expect("receipt");
+            assert_eq!(receipt.role, role);
+            let mut wrong_role = roots.clone();
+            wrong_role
+                .keys
+                .get_mut(&receipt.key_id)
+                .expect("issuer")
+                .roles = vec![COMPLETION_ISSUER_ROLE.to_owned()];
+            assert!(reload(&wrong_role).is_err());
+            let mut revoked = roots.clone();
+            revoked
+                .keys
+                .get_mut(&receipt.key_id)
+                .expect("issuer")
+                .revoked = true;
+            assert!(reload(&revoked).is_err());
+
+            let object = store
+                .root
+                .join("v4")
+                .join(kind)
+                .join(format!("{identity}.json"));
+            let bytes = std::fs::read(&object).expect("read snapshot");
+            assert!(v4_chain_shape_rejection(&bytes).is_some());
+            for path in [object, receipt_path] {
+                let aside = path.with_extension("pending");
+                std::fs::rename(&path, &aside).expect("simulate incomplete publication");
+                assert!(reload(roots).is_err(), "{kind} missing entry");
+                std::fs::rename(&aside, &path).expect("restore entry");
+                let original = std::fs::read(&path).expect("original");
+                let mut extended = original.clone();
+                extended.push(b' ');
+                std::fs::write(&path, extended).expect("noncanonical entry");
+                assert!(reload(roots).is_err(), "{kind} noncanonical entry");
+                std::fs::write(&path, original).expect("restore canonical bytes");
+                reload(roots).expect("restored chain");
+            }
+        }
+        // Reconstruct the old index, including a correct content address.
+        // Even a store containing matching F1 objects cannot promote it.
+        let mut old = serde_json::to_value(chain.index()).expect("index");
+        old["schema_version"] = 1.into();
+        old.as_object_mut()
+            .expect("map")
+            .remove("receipt_set_sha256");
+        let bytes = canonical_json_bytes(&old).expect("two-receipt index");
+        let id = domain_identity(ARTIFACTSTORE_V4_CHAIN_INDEX_DOMAIN, &bytes);
+        store
+            .publish_atomic("chains", &id, &bytes)
+            .expect("historical index");
+        assert!(store.load_verified_chain(roots, &id).is_err());
+    }
+
+    #[test]
+    fn f3_valid_signatures_cannot_bridge_wrong_source_build_lock_or_image() {
+        use crate::{ArtifactStoreV4BuildInputKind as Kind, ArtifactStoreV4BuildSnapshot};
+
+        let (mut authority, mut roots) = test_authority(72);
+        let spec = sh_spec("exit 0", Duration::from_secs(10), 4096);
+        let (prefix, execution) =
+            super::tests::signed_fixture_execution(&mut authority, &mut roots, &spec);
+        let source = prefix.snapshots.source();
+        let build = prefix.snapshots.build();
+        let mut wrong_lock = build.inputs.clone();
+        let lock = wrong_lock
+            .iter_mut()
+            .find(|i| i.kind == Kind::CargoLock)
+            .expect("lock");
+        lock.canonical_bytes[0] ^= 1;
+        lock.sha256 = lower_hex(&Sha256::digest(&lock.canonical_bytes));
+        let rebuilt = ArtifactStoreV4BuildSnapshot::new(source.identity_sha256.clone(), wrong_lock)
+            .expect("valid inner hashes");
+        let mismatched = ArtifactStoreV4SourceBuildSnapshots::new(source.clone(), rebuilt)
+            .expect("F1 integrity alone");
+        assert!(authority.sign_build(&mismatched, now_ns()).is_err());
+        let foreign =
+            ArtifactStoreV4BuildSnapshot::new(test_identity("other"), build.inputs.clone())
+                .expect("foreign build");
+        assert!(ArtifactStoreV4SourceBuildSnapshots::new(source.clone(), foreign).is_err());
+
+        let root = tempfile::tempdir().expect("root");
+        let store = ArtifactStoreV4ChainStore::open(root.path()).expect("store");
+        for field in ["source", "build", "image"] {
+            let mut changed = execution.clone();
+            match field {
+                "source" => changed.source_identity_sha256 = test_identity("foreign source"),
+                "build" => {
+                    changed.predecessor_build_identity_sha256 = test_identity("foreign build");
+                }
+                _ => changed.executable_sha256 = test_identity("foreign image"),
+            }
+            let (nonce, expires) = authority
+                .issue_nonce(
+                    &changed.source_identity_sha256,
+                    &changed.predecessor_build_identity_sha256,
+                    &changed.command_digest_sha256,
+                    changed.nonce_issued_at_ns,
+                    60_000_000_000,
+                )
+                .expect("fresh nonce");
+            changed.nonce_hex = nonce;
+            changed.nonce_expires_at_ns = expires;
+            let start = authority.sign_execution(&changed, now_ns()).expect("start");
+            let termination = supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new())
+                .expect("supervise");
+            let completion = completion_from(&changed, &termination);
+            let end = authority
+                .sign_completion(&changed, &completion, now_ns())
+                .expect("end");
+            let error = store
+                .publish_verified_chain(&roots, &prefix, &changed, &start, &completion, &end)
+                .expect_err("disconnected chain");
+            assert!(
+                error.to_string().contains("execution does not bind"),
+                "{error}"
+            );
+        }
+        for dir in ["chains", "receipts", "objects"] {
+            assert_eq!(
+                std::fs::read_dir(store.child_dir(dir))
+                    .expect("dir")
+                    .count(),
+                0
+            );
+        }
+        assert!(!root.path().join("v4").exists());
     }
 
     /// Golden canonical bytes: the wire form is hand-verifiable sorted-key
@@ -3152,7 +3582,7 @@ mod f3_store_tests {
 #[cfg(test)]
 mod f4_consumer_policy_tests {
     use super::tests::{
-        completion_from, fixture_execution, now_ns, sh_sha256, sh_spec, test_authority,
+        completion_from, now_ns, sh_sha256, sh_spec, signed_fixture_execution, test_authority,
         test_identity,
     };
     use super::*;
@@ -3161,16 +3591,17 @@ mod f4_consumer_policy_tests {
     struct VerifiedFixture {
         chain: VerifiedV4Chain,
         binding: AdmittedChainBinding,
-        _root: tempfile::TempDir,
+        roots: SupervisorTrustRoots,
+        root: tempfile::TempDir,
     }
 
     /// Mock-free E2E prelude: REAL supervised child -> signed chain ->
     /// atomic store publication -> verified reload. Everything downstream
     /// consumes the reloaded chain, exactly as a real consumer would.
     fn verified_fixture(seed: u8, script: &str) -> VerifiedFixture {
-        let (mut authority, trust_roots) = test_authority(seed);
+        let (mut authority, mut trust_roots) = test_authority(seed);
         let spec = sh_spec(script, Duration::from_secs(10), 4096);
-        let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        let (prefix, execution) = signed_fixture_execution(&mut authority, &mut trust_roots, &spec);
         let termination =
             supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
         let completion = completion_from(&execution, &termination);
@@ -3185,6 +3616,7 @@ mod f4_consumer_policy_tests {
         let chain_identity = store
             .publish_verified_chain(
                 &trust_roots,
+                &prefix,
                 &execution,
                 &execution_receipt,
                 &completion,
@@ -3202,7 +3634,120 @@ mod f4_consumer_policy_tests {
         VerifiedFixture {
             chain,
             binding,
-            _root: root,
+            roots: trust_roots,
+            root,
+        }
+    }
+
+    #[test]
+    fn f4_fresh_reader_records_separate_pass_and_miss_and_refuses_broken_prefix() {
+        const STORE: &str = "QUILL_TEST_F4_READER_STORE";
+        if let Some(root) = std::env::var_os(STORE) {
+            let store = ArtifactStoreV4ChainStore::open(root).expect("reopen");
+            let roots: SupervisorTrustRoots = serde_json::from_str(
+                &std::env::var("QUILL_TEST_F4_PUBLIC_ROOTS").expect("public roots"),
+            )
+            .expect("independent trust configuration");
+            let key = std::env::var("QUILL_TEST_F4_CHAIN").expect("chain");
+            let loaded = store.load_verified_chain(&roots, &key);
+            if std::env::var_os("QUILL_TEST_F4_BROKEN").is_some() {
+                assert!(loaded.is_err());
+                println!("reader rejected incomplete prefix");
+                return;
+            }
+            let chain = loaded.expect("fresh verified read");
+            let binding = AdmittedChainBinding {
+                source_identity_sha256: std::env::var("QUILL_TEST_F4_SOURCE").expect("source"),
+                build_identity_sha256: std::env::var("QUILL_TEST_F4_BUILD").expect("build"),
+                executable_sha256: sh_sha256(),
+            };
+            let decision = if chain.completion().stdout.sha256 == test_identity("pass") {
+                DecisionState::Pass
+            } else {
+                assert_eq!(chain.completion().stdout.sha256, test_identity("miss"));
+                DecisionState::Miss
+            };
+            let evaluate = |claim| {
+                evaluate_consumer_claim(
+                    ConsumerMode::FixturePublic,
+                    claim,
+                    &chain,
+                    &binding,
+                    AdmissionState::Admitted,
+                    decision,
+                    &complete_coverage(&chain),
+                    Some(&release()),
+                    None,
+                )
+                .expect("evaluate")
+            };
+            assert_eq!(
+                evaluate(ConsumerClaim::AdmittedCampaignEvidence),
+                PromotionOutput::RecordedEvidence { decision }
+            );
+            assert_eq!(
+                evaluate(ConsumerClaim::ReplacementQualified),
+                if decision == DecisionState::Pass {
+                    PromotionOutput::Qualified
+                } else {
+                    no_claim("qualification_requires_a_pass_decision")
+                }
+            );
+            println!("reader recorded {decision:?}");
+            return;
+        }
+        for (seed, script, expected) in [(73, "printf pass", "Pass"), (74, "printf miss", "Miss")] {
+            let fixture = verified_fixture(seed, script);
+            let key = fixture.chain.index().identity().expect("chain id").1;
+            let mut reader = Command::new(std::env::current_exe().expect("test binary"));
+            reader
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::f4_fresh_reader_records_separate_pass_and_miss_and_refuses_broken_prefix"
+                    )
+                    .split_once("::")
+                    .expect("crate prefix")
+                    .1,
+                    "--nocapture",
+                ])
+                .env(STORE, fixture.root.path())
+                .env("QUILL_TEST_F4_CHAIN", key)
+                .env(
+                    "QUILL_TEST_F4_SOURCE",
+                    &fixture.binding.source_identity_sha256,
+                )
+                .env(
+                    "QUILL_TEST_F4_BUILD",
+                    &fixture.binding.build_identity_sha256,
+                )
+                .env(
+                    "QUILL_TEST_F4_PUBLIC_ROOTS",
+                    serde_json::to_string(&fixture.roots).expect("roots"),
+                );
+            let success = reader.output().expect("first reader");
+            assert!(success.status.success(), "{success:?}");
+            assert!(
+                String::from_utf8_lossy(&success.stdout)
+                    .contains(&format!("reader recorded {expected}"))
+            );
+            let receipt = fixture
+                .root
+                .path()
+                .join("receipts")
+                .join(&fixture.binding.build_identity_sha256);
+            std::fs::rename(&receipt, receipt.with_extension("pending"))
+                .expect("missing build receipt");
+            let refused = reader
+                .env("QUILL_TEST_F4_BROKEN", "1")
+                .output()
+                .expect("second reader");
+            assert!(refused.status.success(), "{refused:?}");
+            assert!(
+                String::from_utf8_lossy(&refused.stdout)
+                    .contains("reader rejected incomplete prefix")
+            );
         }
     }
 
@@ -3510,9 +4055,9 @@ mod f4_consumer_policy_tests {
     /// evidence itself stays recordable.
     #[test]
     fn f4_partial_durability_rejects_qualification_only() {
-        let (mut authority, trust_roots) = test_authority(54);
+        let (mut authority, mut trust_roots) = test_authority(54);
         let spec = sh_spec("exit 0", Duration::from_secs(10), 4096);
-        let execution = fixture_execution(&mut authority, &spec, &sh_sha256());
+        let (prefix, execution) = signed_fixture_execution(&mut authority, &mut trust_roots, &spec);
         let termination =
             supervise_execution(&spec, &sh_sha256(), &SupervisionCancel::new()).expect("supervise");
         let mut completion = completion_from(&execution, &termination);
@@ -3528,6 +4073,7 @@ mod f4_consumer_policy_tests {
         let chain_identity = store
             .publish_verified_chain(
                 &trust_roots,
+                &prefix,
                 &execution,
                 &execution_receipt,
                 &completion,
