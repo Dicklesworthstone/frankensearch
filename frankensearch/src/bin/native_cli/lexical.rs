@@ -30,7 +30,7 @@ fn limits() -> NativeHybridReopenLimits {
     limits
 }
 
-pub(super) async fn build(
+pub async fn build(
     cx: &Cx,
     directory: &std::path::Path,
     generation: ArtifactGenerationIdentityV1,
@@ -60,7 +60,7 @@ pub(super) async fn build(
     })
 }
 
-pub(super) struct Opened {
+pub struct Opened {
     keyword_directory: Option<std::path::PathBuf>,
     pub(super) generation: ArtifactGenerationIdentityV1,
     reader: QuillSearchIndex,
@@ -76,10 +76,7 @@ fn checkpoint(cx: &Cx) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn verified_documents(
-    cx: &Cx,
-    selection: &Selection,
-) -> Result<Vec<IndexableDocument>> {
+pub async fn verified_documents(cx: &Cx, selection: &Selection) -> Result<Vec<IndexableDocument>> {
     Ok(Opened::open(cx, selection).await?.documents)
 }
 

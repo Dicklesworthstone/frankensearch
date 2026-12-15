@@ -1076,14 +1076,15 @@ pub fn output_error_from(err: &frankensearch_core::SearchError) -> OutputError {
                     "The mutation did not commit. Admit the current selection before preparing a new attempt."
                 }
             };
-            let suggestion = if let Some(path) = publication.recovery_receipt() {
-                format!(
-                    "{action} Recovery receipt: {}",
-                    crate::adapters::format_emitter::terminal_safe(&path.to_string_lossy()),
-                )
-            } else {
-                action.to_owned()
-            };
+            let suggestion = publication.recovery_receipt().map_or_else(
+                || action.to_owned(),
+                |path| {
+                    format!(
+                        "{action} Recovery receipt: {}",
+                        crate::adapters::format_emitter::terminal_safe(&path.to_string_lossy()),
+                    )
+                },
+            );
             // This concrete type formats only bounded protocol codes. Its
             // arbitrary infrastructure source remains outside public output.
             let mut output = OutputError::new(

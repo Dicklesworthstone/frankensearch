@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use super::{Progress, Request, UpdateInput, checkpoint, destinations, validate_id};
 use crate::{Cx, Result, Write, bad, emit, lexical::Opened, update};
 
-pub(crate) async fn execute<W: Write>(
+pub async fn execute<W: Write>(
     index: &mut Opened,
     cx: &Cx,
     request: Request,

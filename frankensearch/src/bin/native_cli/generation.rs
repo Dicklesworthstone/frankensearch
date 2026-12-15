@@ -3484,7 +3484,7 @@ async fn search(
     pool: Option<BlockingPoolHandle>,
 ) -> Result<()> {
     let context = execution_context(cx, pool)?;
-    Box::pin(search_with_loader(&context, options, output, |tier| {
+    search_with_loader(&context, options, output, |tier| {
         let fast_options = models::QualityOptions::default();
         models::load_single(
             &context,
@@ -3497,7 +3497,7 @@ async fn search(
             },
             context.blocking_pool_handle(),
         )
-    }))
+    })
     .await
 }
 
@@ -3528,7 +3528,10 @@ where
         QueryMode::Quality | QueryMode::Full | QueryMode::Partial
     ))?;
     if options.source_only {
-        return search_current_keywords(cx, options, &receipt, query, output).await;
+        return Box::pin(search_current_keywords(
+            cx, options, &receipt, query, output,
+        ))
+        .await;
     }
     let (_, snapshot) = open_read_selection(
         cx,
@@ -3597,12 +3600,12 @@ where
         // Declared before the iterator so the provider lives through every phase.
         let owned_quality;
         let fast = loaded.models()?.fast.as_ref();
-        let mut search = query::within(cx, plan.deadline, async {
+        let mut search = Box::pin(query::within(cx, plan.deadline, async {
             let selection =
                 query_controls::RetainedQuery::new(&snapshot, scope.as_ref(), Some(&policy));
             let search = selection.deferred_progressive(cx, fast, plan.text, plan.limit)?;
             query_controls::configure(search, &policy, plan.max_source_bytes)
-        })
+        }))
         .await?;
         let empty_initial = {
             let Some(NativeSearchPhase::Initial { results, .. }) =

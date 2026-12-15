@@ -1080,10 +1080,10 @@ impl CliInput {
         }
         if self.command != CliCommand::Index
             || self.complete_quality
-            || !self
+            || self
                 .authority_receipt
                 .as_ref()
-                .is_some_and(|receipt| !receipt.as_os_str().is_empty())
+                .is_none_or(|receipt| receipt.as_os_str().is_empty())
         {
             return Err(SearchError::InvalidConfig {
                 field: "cli.index.complete_fast".into(),

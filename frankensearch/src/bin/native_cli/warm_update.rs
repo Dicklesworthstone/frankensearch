@@ -20,7 +20,7 @@ const BATCH_SIZE: usize = 16;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum Request {
+pub enum Request {
     Update {
         id: Option<String>,
         expected_generation: ArtifactGenerationIdentityV1,
@@ -218,7 +218,7 @@ impl Progress {
 
 #[path = "warm_keyword_update.rs"]
 mod keyword;
-pub(crate) use keyword::execute as execute_keyword;
+pub use keyword::execute as execute_keyword;
 
 #[allow(clippy::too_many_arguments)]
 async fn prepare(

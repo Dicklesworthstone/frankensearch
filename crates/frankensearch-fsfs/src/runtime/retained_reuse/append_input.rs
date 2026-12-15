@@ -67,7 +67,7 @@ fn limit_error(location: impl Into<String>, name: &str, limit: usize) -> SearchE
 }
 
 fn valid_document_id(id: &str) -> bool {
-    !id.trim().is_empty() && !id.contains('\0') && id.len() <= usize::from(u16::MAX)
+    !id.trim().is_empty() && !id.contains('\0') && u16::try_from(id.len()).is_ok()
 }
 
 pub(in crate::runtime) fn inventory_export_error(reason: &str) -> SearchError {

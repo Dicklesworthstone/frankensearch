@@ -17,7 +17,7 @@ use super::{
 };
 
 #[path = "keyword_update.rs"]
-pub(super) mod keyword_update;
+pub mod keyword_update;
 
 pub type Edits = BTreeMap<String, Option<IndexableDocument>>;
 
@@ -131,7 +131,7 @@ pub fn remove_omitted_documents(
     remove_omitted_source(cx, cohort_documents(index), edits)
 }
 
-pub(super) fn remove_omitted_source<'a>(
+pub fn remove_omitted_source<'a>(
     cx: &Cx,
     documents: impl IntoIterator<Item = &'a IndexableDocument>,
     edits: &mut Edits,
@@ -143,7 +143,7 @@ pub(super) fn remove_omitted_source<'a>(
     Ok(())
 }
 
-pub(super) fn cohort_documents<'a>(
+pub fn cohort_documents<'a>(
     index: cohort::Index<'a>,
 ) -> Box<dyn Iterator<Item = &'a IndexableDocument> + 'a> {
     match index {
@@ -612,7 +612,7 @@ pub fn selected_source(cx: &Cx, selection: &Selection) -> Result<Vec<IndexableDo
     Ok(source_selection(cx, selection)?.read(cx)?)
 }
 
-pub(super) fn source_selection(
+pub fn source_selection(
     cx: &Cx,
     selection: &Selection,
 ) -> Result<frankensearch::native_ann::builder::NativeSourceSelection> {

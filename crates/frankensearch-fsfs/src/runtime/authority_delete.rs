@@ -85,7 +85,7 @@ struct DeleteReport {
 /// Result transport failed after the exact successor was committed and opened.
 /// Its recovery information must survive the ordinary public error mapping.
 #[derive(Debug)]
-pub(crate) struct CommittedDeleteDeliveryError {
+pub struct CommittedDeleteDeliveryError {
     receipt: PathBuf,
     generation: ArtifactGenerationIdentityV1,
     authority_sha256: String,
@@ -312,7 +312,7 @@ fn publish_candidate(
         || built.coverage() != expected_coverage
         || built.retrieval_configuration() != prepared.snapshot.retrieval_configuration()
         || built.quality_retrieval_configuration()
-            != expected_quality.and(prepared.snapshot.quality_retrieval_configuration())
+            != expected_quality.and_then(|_| prepared.snapshot.quality_retrieval_configuration())
     {
         return Err(refused(
             "successor",

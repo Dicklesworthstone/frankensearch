@@ -589,16 +589,14 @@ impl FsfsRuntime {
                     write_response(cx, &mut peer, &ready, peer_timeout).await?;
                     return Ok(PeerOutcome::Search);
                 }
-                let ((mut session, mut cache), opening_mode) = match self
-                    .snapshot_complete_daemon_request(
-                        cx,
-                        &shared,
-                        &bytes,
-                        prepare_fast,
-                        cache_enabled,
-                    )
-                    .await
-                {
+                let request = self.snapshot_complete_daemon_request(
+                    cx,
+                    &shared,
+                    &bytes,
+                    prepare_fast,
+                    cache_enabled,
+                );
+                let ((mut session, mut cache), opening_mode) = match Box::pin(request).await {
                     Ok(snapshot) => snapshot,
                     Err(error) if forwarding::is_forwarded(&bytes) => {
                         return forwarding::refuse_admission(

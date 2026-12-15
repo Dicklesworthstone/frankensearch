@@ -39,7 +39,7 @@ pub(super) async fn apply(
     Ok((edited_ids, selection))
 }
 
-pub(crate) async fn build_successor<'a>(
+pub async fn build_successor<'a>(
     cx: &Cx,
     directory: &Path,
     generation: ArtifactGenerationIdentityV1,

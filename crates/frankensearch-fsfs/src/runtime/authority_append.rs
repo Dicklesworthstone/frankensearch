@@ -132,7 +132,7 @@ impl FsfsRuntime {
     #[allow(clippy::future_not_send)]
     pub(super) async fn run_authority_append(&self, cx: &Cx) -> SearchResult<()> {
         let load = |tier| self.load_authority_model(cx, tier);
-        self.run_authority_append_with_writer_and_loader(cx, &mut io::stdout(), load)
+        Box::pin(self.run_authority_append_with_writer_and_loader(cx, &mut io::stdout(), load))
             .await
     }
 
@@ -278,7 +278,7 @@ impl FsfsRuntime {
                     max_source_bytes,
                 )
             };
-            let (prepared, build) = if cx.blocking_pool_handle().is_some() {
+            let (prepared, operation) = if cx.blocking_pool_handle().is_some() {
                 Self::search_blocking(cx, plan).await??
             } else {
                 plan()?
@@ -293,7 +293,7 @@ impl FsfsRuntime {
             } else {
                 None
             };
-            let built = match build {
+            let built = match operation {
                 AppendBuild::Deletion(deletion) if prepared.base.allow_coverage_transition => {
                     Box::pin(deletion.build_with_realized_coverage(cx, source, max_image_bytes))
                         .await?
@@ -712,7 +712,7 @@ fn publish_candidate(
         || built.coverage() != expected_coverage
         || built.retrieval_configuration() != base.snapshot.retrieval_configuration()
         || built.quality_retrieval_configuration()
-            != expected_quality.and(base.snapshot.quality_retrieval_configuration())
+            != expected_quality.and_then(|_| base.snapshot.quality_retrieval_configuration())
     {
         return Err(refused(
             "successor",

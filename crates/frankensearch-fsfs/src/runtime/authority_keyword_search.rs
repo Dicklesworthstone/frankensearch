@@ -1,5 +1,9 @@
 //! Keyword-only recovery for a current filesystem authority.
-use super::*;
+use super::{
+    Arc, AuthorityMode, AuthorityPage, Cx, FsfsRuntime, NativeGenerationKeywordReader,
+    NativeGenerationReceipt, NativeGenerationSnapshot, ScoredResult, SearchFilterExpr,
+    SearchResult, authority_payload, retained_search_checkpoint,
+};
 use frankensearch::native_ann::NativeSourceSnippet;
 use frankensearch_core::generation::AuthorityRefV1;
 use frankensearch_quill::QuillScoreExplanation;

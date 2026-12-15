@@ -9368,7 +9368,7 @@ impl FsfsRuntime {
             ));
         }
         if command == CliCommand::Search {
-            self.run_search_command(cx).await?;
+            Box::pin(self.run_search_command(cx)).await?;
             return Ok(());
         }
         if command == CliCommand::Serve {

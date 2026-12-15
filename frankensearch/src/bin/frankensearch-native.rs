@@ -279,7 +279,8 @@ impl Options {
             if flag == "--help" || flag == "-h" {
                 return Ok(None);
             }
-            if !seen.insert(flag.clone()) && !(command == Command::Fetch && flag == "--doc-id") {
+            let repeatable = command == Command::Fetch && flag == "--doc-id";
+            if !seen.insert(flag.clone()) && !repeatable {
                 return Err(bad("an option may only be supplied once"));
             }
             if command == Command::Export
@@ -360,7 +361,7 @@ impl Options {
                     options.new_receipt = Some(PathBuf::from(value(&mut args)?));
                 }
                 "--model-dir" if command != Command::Fetch => {
-                    options.models = Some(PathBuf::from(value(&mut args)?))
+                    options.models = Some(PathBuf::from(value(&mut args)?));
                 }
                 "--quality-backend" if command != Command::Fetch => {
                     options.quality.backend =

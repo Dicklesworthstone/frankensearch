@@ -15,10 +15,10 @@ use super::{
 };
 
 #[path = "activation.rs"]
-pub(super) mod activation;
+pub mod activation;
 
 #[path = "warm_update.rs"]
-pub(super) mod warm_update;
+pub mod warm_update;
 
 #[path = "model_migration.rs"]
 mod model_migration;

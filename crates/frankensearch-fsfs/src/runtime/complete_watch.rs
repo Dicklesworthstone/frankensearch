@@ -1054,7 +1054,7 @@ impl CompleteWatchSession {
             .runtime
             .admit_storage_write(cx, &self.store_root, "complete_watch")
         {
-            Ok(()) => self.attempt(cx, force_rebuild, pending.as_ref()).await,
+            Ok(()) => Box::pin(self.attempt(cx, force_rebuild, pending.as_ref())).await,
             Err(error) => Err(error),
         };
         // Even an unsuccessful attempt can leave an unselected candidate. The

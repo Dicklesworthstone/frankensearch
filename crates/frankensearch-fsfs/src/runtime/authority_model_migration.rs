@@ -470,9 +470,11 @@ impl FsfsRuntime {
 
     #[allow(clippy::future_not_send)]
     pub(super) async fn run_authority_model_migration(&self, cx: &Cx) -> SearchResult<()> {
-        self.migrate_authority_with_loader(cx, &mut io::stdout(), |tier| {
-            self.load_authority_model(cx, tier)
-        })
+        Box::pin(
+            self.migrate_authority_with_loader(cx, &mut io::stdout(), |tier| {
+                self.load_authority_model(cx, tier)
+            }),
+        )
         .await
     }
 

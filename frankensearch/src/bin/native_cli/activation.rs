@@ -12,7 +12,7 @@ use crate::{
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum Request {
+pub enum Request {
     Activate {
         id: Option<String>,
         receipt: PathBuf,
@@ -39,7 +39,7 @@ impl Request {
 }
 
 /// Fence the exact predecessor before reading a controller-supplied receipt.
-pub(crate) fn read_successor(
+pub fn read_successor(
     receipt: &Path,
     expected: ArtifactGenerationIdentityV1,
     current: ArtifactGenerationIdentityV1,

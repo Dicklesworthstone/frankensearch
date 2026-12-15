@@ -70,7 +70,7 @@ impl FsfsExplanationPayload {
         skip_reason: Option<&str>,
     ) -> Self {
         let mut payload = Self::new(query, ranking);
-        payload.schema_version = EXPLANATION_WIRE_VERSION.to_owned();
+        EXPLANATION_WIRE_VERSION.clone_into(&mut payload.schema_version);
         // Pre-evidence sessions must not acquire today's policy retroactively.
         if let Some(plan) = plan {
             let mut metadata = BTreeMap::from([

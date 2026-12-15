@@ -154,7 +154,7 @@ impl<'a> RepairSourceFacts<'a> {
 /// receipt locator through ordinary public error rendering. This does not mark
 /// an error as already emitted: the process still owns its error output.
 #[derive(Debug)]
-pub(crate) struct AuthorityOperationError {
+pub struct AuthorityOperationError {
     output: OutputError,
     source: SearchError,
 }
@@ -276,8 +276,7 @@ impl FsfsRuntime {
         writer: &mut W,
     ) -> SearchResult<()> {
         let load = |tier| self.load_authority_model(cx, tier);
-        self.run_authority_repair_with_writer_and_loader(cx, writer, load)
-            .await
+        Box::pin(self.run_authority_repair_with_writer_and_loader(cx, writer, load)).await
     }
 
     #[allow(clippy::future_not_send, clippy::too_many_lines)]
@@ -344,7 +343,7 @@ impl FsfsRuntime {
                 .acquire(cx, WorkloadClass::Ingest)
                 .await?;
             let context = cx.clone();
-            let rebuild = move || {
+            let restore_from_vectors = move || {
                 let RepairSource::Vectors(source) = &prepared.source else {
                     return Err(repair_refused("source", "retained vectors are required"));
                 };
@@ -362,9 +361,9 @@ impl FsfsRuntime {
                 Ok::<_, SearchError>((prepared, built))
             };
             let rebuilt = if cx.blocking_pool_handle().is_some() {
-                Self::search_blocking(cx, rebuild).await??
+                Self::search_blocking(cx, restore_from_vectors).await??
             } else {
-                rebuild()?
+                restore_from_vectors()?
             };
             drop(workload);
             rebuilt

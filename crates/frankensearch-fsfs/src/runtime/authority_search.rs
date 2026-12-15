@@ -4,6 +4,7 @@
 //! infers a producer from an artifact. The selection receipt is caller trust;
 //! the admitted native snapshot owns retrieval and source hydration together.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -220,7 +221,7 @@ impl FsfsRuntime {
                 load()
             }
         };
-        self.run_authority_search_with_writer_and_loader(cx, &mut io::stdout(), load)
+        Box::pin(self.run_authority_search_with_writer_and_loader(cx, &mut io::stdout(), load))
             .await
     }
 
@@ -471,8 +472,8 @@ impl FsfsRuntime {
                     total_units: None,
                     reason_code: format!("query.stream.{phase}_ready"),
                     message: format!("{phase} results ready"),
-                    zero_signal: Default::default(),
-                    recovery_plans: Default::default(),
+                    zero_signal: BTreeMap::new(),
+                    recovery_plans: BTreeMap::new(),
                 };
                 evidence["mode"] = mode.into();
                 evidence["phase"] = phase.into();
@@ -550,7 +551,7 @@ impl FsfsRuntime {
             .cli_input
             .authority_mode
             .as_deref()
-            .or(complement.then_some("lexical"));
+            .or_else(|| complement.then_some("lexical"));
         let mode = AuthorityMode::select(&receipt, requested)?;
         let rerank_requested = self.authority_rerank_requested();
         let rerank_eligible = rerank_requested && !complement;
@@ -826,14 +827,19 @@ impl FsfsRuntime {
                         .with_authority_rerank_deadline(cx, started, deadline, plan.load(cx))
                         .await?;
                     search.bind_deferred_reranker(model)?;
-                    self.with_authority_rerank_deadline(cx, started, deadline, search.next_phase())
-                        .await?
+                    self.with_authority_rerank_deadline(
+                        cx,
+                        started,
+                        deadline,
+                        Box::pin(search.next_phase()),
+                    )
+                    .await?
                 } else if quality_started {
                     quality_runtime
-                        .with_quality_deadline(cx, search.next_phase())
+                        .with_quality_deadline(cx, Box::pin(search.next_phase()))
                         .await?
                 } else {
-                    search.next_phase().await?
+                    Box::pin(search.next_phase()).await?
                 };
                 let Some(next) = next else { break };
                 let retrieval_complete = matches!(&next, NativeSearchPhase::Refined { .. })

@@ -5,7 +5,7 @@ fn update(
     root: &Path,
     name: &str,
     generation: ArtifactGenerationIdentityV1,
-    input: serde_json::Value,
+    mut input: serde_json::Value,
 ) -> serde_json::Value {
     let mut request = serde_json::json!({
         "op":"update", "id":name, "index_dir":root.join(name),
@@ -14,7 +14,7 @@ fn update(
     request
         .as_object_mut()
         .unwrap()
-        .extend(input.as_object().unwrap().clone());
+        .append(input.as_object_mut().unwrap());
     request
 }
 
@@ -178,7 +178,7 @@ fn keyword_writes_require_a_grant_exact_predecessor_standalone_layout_and_new_de
         let mut index = Opened::open(&cx, &old).await.unwrap();
         let base = serde_json::json!({"documents":[]});
         let request = update(root, "denied", wrong, base.clone());
-        let rows = session(&cx, &mut index, false, &[request.clone()]).await;
+        let rows = session(&cx, &mut index, false, std::slice::from_ref(&request)).await;
         assert!(rows[1]["error"].as_str().unwrap().contains("disabled"));
         let mut occupied = update(root, "occupied", old.generation, base.clone());
         occupied["new_receipt"] = serde_json::json!(old_receipt);
