@@ -1,5 +1,5 @@
 //! Run with `cargo run -p frankensearch --features hybrid --example hybrid_search -- ./demo-index`.
-//! Install Potion and the ONNX MiniLM model first. Supply a fresh path to
+//! Install Potion and the ONNX `MiniLM` model first. Supply a fresh path to
 //! build the example corpus or its existing path to check reopening.
 
 use std::error::Error;
