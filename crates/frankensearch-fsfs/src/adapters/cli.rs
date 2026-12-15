@@ -1192,7 +1192,14 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    let tokens = split_long_flag_values(args.into_iter().map(Into::into).collect());
+    let mut tokens = split_long_flag_values(args.into_iter().map(Into::into).collect());
+    // The dashboard accepts its tier selector on either side of the command.
+    // Only normalize this exact prefix. A query, path or option value named
+    // "tui" later in the invocation must remain literal.
+    if matches!(tokens.as_slice(), [tier, command, ..] if tier == "--quality-only" && command == "tui")
+    {
+        tokens.swap(0, 1);
+    }
     let (command, mut idx, command_source) = extract_command(&tokens)?;
     if command == CliCommand::Index
         && tokens
@@ -4795,6 +4802,19 @@ mod tests {
             assert_eq!(input.target_path.as_deref(), Some(Path::new("source")));
             assert_eq!(input.index_dir.as_deref(), Some(Path::new("store")));
         }
+    }
+
+    #[test]
+    fn leading_quality_only_selects_explicit_tui_without_consuming_literals() {
+        let dashboard = parse_cli_args(["--quality-only", "tui"]).unwrap();
+        assert_eq!(dashboard.command_source, CommandSource::Explicit);
+        assert_eq!(dashboard.command, CliCommand::Tui);
+        assert!(dashboard.quality_only);
+        assert!(parse_cli_args(["--quality-only", "tui", "--fast-only"]).is_err());
+        let search = parse_cli_args(["search", "--", "--quality-only", "--filter", "tui"]).unwrap();
+        assert_eq!(search.query.as_deref(), Some("--quality-only"));
+        assert_eq!(search.filter.as_deref(), Some("tui"));
+        assert!(!search.quality_only);
     }
 
     #[test]
