@@ -3103,7 +3103,9 @@ mod f3_store_tests {
         let published = publish_fixture_chain(71);
         let store = &published.store;
         let roots = &published.trust_roots;
-        let reload = |trust| store.load_verified_chain(trust, &published.chain_identity);
+        let reload = |trust: &SupervisorTrustRoots| {
+            store.load_verified_chain(trust, &published.chain_identity)
+        };
         let chain = reload(roots).expect("four receipts");
         for (kind, role, identity) in [
             (

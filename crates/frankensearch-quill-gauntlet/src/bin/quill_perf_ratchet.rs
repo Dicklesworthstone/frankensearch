@@ -2163,7 +2163,7 @@ fn emit_current_bootstraps(
 ) -> Result<usize, Box<dyn Error>> {
     let manifest_bytes = fs::read(manifest_path)?;
     let manifest_text = std::str::from_utf8(&manifest_bytes)?;
-    let manifest = parse_manifest(manifest_text)?;
+    parse_manifest(manifest_text)?;
     let manifest_sha256 = perf_manifest_contract_sha256(manifest_text);
 
     let mut names = BTreeSet::new();
