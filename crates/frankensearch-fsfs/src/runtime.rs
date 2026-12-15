@@ -36194,14 +36194,10 @@ fn inspect_privacy_candidate(
     scan: &mut crate::privacy::CorpusPrivacyScan,
 ) -> SearchResult<()> {
     use crate::privacy::{CorpusPreflightDecision as Decision, CorpusPreflightSignal as Signal};
-    use crate::redaction::{
-        DataClass, classify_path, is_hard_deny_path, mask_secret_tokens, private_key_start,
-    };
+    use crate::redaction::{credential_spans, is_hard_deny_path, private_key_start};
 
     let path = &candidate.file_path;
-    if is_hard_deny_path(&path.to_string_lossy())
-        || classify_path(&candidate.file_key).contains(&DataClass::PrivateKey)
-    {
+    if is_hard_deny_path(&path.to_string_lossy().to_ascii_lowercase()) {
         scan.signal(Signal::SensitivePath)?;
     } else if path
         .file_name()
@@ -36228,7 +36224,7 @@ fn inspect_privacy_candidate(
         } else if let Ok(text) = std::str::from_utf8(&bytes) {
             if private_key_start(text).is_some() {
                 scan.signal(Signal::PrivateKey)?;
-            } else if matches!(mask_secret_tokens(text), std::borrow::Cow::Owned(_)) {
+            } else if credential_spans(text).next().is_some() {
                 scan.signal(Signal::CredentialToken)?;
             } else if crate::privacy::contains_email(text) {
                 scan.signal(Signal::PersonalData)?;

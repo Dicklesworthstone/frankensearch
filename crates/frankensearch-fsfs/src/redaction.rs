@@ -1069,6 +1069,37 @@ pub(crate) fn private_key_start(text: &str) -> Option<usize> {
     })
 }
 
+/// Share token boundaries with preflight, which can stop at the first match
+/// without allocating a redacted copy of the entire file.
+pub(crate) fn credential_spans(text: &str) -> impl Iterator<Item = (usize, usize)> {
+    let bytes = text.as_bytes();
+    SECRET_TOKEN_SHAPES.iter().flat_map(move |shape| {
+        text.match_indices(shape.prefix)
+            .filter_map(move |(start, _)| {
+                if start > 0 && bytes.get(start - 1).is_some_and(|&byte| token(byte)) {
+                    return None;
+                }
+                let tail_start = start + shape.prefix.len();
+                let tail_len = bytes
+                    .get(tail_start..)
+                    .unwrap_or_default()
+                    .iter()
+                    .take_while(|&&byte| (shape.tail)(byte))
+                    .count();
+                let tail_end = tail_start + tail_len;
+                let matched = if shape.exact {
+                    tail_len == shape.min_tail
+                        && bytes
+                            .get(tail_end)
+                            .is_none_or(|byte| !byte.is_ascii_alphanumeric())
+                } else {
+                    tail_len >= shape.min_tail
+                };
+                matched.then_some((tail_start, tail_end))
+            })
+    })
+}
+
 /// Mask credential tokens and private-key material in displayed text.
 ///
 /// Search snippets reach users and agents, and the scope-privacy contract
@@ -1077,34 +1108,7 @@ pub(crate) fn private_key_start(text: &str) -> Option<usize> {
 /// rest of the text is masked.
 #[must_use]
 pub fn mask_secret_tokens(text: &str) -> Cow<'_, str> {
-    let bytes = text.as_bytes();
-    let mut spans = Vec::new();
-    for shape in SECRET_TOKEN_SHAPES {
-        for (start, _) in text.match_indices(shape.prefix) {
-            if start > 0 && bytes.get(start - 1).is_some_and(|&byte| token(byte)) {
-                continue;
-            }
-            let tail_start = start + shape.prefix.len();
-            let tail_len = bytes
-                .get(tail_start..)
-                .unwrap_or_default()
-                .iter()
-                .take_while(|&&byte| (shape.tail)(byte))
-                .count();
-            let tail_end = tail_start + tail_len;
-            let matched = if shape.exact {
-                tail_len == shape.min_tail
-                    && bytes
-                        .get(tail_end)
-                        .is_none_or(|byte| !byte.is_ascii_alphanumeric())
-            } else {
-                tail_len >= shape.min_tail
-            };
-            if matched {
-                spans.push((tail_start, tail_end));
-            }
-        }
-    }
+    let mut spans: Vec<_> = credential_spans(text).collect();
     if let Some(start) = private_key_start(text) {
         spans.push((start, text.len()));
     }

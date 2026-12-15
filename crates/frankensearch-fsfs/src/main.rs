@@ -70,6 +70,7 @@ struct ProcessErrorContext {
     query: String,
     format: OutputFormat,
     stream: bool,
+    privacy_preflight: bool,
     search_recovery: Option<SearchRecoveryContext>,
 }
 
@@ -87,6 +88,7 @@ impl ProcessErrorContext {
                 stream: cli_input.command == CliCommand::Search
                     && cli_input.stream
                     && matches!(cli_input.format, OutputFormat::Jsonl | OutputFormat::Toon),
+                privacy_preflight: cli_input.privacy_preflight,
                 search_recovery: None,
             };
         }
@@ -103,6 +105,10 @@ impl ProcessErrorContext {
             query: String::new(),
             stream: false,
             format,
+            privacy_preflight: matches!(args.first().map(String::as_str), Some("index" | "idx"))
+                && args.iter().any(|arg| {
+                    arg == "--privacy-preflight" || arg.starts_with("--privacy-preflight=")
+                }),
             search_recovery: None,
         }
     }
@@ -146,22 +152,7 @@ fn main() {
     let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let mut error_context = ProcessErrorContext::from_args(&args, stdout_is_tty);
 
-    // A parser/configuration failure can contain a literal path, pattern
-    // or source line. Do not echo any of those in preflight diagnostics.
-    let preflight = args.iter().any(|arg| arg == "--privacy-preflight");
-    if let Err(mut error) = run(args, &mut error_context) {
-        if preflight {
-            error_context.query.clear();
-            error_context.command = "index".into();
-            error_context.stream = false;
-            error_context.search_recovery = None;
-            error = SearchError::InvalidConfig {
-                field: "index.privacy_preflight".into(),
-                value: String::new(),
-                reason: "privacy preflight failed. Check flags, discovery rules and read access."
-                    .into(),
-            };
-        }
+    if let Err(error) = run(args, &mut error_context) {
         let mut stdout = std::io::stdout().lock();
         let mut stderr = std::io::stderr().lock();
         let code = report_process_error(
@@ -1097,12 +1088,22 @@ where
     if FsfsRuntime::forwarded_search_error_was_emitted(error) {
         return code;
     }
-    let primary_error = remote.cloned().unwrap_or_else(|| {
-        context.search_recovery.as_ref().map_or_else(
-            || output_error_from(error),
-            |recovery| recovery.output_error(error),
+    // Source and parser errors can contain paths, patterns or source lines.
+    // Keep the failure class and exit status without formatting their values.
+    let primary_error = if context.privacy_preflight {
+        frankensearch_fsfs::output_schema::OutputError::new(
+            error.diagnostic_code(),
+            "Privacy preflight failed. Check flags, discovery rules and read access.",
+            code,
         )
-    });
+    } else {
+        remote.cloned().unwrap_or_else(|| {
+            context.search_recovery.as_ref().map_or_else(
+                || output_error_from(error),
+                |recovery| recovery.output_error(error),
+            )
+        })
+    };
     let primary_summary = format!("error: [{}] {}", primary_error.code, primary_error.message);
     // Export stdout is replacement input. Even a structured error would turn
     // a failed or interrupted inventory into a stream containing non-documents.
@@ -1568,6 +1569,7 @@ mod tests {
                 query: "query".to_owned(),
                 format,
                 stream,
+                privacy_preflight: false,
                 search_recovery: runtime.search_recovery_context(),
             };
             let mut stdout = Vec::new();
@@ -1648,6 +1650,7 @@ mod tests {
             query: "query".to_owned(),
             format: OutputFormat::Json,
             stream: false,
+            privacy_preflight: false,
             search_recovery: None,
         };
         let mut stdout = Vec::new();
@@ -1693,6 +1696,7 @@ mod tests {
             query: "query".to_owned(),
             format: OutputFormat::Jsonl,
             stream: true,
+            privacy_preflight: false,
             search_recovery: None,
         };
         let mut stdout = b"already emitted terminal\n".to_vec();
@@ -1809,6 +1813,7 @@ mod tests {
                 query: "query".to_owned(),
                 format,
                 stream,
+                privacy_preflight: false,
                 search_recovery: None,
             };
             let mut successful = Vec::new();
@@ -1923,6 +1928,7 @@ mod tests {
                     query: "query".to_owned(),
                     format,
                     stream,
+                    privacy_preflight: false,
                     search_recovery: None,
                 };
                 let mut successful = Vec::new();
@@ -2009,6 +2015,7 @@ mod tests {
                 query: "query".to_owned(),
                 format,
                 stream,
+                privacy_preflight: false,
                 search_recovery: None,
             };
             let mut stdout = BrokenOutput::default();
@@ -2029,6 +2036,40 @@ mod tests {
     }
 
     #[test]
+    fn privacy_preflight_keeps_error_codes_without_echoing_sources_or_hijacking_queries() {
+        let query = ["search", "--", "--privacy-preflight"].map(str::to_owned);
+        let search = ProcessErrorContext::from_args(&query, false);
+        assert!(!search.privacy_preflight);
+        assert_eq!(search.query, "--privacy-preflight");
+        let args = ["idx", "--privacy-preflight", "--format", "json"].map(str::to_owned);
+        let context = ProcessErrorContext::from_args(&args, false);
+        assert!(context.privacy_preflight);
+        for error in [
+            SearchError::Io(std::io::Error::other("private-marker")),
+            SearchError::Cancelled {
+                phase: "private-marker".to_owned(),
+                reason: "private-marker".to_owned(),
+            },
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = report_process_error(
+                &error,
+                &context,
+                &mut stdout,
+                &mut stderr,
+                "2026-12-15T00:00:00Z".to_owned(),
+            );
+            assert_eq!(code, super::exit_code_for(&error));
+            assert!(!String::from_utf8_lossy(&stdout).contains("private-marker"));
+            assert!(stderr.is_empty());
+            let record: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(record["error"]["code"], error.diagnostic_code());
+            assert_eq!(record["error"]["exit_code"], code);
+        }
+    }
+
+    #[test]
     fn process_io_emission_keeps_input_pipe_errors_structured() {
         // ErrorKind alone does not establish that stdout failed: an input
         // or network operation can return BrokenPipe too.
@@ -2041,6 +2082,7 @@ mod tests {
                 query: "query".to_owned(),
                 format: OutputFormat::Json,
                 stream: false,
+                privacy_preflight: false,
                 search_recovery: None,
             };
             let error = SearchError::Io(kind.into());
@@ -2150,6 +2192,7 @@ mod tests {
             query: "query".to_owned(),
             format: OutputFormat::Table,
             stream: false,
+            privacy_preflight: false,
             search_recovery: None,
         };
         let mut stdout = Vec::new();

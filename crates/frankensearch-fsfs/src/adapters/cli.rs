@@ -1194,6 +1194,17 @@ where
 {
     let tokens = split_long_flag_values(args.into_iter().map(Into::into).collect());
     let (command, mut idx, command_source) = extract_command(&tokens)?;
+    if command == CliCommand::Index
+        && tokens
+            .iter()
+            .any(|arg| arg.starts_with("--privacy-preflight="))
+    {
+        return Err(SearchError::InvalidConfig {
+            field: "cli.privacy_preflight".into(),
+            value: "--privacy-preflight".into(),
+            reason: "the preflight flag takes no value".into(),
+        });
+    }
     let mut input = CliInput {
         command,
         command_source,
@@ -2461,6 +2472,7 @@ fn split_long_flag_values(tokens: Vec<String>) -> Vec<String> {
             && !matches!(
                 flag,
                 "--acquire-models"
+                    | "--privacy-preflight"
                     | "--previous"
                     | "--authority-replace-source"
                     | "--authority-mutations"

@@ -304,6 +304,7 @@ fn privacy_preflight_reports_only_aggregate_decisions_and_never_initializes_stor
             for forbidden in [
                 "alpha.md",
                 "quokka_private_marker",
+                "local.ENV.md",
                 "PRIVATE KEY",
                 "contact@example.org",
                 "IOSFODNN7EXAMPLE",
@@ -331,6 +332,7 @@ fn privacy_preflight_reports_only_aggregate_decisions_and_never_initializes_stor
     )
     .unwrap();
     fs::write(fixture.source.join("contact.md"), "contact@example.org").unwrap();
+    fs::write(fixture.source.join("local.ENV.md"), "contact@example.org").unwrap();
     fs::write(fixture.source.join("bundle.generated.rs"), "generated").unwrap();
     fs::write(
         fixture.source.join("sample.md"),
@@ -339,12 +341,13 @@ fn privacy_preflight_reports_only_aggregate_decisions_and_never_initializes_stor
     .unwrap();
     let changed = scan();
     assert_eq!(changed["summary"]["included"], 2);
-    assert_eq!(changed["summary"]["skipped"], 3);
+    assert_eq!(changed["summary"]["skipped"], 4);
     assert_eq!(changed["summary"]["deferred"], 1);
     for reason in [
         "privacy.secret.private_key",
         "privacy.secret.token",
         "privacy.personal_data.detected",
+        "privacy.path.sensitive",
     ] {
         assert_eq!(changed["decisions"][reason]["count"], 1, "{changed}");
         assert_eq!(changed["decisions"][reason]["decision"], "skip");
@@ -408,6 +411,8 @@ fn privacy_preflight_prunes_before_read_and_rejects_invalid_overrides() {
         &["--privacy-preflight", "--watch"],
         &["--privacy-preflight", "--exclude", ","],
         &["--exclude", "--privacy-preflight"],
+        &["--exclude", "--privacy-preflight=false"],
+        &["--privacy-preflight=true"],
     ] {
         let mut invalid = fixture.lexical_discovery_command("index");
         assert!(!execute(invalid.args(flags)).status.success());
