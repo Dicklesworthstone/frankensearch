@@ -28,6 +28,15 @@ semantic provider. A direct cold query starts before provider admission and
 reports false at that point. Its later result phases report actual execution.
 A readable non-hash vector file alone does not establish runnable semantics.
 
+Read `started.payload.skip_reason` when a search is expected to stop after
+Initial. The field is optional. A fast-only policy reports `fast_only` for an
+ordinary semantic query. A planner downgrade such as `query_low_confidence`
+takes precedence, including on cache hits. A lexical complement reports
+`lexical_complement`. Explicit lexical-only and quality-only searches report
+`lexical_only` and `quality_only` respectively when those modes are active.
+Use the phase progress and terminal frames to determine what actually ran.
+An attempted refinement can still fail after the stream starts.
+
 ### Phase progress reason codes
 
 Each delivered result phase is announced by one `progress` frame before its

@@ -66,10 +66,10 @@ pub struct StreamStartedEvent {
     /// True when that identity is a hash/fnv control artifact.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vector_generation_is_hash: bool,
-    /// True when a non-hash vector generation is published.
+    /// True when a non-hash semantic producer was admitted before this frame.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub semantic_admitted: bool,
-    /// Why this stream is not serving semantic search, when known.
+    /// Why the normal two-phase search is skipped, when known at stream start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_reason: Option<String>,
 }

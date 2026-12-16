@@ -12331,6 +12331,13 @@ impl FsfsRuntime {
                 event.skip_reason = Some("quality_only".to_owned());
             } else if published.is_hash_control {
                 event.skip_reason = Some("non_semantic_fast_embedder_vector_control".to_owned());
+            } else if let Some(reason) = Self::planner_downgrade_skip_reason(
+                &QueryPlanner::from_fsfs(&self.config)
+                    .classify_intent(&Self::normalize_search_query(query)),
+            ) {
+                // Started is the stream's only skip reason. Keep the same
+                // precedence as Initial, including on a daemon cache hit.
+                event.skip_reason = Some(reason.to_owned());
             } else if matches!(mode, SearchExecutionMode::FastOnly) {
                 event.skip_reason = Some("fast_only".to_owned());
             }
@@ -36231,6 +36238,7 @@ fn inspect_privacy_candidate(
     max_bytes: u64,
     scan: &mut crate::privacy::CorpusPrivacyScan,
 ) -> SearchResult<()> {
+    use crate::file_classification::FSFS_SENSITIVE_PRIVATE_KEY;
     use crate::privacy::{CorpusPreflightDecision as Decision, CorpusPreflightSignal as Signal};
     use crate::redaction::{credential_spans, is_hard_deny_path, private_key_start};
 
@@ -36257,8 +36265,7 @@ fn inspect_privacy_candidate(
             && classification.detected_type == crate::file_classification::DetectedType::Binary
         {
             scan.signal(Signal::OversizedBinary)?;
-        } else if classification.reason_code == crate::file_classification::FSFS_SENSITIVE_PRIVATE_KEY
-        {
+        } else if classification.reason_code == FSFS_SENSITIVE_PRIVATE_KEY {
             scan.signal(Signal::PrivateKey)?;
         } else if !file_classification_allows_index(&classification) {
             scan.record(Decision::Skip, "privacy.classification.rejected".into(), 1)?;
@@ -42032,6 +42039,36 @@ mod tests {
             assert!(!payloads[0].hits.is_empty());
             assert_eq!(state.query_input.value(), dashboard_query);
         });
+    }
+
+    #[test]
+    fn fast_only_policy_preserves_specific_stream_stop_reasons() {
+        use SearchExecutionMode::{FastOnly, Full, LexicalOnly, QualityOnly};
+
+        let root = tempfile::tempdir().unwrap();
+        let _resources = disagreeing_blend_resources(root.path());
+        let runtime = FsfsRuntime::new(FsfsConfig::default()).with_cli_input(CliInput {
+            index_dir: Some(root.path().to_path_buf()),
+            ..CliInput::default()
+        });
+        let query = "recover failed network requests";
+        for (requested, text, reason) in [
+            (Full, query, None),
+            (FastOnly, query, Some("fast_only")),
+            (FastOnly, "???", Some("query_low_confidence")),
+            (Full, "???", Some("query_low_confidence")),
+            (QualityOnly, "???", Some("quality_only")),
+            (FastOnly, "-blocked", Some("lexical_complement")),
+            (LexicalOnly, "???", Some("lexical_only")),
+        ] {
+            let mode = runtime.search_mode_for_query(text, requested).unwrap();
+            let started = runtime.search_stream_started_event_in_mode(text, "policy", mode);
+            assert_eq!(
+                started.skip_reason.as_deref(),
+                reason,
+                "{requested:?} {text}"
+            );
+        }
     }
 
     #[test]
