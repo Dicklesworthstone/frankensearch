@@ -5665,6 +5665,52 @@ fn stable_file_identity(metadata: &fs::Metadata) -> StableFileIdentity {
     }
 }
 
+/// Keep the full identity comparison authoritative. Only on failure, name
+/// the changed fields without disclosing a pathname or metadata values.
+fn verify_snapshot_parent(
+    before: &StableFileIdentity,
+    metadata: &fs::Metadata,
+    context: &'static str,
+) -> Result<(), FsviAdmissionError> {
+    let after = stable_file_identity(metadata);
+    if metadata.is_dir() && *before == after {
+        return Ok(());
+    }
+    let changes = [
+        ("type", !metadata.is_dir()),
+        ("device", before.device != after.device),
+        ("inode", before.inode != after.inode),
+        ("mode", before.mode != after.mode),
+        ("links", before.hard_links != after.hard_links),
+        ("uid", before.uid != after.uid),
+        ("gid", before.gid != after.gid),
+        ("size", before.size != after.size),
+        (
+            "mtime",
+            before.modified_seconds != after.modified_seconds
+                || before.modified_nanoseconds != after.modified_nanoseconds,
+        ),
+        (
+            "ctime",
+            before.changed_seconds != after.changed_seconds
+                || before.changed_nanoseconds != after.changed_nanoseconds,
+        ),
+        (
+            "atime",
+            before.accessed_seconds != after.accessed_seconds
+                || before.accessed_nanoseconds != after.accessed_nanoseconds,
+        ),
+    ];
+    let fields = changes
+        .into_iter()
+        .filter_map(|(name, changed)| changed.then_some(name))
+        .collect::<Vec<_>>();
+    Err(snapshot_rejected(
+        FsviSnapshotRejectionReason::DirectoryChangedDuringRead,
+        format!("{context} ({})", fields.join(", ")),
+    ))
+}
+
 fn snapshot_rejected(
     reason: FsviSnapshotRejectionReason,
     detail: impl Into<String>,
@@ -5868,15 +5914,11 @@ impl PublishedFsviPathSnapshot {
         }
         ensure_published_wal_absent(&self.wal_path)?;
         let parent_metadata = fs::symlink_metadata(&self.parent).map_err(SearchError::Io)?;
-        if !parent_metadata.file_type().is_dir()
-            || stable_file_identity(&parent_metadata) != self.parent_identity
-        {
-            return Err(snapshot_rejected(
-                FsviSnapshotRejectionReason::DirectoryChangedDuringRead,
-                "the FSVI containing directory changed during admission",
-            ));
-        }
-        Ok(())
+        verify_snapshot_parent(
+            &self.parent_identity,
+            &parent_metadata,
+            "the FSVI containing directory changed during admission",
+        )
     }
 }
 
@@ -8785,6 +8827,38 @@ mod tests {
         assert_snapshot_rejection(
             ValidatedFsviBytes::open_published(&nonregular_path, &binding),
             FsviSnapshotRejectionReason::NotRegularFile,
+        );
+    }
+
+    #[test]
+    fn stable_snapshot_parent_reports_only_changed_fields_without_values() {
+        let root = tempfile::tempdir().unwrap();
+        let metadata = fs::symlink_metadata(root.path()).unwrap();
+        let mut before = stable_file_identity(&metadata);
+        verify_snapshot_parent(&before, &metadata, "parent changed").unwrap();
+        // A reader touching atime alone must still cause rejection. Inject
+        // the old timestamp so this also works on noatime mounts.
+        before.accessed_nanoseconds ^= 1;
+        let check = |before: &StableFileIdentity, expected| {
+            let Err(FsviAdmissionError::SnapshotRejected(rejected)) =
+                verify_snapshot_parent(before, &metadata, "parent changed")
+            else {
+                panic!("changed parent was admitted");
+            };
+            assert_eq!(
+                rejected.reason,
+                FsviSnapshotRejectionReason::DirectoryChangedDuringRead
+            );
+            assert_eq!(rejected.detail, expected);
+        };
+        check(&before, "parent changed (atime)");
+        before.inode ^= 1;
+        before.hard_links ^= 1;
+        before.modified_seconds ^= 1;
+        before.changed_nanoseconds ^= 1;
+        check(
+            &before,
+            "parent changed (inode, links, mtime, ctime, atime)",
         );
     }
 

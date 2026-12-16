@@ -44,7 +44,7 @@ use tracing::{debug, warn};
 use crate::{
     FsviAdmissionError, FsviSnapshotRejectionReason, Quantization, open_fsvi_regular_file,
     open_readonly_noatime_nofollow, snapshot_parent_or_current, snapshot_rejected,
-    stable_file_identity, validate_single_link_regular_file,
+    stable_file_identity, validate_single_link_regular_file, verify_snapshot_parent,
 };
 
 // ─── Constants ──────────────────────────────────────────────────────────────
@@ -604,12 +604,11 @@ pub fn inspect_wal_strict(path: &Path) -> Result<StrictWalInspection, FsviAdmiss
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let after = fs::symlink_metadata(parent).map_err(SearchError::Io)?;
-            if !after.file_type().is_dir() || stable_file_identity(&after) != parent_identity {
-                return Err(snapshot_rejected(
-                    FsviSnapshotRejectionReason::DirectoryChangedDuringRead,
-                    "the WAL parent changed while absence was being inspected",
-                ));
-            }
+            verify_snapshot_parent(
+                &parent_identity,
+                &after,
+                "the WAL parent changed while absence was being inspected",
+            )?;
             return Ok(StrictWalInspection::Absent);
         }
         Err(error) => return Err(SearchError::Io(error).into()),
@@ -672,13 +671,11 @@ pub fn inspect_wal_strict(path: &Path) -> Result<StrictWalInspection, FsviAdmiss
         ));
     }
     let final_parent = fs::symlink_metadata(parent).map_err(SearchError::Io)?;
-    if !final_parent.file_type().is_dir() || stable_file_identity(&final_parent) != parent_identity
-    {
-        return Err(snapshot_rejected(
-            FsviSnapshotRejectionReason::DirectoryChangedDuringRead,
-            "the WAL containing directory changed during inspection",
-        ));
-    }
+    verify_snapshot_parent(
+        &parent_identity,
+        &final_parent,
+        "the WAL containing directory changed during inspection",
+    )?;
     parse_strict_wal_bytes(path, &bytes).map_err(FsviAdmissionError::Index)
 }
 
