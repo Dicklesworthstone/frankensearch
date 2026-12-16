@@ -83,7 +83,7 @@ impl Policy {
 /// establish provenance, and a failed verification must never try custom weights.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum RerankerSource {
+pub enum RerankerSource {
     Custom(PathBuf),
     Registered(PathBuf),
 }
@@ -100,6 +100,36 @@ impl RerankerSource {
         });
         Ok(())
     }
+
+    #[cfg(any(feature = "native", feature = "rerank", feature = "native-runtime"))]
+    async fn open(&self, cx: &Cx, pool: Option<BlockingPoolHandle>) -> Result<Arc<dyn Reranker>> {
+        let pool =
+            pool.ok_or_else(|| bad("native reranking requires the caller's blocking pool"))?;
+        let model = match self {
+            Self::Custom(directory) => {
+                frankensearch::NativeReranker::load(directory)?.with_blocking_pool(pool)
+            }
+            Self::Registered(directory) => {
+                frankensearch::NativeReranker::load_registered_on_pool(cx, directory, pool).await?
+            }
+        };
+        Ok(Arc::new(model))
+    }
+
+    #[cfg(not(any(feature = "native", feature = "rerank", feature = "native-runtime")))]
+    fn open(
+        &self,
+        _cx: &Cx,
+        _pool: Option<BlockingPoolHandle>,
+    ) -> std::future::Ready<Result<Arc<dyn Reranker>>> {
+        let flag = match self {
+            Self::Custom(_) => "--reranker-dir",
+            Self::Registered(_) => "--registered-reranker-dir",
+        };
+        std::future::ready(Err(bad(&format!(
+            "{flag}: native reranking is not compiled in; build with --features hybrid,rerank"
+        ))))
+    }
 }
 
 /// One explicitly loaded model reused by every semantic-mode request. Sources come
@@ -112,12 +142,6 @@ pub struct Rerank {
 }
 
 impl Rerank {
-    #[cfg(any(
-        feature = "native",
-        feature = "rerank",
-        feature = "native-runtime",
-        test
-    ))]
     pub(super) fn new(model: Arc<dyn Reranker>, window: usize) -> Result<Self> {
         if window == 0 || window > 1_000 {
             return Err(bad("rerank window must be between 1 and 1000"));
@@ -142,34 +166,14 @@ impl Rerank {
             phase: "native_cli.rerank.load".to_owned(),
             reason: "reranker loading cancelled".to_owned(),
         })?;
-        #[cfg(any(feature = "native", feature = "rerank", feature = "native-runtime"))]
-        {
-            let pool =
-                pool.ok_or_else(|| bad("native reranking requires the caller's blocking pool"))?;
-            let model = match source {
-                RerankerSource::Custom(directory) => {
-                    frankensearch::NativeReranker::load(directory)?.with_blocking_pool(pool)
-                }
-                RerankerSource::Registered(directory) => {
-                    frankensearch::NativeReranker::load_registered_on_pool(cx, directory, pool)
-                        .await?
-                }
-            };
-            cx.checkpoint().map_err(|_| SearchError::Cancelled {
-                phase: "native_cli.rerank.loaded".to_owned(),
-                reason: "reranker loading cancelled".to_owned(),
-            })?;
-            let mut loaded = Self::new(Arc::new(model), window)?;
-            loaded.registered = matches!(source, RerankerSource::Registered(_));
-            Ok(Some(loaded))
-        }
-        #[cfg(not(any(feature = "native", feature = "rerank", feature = "native-runtime")))]
-        {
-            let _ = (source, window, pool);
-            Err(bad(
-                "native reranking is not compiled in; build with --features hybrid,rerank",
-            ))
-        }
+        let model = source.open(cx, pool).await?;
+        cx.checkpoint().map_err(|_| SearchError::Cancelled {
+            phase: "native_cli.rerank.loaded".to_owned(),
+            reason: "reranker loading cancelled".to_owned(),
+        })?;
+        let mut loaded = Self::new(model, window)?;
+        loaded.registered = matches!(source, RerankerSource::Registered(_));
+        Ok(Some(loaded))
     }
 
     pub(super) fn annotate(&self, payload: &mut serde_json::Value) {
