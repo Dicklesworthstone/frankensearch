@@ -97,7 +97,7 @@ An error before pointer publication leaves the previous selection intact. The
 internal precommit seam lets an integrating source owner recheck its authority
 after sealing and before the pointer switch; it does not replace engine admission.
 
-## Work bounds and remaining watch integration
+## Work bounds and watcher integration
 
 Admission permits at most 4096 operations, 8 MiB per raw or canonical document
 body, 64 MiB of aggregate supplied ID/body bytes, 64 MiB of retained canonical
@@ -105,12 +105,12 @@ payload, and 128 MiB of staged vector values. Superseded raw operations still co
 against supplied-input work. These are payload/work limits, not a process-wide RSS
 ceiling; model state and the predecessor/candidate index are additional resources.
 
-This is the atomic mixed-mutation prerequisite for `bd-dnqgr`, not its completion.
-The complete-generation watcher still uses its existing rebuild route. Before
-routing observed filesystem changes here, preserve the normal discovery,
-classification, extraction, metadata and source-precommit contracts; handle
-startup, overflow and forced reconciliation separately. This API does not establish
-that a native notification alone is authoritative permission to delete a document.
+The [complete-generation watcher](complete-generation-watch.md) has a separate
+source-aware delta path. It compares complete observations, classifies changed
+files and checks the source again before publication. A notification alone
+cannot authorize a deletion. Startup, overflow and forced reconciliation use
+the rebuild path. The public batch limits above apply to caller-supplied
+mutations. Watcher deltas have smaller path and read budgets.
 
 Whole-generation copying, integrity checks and vector maintenance remain. No
 sublinear publication cost, measured latency improvement, default-layout flip or

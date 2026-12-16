@@ -3,7 +3,8 @@
 The `fsfs` executable can opt an index root into complete-generation publication.
 A rebuild writes its lexical, vector, catalog and content artifacts into a fresh
 bundle and selects that bundle only after the existing indexing and search
-admission checks succeed. Old bundles and abandoned builds are retained.
+admission checks succeed. [Retention](#automatic-retention-and-legacy-conversion)
+determines which older bundles survive publication.
 
 This route is currently Unix-only. Start with a fresh store outside the source
 tree or beneath one of its hidden directories, with an existing parent
@@ -131,13 +132,18 @@ current generation selected until you explicitly apply the preparation:
 ```sh
 fsfs-recover --index-dir /work/search-store \
   --config /work/fsfs.toml --rebuild-source /work/source \
-  --query "connection pooling" --limit 10 --prepare \
+  --query "How does connection pooling work?" --limit 10 --prepare \
   --save-preparation /work/prepared-search.json
 
 fsfs-recover --index-dir /work/search-store \
   --config /work/fsfs.toml --resume-file /work/prepared-search.json \
-  --query "connection pooling" --limit 10 --apply
+  --query "How does connection pooling work?" --limit 10 --apply
 ```
+
+Choose a query that exercises the required semantic tier. A lexical-only
+match cannot authorize semantic recovery. If another process publishes a
+successor between preparation and resume, the saved selection guard fails.
+Prepare again against the new selection before applying.
 
 Use `--apply` with `--rebuild-source` for one invocation that rebuilds, previews
 and publishes. Source rebuilding always requires `--query` and an explicit
@@ -540,12 +546,19 @@ use an independently trusted target receipt or rebuild from source.
 
 ### Automatic retention and legacy conversion
 
-Every command that publishes a successor (`index`, `watch`, `append-batch`,
-`delete`, `compact`) automatically reclaims older generations: it keeps the
-selected generation and its immediate predecessor (the rollback target), removes
-older generations and abandoned unsealed builds, and never removes a generation
-still held by a live reader (`FSFS_GENERATION_RETENTION=report` reports without
-deleting; `FSFS_GENERATION_RETENTION=off` disables reclamation).
+After durable publication, ordinary `index`, `watch`, `append-batch`, `delete`
+and `compact` commands default to collecting older generations and abandoned
+unsealed builds. They keep the selected generation, the immediate predecessor
+and live reader pins. Set `FRANKENSEARCH_GENERATION_RETENTION=report` for a
+preview or `off` to keep all generations. The canonical variable takes
+precedence over the legacy `FSFS_GENERATION_RETENTION` spelling.
+
+The [live source watcher](../live-search-source-watch.md) uses a separate
+policy. A finite `fsfs live-search --watch-source` run keeps every bundle
+unless you explicitly authorize store-wide collection with
+`--collect-superseded`. An unbounded run requires this grant. The separate
+`fsfs-live` terminal only reads published generations. Neither a query edit
+nor a local model import authorizes publication or collection.
 
 On Linux, completed legacy roots (`index_sentinel.json` with
 `generation_complete = true`) migrate automatically on the next `fsfs index`,

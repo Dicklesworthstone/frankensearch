@@ -105,6 +105,20 @@ visible-but-durability-uncertain error is preserved, and no false durable receip
 is emitted. The native watcher is owned by the watch future and released when it
 returns or is dropped; no separate indexing task is left running.
 
+## When a watch edit uses a delta
+
+After establishing a baseline, the watcher can prepare a batch of at most
+128 changed paths. It reads at most 8 MiB per changed text file and 16 MiB
+in total. Metadata-only paths consume a path slot without reading the body.
+An observed removal needs evidence of physical absence. An ignore-rule
+change or an unindexed replacement triggers normal reconciliation.
+
+The watcher compares complete source observations and checks the source
+again after sealing. Startup, forced catch-up, `--full`, unsupported policies
+such as following symlinks, or exceeding a batch limit take the rebuild path.
+A failed read cannot publish a prefix of the batch. A new event during the
+build stays pending for the next observation.
+
 ## Restart reuse
 
 The retained builder writes a version-2 `FSFS-REUSE.json` inside each completed
@@ -127,9 +141,13 @@ model label alone never authorizes reuse.
 
 The ordinary indexer still checks source-content hashes and the appropriate
 model producer before reusing an entry. Uncheckpointed tails and changed or
-incompatible inputs are recomputed. A changed executable, changed configuration,
-missing proof or old version-1 receipt starts cold; it does not delete the old
-bundle. Platforms other than Linux, unavailable `/proc` access, or hosts loading
+incompatible inputs are recomputed. By default (`--upgrade-reuse same-executable`)
+a changed executable starts cold. On Linux, `--upgrade-reuse compatible-contract`
+permits reuse across executables with matching versioned indexing contracts
+and the required executable evidence. Configuration, source root, content,
+producer and artifact checks still apply. Missing proof or a version-1
+complete-store receipt cannot seed a restart. Platforms other than Linux,
+unavailable `/proc` access, or hosts loading
 FSFS code outside their main executable retain the process-local policy. This
 is a compiled-code identity check under the existing cooperative deployment
 contract, not attestation of every dynamically loaded system dependency.
@@ -150,27 +168,27 @@ a match: it is part of the generation's authenticated inventory.
 
 ## Boundaries
 
-Within one watch session, the rebuild after an edit carries forward every file
+Within one watch session, an eligible seeded rebuild can carry forward a file
 whose observed stamp (inode, length, and modification and change times to the
 nanosecond) still matches the generation it extends and that no notification
 named: its checkpoint-proven lexical rows and vectors stay as they are, and it
 is not reread, canonicalized or re-indexed. Changed, added and removed files are
-applied. The startup rebuild, a forced reconciliation (hint overflow, a backend
-rescan request) and a plain `fsfs index` rerun observe nothing, so they prove
-files unchanged from the receipt instead: a file whose settled stamp (recorded
+applied. Startup, forced reconciliation (hint overflow or a backend rescan
+request) and a plain `fsfs index` rerun need receipt evidence to prove files
+unchanged. A file whose settled stamp (recorded
 only once its change time is older than the filesystem's timestamp tick) still
 matches is carried without being opened, and a file whose stamp moved is read
 once and carried if its digest still matches. A file whose checkpoint entry
 lacks the needed proof is reread. An edit that keeps every observed stamp and
 raises no notification therefore keeps its old content until the file changes
-again or `fsfs index --full` rebuilds it. Either way the selected generation is
+again or `fsfs index --full` rebuilds it. When reuse is admitted the selected generation is
 still seeded into the candidate (Quill segments are shared by hard link, since
 Quill never rewrites one; vector, catalog and every other file is copied),
 discovery still runs, and the normal validation and publication barriers remain.
 Pausing hot sources bounds repeated candidate creation until quiet observations
 agree, not total event-to-visible latency. Each published successor reclaims
 older generations beyond the active generation and its immediate predecessor
-(unless `FSFS_GENERATION_RETENTION=report` or `off` is set), while never
+(unless `FRANKENSEARCH_GENERATION_RETENTION=report` or `off` is set), while never
 removing a generation still held by a live reader.
 
 The observation is not an atomic filesystem snapshot. There remains an ordinary

@@ -90,6 +90,10 @@ If the repository changes constantly, switch to watch mode:
 fsfs watch .
 ```
 
-The current watcher prevents searches from other processes while it holds the
-vector writer lock. Follow the [watch-mode limitation and shutdown steps](watch-mode-for-a-monorepo.md)
-before querying from a separate terminal.
+On a [complete-generation store](complete-generation-watch.md), wait for the
+first durable publication, then search the same store from another terminal.
+The watcher stages changes separately. Admitted readers can finish on their
+original generation while new searches pick up the successor through
+`FSFS-CURRENT`. A legacy mutable watcher instead holds the vector writer lock.
+For that layout, follow the [shutdown steps](watch-mode-for-a-monorepo.md)
+before opening the index from another process.
