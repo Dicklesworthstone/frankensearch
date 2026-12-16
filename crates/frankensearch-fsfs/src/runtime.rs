@@ -7498,7 +7498,7 @@ struct SelectedQuillReceiptCache {
 }
 
 impl SelectedQuillReceiptCache {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn prepare_directory(&self) -> Option<PathBuf> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
@@ -7520,8 +7520,9 @@ impl SelectedQuillReceiptCache {
         (metadata.mode() & 0o777 == 0o700).then(|| self.directory.clone())
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn prepare_directory(&self) -> Option<PathBuf> {
+        let _ = &self.directory;
         None
     }
 }

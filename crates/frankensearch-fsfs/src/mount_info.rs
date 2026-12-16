@@ -83,9 +83,10 @@ pub fn classify_fstype(fstype: &str) -> FsCategory {
         // In-memory.
         "tmpfs" | "ramfs" => FsCategory::Memory,
         // Virtual / pseudo filesystems — always skip.
-        "proc" | "sysfs" | "devtmpfs" | "devpts" | "securityfs" | "cgroup" | "cgroup2"
-        | "pstore" | "debugfs" | "tracefs" | "hugetlbfs" | "mqueue" | "configfs" | "efivarfs"
-        | "binfmt_misc" | "fusectl" | "autofs" | "bpf" | "nsfs" | "overlay" => FsCategory::Virtual,
+        "proc" | "sysfs" | "devtmpfs" | "devpts" | "devfs" | "fdesc" | "volfs" | "securityfs"
+        | "cgroup" | "cgroup2" | "pstore" | "debugfs" | "tracefs" | "hugetlbfs" | "mqueue"
+        | "configfs" | "efivarfs" | "binfmt_misc" | "fusectl" | "autofs" | "bpf" | "nsfs"
+        | "overlay" => FsCategory::Virtual,
         _ => {
             // Catch FUSE sub-types like "fuse.rclone", "fuse.gocryptfs", etc.
             if fstype.starts_with("fuse.") {
@@ -576,8 +577,10 @@ pub fn parse_proc_mounts(content: &str) -> Vec<MountEntry> {
 
 /// Read and parse the system mount table.
 ///
-/// On Linux, reads `/proc/mounts`. Returns an empty vec on non-Linux
-/// platforms or if the mount table is unreadable.
+/// On Linux, reads `/proc/mounts`. On macOS, queries active mounts via
+/// `getfsstat(2)` without spawning external commands. Returns an empty vec on
+/// unsupported platforms or if the mount table is unreadable.
+#[must_use]
 pub fn read_system_mounts() -> Vec<MountEntry> {
     #[cfg(target_os = "linux")]
     {
@@ -594,7 +597,12 @@ pub fn read_system_mounts() -> Vec<MountEntry> {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        read_macos_mounts()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         tracing::debug!(
             target: "frankensearch.fsfs.mount",
@@ -602,6 +610,119 @@ pub fn read_system_mounts() -> Vec<MountEntry> {
         );
         Vec::new()
     }
+}
+
+/// Format macOS `statfs.f_flags` bitmask into canonical mount option names.
+#[cfg(any(target_os = "macos", test))]
+fn format_macos_mount_flags(flags: u32) -> String {
+    // BSD/Darwin MNT_* constants (identical to <sys/mount.h>).
+    const MNT_RDONLY: u32 = 0x0000_0001;
+    const MNT_SYNCHRONOUS: u32 = 0x0000_0002;
+    const MNT_NOEXEC: u32 = 0x0000_0004;
+    const MNT_NOSUID: u32 = 0x0000_0008;
+    const MNT_NODEV: u32 = 0x0000_0010;
+    const MNT_LOCAL: u32 = 0x0000_1000;
+    const MNT_NOATIME: u32 = 0x1000_0000;
+
+    let mut opts = Vec::with_capacity(7);
+    if flags & MNT_RDONLY != 0 {
+        opts.push("ro");
+    } else {
+        opts.push("rw");
+    }
+    if flags & MNT_LOCAL != 0 {
+        opts.push("local");
+    }
+    if flags & MNT_NOATIME != 0 {
+        opts.push("noatime");
+    }
+    if flags & MNT_NOSUID != 0 {
+        opts.push("nosuid");
+    }
+    if flags & MNT_NODEV != 0 {
+        opts.push("nodev");
+    }
+    if flags & MNT_NOEXEC != 0 {
+        opts.push("noexec");
+    }
+    if flags & MNT_SYNCHRONOUS != 0 {
+        opts.push("sync");
+    }
+    opts.join(",")
+}
+
+/// Extract a bounded UTF-8 string from a fixed-size C `char` buffer.
+#[cfg(target_os = "macos")]
+fn c_char_buf_to_string(buf: &[libc::c_char]) -> String {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .take_while(|&&ch| ch != 0)
+        .map(|&ch| u8::from_ne_bytes(ch.to_ne_bytes()))
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Query mounted filesystems on macOS via `getfsstat(2)` with `MNT_NOWAIT`.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn read_macos_mounts() -> Vec<MountEntry> {
+    // SAFETY: passing null buffer with size 0 queries the current mount count.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count <= 0 {
+        tracing::warn!(
+            target: "frankensearch.fsfs.mount",
+            error = %io::Error::last_os_error(),
+            "getfsstat(2) mount count query failed; mount detection disabled"
+        );
+        return Vec::new();
+    }
+
+    // Over-allocate slightly in case mounts appear between the two calls.
+    let capacity = usize::try_from(count).unwrap_or(0).saturating_add(8);
+    let mut stats: Vec<libc::statfs> = Vec::with_capacity(capacity);
+    let Some(byte_len) = capacity
+        .checked_mul(std::mem::size_of::<libc::statfs>())
+        .and_then(|bytes| libc::c_int::try_from(bytes).ok())
+    else {
+        return Vec::new();
+    };
+
+    // SAFETY: `stats` has capacity for `byte_len` bytes of `libc::statfs`.
+    let written = unsafe { libc::getfsstat(stats.as_mut_ptr(), byte_len, libc::MNT_NOWAIT) };
+    if written <= 0 {
+        tracing::warn!(
+            target: "frankensearch.fsfs.mount",
+            error = %io::Error::last_os_error(),
+            "getfsstat(2) mount enumeration failed; mount detection disabled"
+        );
+        return Vec::new();
+    }
+    let filled = usize::try_from(written).unwrap_or(0).min(capacity);
+    // SAFETY: kernel wrote `filled` initialized `libc::statfs` entries.
+    unsafe {
+        stats.set_len(filled);
+    }
+
+    stats
+        .into_iter()
+        .filter_map(|entry| {
+            let mount_point_str = c_char_buf_to_string(&entry.f_mntonname);
+            if mount_point_str.is_empty() {
+                return None;
+            }
+            let device = c_char_buf_to_string(&entry.f_mntfromname);
+            let fstype = c_char_buf_to_string(&entry.f_fstypename);
+            let category = classify_fstype(&fstype);
+            let options = format_macos_mount_flags(entry.f_flags);
+            Some(MountEntry {
+                device,
+                mount_point: PathBuf::from(mount_point_str),
+                fstype,
+                category,
+                options,
+            })
+        })
+        .collect()
 }
 
 /// Unescape octal sequences in mount path strings (e.g., `\040` → space).
@@ -685,7 +806,47 @@ mod tests {
         assert_eq!(classify_fstype("proc"), FsCategory::Virtual);
         assert_eq!(classify_fstype("sysfs"), FsCategory::Virtual);
         assert_eq!(classify_fstype("devtmpfs"), FsCategory::Virtual);
+        assert_eq!(classify_fstype("devfs"), FsCategory::Virtual);
         assert_eq!(classify_fstype("cgroup2"), FsCategory::Virtual);
+    }
+
+    #[test]
+    fn format_macos_mount_flags_decodes_ro_local_and_noatime() {
+        assert_eq!(format_macos_mount_flags(0), "rw");
+        assert_eq!(format_macos_mount_flags(0x0000_1001), "ro,local");
+        assert_eq!(
+            format_macos_mount_flags(0x1000_1018),
+            "rw,local,noatime,nosuid,nodev"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn read_system_mounts_reports_root_mount_and_classifies_tempdir() {
+        let entries = read_system_mounts();
+        assert!(
+            !entries.is_empty(),
+            "supported Unix host must expose at least one system mount"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.mount_point == Path::new("/")),
+            "system mount table must include root mount '/': {entries:?}"
+        );
+        let table = MountTable::new(entries, &HashMap::new());
+        let resolved = table.lookup(Path::new("/"));
+        assert!(
+            resolved.is_some(),
+            "MountTable must resolve '/' on Linux and macOS"
+        );
+        let temp = tempfile::tempdir().expect("tempdir for mount classification");
+        let temp_resolved = table.lookup(temp.path());
+        assert!(
+            temp_resolved.is_some(),
+            "MountTable must resolve tempdir {:?} on Linux and macOS",
+            temp.path()
+        );
     }
 
     #[test]
