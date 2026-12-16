@@ -4,84 +4,82 @@ FSVI vector index, SIMD dot product, and top-k search for frankensearch.
 
 ## Overview
 
-This crate implements the FSVI (FrankenSearch Vector Index) binary format for storing and searching dense vector embeddings. It provides memory-mapped I/O for zero-copy access, brute-force exact top-k search with SIMD acceleration, and an optional HNSW approximate nearest-neighbor index for large-scale deployments.
-
-The FSVI format is designed for cache-line and SIMD friendliness, with 64-byte aligned vector slabs supporting both f32 and f16 quantization.
+This crate searches dense vector embeddings in memory or on disk. The exact
+top-k scan uses SIMD dot products over the stored vectors. Enable the `ann`
+feature for approximate nearest-neighbor search with `HnswIndex`.
 
 ## FSVI File Layout
 
-```text
-+-------------------------------------------+
-| Header (variable length)                  |
-|   magic: b"FSVI"              (4 bytes)   |
-|   version: u16                (2 bytes)   |
-|   embedder_id + revision      (variable)  |
-|   dimension: u32              (4 bytes)   |
-|   quantization: u8            (1 byte)    |
-|   record_count: u64           (8 bytes)   |
-|   vectors_offset: u64         (8 bytes)   |
-|   header_crc32: u32           (4 bytes)   |
-+-------------------------------------------+
-| Record Table (16 bytes per record)        |
-+-------------------------------------------+
-| String Table (UTF-8 doc IDs)              |
-+-------------------------------------------+
-| Padding (to 64-byte alignment)            |
-+-------------------------------------------+
-| Vector Slab (record_count x dim x elem)   |
-+-------------------------------------------+
-```
+An FSVI file starts with a variable-length header, followed by 16-byte
+records, UTF-8 document IDs and padding. The vector data begins at a 64-byte
+boundary and stores either `f16` or `f32` elements.
+
+For a published FSVI v2 file, pass the path and expected
+`FsviV2IdentityBinding` to `VectorIndex::open_admitted_v2`. It checks the
+generation, embedding identity and content digests and returns an owned
+`ValidatedFsviBytes` snapshot. For legacy files, `VectorIndex::open_read_only`
+takes a shared lock and maps the file for queries. `VectorIndex::open` takes
+an exclusive writer lock.
 
 ## Key Types
 
 - `VectorIndex` - memory-mapped FSVI index reader with brute-force search
 - `VectorIndexWriter` - builder for writing new FSVI files
-- `TwoTierIndex` / `TwoTierIndexBuilder` - manages fast + quality index pair for two-tier search
+- `TwoTierIndex` / `TwoTierIndexBuilder` - fast index with an optional quality index
 - `VectorMetadata` - parsed header metadata (embedder ID, dimension, quantization, record count)
 - `Quantization` - element type enum (F32 or F16)
 - `VacuumStats` - statistics from tombstone compaction
-- `SearchParams` - search configuration (top-k, parallel thresholds)
-- `ScalarQuantizer` - f32-to-f16 quantization utilities
-- `HnswIndex` / `HnswConfig` - HNSW approximate nearest-neighbor index (feature: `ann`)
+- `SearchParams` - parallel scan threshold, chunk size and enable switch
+- `ScalarQuantizer` - maps each dimension of an f32 vector to a calibrated u8 value
+- `HnswIndex` / `HnswConfig` - HNSW approximate nearest-neighbor index with the `ann` feature
 - `MrlConfig` - Matryoshka Representation Learning configuration for progressive dimensionality
-- `WalConfig` / `CompactionStats` - write-ahead log for atomic index updates
+- `WalConfig` / `CompactionStats` - write-ahead log settings and compaction statistics
 - `WarmUpConfig` / `WarmUpStrategy` - adaptive index warmup with heat map tracking
 
 ## SIMD Functions
 
 - `dot_product_f16_f32` - SIMD dot product between f16 and f32 vectors
 - `dot_product_f32_f32` - SIMD dot product between two f32 vectors
-- `cosine_similarity_f16` - cosine similarity for f16 vectors
+- `cosine_similarity_f16` - dot product of a unit-length f16 vector and a unit-length f32 query
 
-## Usage
+## Search two vectors in memory
+
+Run this example in a Rust 2024 binary with the following dependency in
+`Cargo.toml`. It uses the default features.
+
+```toml
+[dependencies]
+frankensearch-index = "=0.5.0"
+```
+
+Save this as `src/main.rs` and run `cargo run`. The vectors and query have
+unit length, so their dot products give cosine similarity.
 
 ```rust
-use frankensearch_index::{VectorIndex, TwoTierIndex, TwoTierIndexBuilder};
-use frankensearch_core::TwoTierConfig;
+use frankensearch_index::InMemoryVectorIndex;
 
-// Open a two-tier index (fast + quality)
-let index = TwoTierIndex::open("./my_index", TwoTierConfig::default())
-    .expect("open index");
-
-// Low-level: open a single FSVI file
-let vi = VectorIndex::open("./my_index/vectors_fast.fsvi")
-    .expect("open vector index");
-println!("Records: {}, Dim: {}", vi.metadata().record_count, vi.metadata().dimension);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let index = InMemoryVectorIndex::from_vectors(
+        vec!["east".into(), "north".into()],
+        vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+        2,
+    )?;
+    let hits = index.search_top_k(&[0.0, 1.0], 1, None)?;
+    let best = hits.first().ok_or("expected a match")?;
+    assert_eq!(best.doc_id.as_str(), "north");
+    println!("{} {}", best.doc_id, best.score);
+    Ok(())
+}
 ```
 
-## Dependency Graph Position
+`from_vectors` converts the supplied floats to `f16` and leaves the embedding
+space unspecified. Use `from_vectors_with_identity` when you know the
+embedding space that produced the vectors.
 
-```
-frankensearch-core
-  ^
-  |
-frankensearch-index
-  ^
-  |-- frankensearch-fusion
-  |-- frankensearch-fsfs
-  |-- frankensearch (root)
-```
+For an existing two-tier directory, `TwoTierIndex::open` takes a `&Path` and
+a `frankensearch_core::TwoTierConfig`. It looks for `vector.fast.idx` (or
+`vector.idx`) and the optional `vector.quality.idx`.
 
 ## License
 
-MIT
+[MIT License with OpenAI/Anthropic Rider](../../LICENSE)

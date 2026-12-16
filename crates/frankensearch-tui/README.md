@@ -4,7 +4,10 @@ Shared TUI framework for frankensearch products.
 
 ## Overview
 
-This crate provides reusable terminal UI primitives shared by both the `fsfs` deluxe TUI and the `frankensearch-ops` observability TUI. It ensures consistent UX, keyboard shortcuts, theming, and accessibility across all frankensearch TUI products. It sits between the product crates and the low-level FrankenTUI (`ftui-*`) rendering library.
+The `fsfs` terminal interface and the experimental `frankensearch-ops`
+console share these navigation, input, theme and accessibility primitives.
+Applications supply their own screens, terminal backend and event loop.
+The shell renders into a FrankenTUI frame.
 
 ```text
 +-------------------------------------------+
@@ -29,8 +32,8 @@ This crate provides reusable terminal UI primitives shared by both the `fsfs` de
 
 ### Application Shell
 
-- `AppShell` - top-level app shell managing navigation, overlays, input dispatch, and frame timing
-- `ShellConfig` - shell configuration (title, initial screen, etc.)
+- `AppShell` - top-level app shell managing navigation, overlays, input dispatch and rendering
+- `ShellConfig` - title, theme, status bar and breadcrumb visibility
 - `StatusLine` - status bar content model
 
 ### Input and Keybindings
@@ -62,7 +65,7 @@ This crate provides reusable terminal UI primitives shared by both the `fsfs` de
 
 ### Frame Budget
 
-- `FrameBudget` / `FrameMetrics` - frame time budget enforcement and jank detection
+- `FrameBudget` / `FrameMetrics` - frame timing and detection of budget overruns
 - `FramePipelineTimer` - per-phase frame timing
 - `CachedLayout` / `CachedTabState` - layout caching for render optimization
 
@@ -84,22 +87,63 @@ This crate provides reusable terminal UI primitives shared by both the `fsfs` de
 
 ## Usage
 
-```rust
-use frankensearch_tui::{Screen, ScreenId, ScreenRegistry, AppShell, ShellConfig};
+This executable example registers a screen, selects it and checks one cell
+in an offscreen frame. It runs without a terminal. In an edition 2024 Cargo
+binary, use these dependencies in `Cargo.toml` and the Rust code in
+`src/main.rs`. The `Screen` trait uses `ftui-render` directly. No optional
+features are required.
 
-// Implement the Screen trait for your product view
-// struct MyScreen { ... }
-// impl Screen for MyScreen { ... }
-
-// Register screens and run the app shell
-// let mut registry = ScreenRegistry::new();
-// registry.register(ScreenId::new("main"), Box::new(MyScreen::new()));
-// let shell = AppShell::new(ShellConfig::default(), registry);
+```toml
+[dependencies]
+frankensearch-tui = "=0.5.0"
+ftui-render = "=0.9.0"
 ```
+
+```rust
+use std::any::Any;
+use frankensearch_tui::{
+    AppShell, InputEvent, Screen, ScreenContext, ScreenId, ShellConfig, screen::ScreenAction,
+};
+use ftui_render::{cell::Cell, frame::Frame, grapheme_pool::GraphemePool};
+
+struct Results(ScreenId);
+
+impl Screen for Results {
+    fn id(&self) -> &ScreenId { &self.0 }
+    fn title(&self) -> &str { "Results" }
+    fn as_any(&self) -> &dyn Any { self }
+    fn as_any_mut(&mut self) -> &mut dyn Any { self }
+
+    fn render(&self, frame: &mut Frame<'_>, _ctx: &ScreenContext) {
+        frame.buffer.set(0, 0, Cell::from_char('R'));
+    }
+
+    fn handle_input(&mut self, _event: &InputEvent, _ctx: &ScreenContext) -> ScreenAction {
+        ScreenAction::Ignored
+    }
+}
+
+fn main() {
+    let mut shell = AppShell::new(ShellConfig::default());
+    let id = ScreenId::new("demo.results");
+    shell.registry.register(Box::new(Results(id.clone())));
+    shell.navigate_to(&id);
+
+    let mut pool = GraphemePool::new();
+    let mut frame = Frame::new(80, 24, &mut pool);
+    shell.render(&mut frame);
+    let cell = frame.buffer.get(0, 0).expect("top-left cell");
+    assert_eq!(cell.content.as_char(), Some('R'));
+}
+```
+
+Run `cargo run` to check the frame. In an interactive application, pass
+events to `shell.handle_input` and present each rendered frame through your
+terminal backend.
 
 ## Dependency Graph Position
 
-```
+```text
 frankensearch-core
   ^
   |
@@ -111,4 +155,4 @@ frankensearch-tui
 
 ## License
 
-MIT
+MIT License with the OpenAI/Anthropic Rider. See [LICENSE](../../LICENSE).

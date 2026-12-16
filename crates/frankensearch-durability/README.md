@@ -4,9 +4,16 @@ RaptorQ durability primitives for frankensearch indices.
 
 ## Overview
 
-This crate provides a durability layer for frankensearch index artifacts using RaptorQ fountain codes (via FrankenSQLite's `SymbolCodec`). It enables self-healing of corrupted index files by encoding repair symbols into binary trailers appended to protected files. If corruption is detected (via CRC32 or xxHash verification), the repair data can reconstruct the original content without external backups.
+`FileProtector` writes a separate RaptorQ repair trailer alongside each source
+file. Protecting `segment.bin` leaves its bytes unchanged and creates
+`segment.bin.fec`. Verification checks the length and digest against the
+sidecar. Recovery needs a valid sidecar from the intended file version and
+enough usable symbols. Keep independent backups.
 
-The crate is engine-neutral by construction (bd-tkjm): Tantivy appears nowhere in its dependency graph. Engine-specific wrappers compose with the generic `FileProtector` boundary from their own crates; the retired `DurableTantivyIndex`/`TantivySegmentProtector` wrapper (`src/tantivy_wrapper.rs`) is no longer part of the build, and its removal proposal rides with the post-flip retirement sweep (quill-e9.3).
+Keep the source stable during protection and verification. Use
+`FileProtector::can_protect_len` to check the single-block size limit before
+encoding a large file. For FSVI indexes, `FsviProtector` coordinates access
+with the index reader and writer.
 
 ## Key Types
 
@@ -15,12 +22,12 @@ The crate is engine-neutral by construction (bd-tkjm): Tantivy appears nowhere i
 - `RepairCodec` / `RepairCodecConfig` - configurable RaptorQ encode/decode facade
 - `DefaultSymbolCodec` / `CodecFacade` - default symbol codec implementation
 - `EncodedPayload` / `DecodedPayload` - encoded/decoded data wrappers
-- `VerifyResult` - verification outcome (intact, repairable, unrecoverable)
+- `VerifyResult` - intact or corrupted, with a repairability flag for corruption
 - `classify_decode_failure` - categorizes decode failures for diagnostics
 
 ### File Protection
 
-- `FileProtector` - protects, verifies, and repairs arbitrary files using repair trailers
+- `FileProtector` - protects, verifies, and repairs files using sidecars
 - `DurabilityProvider` - trait for pluggable durability backends
 - `NoopDurability` - no-op implementation for when durability is disabled
 - `FileHealth` / `FileVerifyResult` - file integrity status
@@ -32,10 +39,6 @@ The crate is engine-neutral by construction (bd-tkjm): Tantivy appears nowhere i
 
 - `FsviProtector` - specialized protector for FSVI vector index files
 - `FsviVerifyResult` / `FsviRepairResult` / `FsviProtectionResult` - FSVI-specific outcomes
-
-### Tantivy Segment Protection (retired)
-
-`DurableTantivyIndex` and `TantivySegmentProtector` were removed from the build in the Quill migration (bd-tkjm) so this crate stays engine-neutral; `src/tantivy_wrapper.rs` remains on disk only until the quill-e9.3 retirement sweep lands its approved removal.
 
 ### Repair Trailer Format
 
@@ -50,33 +53,67 @@ The crate is engine-neutral by construction (bd-tkjm): Tantivy appears nowhere i
 
 ## Usage
 
-```rust
-use frankensearch_durability::{FileProtector, DurabilityConfig};
+This executable example protects a temporary file, detects a one-bit error
+in a copy and recovers the original bytes in memory. In an edition 2024
+Cargo binary, use these dependencies in `Cargo.toml` and the Rust code in
+`src/main.rs`. No optional features are required.
 
-let config = DurabilityConfig::default();
-let protector = FileProtector::new(config);
-
-// Protect a file by appending repair symbols
-// let result = protector.protect("/path/to/vectors.fsvi")?;
-
-// Verify integrity
-// let health = protector.verify("/path/to/vectors.fsvi")?;
-
-// Repair if corrupted
-// let outcome = protector.repair("/path/to/vectors.fsvi")?;
+```toml
+[dependencies]
+frankensearch-durability = "=0.5.0"
+tempfile = "=3.27.0"
 ```
+
+```rust
+use std::{fs, sync::Arc};
+use frankensearch_durability::{
+    DefaultSymbolCodec, DurabilityConfig, FileProtector, FileRecoveryOutcome,
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("segment.bin");
+    let damaged = dir.path().join("damaged.bin");
+    let original = vec![42_u8; 700];
+    fs::write(&source, &original)?;
+
+    let config = DurabilityConfig {
+        symbol_size: 256,
+        repair_overhead: 2.0,
+        ..DurabilityConfig::default()
+    };
+    let protector = FileProtector::new(Arc::new(DefaultSymbolCodec), config)?;
+    let sidecar = protector.protect_file(&source)?.sidecar_path;
+    assert!(protector.verify_file(&source, &sidecar)?.healthy);
+
+    let mut copy = original.clone();
+    copy[17] ^= 1;
+    fs::write(&damaged, &copy)?;
+    assert!(!protector.verify_file(&damaged, &sidecar)?.healthy);
+    let recovery = protector.recover_file_bytes(&damaged, &sidecar)?;
+    assert!(matches!(recovery, FileRecoveryOutcome::Recovered { bytes, .. } if bytes == original));
+    assert_eq!(fs::read(&damaged)?, copy);
+    Ok(())
+}
+```
+
+Run `cargo run` to check both files. Use `repair_file` when you want to
+replace a damaged file after recovery. Check `FileRepairOutcome` for
+`Unrecoverable` even when the call returns `Ok`.
 
 ## Dependency Graph Position
 
-```
+```text
 frankensearch-core
   ^
   |
 frankensearch-durability
   ^
+  |-- frankensearch-fsfs
+  |-- frankensearch-quill (optional, feature: durability)
   |-- frankensearch (root, optional, feature: durability)
 ```
 
 ## License
 
-MIT
+MIT License with the OpenAI/Anthropic Rider. See [LICENSE](../../LICENSE).

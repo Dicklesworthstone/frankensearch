@@ -16,7 +16,7 @@ This crate owns the persistent storage layer for frankensearch, backed by Franke
 ### Document Management
 
 - `DocumentRecord` - stored document metadata record
-- `upsert_document` - insert or update a document with dedup
+- `Storage::upsert_document` - write metadata and report whether the content hash changed or the document is new
 - `list_document_ids` / `count_documents` - document enumeration and counting
 - `EmbeddingStatus` / `StatusCounts` - per-document embedding state tracking
 
@@ -40,15 +40,14 @@ This crate owns the persistent storage layer for frankensearch, backed by Franke
 - `IngestRequest` / `IngestResult` / `IngestAction` - ingestion request/result types
 - `PipelineConfig` / `PipelineMetrics` - pipeline configuration and performance metrics
 - `EmbeddingVectorSink` / `InMemoryVectorSink` - sinks for produced embedding vectors
-- `ClaimedEmbeddingWrite` - identity-bound response plus its original queue claim and document content hash
 
 Persistent jobs require an identity-aware embedder. The runner calls
 `Embedder::embed_bound`, validates the returned vector and complete identity,
 and rejects a producer that changes identity during inference. Custom
-embedders must provide `Embedder::identity`; a model name and dimension alone
-do not authorize persistence. Cancellation observed before persistence leaves the claim
-unfinished for the existing lease-recovery path, without writing a vector or
-recording a job failure.
+embedders must provide `Embedder::identity`. A model name and dimension alone
+cannot authorize persistence. If the runner observes cancellation before
+persistence, it leaves the claim for lease recovery without writing a vector
+or recording a job failure.
 
 Every claimed attempt carries a durable epoch and worker ID. The runner checks
 that exact owner and binds the catalog's current content hash before each item,
@@ -58,12 +57,20 @@ terminal failure, and skip update the queue and document embedding status in
 one guarded transaction. Retries validate ownership and document revision but
 do not mark a terminal catalog status. Stale responses and stale errors cannot
 complete, fail, or overwrite a replacement job. Reports expose these local
-attempts as `jobs_suppressed`,
-separately from actual skipped jobs and failures. The current document hash is
-the authority: a document that changes from A to B and back to A can still admit
-an A response even while an obsolete B job remains queued.
+attempts as `jobs_suppressed`, separately from actual skipped jobs and failures.
+The current document hash determines eligibility. A document that changes
+from A to B and back to A can still admit an A response even while an obsolete
+B job remains queued.
 
-A sink receives a `ClaimedEmbeddingWrite`. It must acquire the lock that
+### Custom vector sinks
+
+In the published `0.5.0` crate, `EmbeddingVectorSink::persist` receives the
+document ID, embedder ID and identity-bound embedding. The runner checks
+ownership before calling the sink. A sink that needs atomic publication must
+also guard against changes during the write.
+
+In this checkout, the sink receives a `ClaimedEmbeddingWrite` containing the
+response, queue claim and document hash. It must acquire the lock that
 serializes its vector writes, call `request.persist_if_current(...)` while
 holding that lock, and perform the complete write inside the callback. The
 request rechecks the original claim epoch, worker and content hash after the
@@ -74,13 +81,13 @@ serialization for every writer, and still admit the response's complete
 producer identity against their own retained index generation.
 
 No database transaction remains open during the callback. The queue and vector
-store are still separate resources: an input can change after this admission,
+store are separate resources. An input can change after this admission,
 and catalog completion can fail after a successful vector write. Guarded
 completion preserves the newer queue and catalog but cannot undo written
 bytes. Cancellation observed after the synchronous write leaves the claim
-unfinished, even if the sink returned success or an ordinary error; already
-written bytes remain. Use the storage crate's transactional embedding publication APIs when
-vector payloads and catalog selection must commit together.
+unfinished, even if the sink returned success or an ordinary error. Already
+written bytes remain. Use the storage crate's transactional embedding
+publication APIs when vector payloads and catalog selection must commit together.
 
 ### History and Bookmarks
 
@@ -106,24 +113,39 @@ vector payloads and catalog selection must commit together.
 
 ## Usage
 
-```rust
-use frankensearch_storage::{Storage, StorageConfig, bootstrap};
+This executable example opens an in-memory database, writes a document twice
+and reads it back. In an edition 2024 Cargo binary, use this dependency in
+`Cargo.toml` and the Rust code in `src/main.rs`. No optional features are
+required.
 
-// Open or create a storage database
-let config = StorageConfig::default();
-let storage = Storage::open("/path/to/search.db", config)
-    .expect("open storage");
-
-// Bootstrap schema
-bootstrap(&storage).expect("bootstrap schema");
-
-// Upsert a document
-// upsert_document(&storage, &doc).expect("upsert");
+```toml
+[dependencies]
+frankensearch-storage = "=0.5.0"
 ```
+
+```rust
+use frankensearch_storage::{ContentHasher, DocumentRecord, Storage, StorageConfig};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = Storage::open(StorageConfig::in_memory())?;
+    let text = "Search the garden notes";
+    let doc = DocumentRecord::new("note", text, ContentHasher::hash(text), text.len(), 1, 1);
+    assert!(storage.upsert_document(&doc)?);
+    assert!(!storage.upsert_document(&doc)?);
+    assert_eq!(storage.get_document("note")?, Some(doc));
+    Ok(())
+}
+```
+
+Run `cargo run` to check the round trip. `Storage::open` initializes the
+schema. For a persistent database, set the `db_path` field on `StorageConfig`
+before opening it. An unchanged hash returns `false` even when the upsert
+updates metadata. The preview accepts up to 400 characters.
+Hash the full canonical text even when only a preview fits.
 
 ## Dependency Graph Position
 
-```
+```text
 frankensearch-core
   ^
   |
@@ -135,4 +157,4 @@ frankensearch-storage
 
 ## License
 
-MIT
+MIT License with the OpenAI/Anthropic Rider. See [LICENSE](../../LICENSE).

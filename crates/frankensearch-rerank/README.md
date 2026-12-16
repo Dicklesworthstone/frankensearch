@@ -1,63 +1,102 @@
 # frankensearch-rerank
 
-Cross-encoder reranking for frankensearch using FlashRank and FastEmbed.
+Cross-encoder reranking for frankensearch with native Rust and FastEmbed backends.
 
 ## Overview
 
-This crate provides cross-encoder reranking, which processes the query and each candidate document *together* through a transformer model for dramatically more accurate relevance scoring than bi-encoder (embedding) approaches. The primary implementation uses ONNX Runtime for inference with sigmoid activation on raw logits.
+Run retrieval first, then send the query and a shortlist of document texts
+to a cross-encoder. The model scores each query and document together, so
+you can bound inference work by limiting the shortlist. Evaluate the resulting
+ranking on your own queries before making it the default.
 
-Cross-encoders cannot pre-compute embeddings, so they are used as a reranking step on a shortlist of candidates produced by faster retrieval methods.
+## Choosing a backend
 
-```text
-(query, document) -> tokenize -> ONNX -> logit -> sigmoid -> score in [0, 1]
+The standalone crate has no default backend. Its `0.6.0` release offers
+these independent features.
+
+| Feature | Loader | Local files |
+|---------|--------|-------------|
+| `native` | `NativeReranker::load_registered` | Complete registered MS MARCO installation. Native inference uses `model.safetensors` and `tokenizer.json`. |
+| `fastembed-reranker` | `FastEmbedReranker::load_from_dir` | `model.onnx`, `tokenizer.json`, `config.json`, `special_tokens_map.json` and `tokenizer_config.json` in one directory. |
+
+The registered installation contains an ONNX graph at `onnx/model.onnx`.
+FastEmbed expects the graph at the top level of its own directory.
+Both loaders require local files. The native backend runs the transformer
+with frankentorch and applies a sigmoid to each logit.
+
+This source checkout also offers `native-runtime` for applications that own
+their worker pool. It takes precedence if both native features are enabled.
+The example below uses the published `native` feature.
+
+## Score two candidates
+
+This executable example needs the registered MS MARCO MiniLM model. A full
+installation of `fsfs` can provision it with
+`fsfs download-models ms-marco-minilm-l-6-v2`. Set `MODEL_DIR` to the
+installed model directory containing `model.safetensors` and `tokenizer.json`.
+The registered loader checks the full manifest and rejects an ambiguous
+installation containing an extra `model_f32.safetensors`.
+
+In a Rust 2024 binary package, add these dependencies to `Cargo.toml`, put
+the Rust code in `src/main.rs`, and run `cargo run --release -- "$MODEL_DIR"`.
+
+```toml
+[dependencies]
+frankensearch-core = "=0.5.0"
+frankensearch-rerank = { version = "=0.6.0", features = ["native"] }
 ```
-
-## Key Types
-
-- `FlashRankReranker` - ONNX Runtime cross-encoder reranker implementing the `Reranker` trait
-- `FastEmbedReranker` - alternative reranker using the fastembed library (feature: `fastembed-reranker`)
-- `rerank_step` - utility function that runs reranking on a candidate list with configurable top-k and minimum candidate thresholds
-- `DEFAULT_TOP_K_RERANK` - default number of top results to keep after reranking
-- `DEFAULT_MIN_CANDIDATES` - minimum candidates required before reranking is triggered
-
-## Model Layout
-
-Required files in the model directory:
-
-- `onnx/model.onnx` (preferred) or `model.onnx` (legacy)
-- `tokenizer.json`
-
-## Features
-
-| Feature | Description |
-|---------|-------------|
-| `fastembed-reranker` | Enables `FastEmbedReranker` as an alternative backend |
-
-## Usage
 
 ```rust
-use frankensearch_rerank::FlashRankReranker;
+use frankensearch_core::{RerankDocument, SyncRerank};
+use frankensearch_rerank::NativeReranker;
+use std::path::PathBuf;
 
-// Load a cross-encoder model
-let reranker = FlashRankReranker::load("/path/to/flashrank/model")
-    .expect("load reranker model");
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = PathBuf::from(std::env::args_os().nth(1).ok_or("expected model directory")?);
+    let model = NativeReranker::load_registered(dir)?;
+    let documents = [
+        RerankDocument {
+            doc_id: "garden.md".into(),
+            text: "Water tomato plants in the morning.".into(),
+        },
+        RerankDocument {
+            doc_id: "retry.md".into(),
+            text: "Use exponential backoff to retry failed requests.".into(),
+        },
+    ];
 
-// Rerank candidates (via the Reranker trait)
-// let reranked = reranker.rerank(&cx, "search query", &documents, 10).await?;
+    let mut scores = model.rerank_sync("How do I retry a failed request?", &documents)?;
+    assert_eq!(scores.len(), documents.len());
+    scores.sort_by(|a, b| b.score.total_cmp(&a.score));
+    for hit in scores {
+        assert!(hit.score.is_finite());
+        assert_eq!(hit.doc_id, documents[hit.original_rank].doc_id);
+        println!("{} {:.4}", hit.doc_id, hit.score);
+    }
+    Ok(())
+}
 ```
+
+The native synchronous API returns scores in input order. Sorting displays
+the highest score first while `original_rank` still identifies the input row.
+
+## Rerank search results in place
+
+For asynchronous search, `rerank_step` takes a request context, a reranker,
+the query, a mutable candidate slice, a text lookup function and two limits.
+`DEFAULT_TOP_K_RERANK` bounds the window to score. `DEFAULT_MIN_CANDIDATES`
+sets the minimum number of candidates with text. The pipeline can leave
+results unchanged if too few texts are available or inference fails.
+`rerank_step_with_combine` also supports combining retrieval and reranker
+ranks with `RerankCombine::RrfCombine`.
 
 ## Dependency Graph Position
 
-```
-frankensearch-core
-  ^
-  |
-frankensearch-rerank
-  ^
-  |-- frankensearch-fusion (optional, feature: rerank)
-  |-- frankensearch (root, optional, feature: rerank)
-```
+`frankensearch-core` defines the reranking traits and document types.
+The `rerank` feature of `frankensearch-fusion` adds pipeline support.
+The `frankensearch` facade's `rerank` feature enables both that pipeline
+and this crate's `native` backend.
 
 ## License
 
-MIT
+MIT License with OpenAI/Anthropic Rider. See the repository's `LICENSE` file.

@@ -10,20 +10,26 @@ The crate is split into a library (`src/lib.rs`) for reusable runtime, configura
 
 ## Build Profiles
 
-The default feature set is loader-capable: ordinary builds compile Model2Vec
-and FastEmbed, while crates.io packaging remains independent of the large
-Potion and MiniLM artifact bytes. Provision the registered models after a
-plain build—no feature flags are needed:
+The default build includes Model2Vec and FastEmbed loaders. The signed
+x86-64 Linux GNU archive for v1.13.1 uses this profile and reports
+`embedded_models=false` in its signed metadata. Install the model files
+separately. The lite executable can run the keyword example below.
+
+To build from the workspace, use the pinned nightly toolchain and run
 
 ```bash
-cargo build -p frankensearch-fsfs
+cargo build --locked -p frankensearch-fsfs --bin fsfs
+```
+
+Use the resulting `target/debug/fsfs` in place of `fsfs` below, or use the
+installed executable. These commands provision both models with network
+access, then test the loaders offline.
+
+```bash
 fsfs download-models potion-multilingual-128m
 fsfs download-models all-minilm-l6-v2
-fsfs download-models potion-multilingual-128m --verify
-fsfs download-models all-minilm-l6-v2 --verify
+fsfs download-models potion-multilingual-128m --verify-loader --offline
 fsfs download-models all-minilm-l6-v2 --verify-loader --offline
-fsfs status --format json
-fsfs doctor --format json
 ```
 
 Bare `fsfs download-models` selects the configured, enabled fast and quality
@@ -67,13 +73,13 @@ packaged ONNX Runtime cannot load. The installer provisions Potion and native
 English F32 MiniLM and checks both loaders before publishing the binary.
 Rebuild any existing ONNX quality index with the native producer.
 
-Full release binaries explicitly select `embedded-models`. From the workspace
-root, provision and verify the exact, pinned source files before building that
-profile:
+For a separate executable with bundled model bytes, run these commands in
+the source workspace. The first command downloads and verifies the pinned
+artifacts. The Cargo command requires them on the build host.
 
 ```bash
 scripts/rch-ensure-deps.sh --models-only
-cargo build -p frankensearch-fsfs --no-default-features --features embedded-models
+cargo build --locked -p frankensearch-fsfs --bin fsfs --no-default-features --features embedded-models
 ```
 
 Use `scripts/rch-ensure-deps.sh --all-workers --models-only` to prepare every
@@ -87,7 +93,7 @@ Cargo's build script performs no network access.
 
 - `CliCommand` / `CliInput` - parsed CLI commands and input
 - `FsfsConfig` - layered configuration (CLI flags, project file, user file, defaults)
-- `OutputFormat` - output format selection (JSON, TOON, TUI, plain)
+- `OutputFormat` - table, JSON, JSONL, TOON or CSV
 - `OutputEnvelope` - structured output envelope for machine-readable output
 - `Verbosity` - logging verbosity levels
 
@@ -131,26 +137,47 @@ Cargo's build script performs no network access.
 - `ReproManifest` / `ReproInstance` - reproducibility artifacts for debugging
 - `RedactionPolicy` - privacy-preserving output redaction
 
-## Usage
+## Search a known note
+
+This executable Bash example runs offline with either Linux v1.13.1 profile.
+It creates a fresh directory and limits the keyword-only setting to a
+subshell. The first hit in `data.hits` should have `path` equal to `retry.md`.
 
 ```bash
-# Search the current directory
-fsfs "memory management"
-
-# Search with JSON output
-fsfs --format json "ownership borrowing"
-
-# Index and search a specific directory
-fsfs --path /path/to/project "error handling"
-
-# Show configuration
-fsfs config show
-
-# Launch interactive TUI
-fsfs --tui
+demo=$(mktemp -d) || exit 1
+cd "$demo" || exit 1
+mkdir docs
+printf '%s\n' 'Retry a dropped network connection with exponential backoff.' > docs/retry.md
+(
+  export FRANKENSEARCH_PRESSURE_DEGRADATION_OVERRIDE=force_lexical_only
+  fsfs index docs --index-dir keyword --offline --format json
+  fsfs search "network connection" --no-daemon --index-dir keyword --offline --format json
+  fsfs status --index-dir keyword --offline --format json
+)
 ```
 
+For a hybrid search, stay in the demo directory and use the full executable
+with both verified models. Keep this index separate from the keyword index.
+
+```bash
+fsfs index docs --index-dir hybrid --offline --format json
+fsfs search "network connection" --no-daemon --index-dir hybrid --offline --format json
+fsfs status --index-dir hybrid --offline --format json
+fsfs config show
+fsfs tui --index-dir hybrid --offline
+```
+
+In an interactive terminal the last command opens the dashboard. With
+redirected input or output it can print status instead. Expect an offline
+semantic index build to fail if the required cache is missing. Check
+`FRANKENSEARCH_MODEL_DIR` and the loader probes above.
+
 ## Inspecting and maintaining native authority generations
+
+The native authority commands and data below are illustrative templates for
+the source workspace. Flags vary by release. Substitute the paths, IDs,
+checkpoints and digests from a trusted selection. Commands that delete,
+rebuild, repair or roll back can publish a new generation.
 
 An explicit trusted native selection receipt selects its physical root and
 immutable generation. Search, status, doctor, fetch, export, append-batch, and
@@ -574,7 +601,8 @@ These capabilities are source changes and do not update existing release binarie
 
 Complete-generation indexes can reuse verified indexing work across executable
 upgrades when the indexing contract, relevant configuration, source identity,
-and producer model fingerprints still match. Enable this policy explicitly:
+and producer model fingerprints still match. The following source-build
+templates illustrate an explicit opt-in.
 
 ```bash
 fsfs index /path/to/project --upgrade-reuse compatible-contract
@@ -602,14 +630,15 @@ to require an identical executable again.
 
 ## Retained-generation recovery (unreleased source)
 
-`fsfs-recover` exposes the existing retained recovery APIs without normal root
-discovery or startup update checks. Build it from this checkout; these source
-changes do not update release archives or the installer:
+`fsfs-recover` exposes retained recovery without normal root discovery or
+startup update checks. Build it from the source workspace with
 
 ```bash
-cargo build -p frankensearch-fsfs --bin fsfs-recover
+cargo build --locked -p frankensearch-fsfs --bin fsfs-recover
 ```
 
+The following illustrative commands use `fsfs-recover` for the executable
+in `target/debug`. Supply paths and variables for your store.
 Use the exact `generation_id` and `manifest_sha256` saved from a trusted complete
 publication receipt. Never compute a replacement digest merely to admit damaged
 files. Explicit store selection is mandatory; legacy mutable indexes and the
@@ -659,7 +688,8 @@ Queries are bounded to 64 KiB, preview results to 100 per phase, and encoded
 responses to 16 MiB. Duplicate or unsupported flags are rejected. The normal
 `cargo run -p frankensearch-fsfs` entry remains `fsfs`.
 
-Focused validation commands (not a claim that they have been executed):
+Run these tests from the source workspace. The last command is a template
+that requires your model directory.
 
 ```bash
 cargo test -p frankensearch-fsfs --bin fsfs-recover
@@ -680,7 +710,7 @@ it does not substitute hash or mocked inference when those are missing.
 frankensearch-core
   ^     ^     ^     ^     ^
   |     |     |     |     |
-embed index lexical storage tui
+embed index  quill  storage tui
   \     |     /     /     /
    \    |    /     /     /
     frankensearch-fsfs (binary)
@@ -690,4 +720,4 @@ This is a leaf crate (no other crate depends on it). It pulls together most of t
 
 ## License
 
-MIT
+See the [MIT license with the OpenAI/Anthropic Rider](https://github.com/Dicklesworthstone/frankensearch/blob/main/LICENSE).

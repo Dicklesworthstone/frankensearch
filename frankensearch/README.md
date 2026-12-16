@@ -1,13 +1,13 @@
 # frankensearch
 
-Two-tier hybrid search for Rust: sub-millisecond initial results, quality-refined rankings in ~150ms.
+Two-tier hybrid search for Rust. Display the first ranking while the quality model refines it.
 
 ## Overview
 
 `frankensearch` is the main library crate that re-exports and unifies all workspace sub-crates into a single, ergonomic API. It combines lexical (native Quill or the explicit Tantivy oracle) and semantic (vector cosine similarity) search via Reciprocal Rank Fusion (RRF), with a two-tier progressive embedding model that delivers results in two phases:
 
-1. **Phase 1 (Initial):** Fast embedder (potion-128M, 256d, ~0.57ms) produces results immediately via brute-force vector search + optional BM25 fusion.
-2. **Phase 2 (Refined):** Quality embedder (MiniLM-L6-v2, 384d, ~128ms) re-scores the top candidates for higher relevance.
+1. The **Initial** phase combines the fast model's vector ranking with an optional BM25 ranking.
+2. The **Refined** phase uses the quality model to rescore candidates when a matching tier is available. The caller can retain the first page if it receives `RefinementFailed`.
 
 Consumers receive results progressively via `SearchPhase` callbacks, so UIs can display fast results while quality refinement runs in the background.
 
@@ -41,14 +41,16 @@ Consumers receive results progressively via `SearchPhase` callbacks, so UIs can 
 
 | Feature | Description |
 |---------|-------------|
-| `hash` (default) | FNV-1a hash embedder, zero dependencies |
+| `hash` (default) | FNV-1a control embedder for tests, without learned semantics |
 | `model2vec` | potion-128M static embedder (fast tier) |
 | `fastembed` | MiniLM-L6-v2 ONNX embedder (quality tier) |
 | `lexical` | Native Quill lexical engine via `quill` |
 | `quill` | Native Quill lexical engine and `IndexBuilder` integration |
 | `lexical-tantivy` | Explicit Tantivy facade/oracle and comparator lane |
 | `cass-compat` | Interoperate with the external CASS tool's Tantivy index |
-| `rerank` | FlashRank cross-encoder reranking |
+| `rerank`, `native` | Equivalent native cross-encoder reranking features |
+| `fastembed-reranker` | Adds an ONNX reranker alongside native reranking |
+| `api` | API embedding adapters |
 | `ann` | HNSW approximate nearest-neighbor index |
 | `download` | Model auto-download from HuggingFace |
 | `storage` | FrankenSQLite document metadata + embedding queue |
@@ -57,9 +59,10 @@ Consumers receive results progressively via `SearchPhase` callbacks, so UIs can 
 | `graph` | Graph-boosted ranking using document relationships |
 | `semantic` | `hash` + `model2vec` + `fastembed` |
 | `hybrid` | `semantic` + `lexical` |
+| `hybrid-native` | `model2vec` + `quill` + `native` |
 | `persistent` | `hybrid` + `storage` |
 | `durable` | `persistent` + `durability` |
-| `full` | `durable` + `rerank` + `ann` + `download` + `graph` |
+| `full` | `durable` + `rerank` + `ann` + `download` + `graph` + `api` |
 | `full-fts5` | `full` + `fts5` |
 
 ### Recommended Combinations
@@ -69,77 +72,53 @@ Consumers receive results progressively via `SearchPhase` callbacks, so UIs can 
 - **Persistent hybrid search:** `persistent`
 - **Maximum durability:** `durable` or `full`
 
-## Usage
+## Run a standalone hybrid search
 
-```rust,no_run
-use std::path::Path;
-use std::sync::Arc;
-use frankensearch::prelude::*;
-use frankensearch::{EmbedderStack, IndexBuilder, TwoTierIndex};
+Use the [executable example](https://github.com/Dicklesworthstone/frankensearch/blob/55f4e0607f0e3e75c7365ce1c255aba909a0a7f4/frankensearch/examples/hybrid_search.rs)
+as `src/main.rs` in a Rust 2024 binary project. Use the project's nightly
+toolchain and these normal dependencies in `Cargo.toml`.
 
-asupersync::test_utils::run_test_with_cx(|cx| async move {
-    let stack = EmbedderStack::auto_detect_semantic_with(Some(Path::new("./models")))
-        .expect("production search needs a verified semantic embedder");
+```toml
+[dependencies]
+asupersync = { version = "=0.6.2", default-features = false, features = ["proc-macros"] }
+frankensearch = { version = "=0.8.0", features = ["hybrid"] }
+```
 
-    IndexBuilder::new("./my_index")
-        .with_embedder_stack(stack)
-        .add_document("doc-1", "Rust ownership and borrowing")
-        .add_document("doc-2", "Python garbage collection")
-        .build(&cx)
-        .await
-        .expect("build index");
+Install Potion multilingual 128M and the ONNX all-MiniLM-L6-v2 model with
+a loader-capable `fsfs`. Set `FRANKENSEARCH_MODEL_DIR` for a custom cache.
+With both models installed, run these commands in the application directory.
+Use a fresh path for the first run. The second run reopens the same index.
 
-    let stack = EmbedderStack::auto_detect_semantic_with(Some(Path::new("./models")))
-        .expect("search must use the same semantic family the index was built with");
-    let index = Arc::new(
-        TwoTierIndex::open(Path::new("./my_index"), TwoTierConfig::default()).unwrap(),
-    );
-    let mut searcher = TwoTierSearcher::new(index, stack.fast_arc(), TwoTierConfig::default());
-    if let Some(quality) = stack.quality_arc() {
-        searcher = searcher.with_quality_embedder(quality);
-    }
-    let (results, _metrics) = searcher
-        .search_collect(&cx, "memory management", 10)
-        .await
-        .expect("search");
+```bash
+cargo run -- ./demo-index
+cargo run -- ./demo-index
+```
 
-    for result in &results {
-        println!("{}: {:.4}", result.doc_id, result.score);
-    }
+The example checks a keyword query and a paraphrase. Look for BM25 and
+fast vector scores on both Initial lines and a quality score on each
+Refined line. A missing contribution fails the example.
 
-    #[cfg(feature = "quill")]
-    {
-        let lexical = frankensearch::QuillIndex::open(
-            &cx,
-            "./my_index/lexical",
-            frankensearch::QuillConfig::default(),
-        )
-        .await
-        .expect("open Quill lexical index");
-        let lexical_hits = lexical
-            .search_results(&cx, "ownership", 10)
-            .expect("search Quill lexical index");
-        assert!(!lexical_hits.is_empty());
-    }
-});
+This excerpt illustrates the important step after building the index.
+`open_hybrid` returns the vector and lexical readers separately. Attach
+both readers and the matching quality embedder to the same searcher.
+
+```rust,ignore
+let parts = open_hybrid(&cx, &dir, config.clone()).await?;
+let searcher = TwoTierSearcher::new(parts.vectors, fast, config)
+    .with_lexical(parts.lexical.ok_or("missing Quill index")?)
+    .with_quality_embedder(quality);
 ```
 
 ## Async Runtime
 
-frankensearch uses [asupersync](https://docs.rs/asupersync) exclusively -- not tokio. All async methods take `&Cx` (capability context) as their first parameter. The `Cx` is provided by the consumer's asupersync runtime; frankensearch never creates its own runtime.
+The application owns the [asupersync](https://docs.rs/asupersync) runtime.
+Pass its `&Cx` capability context into async indexing and search operations.
 
 ## Performance
 
-Measured on a single core (no GPU), 10K document corpus:
-
-| Operation | Embedder | Latency |
-|-----------|----------|---------|
-| Hash embed (256d) | FNV-1a | ~11 us |
-| Fast embed (256d) | potion-128M | ~0.57 ms |
-| Quality embed (384d) | MiniLM-L6-v2 | ~128 ms |
-| Vector search (10K, top-10) | brute-force | ~2 ms |
-| RRF fusion (500+500) | - | ~1 ms |
-| Full pipeline (hash, 10K) | hash only | ~3 ms |
+See the [measurement ledger](https://github.com/Dicklesworthstone/frankensearch/blob/main/docs/PERF_LEDGER.md)
+for the workload, hardware and scope of each result. Embedding latency
+measures only one stage of a request.
 
 ## Dependency Graph Position
 
@@ -150,8 +129,8 @@ frankensearch-core       (always)
 frankensearch-embed      (always)
 frankensearch-index      (always)
 frankensearch-fusion     (always)
-frankensearch-lexical    (feature: lexical)
-frankensearch-quill      (feature: quill)
+frankensearch-lexical    (feature: lexical-tantivy)
+frankensearch-quill      (feature: quill or lexical)
 frankensearch-rerank     (feature: rerank)
 frankensearch-storage    (feature: storage)
 frankensearch-durability (feature: durability)
@@ -159,4 +138,4 @@ frankensearch-durability (feature: durability)
 
 ## License
 
-MIT
+See the [MIT license with the OpenAI/Anthropic Rider](https://github.com/Dicklesworthstone/frankensearch/blob/main/LICENSE).
