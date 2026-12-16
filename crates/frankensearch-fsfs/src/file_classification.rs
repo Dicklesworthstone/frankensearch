@@ -588,9 +588,10 @@ impl FileClassificationContractDefinition {
             };
         }
 
-        // Private keys are a sensitive class: the scope-privacy contract
-        // forbids persisting, emitting or displaying their content.
-        if contains_private_key_armor(capped_probe) {
+        // The sniff budget bounds type and encoding estimates. Ingestion
+        // supplies the whole source, including any key armor that starts
+        // after the sniff window or straddles its boundary.
+        if contains_private_key_armor(input.probe) {
             return FileClassificationDecision {
                 kind: FILE_CLASSIFICATION_DECISION_KIND.to_string(),
                 v: FILE_CLASSIFICATION_SCHEMA_VERSION,
@@ -1262,7 +1263,8 @@ fn contains_private_key_armor(probe: &[u8]) -> bool {
         }
         // PEM `Proc-Type:`/`DEK-Info:` and PGP `Version:`/`Comment:` headers
         // and a blank separator may precede the body.
-        for body in lines.by_ref().take(4) {
+        // Look ahead without consuming a second header after a placeholder.
+        for body in lines.clone().take(4) {
             let body = body.trim_ascii();
             if body.is_empty() || body.contains(&b':') {
                 continue;
@@ -1469,6 +1471,27 @@ mod tests {
             let decision = contract.classify_bytes("/workspace/src/pem.rs", text.as_bytes());
             assert_eq!(decision.ingest_action, IngestAction::Index, "{text}");
         }
+    }
+
+    #[test]
+    fn private_key_scan_is_independent_of_the_type_probe_boundary() {
+        let contract = FileClassificationContractDefinition::default();
+        let limit = usize::try_from(contract.sniff_heuristics.max_probe_bytes).unwrap();
+        let armor = format!("-----BEGIN PRIVATE KEY-----\n{}\n", "A".repeat(64));
+        for offset in [limit - 40, limit - 12, limit, limit + 1_024] {
+            let text = format!("{}\n{armor}", "x".repeat(offset - 1));
+            let decision = contract.classify_bytes("notes.md", text.as_bytes());
+            assert_eq!(decision.reason_code, FSFS_SENSITIVE_PRIVATE_KEY, "{offset}");
+            assert_eq!(decision.ingest_action, IngestAction::Skip);
+            assert_eq!(
+                decision.probe_bytes,
+                u64::from(contract.sniff_heuristics.max_probe_bytes)
+            );
+            assert!(decision.satisfies_contract());
+        }
+        let repeated = format!("-----BEGIN PRIVATE KEY-----\n{armor}");
+        let decision = contract.classify_bytes("notes.md", repeated.as_bytes());
+        assert_eq!(decision.reason_code, FSFS_SENSITIVE_PRIVATE_KEY);
     }
 
     #[test]

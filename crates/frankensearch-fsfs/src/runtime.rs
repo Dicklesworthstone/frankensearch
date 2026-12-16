@@ -28887,6 +28887,17 @@ impl FsfsRuntime {
         let mut control = IndexRunControl::new(&self.config)?;
         let mut scan = CorpusPrivacyScan::new();
         let max_bytes = self.config.discovery.max_file_size_bytes();
+        // The walk caches ignore rules. A source descriptor check alone
+        // cannot tell us that a new rule removed it from the corpus.
+        let mut inspected = HashMap::new();
+        let observation = |candidate: &IndexCandidate| {
+            (
+                candidate.byte_len,
+                candidate.modified_ms,
+                candidate.ingestion_class,
+                candidate.observed_stamp.clone(),
+            )
+        };
         let stats = discovery
             .discover_index_candidates(
                 cx,
@@ -28894,10 +28905,37 @@ impl FsfsRuntime {
                 &target,
                 &index,
                 IndexSourcePolicy::RequireReadable,
-                |candidate| inspect_privacy_candidate(cx, &candidate, max_bytes, &mut scan),
+                |candidate| {
+                    inspect_privacy_candidate(cx, &candidate, max_bytes, &mut scan)?;
+                    let observed = observation(&candidate);
+                    inspected.insert(candidate.file_path, observed);
+                    Ok(())
+                },
+            )
+            .await?;
+        // Rebuild the matcher and check exact membership irrespective of
+        // directory enumeration order. Do not open document contents again.
+        let confirmed = discovery
+            .discover_index_candidates(
+                cx,
+                &mut control,
+                &target,
+                &index,
+                IndexSourcePolicy::RequireReadable,
+                |candidate| {
+                    if inspected.remove(&candidate.file_path) != Some(observation(&candidate)) {
+                        return Err(index_source_changed(&candidate));
+                    }
+                    Ok(())
+                },
             )
             .await?;
         source.check()?;
+        if !inspected.is_empty() || stats != confirmed {
+            return Err(
+                std::io::Error::other("corpus membership changed during privacy scan").into(),
+            );
+        }
         scan.record(
             CorpusPreflightDecision::Skip,
             "privacy.discovery.excluded".into(),
@@ -36219,6 +36257,9 @@ fn inspect_privacy_candidate(
             && classification.detected_type == crate::file_classification::DetectedType::Binary
         {
             scan.signal(Signal::OversizedBinary)?;
+        } else if classification.reason_code == crate::file_classification::FSFS_SENSITIVE_PRIVATE_KEY
+        {
+            scan.signal(Signal::PrivateKey)?;
         } else if !file_classification_allows_index(&classification) {
             scan.record(Decision::Skip, "privacy.classification.rejected".into(), 1)?;
         } else if let Ok(text) = std::str::from_utf8(&bytes) {

@@ -17,6 +17,11 @@ when the configuration normally starts a watcher. It does not open the store,
 download models, write an index or persist decisions. Use the same source,
 configuration, `--exclude` and `--index-dir` when indexing.
 
+Before returning counts, preflight repeats discovery with fresh ignore rules
+and compares file membership and metadata. It reads document contents at most
+once. Retry if the corpus changes during the scan. Each walk observes a live
+tree, so changes after verification can still affect a later index build.
+
 The JSON envelope contains `data.kind = "fsfs_corpus_privacy_scan"`.
 Compare `data` across runs. The envelope timestamp changes. The summary
 counts files, and `decisions` groups them by reason with one decision and
@@ -39,6 +44,13 @@ These recommendations are advisory. A later indexing command does not
 apply them automatically. Add explicit exclusions for files you want to keep
 out of the index. Detection is heuristic and can miss sensitive data or flag
 benign examples. Preflight does not authorize exceptions.
+
+For ordinary text files, ingestion checks the supplied bytes for private-key
+armor even beyond the 8 KiB file-type probe. It skips recognized key material.
+Preflight also flags a header alone, which can appear in parser examples
+that ingestion accepts. Both cases use `privacy.secret.private_key`.
+Previously published generations are unchanged. If an older build may have
+indexed key material, exclude it and build a fresh store before searching.
 
 ## Required Signals
 

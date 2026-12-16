@@ -375,6 +375,31 @@ fn privacy_preflight_reports_only_aggregate_decisions_and_never_initializes_stor
 }
 
 #[test]
+fn privacy_preflight_and_ingestion_recognize_key_material_beyond_the_probe() {
+    let fixture = Fixture::new();
+    for (name, offset) in [("boundary.md", 8180), ("later.md", 9500)] {
+        let text = format!(
+            "{}\n-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            "x".repeat(offset - 1),
+            "A".repeat(64)
+        );
+        fs::write(fixture.source.join(name), text).unwrap();
+    }
+    let mut scan = fixture.lexical_discovery_command("index");
+    let report = json_output(&execute(scan.arg("--privacy-preflight")), true);
+    let decisions = &report["data"]["decisions"];
+    assert_eq!(decisions["privacy.secret.private_key"]["count"], 2);
+    assert_eq!(decisions["privacy.no_signal"]["count"], 1);
+    assert!(!fixture.store.exists());
+    let mut index = fixture.lexical_discovery_command("index");
+    let indexed = json_output(&execute(&mut index), true);
+    assert_eq!(indexed["data"]["indexed_files"], 1);
+    let mut search = fixture.lexical_discovery_command("search");
+    let found = json_output(&execute(search.arg("--no-daemon")), true);
+    assert_eq!(found["data"]["hits"][0]["path"], "alpha.md");
+}
+
+#[test]
 fn privacy_preflight_leaves_existing_generation_and_alias_untouched() {
     let mut fixture = Fixture::new();
     let mut index = fixture.lexical_discovery_command("index");
