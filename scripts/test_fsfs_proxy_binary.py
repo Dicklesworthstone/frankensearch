@@ -293,6 +293,15 @@ class PeerTests(unittest.TestCase):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_version_identifies_one_release(self):
+        for value in (b"fsfs 1.13.1\n", b"fsfs 1.13.1 (frankensearch 1.13.1)\r\n"):
+            self.assertEqual(check.parse_version(value, "v1.13.1"), "1.13.1")
+        for value in (b"fsfs 1.13.0", b"fsfs 1.13.1 (frankensearch 1.13.0)",
+                      b"fsfs 1.13.1 (frankensearch bogus)", b"fsfs 1.13.1\n\n",
+                      b"fsfs 1.13.1\nfsfs 1.13.0", b"other-fsfs 1.13.1"):
+            with self.subTest(value=value), self.assertRaises(check.ProbeError):
+                check.parse_version(value, "1.13.1")
+
     def test_application_failure_requires_a_normal_typed_exit(self):
         raw = json.dumps({"ok": False, "error": {"code": "model_load_failed", "exit_code": 78}}).encode()
         good = {"returncode": 78, "stopped_by_helper": None}

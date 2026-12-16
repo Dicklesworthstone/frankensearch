@@ -524,6 +524,20 @@ def verify_model_files(directory, files=None):
     return result
 
 
+def parse_version(stdout, expected_version):
+    # Older releases repeated the CLI version in a parenthesis. Match the
+    # self-update verifier and reject conflicting identities or extra lines.
+    match = re.fullmatch(
+        rb"fsfs ([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)(?: \(frankensearch \1\))?(?:\r?\n)?",
+        stdout,
+    )
+    require(match is not None, "version", "supplied executable did not identify itself as fsfs")
+    reported = match[1].decode()
+    require(expected_version is None or reported == expected_version.removeprefix("v"),
+            "version", "reported fsfs version differs from the requested version")
+    return reported
+
+
 class Qualification:
     def __init__(self, binary, work, deadline, provision_deadline):
         self.binary, self.work = binary, work
@@ -563,11 +577,7 @@ class Qualification:
         self.results.append({"case": "version", **result})
         require(result["stopped_by_helper"] is None and result["returncode"] == 0,
                 "version", "supplied fsfs failed its bounded version command")
-        match = re.fullmatch(rb"fsfs ([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?) \(frankensearch [^\r\n]+\)\s*", raw["stdout"])
-        require(match is not None, "version", "supplied executable did not identify itself as fsfs")
-        reported_version = match[1].decode()
-        require(expected_version is None or reported_version == expected_version.removeprefix("v"),
-                "version", "reported fsfs version differs from the requested version")
+        reported_version = parse_version(raw["stdout"], expected_version)
         result, raw = self.invoke("list", directory, env, self.arguments(directory, "--list", "--offline"))
         self.results.append({"case": "registered-model-cold-cache", **result})
         require(result["stopped_by_helper"] is None and result["returncode"] == 0,

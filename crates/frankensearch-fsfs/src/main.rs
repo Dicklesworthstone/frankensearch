@@ -240,12 +240,8 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
     // Version is handled immediately, before config loading.
     if cli_input.command == CliCommand::Version {
         let mut stdout = std::io::stdout().lock();
-        writeln!(
-            stdout,
-            "fsfs {} (frankensearch {})",
-            env!("CARGO_PKG_VERSION"),
-            env!("CARGO_PKG_VERSION"),
-        )?;
+        // The CLI and library have independent release versions.
+        writeln!(stdout, "fsfs {}", env!("CARGO_PKG_VERSION"))?;
         return stdout.flush().map_err(SearchError::Io);
     }
 

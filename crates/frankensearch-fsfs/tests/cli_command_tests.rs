@@ -1551,15 +1551,12 @@ fn explain_invalid_result_id_reports_available_ids() {
 fn version_prints_version_string() {
     let temp = tempfile::tempdir().expect("create temp dir");
     let ctx = TestContext::new(temp.path());
-    let output = ctx.run(temp.path(), &["version"]);
-    assert_success("version", &output);
-
-    let text = stdout_str(&output);
-    // Version output should mention "fsfs" or contain a semver-like pattern
-    assert!(
-        text.contains("fsfs") || text.contains('.'),
-        "version output should identify the tool: {text}"
-    );
+    let expected = format!("fsfs {}\n", env!("CARGO_PKG_VERSION"));
+    for spelling in ["version", "ver", "--version", "-V"] {
+        let output = ctx.run(temp.path(), &[spelling]);
+        assert_success(spelling, &output);
+        assert_eq!(stdout_str(&output), expected, "{spelling}");
+    }
 }
 
 #[test]

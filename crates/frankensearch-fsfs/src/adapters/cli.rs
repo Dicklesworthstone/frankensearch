@@ -150,7 +150,7 @@ pub enum CliCommand {
     Help,
     /// Launch the deluxe TUI interface.
     Tui,
-    /// Show version and build info.
+    /// Show the fsfs package version.
     Version,
     /// Run long-lived query server mode over stdin/stdout.
     Serve,
@@ -2336,6 +2336,9 @@ fn normalize_stream_settings(input: &mut CliInput) -> SearchResult<()> {
 
 fn extract_command(tokens: &[String]) -> SearchResult<(CliCommand, usize, CommandSource)> {
     if let Some(token) = tokens.first() {
+        if matches!(token.as_str(), "--version" | "-V") {
+            return Ok((CliCommand::Version, 1, CommandSource::Explicit));
+        }
         if is_help_flag(token) {
             return Ok((CliCommand::Help, 1, CommandSource::Explicit));
         }
@@ -5715,6 +5718,20 @@ mod tests {
             parse_cli_args(["ver"]).unwrap().command,
             CliCommand::Version
         );
+    }
+
+    #[test]
+    fn version_flags_select_the_command_only_in_command_position() {
+        for flag in ["--version", "-V"] {
+            let input = parse_cli_args([flag]).unwrap();
+            assert_eq!(input.command, CliCommand::Version);
+            assert_eq!(input.command_source, CommandSource::Explicit);
+            let query = parse_cli_args(["search", flag]).unwrap();
+            assert_eq!(query.command, CliCommand::Search);
+            assert_eq!(query.query.as_deref(), Some(flag));
+        }
+        assert!(parse_cli_args(["--version=bogus"]).is_err());
+        assert!(parse_cli_args(["-v"]).unwrap().verbose);
     }
 
     #[test]

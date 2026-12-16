@@ -31342,7 +31342,7 @@ Commands:
   completions <shell>       Generate shell completions
   uninstall [--yes] [--dry-run] [--purge]  Remove local fsfs artifacts
   help                      Show this help
-  version                   Show version
+  version                   Show the fsfs version (aliases: ver, --version, -V)
 
 Index Management:
   append-batch [--file <path>]             Append or update documents (aliases: append, ab)
