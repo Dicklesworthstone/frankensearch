@@ -281,6 +281,8 @@ pub struct CliInput {
     pub target_path: Option<PathBuf>,
     /// Optional explicit index directory override for index/status commands.
     pub index_dir: Option<PathBuf>,
+    /// Measure the current complete generation and configured model cache.
+    pub footprint: bool,
     /// Select the most recent distinct predecessor from this store's activation history.
     pub previous_generation: bool,
     /// Explicit retained generation from a trusted complete-store publication receipt.
@@ -854,6 +856,26 @@ impl CliInput {
                 field: "cli.authority_repair".into(),
                 value: primary.unwrap_or_default().into(),
                 reason: reason.into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_footprint(&self) -> SearchResult<()> {
+        if self.footprint
+            && (self.command != CliCommand::Status
+                || self.authority_selection_requested()
+                || self.retained_selection_requested()
+                || self
+                    .index_dir
+                    .as_deref()
+                    .is_none_or(|p| p.as_os_str().is_empty()))
+        {
+            return Err(SearchError::InvalidConfig {
+                field: "cli.status.footprint".into(),
+                value: "--footprint".into(),
+                reason: "use status --footprint --index-dir STORE for the current generation"
+                    .into(),
             });
         }
         Ok(())
@@ -1839,6 +1861,16 @@ where
                 input.overrides.config_path = Some(PathBuf::from(value));
                 idx += 2;
             }
+            "--footprint" => {
+                if std::mem::replace(&mut input.footprint, true) {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.status.footprint".into(),
+                        value: "--footprint".into(),
+                        reason: "supply --footprint only once".into(),
+                    });
+                }
+                idx += 1;
+            }
             "--index-dir" => {
                 let value = expect_value(&tokens, idx, "--index-dir")?;
                 input.index_dir = Some(PathBuf::from(value));
@@ -2220,6 +2252,7 @@ fn apply_daemon_settings(input: &mut CliInput, daemon_preference: Option<bool>) 
 }
 
 fn validate_required_args(input: &CliInput) -> SearchResult<()> {
+    input.validate_footprint()?;
     input.validate_privacy_preflight()?;
     input.validate_authority_selection()?;
     input.validate_quality_only()?;
@@ -2398,6 +2431,9 @@ fn expect_value<'a>(tokens: &'a [String], idx: usize, flag: &str) -> SearchResul
     tokens
         .get(idx + 1)
         .map(String::as_str)
+        // A missing option value must never consume a read-only request.
+        // Fetch and export accept arbitrary flag-shaped document IDs.
+        .filter(|value| *value != "--footprint" || matches!(flag, "--doc-id" | "--after-id"))
         .ok_or_else(|| SearchError::InvalidConfig {
             field: "cli.flag".into(),
             value: flag.into(),
@@ -2480,6 +2516,7 @@ fn split_long_flag_values(tokens: Vec<String>) -> Vec<String> {
                 flag,
                 "--acquire-models"
                     | "--privacy-preflight"
+                    | "--footprint"
                     | "--previous"
                     | "--authority-replace-source"
                     | "--authority-mutations"
@@ -2545,6 +2582,7 @@ fn is_known_cli_flag(token: &str) -> bool {
     // Keep malformed consent flags in the flag parser. Otherwise an initial
     // `--acquire-models=false` could become a query plus a bare authorization.
     token.starts_with("--acquire-models=")
+        || token.starts_with("--footprint=")
         || token.starts_with("--previous=")
         || token.starts_with("--authority-replace-source=")
         || token.starts_with("--authority-mutations=")
@@ -2588,6 +2626,7 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--force"
                 | "--full"
                 | "--privacy-preflight"
+                | "--footprint"
                 | "--complete-quality"
                 | "--complete-fast"
                 | "--authority-check-models"
@@ -5988,6 +6027,25 @@ mod tests {
     fn parse_watch_mode_override_flags() {
         let input = parse_cli_args(["status", "--no-watch-mode"]).unwrap();
         assert_eq!(input.overrides.allow_background_indexing, Some(false));
+    }
+
+    #[test]
+    fn footprint_requires_current_complete_store_status() {
+        let args = ["status", "--index-dir", "store", "--footprint"];
+        assert!(parse_cli_args(args).unwrap().footprint);
+        assert!(parse_cli_args(["status", "--footprint"]).is_err());
+        assert!(parse_cli_args(["status", "--index-dir", "--footprint"]).is_err());
+        assert!(parse_cli_args(["index", "--config", "--footprint"]).is_err());
+        assert!(parse_cli_args(["index", "--roots", "--footprint"]).is_err());
+        assert!(parse_cli_args(["index", "--exclude", "--footprint"]).is_err());
+        assert!(parse_cli_args(["search", "--footprint"]).is_err());
+        assert!(parse_cli_args(["search", "--footprint=false"]).is_err());
+        let literal = parse_cli_args(["search", "--", "--footprint"]).unwrap();
+        assert_eq!(literal.query.as_deref(), Some("--footprint"));
+        assert!(parse_cli_args(["index", "--index-dir", "store", "--footprint"]).is_err());
+        for flag in ["--footprint", "--previous", "--authority-receipt=head"] {
+            assert!(parse_cli_args(args.into_iter().chain([flag])).is_err());
+        }
     }
 
     #[test]

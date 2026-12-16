@@ -291,6 +291,73 @@ fn json_output(output: &Output, success: bool) -> Value {
 }
 
 #[test]
+fn status_footprint_measures_one_bundle_and_shared_cache_without_writes() {
+    let fixture = Fixture::new();
+    let cache = fixture.directory.path().join("cache-for-advisor");
+    let status = || {
+        let mut command = fixture.lexical_discovery_command("status");
+        execute(
+            command
+                .arg("--footprint")
+                .env("FRANKENSEARCH_MODEL_DIR", &cache),
+        )
+    };
+    assert!(!status().status.success());
+    assert!(!fixture.store.exists());
+    json_output(
+        &execute(&mut fixture.lexical_discovery_command("index")),
+        true,
+    );
+    let before = generation_files(&fixture.store);
+    assert!(!status().status.success());
+    assert!(!cache.exists());
+    fs::create_dir(&cache).unwrap();
+
+    let first = json_output(&status(), true);
+    let data = &first["data"];
+    let selected = fixture
+        .store
+        .join("generations")
+        .join(data["generation"].as_str().unwrap());
+    let bundle = generation_files(&selected);
+    let expected: usize = bundle.values().map(Vec::len).sum();
+    let report = &data["report"];
+    assert_eq!(report["total_bytes"], expected);
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(report["automatic_deletion_allowed"], false);
+    assert_eq!(report["measurements"][0]["bytes"], 0);
+    assert!(report["measurements"][1]["bytes"].as_u64().unwrap() > 0);
+    assert!(report["measurements"][2]["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(report["measurements"][3]["bytes"], 0);
+    assert!(report["measurements"][4]["bytes"].as_u64().unwrap() > 0);
+
+    let mut csv = fixture.lexical_discovery_command("status");
+    let output = execute(
+        csv.arg("--footprint")
+            .args(["--format", "csv"])
+            .env("FRANKENSEARCH_MODEL_DIR", &cache),
+    );
+    assert!(output.status.success());
+    let rows = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(rows.lines().count(), 2);
+    assert!(rows.starts_with("data_json\n"));
+    assert!(rows.contains(data["generation"].as_str().unwrap()));
+
+    fs::write(cache.join("model"), b"seven!!").unwrap();
+    fs::hard_link(cache.join("model"), cache.join("shared")).unwrap();
+    let second = json_output(&status(), true);
+    let grown = &second["data"]["report"];
+    assert_eq!(grown["total_bytes"], expected + 7);
+    assert_eq!(grown["measurements"][3]["bytes"], 7);
+    for i in [0, 1, 2, 4] {
+        assert_eq!(grown["measurements"][i], report["measurements"][i]);
+    }
+    std::os::unix::fs::symlink(&fixture.source, cache.join("escape")).unwrap();
+    assert!(!status().status.success());
+    assert_eq!(generation_files(&fixture.store), before);
+}
+
+#[test]
 fn privacy_preflight_reports_only_aggregate_decisions_and_never_initializes_storage() {
     let fixture = Fixture::new();
     let empty = fixture.source.join("empty");

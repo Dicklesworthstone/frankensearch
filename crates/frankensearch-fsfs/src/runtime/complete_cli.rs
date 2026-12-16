@@ -173,6 +173,7 @@ impl FsfsRuntime {
         initialize_store: bool,
     ) -> SearchResult<()> {
         // Discovery must precede even the first generation-store probe.
+        self.cli_input.validate_footprint()?;
         if self.cli_input.privacy_preflight {
             return Box::pin(self.run_privacy_preflight(cx, shutdown)).await;
         }
@@ -242,6 +243,9 @@ impl FsfsRuntime {
             ));
         }
         let _cancellation_scope = shutdown.map(|shutdown| shutdown.cancellation_scope(cx));
+        if self.cli_input.footprint {
+            return self.run_footprint_command(cx, &root);
+        }
         if !dashboard
             && matches!(
                 self.cli_input.command,
@@ -330,6 +334,63 @@ impl FsfsRuntime {
                 "this command cannot mutate a complete-generation store in place; use a one-shot index rebuild, complete-generation watch, append-batch, delete, compact, flush, search, explain, tui, serve, daemon, status, or doctor",
             )),
         }
+    }
+
+    pub(super) fn run_footprint_command(&self, cx: &Cx, root: &Path) -> SearchResult<()> {
+        let store = CompleteGenerationStore::open_with_profile(
+            cx,
+            root,
+            GenerationRootSecurityProfileV1::ReadOnlyUnanchored,
+        )?;
+        let generation = store.active(cx)?.ok_or_else(|| {
+            complete_cli_error("footprint", "no complete generation has been selected")
+        })?;
+        let cache = self.resolve_download_model_root()?;
+        let report = measure_footprint(cx, &store, &generation, &cache)?;
+        let mut stdout = std::io::stdout().lock();
+        if self.cli_input.format == OutputFormat::Table {
+            writeln!(stdout, "Selected generation {}", generation.id())?;
+            writeln!(
+                stdout,
+                "Domain              Bytes  Suggested action (dry run)"
+            )?;
+            for r in &report.recommendations {
+                writeln!(
+                    stdout,
+                    "{:<16} {:>9}  {:?}",
+                    r.domain.as_str(),
+                    r.measured_bytes,
+                    r.action
+                )?;
+            }
+            writeln!(
+                stdout,
+                "Total including shared model cache: {} bytes",
+                report.total_bytes
+            )?;
+        } else {
+            let payload = serde_json::json!({
+                "generation": generation.id(),
+                "manifest_sha256": generation.manifest_sha256(),
+                "accounting": if cfg!(unix) { "logical_bytes_per_inode" } else { "logical_bytes_per_path" },
+                "cache_scope": "configured_model_directory",
+                "report": report,
+            });
+            let envelope = OutputEnvelope::success(
+                payload,
+                meta_for_format("status", self.cli_input.format),
+                iso_timestamp_now(),
+            );
+            emit_envelope(&envelope, self.cli_input.format, &mut stdout)?;
+            if matches!(
+                self.cli_input.format,
+                OutputFormat::Json | OutputFormat::Toon
+            ) {
+                writeln!(stdout)?;
+            }
+        }
+        stdout.flush()?;
+        Ok(())
     }
 
     /// Admission failures precede the ordinary doctor/status collectors, so
@@ -1906,6 +1967,119 @@ fn graceful_stop(
     }
 }
 
+/// Only the selected bundle is charged. The shared cache is charged last so a
+/// hard link to a generation artifact cannot inflate its contribution.
+fn measure_footprint(
+    cx: &Cx,
+    store: &CompleteGenerationStore,
+    generation: &PublishedGeneration,
+    cache: &Path,
+) -> SearchResult<crate::IndexFootprintAdvisorReport> {
+    use crate::{IndexFootprintDomain as Domain, IndexFootprintDomainFootprint};
+
+    let root = fs::canonicalize(store.root())?;
+    let cache_root = fs::canonicalize(cache).map_err(|error| {
+        complete_cli_error(
+            "footprint",
+            &format!("cannot measure the configured model directory: {error}"),
+        )
+    })?;
+    if root.starts_with(&cache_root) || cache_root.starts_with(&root) {
+        return Err(complete_cli_error(
+            "footprint",
+            "model cache and store overlap",
+        ));
+    }
+    let inventory = generation.sealed_artifacts()?;
+    for required in [
+        FSFS_SENTINEL_FILE,
+        super::FSFS_LEXICAL_MANIFEST_FILE,
+        super::FSFS_VECTOR_MANIFEST_FILE,
+    ] {
+        if !inventory.contains_key(required) {
+            return Err(complete_cli_error(
+                "footprint",
+                "missing required index metadata",
+            ));
+        }
+    }
+    let mut files = crate::generation_store::FootprintFiles::default();
+    let mut artifact =
+        files.artifact(&generation.path().join(COMPLETE_GENERATION_MANIFEST), None)?;
+    let mut metadata = 0_u64;
+    let mut lexical = 0_u64;
+    let mut vector = 0_u64;
+    for (name, (size, _)) in inventory {
+        retained_search_checkpoint(cx)?;
+        let bytes = files.artifact(&generation.path().join(&name), Some(size))?;
+        let subtotal = match name.as_str() {
+            path if Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("fec"))
+                || path == "FSFS-REUSE.json" =>
+            {
+                &mut artifact
+            }
+            path if path.starts_with("lexical/") && path != super::FSFS_LEXICAL_MANIFEST_FILE => {
+                &mut lexical
+            }
+            path if path.starts_with("vector/") && path != super::FSFS_VECTOR_MANIFEST_FILE => {
+                &mut vector
+            }
+            _ => &mut metadata,
+        };
+        *subtotal = subtotal
+            .checked_add(bytes)
+            .ok_or_else(|| complete_cli_error("footprint", "domain byte count exceeds u64"))?;
+    }
+    let cache_bytes = files.model_cache(cx, cache)?;
+    let measurements = [
+        (Domain::VectorIndex, vector, "sealed vector files"),
+        (Domain::LexicalIndex, lexical, "sealed lexical files"),
+        (
+            Domain::Metadata,
+            metadata,
+            "catalog, sentinel and index manifests",
+        ),
+        (
+            Domain::ModelCache,
+            cache_bytes,
+            "shared configured model directory",
+        ),
+        (
+            Domain::Artifact,
+            artifact,
+            "bundle inventory, reuse and repair files",
+        ),
+    ]
+    .into_iter()
+    .map(|(domain, bytes, source)| IndexFootprintDomainFootprint {
+        domain,
+        bytes,
+        // A file length alone cannot establish fragmentation or safe savings.
+        reclaimable_bytes: 0,
+        fragmentation_per_mille: 0,
+        source: source.to_owned(),
+    })
+    .collect();
+    // The configured store budget covers retained generations and excludes
+    // the model cache. It is not a budget for this selected view.
+    let report = crate::lifecycle::index_footprint_advisor_report(
+        &iso_timestamp_now(),
+        "fsfs status --footprint",
+        None,
+        measurements,
+    )
+    .map_err(|reason| complete_cli_error("footprint", &reason))?;
+    if !store.is_selected(cx, generation)? {
+        return Err(complete_cli_error(
+            "footprint",
+            "selection changed during measurement",
+        ));
+    }
+    Ok(report)
+}
+
 pub(super) fn complete_cli_error(field: &str, reason: &str) -> SearchError {
     SearchError::InvalidConfig {
         field: format!("complete_generation.{field}"),
@@ -2021,6 +2195,38 @@ mod diagnostic_retention_tests {
         }
         assert!(!text.contains("--force"));
         error.clone()
+    }
+
+    #[test]
+    fn footprint_rejects_incomplete_inventory_and_superseded_pin() {
+        run_test_with_cx(|cx| async move {
+            let root = tempfile::tempdir().unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let store = CompleteGenerationStore::create(&cx, root.path()).unwrap();
+            let incomplete = publish_bundle(&store, &cx);
+            assert!(measure_footprint(&cx, &store, &incomplete, cache.path()).is_err());
+
+            let build = store.begin(&cx).unwrap();
+            for file in [
+                FSFS_SENTINEL_FILE,
+                super::super::FSFS_VECTOR_MANIFEST_FILE,
+                super::super::FSFS_LEXICAL_MANIFEST_FILE,
+            ] {
+                let path = build.path().join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "abc").unwrap();
+            }
+            let pin =
+                require_durable_publication(build.publish(&cx, |_, _| Ok(())).unwrap()).unwrap();
+            let report = measure_footprint(&cx, &store, &pin, cache.path()).unwrap();
+            assert_eq!(report.measurements[2].bytes, 9);
+            assert_eq!(report.measurements[3].bytes, 0);
+            assert!(measure_footprint(&cx, &store, &pin, root.path()).is_err());
+            let successor = publish_bundle(&store, &cx);
+            let error = measure_footprint(&cx, &store, &pin, cache.path()).unwrap_err();
+            assert!(error.to_string().contains("selection changed"));
+            assert!(store.is_selected(&cx, &successor).unwrap());
+        });
     }
 
     #[test]

@@ -9384,6 +9384,9 @@ impl FsfsRuntime {
             return Ok(());
         }
         if command == CliCommand::Status {
+            if self.cli_input.footprint {
+                return self.run_footprint_command(cx, &self.resolve_status_index_root()?);
+            }
             self.run_status_command()?;
             return Ok(());
         }
@@ -29214,6 +29217,7 @@ impl FsfsRuntime {
     }
 
     fn validate_command_inputs(&self, command: CliCommand) -> SearchResult<()> {
+        self.cli_input.validate_footprint()?;
         self.cli_input.validate_quality_only()?;
         self.cli_input.validate_retained_selection()?;
         if self.cli_input.retained_selection_requested()
@@ -31320,6 +31324,7 @@ Commands:
   watch [path]              Alias for index --watch
   explain <rank|R-id|path>  Explain one hit of the last search (rank as printed, R0-style id, or path)
   status                    Show index and runtime status
+  status --footprint --index-dir STORE  Measure the selected generation and configured model cache
   flush                     Publish pending lexical writes durably
   config <action>           Manage configuration
   download-models [model]   Download/verify embedding models

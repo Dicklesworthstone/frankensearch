@@ -1051,11 +1051,11 @@ impl CompleteGenerationStore {
         // Shared segments the kept generations link are freed by no removal.
         let mut counted = HashSet::new();
         for id in active.iter().chain(&retained) {
-            tree_bytes(cx, &parent.join(id), 0, &mut counted)?;
+            tree_bytes(cx, &parent.join(id), 0, &mut counted, false)?;
         }
         let mut reclaimable = Vec::with_capacity(candidates.len());
         for (id, is_sealed) in candidates {
-            let bytes = tree_bytes(cx, &parent.join(&id), 0, &mut counted)?;
+            let bytes = tree_bytes(cx, &parent.join(&id), 0, &mut counted, false)?;
             reclaimable.push(ReclaimableGeneration {
                 id,
                 bytes,
@@ -1503,7 +1503,42 @@ pub(crate) fn storage_footprint_bytes(cx: &Cx, directory: &Path) -> SearchResult
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error.into()),
     }
-    tree_bytes(cx, directory, 0, &mut HashSet::new())
+    tree_bytes(cx, directory, 0, &mut HashSet::new(), false)
+}
+
+/// Charge each linked file to its first domain. Retention, admission and the
+/// advisor must agree on the identity of shared segments.
+#[derive(Default)]
+pub(crate) struct FootprintFiles {
+    counted: HashSet<(u64, u64)>,
+}
+
+impl FootprintFiles {
+    pub(crate) fn artifact(&mut self, path: &Path, expected: Option<u64>) -> SearchResult<u64> {
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_file() || expected.is_some_and(|size| size != metadata.len()) {
+            return Err(invalid(
+                path,
+                "artifact changed during footprint measurement",
+            ));
+        }
+        Ok(file_bytes(&metadata, &mut self.counted))
+    }
+
+    pub(crate) fn model_cache(&mut self, cx: &Cx, directory: &Path) -> SearchResult<u64> {
+        require_directory(directory)?;
+        tree_bytes(cx, directory, 0, &mut self.counted, true)
+    }
+}
+
+fn file_bytes(metadata: &fs::Metadata, counted: &mut HashSet<(u64, u64)>) -> u64 {
+    #[cfg(unix)]
+    if metadata.nlink() > 1 && !counted.insert((metadata.dev(), metadata.ino())) {
+        return 0;
+    }
+    #[cfg(not(unix))]
+    let _ = counted;
+    metadata.len()
 }
 
 /// Bytes held by regular files under `directory`, without following symlinks.
@@ -1514,6 +1549,7 @@ fn tree_bytes(
     directory: &Path,
     depth: usize,
     counted: &mut HashSet<(u64, u64)>,
+    reject_special: bool,
 ) -> SearchResult<u64> {
     checkpoint(cx)?;
     if depth > MAX_TREE_DEPTH {
@@ -1524,18 +1560,22 @@ fn tree_bytes(
         checkpoint(cx)?;
         let entry = entry?;
         let metadata = fs::symlink_metadata(entry.path())?;
-        if metadata.is_dir() {
-            total = total.saturating_add(tree_bytes(cx, &entry.path(), depth + 1, counted)?);
+        let bytes = if metadata.is_dir() {
+            tree_bytes(cx, &entry.path(), depth + 1, counted, reject_special)?
         } else if metadata.is_file() {
-            #[cfg(unix)]
-            if metadata.nlink() > 1 && !counted.insert((metadata.dev(), metadata.ino())) {
-                continue;
-            }
-            total = total.saturating_add(metadata.len());
-        }
+            file_bytes(&metadata, counted)
+        } else if reject_special {
+            return Err(invalid(
+                directory,
+                "model cache contains a link or special file",
+            ));
+        } else {
+            continue;
+        };
+        total = total
+            .checked_add(bytes)
+            .ok_or_else(|| invalid(directory, "tree size exceeds u64"))?;
     }
-    #[cfg(not(unix))]
-    let _ = counted;
     Ok(total)
 }
 

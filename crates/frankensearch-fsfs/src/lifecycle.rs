@@ -714,8 +714,8 @@ impl IndexFootprintAdvisorPolicy {
     ) -> bool {
         if let Some(budget_bytes) = budget_bytes {
             if budget_bytes > 0
-                && total_bytes.saturating_mul(1000)
-                    >= budget_bytes.saturating_mul(u64::from(self.oversize_threshold_per_mille))
+                && u128::from(total_bytes) * 1000
+                    >= u128::from(budget_bytes) * u128::from(self.oversize_threshold_per_mille)
             {
                 return true;
             }
@@ -735,8 +735,8 @@ impl IndexFootprintAdvisorPolicy {
     #[must_use]
     fn is_dominant(&self, footprint: &IndexFootprintDomainFootprint, total_bytes: u64) -> bool {
         total_bytes > 0
-            && footprint.bytes.saturating_mul(1000)
-                >= total_bytes.saturating_mul(u64::from(self.dominant_domain_threshold_per_mille))
+            && u128::from(footprint.bytes) * 1000
+                >= u128::from(total_bytes) * u128::from(self.dominant_domain_threshold_per_mille)
     }
 }
 
@@ -821,7 +821,7 @@ pub fn index_footprint_advisor_contract_definition() -> IndexFootprintAdvisorCon
 
 #[must_use]
 pub fn index_footprint_advisor_small_fixture() -> IndexFootprintAdvisorReport {
-    index_footprint_advisor_report_fixture(
+    index_footprint_advisor_report(
         "2026-05-08T00:00:00Z",
         "fsfs-status-small-fixture",
         Some(512 * 1024 * 1024),
@@ -863,11 +863,12 @@ pub fn index_footprint_advisor_small_fixture() -> IndexFootprintAdvisorReport {
             ),
         ],
     )
+    .expect("valid small fixture")
 }
 
 #[must_use]
 pub fn index_footprint_advisor_fragmented_fixture() -> IndexFootprintAdvisorReport {
-    index_footprint_advisor_report_fixture(
+    index_footprint_advisor_report(
         "2026-05-08T00:00:00Z",
         "fsfs-status-fragmented-fixture",
         Some(2 * 1024 * 1024 * 1024),
@@ -909,11 +910,12 @@ pub fn index_footprint_advisor_fragmented_fixture() -> IndexFootprintAdvisorRepo
             ),
         ],
     )
+    .expect("valid fragmented fixture")
 }
 
 #[must_use]
 pub fn index_footprint_advisor_oversized_fixture() -> IndexFootprintAdvisorReport {
-    index_footprint_advisor_report_fixture(
+    index_footprint_advisor_report(
         "2026-05-08T00:00:00Z",
         "fsfs-status-oversized-fixture",
         Some(1024 * 1024 * 1024),
@@ -955,28 +957,37 @@ pub fn index_footprint_advisor_oversized_fixture() -> IndexFootprintAdvisorRepor
             ),
         ],
     )
+    .expect("valid oversized fixture")
 }
 
-fn index_footprint_advisor_report_fixture(
+fn checked_bytes(mut values: impl Iterator<Item = u64>) -> Result<u64, String> {
+    values
+        .try_fold(0_u64, u64::checked_add)
+        .ok_or_else(|| "index-footprint byte total exceeds u64".to_owned())
+}
+
+/// Apply the default dry-run policy to one measurement per footprint domain.
+/// Supply a budget only when it covers the same files as the measurements.
+///
+/// # Errors
+///
+/// Returns an error for missing or duplicate domains, invalid measurements,
+/// empty report identifiers, a zero budget or a byte total that exceeds `u64`.
+pub fn index_footprint_advisor_report(
     generated_at: &str,
     surface: &str,
     budget_bytes: Option<u64>,
     measurements: Vec<IndexFootprintDomainFootprint>,
-) -> IndexFootprintAdvisorReport {
+) -> Result<IndexFootprintAdvisorReport, String> {
     let policy = IndexFootprintAdvisorPolicy::default();
-    let total_bytes = measurements
-        .iter()
-        .map(|measurement| measurement.bytes)
-        .sum::<u64>();
+    let total_bytes = checked_bytes(measurements.iter().map(|measurement| measurement.bytes))?;
     let scenario = policy.classify(total_bytes, budget_bytes, &measurements);
     let recommendations = measurements
         .iter()
         .map(|measurement| policy.build_recommendation(scenario, measurement, total_bytes))
         .collect::<Vec<_>>();
-    let projected_savings_bytes = recommendations
-        .iter()
-        .map(|recommendation| recommendation.projected_savings_bytes)
-        .sum();
+    let projected_savings_bytes =
+        checked_bytes(recommendations.iter().map(|r| r.projected_savings_bytes))?;
     let recommendation_count = recommendations.len();
     let highest_risk = recommendations
         .iter()
@@ -984,7 +995,7 @@ fn index_footprint_advisor_report_fixture(
         .max_by_key(|risk| risk_rank(*risk))
         .unwrap_or(IndexFootprintAdvisorRisk::Low);
 
-    IndexFootprintAdvisorReport {
+    let report = IndexFootprintAdvisorReport {
         kind: INDEX_FOOTPRINT_ADVISOR_REPORT_KIND.to_owned(),
         v: INDEX_FOOTPRINT_ADVISOR_SCHEMA_VERSION,
         generated_at: generated_at.to_owned(),
@@ -1002,7 +1013,9 @@ fn index_footprint_advisor_report_fixture(
             projected_savings_bytes,
             highest_risk,
         },
-    }
+    };
+    report.validate()?;
+    Ok(report)
 }
 
 impl IndexFootprintAdvisorContractDefinition {
@@ -1077,25 +1090,22 @@ impl IndexFootprintAdvisorReport {
         if self.policy_version != INDEX_FOOTPRINT_ADVISOR_POLICY_VERSION {
             return Err("unexpected index-footprint advisor policy version".to_owned());
         }
-        if required_index_footprint_domains()
-            .iter()
-            .any(|required_domain| {
-                !self
-                    .measurements
-                    .iter()
-                    .any(|measurement| measurement.domain == *required_domain)
-            })
+        if self.budget_bytes == Some(0) {
+            return Err("index-footprint budget must be positive when supplied".to_owned());
+        }
+        if self.measurements.len() != required_index_footprint_domains().len()
+            || required_index_footprint_domains()
+                .iter()
+                .any(|domain| !self.measurements.iter().any(|m| m.domain == *domain))
         {
-            return Err("index-footprint advisor report missing domain footprint".to_owned());
+            return Err(
+                "index-footprint advisor report missing or duplicate domain footprint".to_owned(),
+            );
         }
         for measurement in &self.measurements {
             measurement.validate()?;
         }
-        let total_bytes = self
-            .measurements
-            .iter()
-            .map(|measurement| measurement.bytes)
-            .sum::<u64>();
+        let total_bytes = checked_bytes(self.measurements.iter().map(|m| m.bytes))?;
         if self.total_bytes != total_bytes {
             return Err("index-footprint advisor total bytes mismatch".to_owned());
         }
@@ -1105,11 +1115,11 @@ impl IndexFootprintAdvisorReport {
         for recommendation in &self.recommendations {
             recommendation.validate()?;
         }
-        let projected_savings_bytes = self
-            .recommendations
-            .iter()
-            .map(|recommendation| recommendation.projected_savings_bytes)
-            .sum::<u64>();
+        let projected_savings_bytes = checked_bytes(
+            self.recommendations
+                .iter()
+                .map(|r| r.projected_savings_bytes),
+        )?;
         if self.summary.projected_savings_bytes != projected_savings_bytes {
             return Err("index-footprint advisor projected savings mismatch".to_owned());
         }
@@ -3780,6 +3790,33 @@ mod tests {
             .expect("usage budget should be available");
         assert_eq!(snapshot.used_bytes, 1_000);
         assert_eq!(snapshot.stage, DiskBudgetStage::NearLimit);
+    }
+
+    #[test]
+    fn index_footprint_advisor_policy_suite_refuses_overflow_and_duplicate_domains() {
+        let mut report = index_footprint_advisor_small_fixture();
+        assert!(
+            index_footprint_advisor_report("now", "test", Some(0), report.measurements.clone())
+                .is_err()
+        );
+        let mut rows = report.measurements.clone();
+        rows[0].bytes = u64::MAX;
+        assert!(index_footprint_advisor_report("now", "test", None, rows).is_err());
+        report.measurements.push(report.measurements[0].clone());
+        assert!(report.validate().is_err());
+
+        // Saturating both sides of these comparisons would make a 25% share
+        // dominant and make a half-full budget look exhausted.
+        let policy = IndexFootprintAdvisorPolicy::default();
+        let row = footprint(
+            IndexFootprintDomain::ModelCache,
+            u64::MAX / 4,
+            0,
+            0,
+            "cache",
+        );
+        assert!(!policy.is_dominant(&row, u64::MAX));
+        assert!(!policy.is_oversized(u64::MAX / 2, Some(u64::MAX), &[]));
     }
 
     #[test]

@@ -253,6 +253,7 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
     // CLI flags are already parsed, so we can derive verbosity.
     let verbosity = Verbosity::from_flags(cli_input.verbose, cli_input.quiet);
     let preflight = cli_input.privacy_preflight;
+    let footprint = cli_input.footprint;
     if !preflight {
         init_subscriber(verbosity, cli_input.no_color);
     }
@@ -475,6 +476,7 @@ fn run(args: Vec<String>, error_context: &mut ProcessErrorContext) -> SearchResu
 
     if !updates_disabled
         && !preflight
+        && !footprint
         && !cli_quiet
         && command != CliCommand::Update
         && !authority_startup_io_suppressed

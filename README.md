@@ -182,6 +182,12 @@ substitutes hash control embeddings for semantic results. Building with
 `--no-default-features` alone produces the model-free lite binary. Add
 `--features semantic-native` for the native semantic profile described below.
 
+With a source build, run `fsfs status --footprint --index-dir STORE --format json`
+to see the selected complete generation's vector, lexical, metadata and auxiliary
+file sizes alongside the shared model cache. The [footprint advisor](docs/fsfs-index-footprint-advisor-contract.md)
+requires an existing cache directory, which can be empty. It leaves the index
+and cache unchanged. Its total excludes older generations.
+
 ### Native quality embeddings in fsfs
 
 The default fsfs build can use pure-Rust F32 MiniLM for its quality tier:
