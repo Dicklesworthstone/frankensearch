@@ -55,7 +55,7 @@ pub enum SearchError {
     // === Index errors ===
     /// The vector index file is corrupted (bad magic, CRC mismatch, truncated).
     #[error(
-        "Vector index corrupted at {path}: {detail}. Delete and rebuild with index_documents()."
+        "Vector index corrupted at {path}: {detail}. Preserve the original files and rebuild from verified source in a new location."
     )]
     IndexCorrupted {
         /// Path to the corrupted file.
@@ -551,6 +551,10 @@ mod tests {
         assert!(msg.contains("/data/index.fsvi"));
         assert!(msg.contains("CRC mismatch"));
         assert!(msg.contains("rebuild"));
+        assert!(msg.contains("Preserve the original files"));
+        assert!(msg.contains("verified source in a new location"));
+        assert!(!msg.to_lowercase().contains("delete"));
+        assert!(!msg.contains("index_documents()"));
     }
 
     #[test]
