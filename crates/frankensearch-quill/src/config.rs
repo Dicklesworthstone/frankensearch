@@ -40,9 +40,7 @@ pub const DEFAULT_GLOB_EXPANSION_LIMIT: usize = 16_384;
 pub const DEFAULT_QUERY_FUEL_BUDGET: u64 = 10_000_000;
 /// Default cap on independent ingest shards.
 pub const DEFAULT_MAX_INGEST_SHARDS: usize = 32;
-/// Default cross-process visibility bound: one second between the first
-/// unpublished change and its durable publication (visibility contract, bead
-/// bd-quill-duel-visibility-contract-9rk3).
+/// Default publication threshold for pending work at eligible batch boundaries.
 pub const DEFAULT_MAX_VISIBILITY_LAG_MS: u64 = 1_000;
 
 /// All engine-level Quill tuning knobs.
@@ -121,15 +119,14 @@ pub struct QuillConfig {
     pub max_ingest_shards: usize,
     /// Force one deterministic shard for replay and conformance runs.
     pub deterministic_ingest: bool,
-    /// Cross-process visibility bound: once unpublished changes are this old,
-    /// the writer must run a seal-and-publish barrier instead of waiting for
-    /// the ordinary cadence (visibility contract, `max_visibility_lag_ms`).
+    /// Monotonic age threshold for publishing pending changes, in milliseconds.
+    /// Eligible ingest paths check this at batch boundaries. When due, the
+    /// writer seals pending work and publishes a MANIFEST for fresh readers.
+    /// A pinned snapshot retains its original view.
     ///
-    /// The barrier seals *every* shard that holds staged documents and then
-    /// publishes a MANIFEST, so a writer that ingests continuously produces a
-    /// fresh segment per active shard per lag interval. That is the right
-    /// default for a reader that polls the MANIFEST and expects a bounded
-    /// staleness guarantee.
+    /// There is no idle timer or deadline for completing publication. Call
+    /// [`crate::QuillIndex::commit`] to publish immediately, or poll
+    /// [`crate::QuillIndex::commit_if_visibility_due`] from a host-owned timer.
     ///
     /// An embedder that publishes explicitly — one that calls `commit` itself
     /// at points it chooses, and whose own durable checkpoint is written
@@ -198,6 +195,11 @@ impl Default for QuillConfig {
 }
 
 impl QuillConfig {
+    pub(crate) fn visibility_lag_elapsed(&self, age: std::time::Duration) -> bool {
+        self.max_visibility_lag_ms != u64::MAX
+            && age >= std::time::Duration::from_millis(self.max_visibility_lag_ms)
+    }
+
     /// Validate every knob before the engine allocates resources.
     ///
     /// # Errors
@@ -250,7 +252,7 @@ impl QuillConfig {
             return Err(invalid_config(
                 "max_visibility_lag_ms",
                 &self.max_visibility_lag_ms,
-                "must be positive so the cross-process freshness bound is a guarantee, not a suggestion",
+                "must be positive, use u64::MAX to disable age-triggered publication",
             ));
         }
         Ok(())
@@ -315,6 +317,20 @@ fn require_fraction_closed(field: &str, value: f64) -> SearchResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visibility_lag_includes_the_exact_threshold_and_respects_opt_out() {
+        use std::time::Duration;
+        let mut config = QuillConfig {
+            max_visibility_lag_ms: 17,
+            ..QuillConfig::default()
+        };
+        assert!(!config.visibility_lag_elapsed(Duration::from_nanos(16_999_999)));
+        assert!(config.visibility_lag_elapsed(Duration::from_millis(17)));
+        assert!(config.visibility_lag_elapsed(Duration::from_nanos(17_000_001)));
+        config.max_visibility_lag_ms = u64::MAX;
+        assert!(!config.visibility_lag_elapsed(Duration::MAX));
+    }
 
     #[test]
     fn defaults_are_pinned() {

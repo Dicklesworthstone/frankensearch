@@ -94,6 +94,14 @@ budget-triggered seal fails, retry `commit` without replaying the batch.
 ### Additional update APIs in the source tree
 
 The following `QuillIndex` methods were added after the 0.5.0 release.
+
+To publish during idle periods, call `index.commit_if_visibility_due(&cx).await?`
+on your application's timer. Quill checks the monotonic age of pending work
+under the writer lock and returns `true` after a due commit. With no timer
+or incoming writes, work can remain pending indefinitely. Use `commit` for
+an immediate barrier and resolve interrupted writes explicitly before
+resuming timer calls. A separate reader must refresh or reopen.
+
 Use `upsert_documents_visible` or `upsert_schema_documents_visible` to
 insert or replace documents in the writer's search view. A successful
 batch becomes visible atomically. New queries see every replacement, while

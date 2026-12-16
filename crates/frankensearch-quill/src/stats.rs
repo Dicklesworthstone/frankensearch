@@ -59,17 +59,14 @@ impl SegmentStats {
         }
     }
 
-    /// Whether the cross-process visibility bound requires a publish barrier
-    /// (visibility contract, bead bd-quill-duel-visibility-contract-9rk3).
+    /// Advisory wall-clock check of time since the last MANIFEST publication.
     ///
-    /// The caller reports `has_unpublished_changes` from its own ingest lane:
-    /// with no pending changes the barrier is never due. With pending changes
-    /// and no durable publish timestamp the barrier is immediately due;
-    /// otherwise it is due once the oldest unpublished change has waited at
-    /// least `max_visibility_lag` past the last durable publication. The
-    /// MANIFEST timestamp is second-granular, so sub-second bounds behave as
-    /// one second; clock skew (`now_unix_s` behind the publish stamp) reads
-    /// as zero lag rather than a negative duration.
+    /// Without pending changes this always returns false. A missing stamp
+    /// with pending changes returns true. Both timestamps have whole-second
+    /// resolution and a backwards clock counts as zero elapsed time.
+    /// A long idle period can make this true even for brand-new changes.
+    /// [`crate::QuillIndex::commit_if_visibility_due`] checks the actual
+    /// pending age on the writer's monotonic clock.
     #[must_use]
     pub fn visibility_barrier_due(
         &self,
@@ -83,12 +80,8 @@ impl SegmentStats {
         let Some(last_publish) = self.last_publish_unix else {
             return true;
         };
-        let elapsed_ms = now_unix_s
-            .saturating_sub(last_publish)
-            .max(0)
-            .saturating_mul(1_000);
-        let elapsed_ms = u128::try_from(elapsed_ms).unwrap_or(u128::MAX);
-        elapsed_ms >= max_visibility_lag.as_millis()
+        Duration::from_secs(now_unix_s.max(last_publish).abs_diff(last_publish))
+            >= max_visibility_lag
     }
 }
 
@@ -107,6 +100,22 @@ pub trait SegmentStatsProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visibility_barrier_due_preserves_fractional_limits_and_full_timestamp_range() {
+        let stats = SegmentStats {
+            last_publish_unix: Some(i64::MIN),
+            ..SegmentStats::default()
+        };
+        assert!(!stats.visibility_barrier_due(Duration::from_nanos(1), true, i64::MIN));
+        assert!(!stats.visibility_barrier_due(
+            Duration::from_micros(1_000_001),
+            true,
+            i64::MIN + 1
+        ));
+        assert!(stats.visibility_barrier_due(Duration::from_secs(u64::MAX), true, i64::MAX));
+        assert!(!stats.visibility_barrier_due(Duration::MAX, true, i64::MAX));
+    }
 
     #[test]
     fn helpers_cover_empty_and_nonempty_snapshots() {

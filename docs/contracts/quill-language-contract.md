@@ -1,11 +1,15 @@
 # Quill Language and Scoring Contract
 
-**Contract version** 1.0.6
+**Contract version** 1.0.7
 
 **Owning bead:** `bd-quill-e0-contracts-j53p.1`
 
 **Oracle:** Tantivy 0.27.0 (crates.io registry), pinned by `Cargo.lock`
 **Contract fixture** `tests/fixtures/quill_language_contract.json` (1.0.5)
+
+**Amendment 1.0.7** distinguishes the monotonic batch publication trigger,
+the host's idle polling cadence and the MANIFEST wall clock in §9. The
+language, scoring rules and pinned fixture are unchanged.
 
 **Amendment 1.0.6** updates the CASS analyzer and rebuild instructions in
 §§3.3 and 4.6 for the Unicode generations. The pinned fixture retains its
@@ -404,16 +408,52 @@ Fixture IDs are stable and additive. Editing expected behavior requires a contra
 
 ### 9.1 Visibility classes (normative)
 
-- **InProcess visibility.** A reader in the writer's process observes delta-segment documents immediately after their batch returns (no seal, no publish). This class exists only where a delta exists and only inside that process.
-- **CrossProcess visibility.** Any other process observes a document exactly when a MANIFEST generation containing it is durably published (§6.2 of the FSLX registry: temp + claim + two renames + directory fsync). Freshness is **publish-cadence** freshness.
+- **InProcess visibility.** A new snapshot sharing the writer's publication sees a successful `index_documents_visible` batch on return. Ordinary staged `index_documents` rows wait for publication. Existing pins retain their old view.
+- **CrossProcess visibility.** A fresh or refreshed disk reader sees the generation it opens (§6.2 of the FSLX registry). This also applies to an independently opened disk reader in the writer's process. An already open reader needs a refresh or reopen.
 
-### 9.2 `max_visibility_lag_ms` (configured guarantee)
+### 9.2 `max_visibility_lag_ms` (publication trigger)
 
-`QuillConfig::max_visibility_lag_ms` (default 1,000) bounds CrossProcess staleness: once the oldest unpublished change has waited this long since the last durable publication, the writer must run a seal-and-publish barrier instead of waiting for the ordinary cadence. The bound piggybacks the existing seal/commit triggers — it adds no new artifact kind. The MANIFEST v2 `last_publish_unix_s` witness (registry §6.1, amendment v1.0.18) is the durable timestamp the lag is measured against; it is second-granular, so sub-second bounds behave as one second. `fsfs flush` is the operator-facing explicit barrier: it forces the same seal-and-publish on demand. Cross-process freshness is thereby a configured guarantee with a typed surface, not an emergent accident of debounce tuning.
+The writer tracks the age of pending work with a process-local monotonic
+`Instant`. At an eligible batch boundary, elapsed time **at least**
+`QuillConfig::max_visibility_lag_ms` (default 1,000 ms) triggers a seal and
+publication. Subsecond limits apply at millisecond precision. Zero is invalid.
+`u64::MAX` disables age-triggered publication. Byte budgets, bulk cadence,
+atomic replacements and explicit commits retain their own publication rules.
+
+| Operation | When the writer checks age |
+|---|---|
+| Ordinary serial and parallel ingest | After a nonempty batch stages work, when automatic publication is allowed. A long batch can run past the threshold. |
+| Writer-owned visible mutations | After private analysis of a changing batch, before exposing it. The age starts with the first such batch and carries across subsequent unsealed batches. A due seal includes the new batch. |
+| `index.commit_if_visibility_due(cx).await?` | At the host's request under the writer lock. Returns false for a clean, young or age-disabled writer. An interrupted proposal requires explicit resolution. |
+| `index.commit(cx).await?` | Unconditional barrier for the owning writer. Use this before an idle interval or shutdown when another process must see accepted changes. |
+
+Quill runs no idle timer. Without another eligible operation the previous
+MANIFEST can remain current indefinitely. A host can call
+`commit_if_visibility_due` on its supervised timer. Tick scheduling, writer
+contention, I/O and reader refresh all affect observed latency. Check
+publication after an error before replaying documents, since maintenance can
+fail after the content was committed.
+
+`fsfs flush` confirms durability of the selected complete generation. It
+leaves the selection and watch queue alone. The legacy lexical route commits
+its own Quill index or requests an acknowledgement from its live writer.
+Neither route publishes an unrelated standalone writer's pending rows.
 
 ### 9.3 Freshness surfacing
 
-`segment_stats()` carries `published_generation`, `last_publish_unix` (from the MANIFEST v2 witness; absent for v1-era or in-memory images), and `live_writer` (from the D1 LOCK record plus POSIX `kill(pid, 0)` liveness — never from mtime staleness). It also carries the fail-loud quarantine state: `degraded`, `quarantined_segments`, `estimated_missing_docs`, and `unknown_missing_doc_segments`. Status surfaces (`fsfs status`, `--format json` search responses) carry this `index_freshness` block verbatim once the fsfs port lands (e7.2); they must never report InProcess freshness while serving CrossProcess readers or omit a persisted quarantine from degraded output.
+`segment_stats()` exposes `published_generation` and `live_writer`. Its
+`last_publish_unix` field comes from the optional MANIFEST v2
+`last_publish_unix_s` witness.
+`SegmentStats::visibility_barrier_due` compares wall-clock seconds since
+publication against a caller-supplied duration. It returns false without
+pending changes, true with pending changes and no stamp, and treats clock
+rollback as zero elapsed time. This advisory check can be true immediately
+after an idle writer accepts its first change. It cannot measure pending age
+or cause publication.
+
+Report quarantine state using `degraded`, `quarantined_segments`,
+`estimated_missing_docs` and `unknown_missing_doc_segments`. A disk reader
+must never advertise a writer's uncommitted changes as durably published.
 
 ### 9.4 Honest-topology measurement rule
 
@@ -425,9 +465,8 @@ A published process-local Delta epoch is visible but uncommitted. A process
 failure may therefore lose that epoch even after its FSLX bytes have been
 fsynced and installed under their canonical segment name: the segment becomes
 durable authority only when a successor MANIFEST references it. Recovery must
-ignore an installed-but-unreferenced segment. The configured commit cadence
-and `max_visibility_lag_ms` bound this loss window; immediate InProcess
-visibility does not shorten it.
+ignore an installed-but-unreferenced segment. The loss window lasts until
+publication succeeds, including idle time after the age threshold passes.
 
 A successful seal uses one ordered transition: retain the frozen Delta, build
 and fsync the segment, install it, durably publish the successor MANIFEST, then

@@ -34,7 +34,9 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "pruning-conformance")]
 use std::thread::ThreadId;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod cass_session;
 
@@ -7901,6 +7903,22 @@ impl QuillWriterState {
         self.has_scalar_changes() || self.visible_ingest
     }
 
+    fn visibility_due(&self) -> bool {
+        self.unpublished_since
+            .is_some_and(|started| self.config.visibility_lag_elapsed(started.elapsed()))
+    }
+
+    /// An automatic commit must never retry an interrupted mutation or
+    /// publish a partially built proposal on an unrelated caller's behalf.
+    const fn requires_explicit_retry(&self) -> bool {
+        self.ingest_retry_required
+            || self.staged_flush.is_some()
+            || self.pending_manifest.is_some()
+            || self.pending_replacement_manifest.is_some()
+            || self.pending_delta_seal.is_some()
+            || self.pending_visible_batch.is_some()
+    }
+
     fn has_scalar_changes(&self) -> bool {
         self.shards
             .iter()
@@ -8647,8 +8665,9 @@ impl QuillWriterState {
                 "visible index publication"
             },
         )?;
-        let visibility_due =
-            unpublished_since.elapsed() >= Duration::from_millis(self.config.max_visibility_lag_ms);
+        let visibility_due = self
+            .config
+            .visibility_lag_elapsed(unpublished_since.elapsed());
         if logical_bytes >= self.config.delta_budget_bytes || visibility_due {
             // The batch has not been exposed. One exact proposal contains both
             // earlier visible rows and this whole batch; a failed install keeps
@@ -9183,10 +9202,7 @@ impl QuillWriterState {
         if allow_automatic_publication {
             self.publish_bulk_cadence_if_due(cx).await?;
         }
-        let visibility_due = self.unpublished_since.is_some_and(|started| {
-            started.elapsed() >= Duration::from_millis(self.config.max_visibility_lag_ms)
-        });
-        if allow_automatic_publication && visibility_due {
+        if allow_automatic_publication && self.visibility_due() {
             self.commit_with_trigger(cx, LifecycleTrigger::VisibilityLag)
                 .await?;
         }
@@ -9444,10 +9460,7 @@ impl QuillWriterState {
         self.uncommitted_ids
             .extend(documents.iter().map(|document| document.id().to_owned()));
         self.unpublished_since.get_or_insert_with(Instant::now);
-        let visibility_due = self.unpublished_since.is_some_and(|started| {
-            started.elapsed() >= Duration::from_millis(self.config.max_visibility_lag_ms)
-        });
-        if allow_automatic_publication && visibility_due {
+        if allow_automatic_publication && self.visibility_due() {
             self.commit_with_trigger(cx, LifecycleTrigger::VisibilityLag)
                 .await?;
         }
@@ -9803,10 +9816,7 @@ impl QuillWriterState {
                         self.index_batch_serial(cx, documents, allow_automatic_publication)
                             .await?
                     };
-                let visibility_due = self.unpublished_since.is_some_and(|started| {
-                    started.elapsed() >= Duration::from_millis(self.config.max_visibility_lag_ms)
-                });
-                if allow_automatic_publication && visibility_due {
+                if allow_automatic_publication && self.visibility_due() {
                     self.commit_with_trigger(cx, LifecycleTrigger::VisibilityLag)
                         .await?;
                 }
@@ -11136,13 +11146,7 @@ impl QuillWriterState {
         //
         // An active Delta epoch likewise falls through untouched, so its own
         // typed refusal still reports the real reason in the original order.
-        let scalar_retry_pending = self.ingest_retry_required
-            || self.staged_flush.is_some()
-            || self.pending_manifest.is_some()
-            || self.pending_replacement_manifest.is_some()
-            || self.pending_delta_seal.is_some()
-            || self.pending_visible_batch.is_some();
-        if !scalar_retry_pending
+        if !self.requires_explicit_retry()
             && self.has_uncommitted_changes()
             && !self.has_active_deltas()
             && match self.batch_replaces_existing_document(cx, documents) {
@@ -16074,6 +16078,36 @@ impl QuillIndex {
         writer.commit(cx).await?;
         drop(writer);
         self.snapshot()
+    }
+
+    /// Publish aged writes on a host timer tick, including during idle periods.
+    ///
+    /// Checks [`QuillConfig::max_visibility_lag_ms`] and commits under the same
+    /// writer lock. Returns true after a due commit, or false when clean,
+    /// below the threshold, or disabled. Quill starts no background task.
+    /// Use [`Self::commit`] for an unconditional barrier, including at shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Refuses interrupted writes that require explicit retry or reconciliation.
+    /// As with [`Self::commit`], cancellation or maintenance failure can follow
+    /// publication. Check authority before retrying a failed operation.
+    pub async fn commit_if_visibility_due(&self, cx: &Cx) -> Result<bool, QuillIndexError> {
+        let mut writer = self.lock_writer(cx, "visibility writer lock").await?;
+        check_cancel(cx, "visibility check")?;
+        writer.authority_snapshot()?;
+        if writer.requires_explicit_retry() {
+            return Err(invalid_state(
+                "resolve the interrupted write explicitly before automatic publication",
+            ));
+        }
+        if !writer.visibility_due() || !writer.has_uncommitted_changes() {
+            return Ok(false);
+        }
+        writer
+            .commit_with_trigger(cx, LifecycleTrigger::VisibilityLag)
+            .await?;
+        Ok(true)
     }
 
     /// Arm a MANIFEST directory-sync observation immediately before one QG-4 commit.
@@ -34630,6 +34664,102 @@ mod tests {
         });
     }
 
+    // A separate process cannot accidentally reuse the writer's ArcSwap.
+    // Require an observation too, since a test filter matching zero tests exits 0.
+    fn assert_fresh_visibility(directory: &Path, generation: u64, ids: &[&str]) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "index::tests::visibility_lag_across_processes",
+                "--nocapture",
+            ])
+            .env("QUILL_TEST_VISIBILITY_READER", directory)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let expected = format!("published {generation} {ids:?}");
+        assert!(
+            output.status.success() && stdout.contains(&expected),
+            "expected {expected}, got {stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn visibility_lag_across_processes() {
+        run_with_cx(|cx| async move {
+            if let Some(directory) = std::env::var_os("QUILL_TEST_VISIBILITY_READER") {
+                let reader =
+                    QuillSearchIndex::open(&cx, Path::new(&directory), deterministic_config())
+                        .await
+                        .unwrap();
+                let stats = reader.segment_stats().unwrap();
+                assert!(!stats.degraded);
+                assert_eq!(stats.quarantined_segments, 0);
+                let results = reader
+                    .search_paginated(&cx, "visible OR retained", 10, 0, true)
+                    .unwrap();
+                let mut ids: Vec<_> = results.hits.iter().map(|hit| &hit.document_id).collect();
+                ids.sort_unstable();
+                assert_eq!(stats.live_docs, ids.len());
+                println!("published {} {ids:?}", stats.published_generation);
+                return;
+            }
+
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path();
+            let config = QuillConfig {
+                max_visibility_lag_ms: u64::MAX,
+                ..deterministic_config()
+            };
+            let mut index = QuillIndex::create(&cx, path, config).await.unwrap();
+            let generation = index.segment_stats().unwrap().published_generation;
+            assert!(!index.commit_if_visibility_due(&cx).await.unwrap());
+            index
+                .index_documents_visible(&cx, &[IndexableDocument::new("a", "visible first")])
+                .await
+                .unwrap();
+            let pinned = index.search_snapshot().unwrap();
+            assert_eq!(pinned.live_doc_count(), 1);
+            assert!(!index.commit_if_visibility_due(&cx).await.unwrap());
+            // Enable the short limit after admission so scheduling cannot
+            // seal the first batch before the idle interval starts.
+            index.writer_mut().reader.config.max_visibility_lag_ms = 5;
+            std::thread::sleep(Duration::from_millis(10));
+            assert_fresh_visibility(path, generation, &[]);
+            assert!(index.has_uncommitted_changes());
+            index
+                .index_documents_visible(&cx, &[IndexableDocument::new("b", "visible second")])
+                .await
+                .unwrap();
+            assert_fresh_visibility(path, generation + 1, &["a", "b"]);
+            assert!(!index.has_uncommitted_changes());
+            assert_eq!(pinned.live_doc_count(), 1);
+
+            // A host tick publishes idle work without adding another batch.
+            index.writer_mut().reader.config.max_visibility_lag_ms = 60_000;
+            index
+                .index_documents_visible(&cx, &[IndexableDocument::new("c", "visible third")])
+                .await
+                .unwrap();
+            assert!(!index.commit_if_visibility_due(&cx).await.unwrap());
+            index.writer_mut().reader.config.max_visibility_lag_ms = 5;
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(index.commit_if_visibility_due(&cx).await.unwrap());
+            assert!(!index.commit_if_visibility_due(&cx).await.unwrap());
+            assert_fresh_visibility(path, generation + 2, &["a", "b", "c"]);
+            index.writer_mut().reader.config.max_visibility_lag_ms = u64::MAX;
+            index
+                .index_document(&cx, &IndexableDocument::new("d", "visible fourth"))
+                .await
+                .unwrap();
+            assert_eq!(index.doc_count().unwrap(), 3);
+            index.commit(&cx).await.unwrap();
+            drop(index);
+            assert_fresh_visibility(path, generation + 3, &["a", "b", "c", "d"]);
+        });
+    }
+
     #[test]
     fn visible_ingest_visibility_lag_retains_timer_and_batch_across_cancelled_seal() {
         run_with_cx(|cx| async move {
@@ -34678,6 +34808,11 @@ mod tests {
                 .cancel_visible_seal_after_build = false;
             assert_eq!(index.writer_mut().unpublished_since, Some(aged));
             assert!(index.writer_mut().pending_visible_batch.is_some());
+            assert!(matches!(
+                index.commit_if_visibility_due(&cx).await,
+                Err(QuillIndexError::InvalidState { .. })
+            ));
+            assert_fresh_visibility(directory.path(), before.keeper_generation(), &[]);
             assert!(Arc::ptr_eq(&before, &index.search_snapshot().unwrap()));
             let cold = QuillSearchIndex::open(&cx, directory.path(), config)
                 .await
@@ -34691,6 +34826,11 @@ mod tests {
             );
             assert!(index.writer_mut().unpublished_since.is_none());
             assert!(!index.has_uncommitted_changes());
+            assert_fresh_visibility(
+                directory.path(),
+                before.keeper_generation() + 1,
+                &["lag-first", "lag-second"],
+            );
             assert!(cold.refresh(&cx).await.unwrap());
             assert_eq!(cold.doc_count().unwrap(), 2);
         });
@@ -38328,6 +38468,13 @@ mod tests {
                 "known pre-rename failure must retain the exact retry proposal"
             );
             drop(fault);
+            index.writer_mut().unpublished_since =
+                Instant::now().checked_sub(Duration::from_secs(2));
+            assert!(matches!(
+                index.commit_if_visibility_due(&cx).await,
+                Err(QuillIndexError::InvalidState { .. })
+            ));
+            assert_fresh_visibility(directory.path(), generation, &[]);
             assert_eq!(
                 index
                     .commit(&cx)
@@ -38338,6 +38485,8 @@ mod tests {
                     .generation,
                 generation + 1
             );
+            assert_fresh_visibility(directory.path(), generation + 1, &["pre-rename"]);
+            assert!(!index.has_uncommitted_changes());
         });
     }
 
@@ -47791,12 +47940,11 @@ mod tests {
     #[test]
     fn visibility_lag_uses_the_same_lifecycle_commit_boundary() {
         run_with_cx(|cx| async move {
-            let config = QuillConfig {
-                deterministic_ingest: true,
-                max_visibility_lag_ms: 1,
-                ..QuillConfig::default()
-            };
-            let index = QuillIndex::in_memory(config).expect("visibility memory index");
+            let mut index = QuillIndex::in_memory(QuillConfig {
+                max_visibility_lag_ms: u64::MAX,
+                ..deterministic_config()
+            })
+            .expect("visibility memory index");
             index
                 .index_documents(&cx, &[IndexableDocument::new("lag-a", "visibility alpha")])
                 .await
@@ -47807,7 +47955,9 @@ mod tests {
                 "sub-bound changes stay unpublished"
             );
 
-            std::thread::sleep(Duration::from_millis(2));
+            index.writer_mut().reader.config.max_visibility_lag_ms = 1;
+            index.writer_mut().unpublished_since =
+                Instant::now().checked_sub(Duration::from_millis(2));
             index
                 .index_documents(&cx, &[IndexableDocument::new("lag-b", "visibility beta")])
                 .await
