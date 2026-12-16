@@ -48,17 +48,20 @@ def load(dataset):
         for line in f:
             o = json.loads(line)
             if o["_id"] in queries:
-                raise SystemExit("duplicate query ID")
+                raise InvalidRun("duplicate_query_id")
             queries[o["_id"]] = o["text"]
     qrels = {}
+    seen = set()
     with open(os.path.join(dataset, "qrels", "test.tsv")) as f:
-        next(f)
+        if next(f, "").strip().split("\t") != ["query-id", "corpus-id", "score"]:
+            raise InvalidRun("invalid_judgment_header")
         for line in f:
             q, doc, rel = line.rstrip("\n").split("\t")
+            if not q or not doc or (q, doc) in seen:
+                raise InvalidRun("missing_or_duplicate_judgment")
+            seen.add((q, doc))
             if int(rel) > 0:
-                if doc in qrels.setdefault(q, {}):
-                    raise SystemExit("duplicate positive judgment")
-                qrels[q][doc] = int(rel)
+                qrels.setdefault(q, {})[doc] = int(rel)
     qids = sorted(qrels, key=lambda q: (len(q), q))
     return queries, qids, qrels
 
@@ -129,8 +132,11 @@ class Serve:
                 self.proc.kill()
                 self.proc.wait(timeout=10)
                 raise InvalidRun("shutdown_timeout") from None
-            if exc_type is None and (status or self.proc.stdout.read(1)):
-                raise InvalidRun("bad_exit_or_extra_reply")
+            if exc_type is None:
+                # A descendant can keep the pipe open after the server exits.
+                os.set_blocking(self.proc.stdout.fileno(), False)
+                if status or self.proc.stdout.read(1) != b"":
+                    raise InvalidRun("bad_exit_or_extra_reply")
         finally:
             self.proc.stdout.close()
 
@@ -193,6 +199,24 @@ def code(value):
     return "unknown"
 
 
+def check_rerank(stage, hits):
+    """The scored candidate head can extend beyond the returned page."""
+    count, budget = stage.get("reranked_hits"), stage.get("candidate_budget")
+    scores = stage.get("scores")
+    if (type(count) is not int or type(budget) is not int or not 0 < count <= budget
+            or not isinstance(scores, list) or len(scores) != count
+            or not isinstance(stage.get("model"), str) or not stage["model"].strip()):
+        raise InvalidRun("invalid_rerank_evidence")
+    seen = set()
+    for rank, row in enumerate(scores, 1):
+        if (not isinstance(row, dict) or type(row.get("rank")) is not int or row["rank"] != rank
+                or not isinstance(row.get("path"), str) or not row["path"] or row["path"] in seen
+                or type(row.get("score")) not in (int, float) or not 0 <= row["score"] <= 1
+                or (rank <= len(hits) and hits[rank - 1]["path"] != row["path"])):
+            raise InvalidRun("invalid_rerank_evidence")
+        seen.add(row["path"])
+
+
 def observe(reply, request, doc_id):
     """Return the actual rankings, accounting class and stage evidence."""
     if (reply.get("query") != request["query"] or reply.get("mode") != request["mode"]
@@ -215,6 +239,10 @@ def observe(reply, request, doc_id):
         raise InvalidRun("invalid_phase_order")
     rankings = {}
     for p in payloads:
+        if p is not payloads[-1] and p.get("rerank") is not None:
+            stage = p["rerank"]
+            if not isinstance(stage, dict) or stage.get("status") == "applied":
+                raise InvalidRun("unexpected_rerank")
         hits = p.get("hits")
         if (p.get("query") != request["query"] or not isinstance(hits, list)
                 or type(p.get("returned_hits")) is not int
@@ -239,10 +267,11 @@ def observe(reply, request, doc_id):
     if not isinstance(rerank, dict):
         raise InvalidRun("invalid_rerank")
     applied = rerank.get("status") == "applied"
-    if applied and (not request["rerank"] or phases[-1] != "refined" or not last["hits"]
-                    or rerank.get("reason_code") != "query.stage.rerank.applied"
-                    or type(rerank.get("reranked_hits")) is not int or rerank["reranked_hits"] <= 0):
-        raise InvalidRun("unexpected_rerank")
+    if applied:
+        if (not request["rerank"] or phases[-1] != "refined" or not last["hits"]
+                or rerank.get("reason_code") != "query.stage.rerank.applied"):
+            raise InvalidRun("unexpected_rerank")
+        check_rerank(rerank, last["hits"])
     outcome = "lexical" if lexical else phases[-1]
     if request["rerank"] and outcome == "refined" and not applied:
         outcome = "rerank_skipped"
@@ -291,7 +320,10 @@ def materialize(args):
         for line in corpus:
             o = json.loads(line)
             body = (o.get("title", "").strip() + "\n\n" + o.get("text", "").strip()).strip() + "\n"
-            with open(os.path.join(args.out, f"{o['_id']}.txt"), "w") as f:
+            key = o["_id"]
+            if not isinstance(key, str) or not key or os.path.basename(key) != key:
+                raise InvalidRun("invalid_corpus_id")
+            with open(os.path.join(args.out, f"{key}.txt"), "x") as f:
                 f.write(body)
             count += 1
     print(f"wrote {count} documents to {args.out}")
@@ -349,9 +381,9 @@ def collect(serve, queries, qids, doc_id, label, lanes, depth, delivered):
         emit(arm=label, lane=lane, expected=len(qids), counts=counts[lane], reasons=reasons[lane])
     if times:
         times.sort()
-        print(json.dumps({"rerank_reason_codes": reasons["rerank"],
-                          "reranked_request_s": {"p50": round(times[len(times) // 2], 3),
-                                                 "p95": round(times[int(0.95 * len(times))], 3)}}))
+        emit(arm=label, rerank_reason_codes=reasons["rerank"],
+             rerank_request_s={"p50": round(times[len(times) // 2], 3),
+                               "p95": round(times[int(0.95 * len(times))], 3)})
     return results, incomplete
 
 
@@ -365,7 +397,8 @@ def index_identity(index_dir):
 
 def evaluate(args, queries, qids, qrels, doc_id):
     if (not qids or len(qids) != len(set(qids))
-            or any(not isinstance(q, str) or not q or not queries.get(q) or not qrels.get(q)
+            or any(not isinstance(q, str) or not q.strip() or not isinstance(queries.get(q), str)
+                   or not queries[q].strip() or not qrels.get(q)
                    for q in qids)):
         raise InvalidRun("missing_or_duplicate_judgment")
     depth = 10 if args.command == "rerank" else 100
@@ -418,9 +451,13 @@ def evaluate(args, queries, qids, qrels, doc_id):
             compare(f"nDCG@10 {a} - {b}", scores[base, a]["ndcg10"], scores[base, b]["ndcg10"])
 
 
-def run(args, queries, qids, qrels, doc_id):
+def run(args, load_workload, doc_id):
     try:
-        evaluate(args, queries, qids, qrels, doc_id)
+        try:
+            workload = load_workload()
+        except (KeyError, ValueError, TypeError):
+            raise InvalidRun("invalid_workload") from None
+        evaluate(args, *workload, doc_id)
     except InvalidRun as exc:
         emit(verdict="invalid", reason=str(exc))
         raise SystemExit(2) from None
@@ -454,7 +491,7 @@ def main():
         parser.error("compare needs at least two --arm")
     if args.command == "materialize":
         return materialize(args)
-    run(args, *load(args.dataset), lambda path: os.path.basename(path).rsplit(".", 1)[0])
+    run(args, lambda: load(args.dataset), lambda path: os.path.basename(path).rsplit(".", 1)[0])
 
 
 if __name__ == "__main__":

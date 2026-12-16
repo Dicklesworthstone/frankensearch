@@ -3,10 +3,16 @@ import contextlib
 import io
 import json
 import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 
 import fsfs_beir_product_eval as product
+import fsfs_code_product_eval as code_product
 
 
 def page(phase, *paths, **extra):
@@ -16,6 +22,12 @@ def page(phase, *paths, **extra):
 
 def reply(*payloads):
     return dict(ok=True, mode="full", query="private query", payloads=list(payloads))
+
+
+def applied_head():
+    return dict(status="applied", reason_code="query.stage.rerank.applied", reranked_hits=1,
+                candidate_budget=30, model="cross-encoder",
+                scores=[dict(rank=1, path="winner", score=0.9, original_rank=2)])
 
 
 class Protocol(unittest.TestCase):
@@ -64,7 +76,7 @@ class Protocol(unittest.TestCase):
             self.observe(dict(control, payloads=[self.initial, self.empty]))
 
     def test_rerank_requires_positive_application(self):
-        applied = dict(status="applied", reason_code="query.stage.rerank.applied", reranked_hits=1)
+        applied = applied_head()
         good = reply(self.initial, page("refined", "winner", rerank=applied))
         with self.assertRaises(product.InvalidRun):
             self.observe(good)
@@ -76,6 +88,23 @@ class Protocol(unittest.TestCase):
         applied["reranked_hits"] = 0
         with self.assertRaises(product.InvalidRun):
             self.observe(good)
+
+    def test_rerank_evidence_must_describe_the_returned_head(self):
+        self.request["rerank"] = True
+        stage = applied_head()
+        row = stage["scores"][0]
+        for change in ({"reranked_hits": 2}, {"candidate_budget": 0}, {"model": ""},
+                       {"scores": []}, {"scores": [dict(row, path="another")]},
+                       {"scores": [dict(row, score=float("nan"))]},
+                       {"scores": [dict(row, rank=True)]}):
+            with self.subTest(change=change), self.assertRaises(product.InvalidRun):
+                self.observe(reply(self.initial, page("refined", "winner", rerank=stage | change)))
+        with self.assertRaises(product.InvalidRun):
+            self.observe(reply(dict(self.initial, rerank=stage), self.empty))
+        stage["scores"].append(dict(rank=2, path="runner-up", score=0.7, original_rank=1))
+        stage["reranked_hits"] = 2
+        self.assertEqual(self.observe(reply(self.initial, page("refined", "winner", rerank=stage)))[1],
+                         "refined")
 
     def test_pairing_and_depth(self):
         with self.assertRaises(ValueError):
@@ -91,6 +120,21 @@ class Protocol(unittest.TestCase):
         self.assertIn("R@10 ", out.getvalue())
         self.assertNotIn("R@100", out.getvalue())
         self.assertNotIn("significant", out.getvalue())
+
+    def test_invalid_judgments_are_rejected_before_serving(self):
+        for relevant in (["x", "x"], "x", [""], [], [None]):
+            row = dict(id="q1", query="private query", relevant=relevant)
+            reader, writer = os.pipe()
+            with os.fdopen(writer, "w") as stream:
+                print(json.dumps(row), file=stream)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as exit_code:
+                    product.run(None, lambda: code_product.load(reader), str)
+            self.assertEqual(exit_code.exception.code, 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(json.loads(err.getvalue())["verdict"], "invalid")
+            self.assertNotIn("private query", err.getvalue())
 
     def test_mixed_delivery_retains_denominator_and_redacts_text(self):
         rows = iter([reply(self.initial), reply(self.initial, self.empty),
@@ -110,7 +154,7 @@ class Protocol(unittest.TestCase):
         self.assertEqual(summary["expected"], 3)
 
     def test_invalid_warmup_cannot_be_hidden_by_a_good_measurement(self):
-        applied = dict(status="applied", reason_code="query.stage.rerank.applied", reranked_hits=1)
+        applied = applied_head()
         measured = reply(self.initial, page("refined", "winner", rerank=applied))
         warmup = "warm up the cross-encoder"
         rows = iter([dict(reply(dict(self.initial, query=warmup)), query=warmup), measured])
@@ -120,6 +164,21 @@ class Protocol(unittest.TestCase):
                                            "arm", ["rerank"], 10, False)
         self.assertTrue(failed)
         self.assertEqual(runs, {"reranked": [["winner"]]})
+
+    def test_unresponsive_process_has_a_deadline_and_is_reaped(self):
+        adapter = product.Serve.__new__(product.Serve)
+        adapter.proc = subprocess.Popen(
+            [sys.executable, "-B", "-c",
+             "import sys; print('{\"ok\":true,\"event\":\"ready\"}',flush=True); sys.stdin.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        adapter.ready = False
+        adapter.timeout = 0.5
+        start = time.monotonic()
+        with self.assertRaisesRegex(product.InvalidRun, "response_timeout"), adapter:
+            adapter.ask(self.request)
+        self.assertTrue(adapter.ready)
+        self.assertEqual(adapter.proc.returncode, 0)
+        self.assertLess(time.monotonic() - start, 5)
 
     def test_pipe_timeout_truncation_size_and_duplicates(self):
         for data, reason in ((None, "response_timeout"), (b'{}', "truncated_reply"),
@@ -136,3 +195,108 @@ class Protocol(unittest.TestCase):
                     adapter.max_frame = 16
                     with self.assertRaisesRegex(product.InvalidRun, reason):
                         adapter.frame(product.time.monotonic() + 0.1)
+
+
+@unittest.skipUnless(os.environ.get("FSFS_EVAL_BINARY"), "requires an offline fsfs model cache")
+class InstalledProduct(unittest.TestCase):
+    """One synthetic judgment tests accounting only. Keep the raw frames for independent review."""
+
+    def invoke(self, name, argv, *, expected=0, stdin="", missing=False):
+        env = dict(self.env)
+        if missing:
+            env["FRANKENSEARCH_MODEL_DIR"] = str(self.root / "empty")
+        start = time.monotonic()
+        result = subprocess.run(argv, input=stdin, text=True, capture_output=True,
+                                cwd=self.root, env=env, timeout=180)
+        elapsed = time.monotonic() - start
+        (self.root / (name + ".out")).write_text(result.stdout)
+        (self.root / (name + ".err")).write_text(result.stderr)
+        with (self.root / "runs.jsonl").open("a") as log:
+            print(json.dumps(dict(case=name, exit=result.returncode, seconds=elapsed,
+                                  stdout=product.fingerprint(result.stdout),
+                                  stderr=product.fingerprint(result.stderr))), file=log)
+        self.assertEqual(result.returncode, expected, name)
+        return result
+
+    def check_results(self, name, result, case, command, phases, frames, requests):
+        records = [json.loads(line) for line in result.stderr.splitlines()]
+        rows = [r for r in records if r.get("warmup") is False and r["arm"] != "base"]
+        indices = {"ablate": [0, 1], "compare": [1], "rerank": [2, 3]}[command]
+        self.assertEqual([r.get("phases", []) for r in rows], [phases[i] for i in indices], name)
+        for r, i in zip(rows, indices, strict=True):
+            self.assertEqual(r["query_id"], product.fingerprint("q1"))
+            self.assertEqual(r["limit"], requests[i]["limit"])
+            self.assertEqual(r.get("hits", []), [len(p["hits"]) for p in frames[i].get("payloads", [])])
+        if case == "full":
+            self.assertIn("N=1", result.stdout)
+            self.assertIn("R@10 " if command == "rerank" else "R@100 ", result.stdout)
+            if command == "rerank":
+                self.assertNotIn("R@100", result.stdout)
+        else:
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(records[-1]["reason"], "required_stage_missing_or_failed")
+
+    def test_against_independent_serve_replies(self):
+        binary = Path(os.environ["FSFS_EVAL_BINARY"]).resolve()
+        self.root = Path(tempfile.mkdtemp(prefix="fsfs-product-"))
+        print("Synthetic product evidence in", self.root, file=sys.stderr)
+        self.env = dict(HOME=str(self.root), PATH=os.environ["PATH"], FSFS_COMPLETE_GENERATIONS="1",
+                        FRANKENSEARCH_MODEL_DIR=str(Path(os.environ["FRANKENSEARCH_MODEL_DIR"]).resolve()),
+                        FRANKENSEARCH_OFFLINE="1", FRANKENSEARCH_CHECK_UPDATES="0",
+                        RAYON_NUM_THREADS="2", OMP_NUM_THREADS="2")
+        tree, store = self.root / "tree", self.root / "store"
+        for folder in (tree, self.root / "qrels", self.root / "empty"):
+            folder.mkdir()
+        docs = {"retry": "Recover from a dropped connection with exponential backoff and bounded retries",
+                "bread": "Baking a sourdough loaf", "garden": "Plant tulips in autumn",
+                "piano": "Major and minor chords", "orbit": "The moon orbits the earth"}
+        for key, body in docs.items():
+            (tree / (key + ".md")).write_text(body + "\n")
+        query = "how to handle a dropped connection"
+        (self.root / "code.jsonl").write_text(json.dumps(dict(id="q1", query=query, relevant=["retry.md"])))
+        (self.root / "queries.jsonl").write_text(json.dumps(dict(_id="q1", text=query)))
+        (self.root / "qrels/test.tsv").write_text("query-id\tcorpus-id\tscore\nq1\tretry\t1\n")
+        full, fast = self.root / "full.toml", self.root / "fast.toml"
+        full.write_text("[search]\nquality_timeout_ms = 30000\nrerank_timeout_ms = 30000\n")
+        fast.write_text("[search]\nfast_only = true\n")
+        self.invoke("index", [binary, "index", tree, "--index-dir", store, "--config", full,
+                              "--offline", "--format", "json"])
+        self.assertTrue((store / "FSFS-CURRENT").is_file())
+        here = Path(__file__).resolve().parent
+        for case, config in (("full", full), ("fast", fast), ("missing", full)):
+            missing = case == "missing"
+            requests = [dict(query=query, mode=mode, limit=depth, rerank=rerank)
+                        for mode, depth, rerank in [("lexical_only", 100, False), ("full", 100, False),
+                                                    ("full", 10, False), ("full", 10, True)]]
+            raw = self.invoke(case, [binary, "serve", "--index-dir", store, "--config", config,
+                                     "--format", "jsonl"], missing=missing,
+                              stdin="".join(json.dumps(r) + "\n" for r in requests))
+            hello, *frames = map(json.loads, raw.stdout.splitlines())
+            self.assertEqual(hello["event"], "ready")
+            self.assertEqual(len(frames), len(requests))
+            for request, frame in zip(requests, frames, strict=True):
+                self.assertEqual((frame["query"], frame["mode"]), (query, request["mode"]))
+            phases = [[p["phase"] for p in f.get("payloads", [])] for f in frames]
+            target = {"full": ["initial", "refined"], "fast": ["initial"], "missing": []}[case]
+            self.assertEqual(phases, [["initial"], target, target, target])
+            if case == "full":
+                self.assertEqual(frames[-1]["payloads"][-1]["rerank"]["status"], "applied")
+            if missing:
+                self.assertEqual(frames[1]["error"]["code"], "embedder_unavailable")
+            for suite, data in (("code", ["--tree", tree, "--queries", "code.jsonl"]),
+                                ("beir", ["--dataset", self.root])):
+                script = here / f"fsfs_{suite}_product_eval.py"
+                for command in (["ablate", "compare", "rerank"] if suite == "beir" else ["ablate", "compare"]):
+                    if command == "compare":
+                        options = ["--fsfs", binary] if suite == "beir" else []
+                        for label, cfg in (("base", full), ("candidate", config)):
+                            options.extend(["--arm", label])
+                            if suite == "code":
+                                options.append(binary)
+                            options.extend([store, cfg])
+                    else:
+                        options = ["--fsfs", binary, "--index-dir", store, "--config", config]
+                    name = f"{case}-{suite}-{command}"
+                    result = self.invoke(name, [sys.executable, "-B", script, command, *data, *options],
+                                         expected=0 if case == "full" else 2, missing=missing)
+                    self.check_results(name, result, case, command, phases, frames, requests)

@@ -30,7 +30,9 @@ use the Python 3.10+ standard library and POSIX pipes.
   establish phase coverage.
 
 The default comparison requires successful replies matching the query and
-mode, ordered phases and actual reranker application where requested. An
+mode, ordered phases and actual reranker application where requested.
+The model, candidate budget, score count and ranked paths must support an
+applied rerank. A scored head can extend beyond the returned page. An
 empty Refined ranking earns zero. Missing stages or service errors invalidate
 the comparison and return exit 2. The rerank comparison uses depth ten,
 including recall. The other commands request 100 hits.
@@ -39,8 +41,8 @@ Use `--delivered` on an evaluation command to measure the page a user
 received. A failed refinement retains Initial. An explicit service error
 contributes zero in that report. All judged queries stay in the denominator.
 The delivered report omits significance tests. A malformed, truncated or
-unmatched response invalidates either mode. The v45 server echoes the query
-and mode and has no request ID, so the evaluator sends one request at a time.
+unmatched response invalidates either mode. Both v45 and v47 echo the query
+and mode without a request ID, so the evaluator sends one request at a time.
 It limits each frame to 16 MiB and each request to 120 seconds.
 
 Save stderr separately as JSONL. It includes hashed query IDs, phase counts,
@@ -50,6 +52,18 @@ digest denotes a legacy root with no such pointer. Keep an independent
 corpus and index manifest for a decision run. Run the protocol checks from
 the repository root with
 `python3 -B -m unittest discover -s docs/quality_harness -p 'test_fsfs_product_eval.py'`.
+
+To compare both evaluators with independent replies from an installed binary,
+set `FSFS_EVAL_BINARY` and `FRANKENSEARCH_MODEL_DIR` before running the same
+command. The offline test needs Potion, MiniLM and the MS MARCO reranker.
+It prints the location of its temporary store and raw synthetic evidence.
+The five documents and single judgment check accounting only. The test
+also checks fast-only and empty-model refusals for both evaluators, including
+a paired comparison with one incomplete arm. Rerank timing goes to stderr
+with the other request evidence, even when scoring fails.
+
+Use a fresh output directory for BEIR materialization. Document IDs must
+be single filenames and existing documents are never overwritten.
 
 Both use the same metrics and paired bootstrap (10,000 resamples, seed
 20260922). Decide a comparison before running it, include a control arm that

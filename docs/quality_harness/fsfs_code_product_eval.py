@@ -94,6 +94,11 @@ def build(args):
 def load(path):
     with open(path) as handle:
         rows = [json.loads(line) for line in handle]
+    for row in rows:
+        relevant = row["relevant"]
+        if (not isinstance(relevant, list) or len(relevant) != len(set(relevant))
+                or any(not isinstance(p, str) or not p.strip() for p in relevant)):
+            raise product.InvalidRun("invalid_relevant_documents")
     return ({row["id"]: row["query"] for row in rows},
             [row["id"] for row in rows],
             {row["id"]: {p: 1 for p in row["relevant"]} for row in rows})
@@ -129,7 +134,7 @@ def main():
     def doc_id(path):
         return os.path.relpath(path, args.tree) if os.path.isabs(path) else path
 
-    product.run(args, *load(args.queries), doc_id)
+    product.run(args, lambda: load(args.queries), doc_id)
 
 
 if __name__ == "__main__":
