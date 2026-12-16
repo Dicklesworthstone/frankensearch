@@ -2419,7 +2419,8 @@ impl SyncTwoTierSearcher {
 
 impl std::fmt::Debug for SyncTwoTierSearcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SyncTwoTierSearcher")
+        let mut debug = f.debug_struct("SyncTwoTierSearcher");
+        debug
             .field("has_lexical", &self.lexical.is_some())
             .field("search_params", &self.search_params)
             .field("fast_retrieval", &self.fast_retrieval)
@@ -2432,8 +2433,13 @@ impl std::fmt::Debug for SyncTwoTierSearcher {
             .field("nqc_downweight_w_min", &self.nqc_downweight_w_min)
             .field("nqc_dense_weight", &self.nqc_dense_weight)
             .field("nqc_adaptive", &self.nqc_adaptive)
-            .field("mmr_config", &self.mmr_config)
-            .finish()
+            .field("mmr_config", &self.mmr_config);
+        #[cfg(feature = "rerank")]
+        debug
+            .field("has_reranker", &self.reranker.is_some())
+            .field("rerank_window", &self.rerank_window)
+            .field("rerank_combine", &self.rerank_combine);
+        debug.finish()
     }
 }
 
@@ -10348,6 +10354,22 @@ mod tests {
                 .with_reranker(probe)
                 .with_rerank_window(3)
                 .unwrap()
+        }
+
+        #[test]
+        fn sync_cross_encoder_debug_reports_the_active_policy() {
+            let (_directory, index, _) = fixture("fast", true);
+            let plain = SyncTwoTierSearcher::new(Arc::clone(&index), config());
+            assert!(format!("{plain:?}").contains("has_reranker: false"));
+
+            let probe = Arc::new(Probe::new(Reply::Valid));
+            let searcher = configured(index, Arc::clone(&probe))
+                .with_rerank_combine(RerankCombine::RrfCombine { k: 17.0 });
+            let debug = format!("{searcher:?}");
+            assert!(debug.contains("has_reranker: true"));
+            assert!(debug.contains("rerank_window: 3"));
+            assert!(debug.contains("rerank_combine: RrfCombine { k: 17.0 }"));
+            assert_eq!(probe.calls.load(Ordering::Relaxed), 0);
         }
 
         fn retrieval(phases: &mut SyncSearchIterator<'_>, mode: &str) -> Vec<ScoredResult> {
