@@ -3632,7 +3632,8 @@ mod tests {
         use std::collections::BTreeSet;
 
         asupersync::test_utils::run_test_with_cx(|cx| async move {
-            let directory = tempfile::tempdir().expect("CASS identity index");
+            let root = tempfile::tempdir().expect("CASS identity index");
+            let previous = legacy_v9::cass_index_dir(root.path()).unwrap();
             let config = crate::QuillConfig {
                 deterministic_ingest: true,
                 compaction_tombstone_density: 1.0,
@@ -3641,8 +3642,8 @@ mod tests {
                 ..crate::QuillConfig::default()
             };
             let mut documents = [
-                sample_document("local", 0, "codex", "identity", "shared original first"),
-                sample_document("local", 0, "codex", "identity", "shared original second"),
+                sample_document("local", 0, "codex", "identity", "shared original KÉRLEK"),
+                sample_document("local", 0, "codex", "identity", "shared original kérlek"),
                 sample_document("remote#/a", 0, "codex", "identity", "shared original third"),
                 sample_document("remote", 0, "codex", "identity", "shared original fourth"),
             ];
@@ -3652,6 +3653,32 @@ mod tests {
             documents[1].conversation_id = Some(7);
             documents[2].source_path = "/b".to_owned();
             documents[3].source_path = "/a#/b".to_owned();
+            let old: Vec<_> = documents
+                .iter()
+                .map(legacy_v9::to_schema_document)
+                .collect();
+            assert_eq!(old[0].id, old[1].id);
+            assert_eq!(old[2].id, old[3].id);
+            let writer = crate::QuillIndex::create_with_schema(
+                &cx,
+                &previous,
+                crate::schema::CASS_SEMANTIC_SCHEMA,
+                config.clone(),
+            )
+            .await
+            .unwrap();
+            let collision = writer.index_schema_documents(&cx, &old).await.unwrap_err();
+            assert!(collision.to_string().contains("duplicate live document id"));
+            assert!(!writer.has_uncommitted_changes());
+            writer.index_schema_documents(&cx, &old[..1]).await.unwrap();
+            writer.commit(&cx).await.unwrap();
+            drop(writer);
+            let manifest = previous.join("MANIFEST");
+            let original = std::fs::read(&manifest).unwrap();
+
+            // Rebuild from the original messages beside the old index. A
+            // projection of the legacy row alone cannot recover both keys.
+            let directory = cass_index_dir(root.path()).unwrap();
             let projected: Vec<_> = documents
                 .iter()
                 .map(CassDocument::to_schema_document)
@@ -3663,7 +3690,7 @@ mod tests {
 
             let writer = crate::QuillIndex::create_with_schema(
                 &cx,
-                directory.path(),
+                &directory,
                 crate::schema::CASS_SEMANTIC_SCHEMA,
                 config.clone(),
             )
@@ -3691,7 +3718,7 @@ mod tests {
             };
             let original_reader = crate::QuillSearchIndex::open_with_schema(
                 &cx,
-                directory.path(),
+                &directory,
                 crate::schema::CASS_SEMANTIC_SCHEMA,
                 config.clone(),
             )
@@ -3699,10 +3726,12 @@ mod tests {
             .expect("reopen original generation");
             let all_ids: BTreeSet<_> = identities.iter().cloned().collect();
             assert_eq!(query(&original_reader, "shared"), all_ids);
+            let accented = BTreeSet::from([identities[0].clone(), identities[1].clone()]);
+            assert_eq!(query(&original_reader, "kérlek"), accented);
 
             let writer = crate::QuillIndex::open_with_schema(
                 &cx,
-                directory.path(),
+                &directory,
                 crate::schema::CASS_SEMANTIC_SCHEMA,
                 config.clone(),
             )
@@ -3725,7 +3754,7 @@ mod tests {
 
             let revised_reader = crate::QuillSearchIndex::open_with_schema(
                 &cx,
-                directory.path(),
+                &directory,
                 crate::schema::CASS_SEMANTIC_SCHEMA,
                 config.clone(),
             )
@@ -3737,10 +3766,12 @@ mod tests {
             assert_eq!(query(&revised_reader, "revised"), changed_ids);
             assert_eq!(query(&revised_reader, "original"), unchanged_ids);
             assert_eq!(query(&original_reader, "original"), all_ids);
+            let survivor = BTreeSet::from([identities[1].clone()]);
+            assert_eq!(query(&revised_reader, "KÉR*"), survivor);
 
             let writer = crate::QuillIndex::open_with_schema(
                 &cx,
-                directory.path(),
+                &directory,
                 crate::schema::CASS_SEMANTIC_SCHEMA,
                 config.clone(),
             )
@@ -3763,15 +3794,30 @@ mod tests {
 
             let deleted_reader = crate::QuillSearchIndex::open_with_schema(
                 &cx,
-                directory.path(),
+                &directory,
                 crate::schema::CASS_SEMANTIC_SCHEMA,
-                config,
+                config.clone(),
             )
             .await
             .expect("reopen after targeted deletion");
             assert_eq!(query(&deleted_reader, "shared"), unchanged_ids);
             assert!(query(&deleted_reader, "revised").is_empty());
             assert_eq!(query(&revised_reader, "revised"), changed_ids);
+            assert_eq!(query(&deleted_reader, "KÉRLEK"), survivor);
+            assert_eq!(query(&original_reader, "KÉRLEK"), accented);
+            assert_eq!(std::fs::read(&manifest).unwrap(), original);
+            let retained = crate::QuillSearchIndex::open_with_schema(
+                &cx,
+                &previous,
+                crate::schema::CASS_SEMANTIC_SCHEMA,
+                config,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                query(&retained, "KÉRLEK"),
+                BTreeSet::from([old[0].id.clone()])
+            );
         });
     }
 

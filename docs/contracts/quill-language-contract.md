@@ -275,27 +275,32 @@ distinct. If the target key repeats, stop before replaying updates or
 deletes. Rebuild with v11 when independent message mutation is required.
 Compatibility comparisons alone cannot verify v11 identity.
 
-1. Identify the reader. Compare its full `CASS_SCHEMA_HASH` with the saved
-   sentinel using that module's `cass_schema_hash_matches`. For Tantivy,
-   inspect `schema_hash.json` and let the writer check the stored fields.
-   A missing or invalid marker in a populated directory, a foreign engine,
-   ASCII-only v9 or v10, or a mismatched native analyzer requires a fresh
-   target. Keep the original directory and its reader together.
+1. Compare the saved sentinel with the selected module's
+   `cass_schema_hash_matches`. Quill v9 Unicode and v11 share the field
+   schema. The application must check the key policy before opening either
+   directory. For Tantivy, both reader and writer reject a malformed or
+   incompatible `schema_hash.json` with `cass.index_directory`. A reader can
+   also open an unmarked external index with compatible fields. This cannot
+   prove tokenizer provenance. Require a verified sentinel before migration
+   or writing. Keep the original directory and its reader together.
 2. Pick a separate empty root, including when retaining the v9 directory
    name. Reindex canonical messages with the chosen document projection.
    Use the same key function for ingest, upsert and delete. A stored
    preview or a truncated prefix column cannot reconstruct the source.
 3. Commit and reopen the new generation. Compare source counts and keys,
    case and accent probes, mixed CJK, phrase, prefix and glob results.
-   On a disposable pair of messages, update one and delete it, then reopen
-   and verify the other's content and identity. Switch readers and writers
-   together only after validation. Keep the old selection for rollback.
+   On a disposable pair of distinct Quill keys, update one and delete it,
+   then reopen and verify the other's content and identity. The Tantivy
+   adapter exposes no per-message upsert or delete. Rebuild from the edited
+   source and compare the actual matches before projecting hits onto
+   `source#ordinal`. Switch readers and writers together only after
+   validation. Keep the old selection for rollback.
 
 Run the reader checks from the repository root.
 
 ```sh
 cargo test --locked -p frankensearch-quill --lib -- cass_unicode_ legacy_v9_ schema_sentinel_rejects identity_upgrade_ colliding_legacy_identities_ a_multi_conversation_local_batch
-cargo test --locked -p frankensearch-lexical --lib -- unicode_words_index_and_search_roundtrip unicode_fragment_limits cass_mixed_ascii_cjk cass_regex_globs cass_writer_open_preserves
+cargo test --locked -p frankensearch-lexical --lib -- unicode_words_index_and_search_roundtrip unicode_fragment_limits cass_mixed_ascii_cjk cass_regex_globs cass_writer_open_preserves cass_unicode_rebuild cass_reader_searches_unmarked
 ```
 
 ## 5. Scoring and statistics contract

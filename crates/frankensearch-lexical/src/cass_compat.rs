@@ -975,43 +975,62 @@ fn cass_index_admission_error(path: &Path, reason: &str) -> SearchError {
     }
 }
 
+/// Return false only for an absent marker. Field options alone cannot
+/// distinguish old ASCII postings from the current Unicode tokenizer.
+fn check_cass_marker(path: &Path) -> SearchResult<bool> {
+    #[derive(serde::Deserialize)]
+    struct Marker {
+        schema_hash: String,
+    }
+
+    let marker = path.join(CASS_SCHEMA_MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(cass_index_admission_error(
+                path,
+                "CASS schema marker must be a regular file",
+            ));
+        }
+        Ok(_) => {}
+    }
+    let bytes = std::fs::read(marker)?;
+    let invalid = || cass_index_admission_error(path, "invalid or incomplete CASS schema marker");
+    // Serde also accepts positional arrays for structs. Require the named
+    // object form and reject duplicate schema_hash keys while allowing extras.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(invalid());
+    }
+    let meta: Marker = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if !cass_schema_hash_matches(&meta.schema_hash) {
+        return Err(cass_index_admission_error(
+            path,
+            "incompatible CASS schema marker",
+        ));
+    }
+    Ok(true)
+}
+
 fn open_cass_writer_index(path: &Path) -> SearchResult<(Index, bool)> {
     std::fs::create_dir_all(path)?;
-    let marker = path.join(CASS_SCHEMA_MARKER);
-    match std::fs::read(&marker) {
-        Ok(bytes) => {
-            let meta: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
-                cass_index_admission_error(path, "invalid or incomplete CASS schema marker")
-            })?;
-            if meta.get("schema_hash").and_then(serde_json::Value::as_str) != Some(CASS_SCHEMA_HASH)
-            {
-                return Err(cass_index_admission_error(
-                    path,
-                    "incompatible CASS schema marker",
-                ));
-            }
-            // Even a missing meta.json is an open failure once a marker exists.
-            Ok((Index::open_in_dir(path).map_err(tantivy_err)?, false))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if std::fs::read_dir(path)?.next().transpose()?.is_some() {
-                return Err(cass_index_admission_error(
-                    path,
-                    "nonempty directory has no CASS schema marker",
-                ));
-            }
-            // Tantivy checks meta.json before creating it, and only locks the
-            // writer later. Reserve creation for one caller before that check.
-            // Other openers refuse the empty marker until the writer publishes
-            // the complete one. An interrupted creation stays available for inspection.
-            std::fs::File::create_new(marker)?;
-            Ok((
-                Index::create_in_dir(path, cass_build_schema()).map_err(tantivy_err)?,
-                true,
-            ))
-        }
-        Err(error) => Err(error.into()),
+    if check_cass_marker(path)? {
+        // Even a missing meta.json is an open failure once a marker exists.
+        return Ok((Index::open_in_dir(path).map_err(tantivy_err)?, false));
     }
+    if std::fs::read_dir(path)?.next().transpose()?.is_some() {
+        return Err(cass_index_admission_error(
+            path,
+            "nonempty directory has no CASS schema marker",
+        ));
+    }
+    // Reserve creation before Tantivy checks meta.json. Other openers
+    // refuse the empty marker until the writer publishes the complete one.
+    std::fs::File::create_new(path.join(CASS_SCHEMA_MARKER))?;
+    Ok((
+        Index::create_in_dir(path, cass_build_schema()).map_err(tantivy_err)?,
+        true,
+    ))
 }
 
 impl CassTantivyIndex {
@@ -1917,18 +1936,20 @@ fn cass_reader_accepts_field(expected: &FieldEntry, actual: &FieldEntry) -> bool
 
 /// Open a cass-compatible search reader (no writer) with caller-specified reload policy.
 ///
-/// This centralizes tokenizer registration + field extraction, mirroring the expectations of
-/// cass query execution code while keeping Tantivy lifecycle ownership inside frankensearch.
+/// A present schema marker must identify the current tokenizer. Unmarked
+/// external indexes are accepted for read-only interoperation after field
+/// checks. The caller must verify their tokenizer provenance separately.
 ///
 /// # Errors
 ///
 /// Returns [`SearchError::SubsystemError`] if opening or reloading the reader fails, or
-/// [`SearchError::InvalidConfig`] if the schema cannot support CASS queries and stored results.
+/// [`SearchError::InvalidConfig`] for an invalid marker or incompatible fields.
 pub fn cass_open_search_reader(
     index_path: &Path,
     reload_policy: ReloadPolicy,
 ) -> SearchResult<(IndexReader, CassFields)> {
     let mut index = Index::open_in_dir(index_path).map_err(tantivy_err)?;
+    check_cass_marker(index_path)?;
     cass_ensure_tokenizer(&mut index);
     let fields = cass_check_schema(index_path, &index.schema(), cass_reader_accepts_field)?;
     let reader = index
@@ -3971,9 +3992,25 @@ mod cass_query_tests {
         // An existing populated index without its marker cannot become empty.
         assert!(CassTantivyIndex::open_or_create(path).is_err());
         assert!(!marker.exists());
-        for invalid in ["{", r#"{"schema_hash":"older"}"#] {
+        let duplicate = format!(r#"{{"schema_hash":"older","schema_hash":"{CASS_SCHEMA_HASH}"}}"#);
+        let positional = format!(r#"["{CASS_SCHEMA_HASH}"]"#);
+        for invalid in [
+            r#"{"schema_hash":"tantivy-schema-v8-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"}"#,
+            "{",
+            "{}",
+            r#"{"schema_hash":"older"}"#,
+            &duplicate,
+            &positional,
+        ] {
             std::fs::write(&marker, invalid).unwrap();
-            assert!(CassTantivyIndex::open_or_create(path).is_err());
+            assert!(matches!(
+                cass_open_search_reader(path, ReloadPolicy::Manual),
+                Err(SearchError::InvalidConfig { field, .. }) if field == "cass.index_directory"
+            ));
+            assert!(matches!(
+                CassTantivyIndex::open_or_create(path),
+                Err(SearchError::InvalidConfig { field, .. }) if field == "cass.index_directory"
+            ));
             assert_eq!(std::fs::read_to_string(&marker).unwrap(), invalid);
             assert_eq!(std::fs::read(&meta).unwrap(), saved_meta);
         }
@@ -3985,6 +4022,8 @@ mod cass_query_tests {
         assert_eq!(std::fs::read(&marker).unwrap(), valid);
         std::fs::write(&meta, saved_meta).unwrap();
         let reopened = CassTantivyIndex::open_or_create_with_writer_parallelism(path, 1).unwrap();
+        let (independent, _) = cass_open_search_reader(path, ReloadPolicy::Manual).unwrap();
+        assert_eq!(independent.searcher().num_docs(), 6);
         let reader = reopened.reader().unwrap();
         assert_eq!(reader.searcher().num_docs(), 6);
         assert_eq!(
@@ -3996,6 +4035,66 @@ mod cass_query_tests {
             ),
             vec![0, 1, 5]
         );
+    }
+
+    #[test]
+    fn cass_unicode_rebuild_keeps_the_rejected_generation_and_both_conversations() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("index/v8");
+        let mut left = cass_prefix_fixture_document(0, "left", "kérlek first");
+        left.source_path = "/a#7".to_owned();
+        let mut right = cass_prefix_fixture_document(0, "right", "KÉRLEK second");
+        right.source_path = "/a".to_owned();
+        right.conversation_id = Some(7);
+        let mut documents = [left, right];
+        // A structurally compatible fixture carrying the pre-Unicode marker.
+        // Its field definitions alone cannot authorize a Unicode reader.
+        let mut writer = CassTantivyIndex::open_or_create_with_writer_parallelism(&old, 1).unwrap();
+        writer.add_cass_documents(&documents).unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+        let marker = old.join(CASS_SCHEMA_MARKER);
+        let ascii = br#"{"schema_hash":"tantivy-schema-v8-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"}"#;
+        std::fs::write(&marker, ascii).unwrap();
+        let metadata = std::fs::read(old.join("meta.json")).unwrap();
+        assert!(cass_open_search_reader(&old, ReloadPolicy::Manual).is_err());
+        assert!(CassTantivyIndex::open_or_create(&old).is_err());
+
+        // Count actual matches. A map keyed by source#ordinal would lose one.
+        // The compatibility adapter rebuilds from edited source messages.
+        let rebuild = |base: &Path, docs: &[CassDocument], probes: &[(&str, usize)]| {
+            let new = cass_index_dir(base).unwrap();
+            let mut writer =
+                CassTantivyIndex::open_or_create_with_writer_parallelism(&new, 1).unwrap();
+            writer.add_cass_documents(docs).unwrap();
+            writer.commit().unwrap();
+            drop(writer);
+            let (reader, fields) = cass_open_search_reader(&new, ReloadPolicy::Manual).unwrap();
+            let searcher = reader.searcher();
+            assert_eq!(searcher.num_docs(), docs.len() as u64);
+            for &(raw, count) in probes {
+                let query = cass_build_tantivy_query(raw, &CassQueryFilters::default(), &fields);
+                assert_eq!(
+                    searcher.search(&query, &tantivy::collector::Count).unwrap(),
+                    count,
+                    "{raw}"
+                );
+            }
+        };
+        rebuild(root.path(), &documents, &[("KÉRLEK", 2), ("kér*", 2)]);
+        documents[0].content = "updated".to_owned();
+        rebuild(
+            &root.path().join("edited"),
+            &documents,
+            &[("first", 0), ("updated", 1), ("KÉRLEK", 1)],
+        );
+        rebuild(
+            &root.path().join("deleted"),
+            &documents[1..],
+            &[("updated", 0), ("second", 1), ("kér*", 1)],
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), ascii);
+        assert_eq!(std::fs::read(old.join("meta.json")).unwrap(), metadata);
     }
 
     #[test]
@@ -4024,6 +4123,7 @@ mod cass_query_tests {
             if compatible {
                 let writer = result.unwrap();
                 assert!(writer.fields().conversation_id.is_none());
+                assert!(cass_open_search_reader(directory.path(), ReloadPolicy::Manual).is_ok());
                 assert!(CassTantivyIndex::open_or_create(directory.path()).is_err());
             } else {
                 assert!(
