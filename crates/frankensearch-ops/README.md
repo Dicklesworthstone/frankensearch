@@ -109,13 +109,16 @@ Run `cargo run` to check both snapshots.
 
 ### Run the interactive demo
 
-This executable Cargo command requires the frankensearch workspace checkout
-and an interactive terminal. Run it from the workspace root and press `q`
-to quit. The signed `fsfs` binary distribution does not include this console.
+Run this command from the workspace root in an interactive terminal.
+The signed `fsfs` binary distribution does not include this console.
 
 ```bash
 cargo run --locked -p frankensearch-ops -- --demo
 ```
+
+The sample shows three instances, two healthy and one stale. Press `Esc` to
+dismiss the opening **Control Plane Degraded** alert. From the fleet overview,
+press `q` to quit. While the alert is open, it captures keyboard input.
 
 The `--demo` flag or `FRANKENSEARCH_OPS_DEMO=1` selects the sample data and
 ignores the database path. With demo mode off, `--db-path` takes precedence
