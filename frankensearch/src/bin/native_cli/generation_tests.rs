@@ -8686,7 +8686,7 @@ mod progressive_authority {
                 })
                 .await
                 .unwrap();
-                assert_eq!(loads, [EmbedderTierTag::Fast, EmbedderTierTag::Quality]);
+                assert!(loads.is_empty(), "retained bodies must not load models");
                 assert_eq!(calls(&fast, &quality), before);
                 let metadata_receipt = Receipt::read(&first.receipt).unwrap();
                 let metadata_reader = metadata_receipt.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
@@ -8721,6 +8721,7 @@ mod progressive_authority {
                 let before = calls(&fast, &quality);
                 output.clear();
                 update_generation_with_loader(&cx, &second, &mut output, |tier| {
+                    loads.push(tier);
                     Ok(match tier {
                         EmbedderTierTag::Fast => fast.clone(),
                         EmbedderTierTag::Quality => quality.clone(),
@@ -8728,6 +8729,7 @@ mod progressive_authority {
                 })
                 .await
                 .unwrap();
+                assert_eq!(loads, [EmbedderTierTag::Fast, EmbedderTierTag::Quality]);
                 assert_eq!(calls(&fast, &quality), (before.0 + 3, before.1 + 1));
                 let current = Receipt::read(&second.receipt).unwrap();
                 let reopened = current.open(&cx, DEFAULT_IMAGE_BYTES).unwrap();
@@ -12908,7 +12910,7 @@ mod progressive_authority {
             })
             .await
             .unwrap();
-            assert_eq!(requested, [EmbedderTierTag::Fast, EmbedderTierTag::Quality]);
+            assert!(requested.is_empty(), "retained bodies must not load models");
             assert_eq!(
                 calls(&fast, &quality),
                 before,
@@ -12954,6 +12956,7 @@ mod progressive_authority {
                 8,
             );
             update_generation_with_loader(&cx, &changed_options, &mut Vec::new(), |tier| {
+                requested.push(tier);
                 Ok(match tier {
                     EmbedderTierTag::Fast => fast.clone(),
                     EmbedderTierTag::Quality => quality.clone(),
@@ -12961,6 +12964,7 @@ mod progressive_authority {
             })
             .await
             .unwrap();
+            assert_eq!(requested, [EmbedderTierTag::Fast, EmbedderTierTag::Quality]);
             assert_eq!(
                 calls(&fast, &quality),
                 (before.0 + 1, before.1 + 1),
