@@ -42046,12 +42046,25 @@ mod tests {
         use SearchExecutionMode::{FastOnly, Full, LexicalOnly, QualityOnly};
 
         let root = tempfile::tempdir().unwrap();
-        let _resources = disagreeing_blend_resources(root.path());
         let runtime = FsfsRuntime::new(FsfsConfig::default()).with_cli_input(CliInput {
             index_dir: Some(root.path().to_path_buf()),
             ..CliInput::default()
         });
         let query = "recover failed network requests";
+        let missing = runtime.search_stream_started_event_in_mode(query, "policy", FastOnly);
+        assert_eq!(missing.skip_reason.as_deref(), Some("no_vector_index"));
+
+        // Started inspects the published files before search resources are loaded.
+        for (name, id) in [
+            (super::FSFS_VECTOR_INDEX_FILE, "blend-fast-2"),
+            (super::FSFS_VECTOR_QUALITY_INDEX_FILE, "blend-quality-2"),
+        ] {
+            let path = root.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut writer = VectorIndex::create(&path, id, 2).unwrap();
+            writer.write_record("a.rs", &[1.0, 0.0]).unwrap();
+            writer.finish().unwrap();
+        }
         for (requested, text, reason) in [
             (Full, query, None),
             (FastOnly, query, Some("fast_only")),

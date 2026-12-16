@@ -130,11 +130,38 @@ class Protocol(unittest.TestCase):
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 with self.assertRaises(SystemExit) as exit_code:
-                    product.run(None, lambda: code_product.load(reader), str)
+                    product.run(SimpleNamespace(command="ablate"), lambda: code_product.load(reader), str)
             self.assertEqual(exit_code.exception.code, 2)
             self.assertEqual(out.getvalue(), "")
             self.assertEqual(json.loads(err.getvalue())["verdict"], "invalid")
             self.assertNotIn("private query", err.getvalue())
+
+    def test_materialize_confines_ids_and_refuses_overwrites_without_leaking_paths(self):
+        root = Path(tempfile.mkdtemp(prefix="fsfs-corpus-"))
+        out = root / "documents"
+        for i, (doc, reason) in enumerate([
+            ({"_id": "sample", "text": "first"}, None),
+            ({"_id": "sample", "text": "changed"}, "document_already_exists"),
+            ({"_id": "../outside", "text": "rejected"}, "invalid_corpus_id"),
+            ({"_id": "broken", "text": 3}, "invalid_corpus_document"),
+        ]):
+            dataset = root / str(i)
+            dataset.mkdir()
+            (dataset / "corpus.jsonl").write_text(json.dumps(doc) + "\n")
+            result = subprocess.run(
+                [sys.executable, "-B", product.__file__, "materialize",
+                 "--dataset", dataset, "--out", out],
+                text=True, capture_output=True, timeout=10, check=False,
+            )
+            if reason:
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(json.loads(result.stderr), {"verdict": "invalid", "reason": reason})
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((out / "sample.txt").read_text(), "first\n")
+        self.assertFalse((root / "outside.txt").exists())
+        self.assertFalse((out / "broken.txt").exists())
 
     def test_mixed_delivery_retains_denominator_and_redacts_text(self):
         rows = iter([reply(self.initial), reply(self.initial, self.empty),

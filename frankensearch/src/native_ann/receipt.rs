@@ -238,10 +238,18 @@ impl NativeGenerationReceipt {
     /// attempts, unavailable external floors, invalid independent bindings,
     /// impossible coverage, and inconsistent image or document bounds.
     pub fn validate(&self) -> SearchResult<()> {
+        if self.documents > Self::MAX_DOCUMENTS {
+            return Err(invalid(
+                "documents",
+                &format!(
+                    "authority receipt exceeds {} documents",
+                    Self::MAX_DOCUMENTS
+                ),
+            ));
+        }
         if !self.root.is_absolute()
             || self.root_id == [0; 16]
             || self.profile != Self::PROFILE.as_str()
-            || self.documents > Self::MAX_DOCUMENTS
             || self.image_bytes == 0
         {
             return Err(invalid("contract", "invalid authority receipt contract"));

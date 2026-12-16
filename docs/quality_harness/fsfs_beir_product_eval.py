@@ -319,12 +319,21 @@ def materialize(args):
     with open(os.path.join(args.dataset, "corpus.jsonl")) as corpus:
         for line in corpus:
             o = json.loads(line)
-            body = (o.get("title", "").strip() + "\n\n" + o.get("text", "").strip()).strip() + "\n"
-            key = o["_id"]
-            if not isinstance(key, str) or not key or os.path.basename(key) != key:
+            if not isinstance(o, dict):
+                raise InvalidRun("invalid_corpus_document")
+            key = o.get("_id")
+            if (not isinstance(key, str) or not key.strip() or "\0" in key
+                    or os.path.basename(key) != key):
                 raise InvalidRun("invalid_corpus_id")
-            with open(os.path.join(args.out, f"{key}.txt"), "x") as f:
-                f.write(body)
+            title, text = o.get("title", ""), o.get("text", "")
+            if not isinstance(title, str) or not isinstance(text, str):
+                raise InvalidRun("invalid_corpus_document")
+            body = (title.strip() + "\n\n" + text.strip()).strip() + "\n"
+            try:
+                with open(os.path.join(args.out, f"{key}.txt"), "x") as f:
+                    f.write(body)
+            except FileExistsError:
+                raise InvalidRun("document_already_exists") from None
             count += 1
     print(f"wrote {count} documents to {args.out}")
 
@@ -454,6 +463,8 @@ def evaluate(args, queries, qids, qrels, doc_id):
 def run(args, load_workload, doc_id):
     try:
         try:
+            if args.command == "materialize":
+                return materialize(args)
             workload = load_workload()
         except (KeyError, ValueError, TypeError):
             raise InvalidRun("invalid_workload") from None
@@ -489,8 +500,6 @@ def main():
     args = parser.parse_args()
     if args.command == "compare" and len(args.arm) < 2:
         parser.error("compare needs at least two --arm")
-    if args.command == "materialize":
-        return materialize(args)
     run(args, lambda: load(args.dataset), lambda path: os.path.basename(path).rsplit(".", 1)[0])
 
 

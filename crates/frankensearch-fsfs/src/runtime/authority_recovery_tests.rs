@@ -1682,12 +1682,20 @@ fn authority_repair_from_source_refuses_bounds_and_policy_before_loading_or_stag
         let retained = fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
         damage_repair_component(&fixture, &retained, GenerationComponentRole::Vector, false);
         damage_repair_component(&fixture, &retained, GenerationComponentRole::Ann, false);
-        // The declared count has its own cheap preflight limit, independent of
-        // later proof that the authenticated source covers this declaration.
+        // Both receipt I/O paths enforce the count before authenticating the
+        // retained source. Only an external input can exceed the writer limit.
         let mut oversized = fixture.receipt.clone();
+        oversized.documents = 100_000;
+        oversized.validate().unwrap();
         oversized.documents = 100_001;
         let oversized_path = fixture.parent.path().join("oversized-count.json");
-        oversized.write_new(&oversized_path).unwrap();
+        assert!(matches!(
+            oversized.write_new(&oversized_path),
+            Err(SearchError::InvalidConfig { ref value, ref reason, .. })
+                if value == "documents" && reason.contains("100000")
+        ));
+        assert!(!oversized_path.exists());
+        serde_json::to_writer(fs::File::create_new(&oversized_path).unwrap(), &oversized).unwrap();
         let before = root_files(&fixture.root_path);
         for complete_quality in [false, true] {
             for case in [
