@@ -1,7 +1,7 @@
 # Explicit model-free keyword search
 
 `frankensearch-native search --lexical-only` searches the authenticated source and
-Quill components of an ordinary or sharded native receipt without loading an
+Quill components of a standalone keyword, ordinary hybrid or sharded hybrid receipt without loading an
 embedding model, vector image, native graph, or cross-encoder. It is useful when
 models are not installed or derived semantic artifacts are damaged, but it is an
 explicit keyword query, not a fallback from a failed semantic request.
@@ -18,12 +18,13 @@ frankensearch-native search \
 Omit all model options, `--mode`, and reranking options. Supplying them alongside
 `--lexical-only` is an error, not permission to ignore them. Ordinary searches,
 serving, activation and source updates retain their existing complete semantic
-admission. Keyword-only one-shot search, streaming and fixed-snapshot warm serving
-are supported. No default changes or downloads occur.
+admission. Keyword-only warm serving pins a snapshot by default. The caller
+can grant receipt switching and standalone keyword writes independently.
 
 ## What remains authenticated
 
-The original caller-held receipt selects the complete hybrid descriptor. Every
+A standalone receipt selects the keyword source and Quill image. For a hybrid
+receipt the caller selects the complete hybrid descriptor. Every
 source descriptor/stream and every selected lexical artifact must pass its exact
 hash, length and structure checks. For sharded sources, all child inventories and
 aggregate budgets are admitted before source decoding. The global Quill reader
@@ -99,7 +100,7 @@ cargo test -p frankensearch --features hybrid --bin frankensearch-native lexical
 
 `serve --lexical-only` admits the selected source/Quill cohort once before emitting
 ready, then processes repeated JSONL requests without reopening it or loading any
-model. This works with both ordinary and sharded receipts, including when all old
+model. This works with standalone keyword receipts and both hybrid layouts, including when all old
 vector/graph files are missing. Source and lexical integrity remain mandatory.
 
 ```sh
@@ -111,8 +112,8 @@ frankensearch-native serve \
 
 Send the existing query fields `query`, optional `id`, `limit`, `filter`, and
 `timeout_ms`, with one JSON object per line. Explicit semantic `mode` values,
-reranking options and unknown fields are refused, not silently ignored. The
-only control operation is status:
+reranking options and unknown fields are refused. Status and scoped source
+fetches are available even in a read-only session.
 
 ```jsonl
 {"id":"q1","query":"retry network requests"}
@@ -144,15 +145,37 @@ later request can use the same admitted reader. Startup admission and blocking
 filesystem/input/output calls are not made preemptible by this policy.
 
 Ready and status report `retrieval: "lexical"`, `source_layout`, document count,
-`semantic_components_verified: false`, and `selection_policy: "fixed_snapshot"`.
-Status describes the retained cohort, not fresh disk validation or semantic
-health. Updating the original receipt does not switch this session; restart with
-the desired receipt to change snapshots. `--allow-activation` and `--allow-updates`
-are refused with `--lexical-only`; corresponding JSON controls cannot inspect
-supplied paths, write files, perform inference or fall through into a search.
+`semantic_components_verified: false` and the current generation. Status
+describes the retained cohort. Replacing a receipt on disk leaves it unchanged.
 
-No new selector, publisher, writer lock, model fallback, result cache or background
-worker is introduced. Keep the selected Quill files immutable while the session
-holds mappings. Sources and lexical state remain resident for its lifetime; this
-adds no peak-RSS, throughput or latency claim. The ordinary hybrid server keeps
-its existing live activation and source-update implementations.
+### Read source and change snapshots
+
+Copy the entire generation object from the search result into
+`expected_generation` for `fetch`. Supply a `documents` array of up to 32
+windows. For example, one entry can be
+`{"doc_id":"retry.rs","offset_bytes":0,"max_bytes":8192,"include_metadata":true}`.
+Fixed and request filters intersect. Missing and excluded IDs both return
+`unavailable`. A stale generation fails the request. Offsets must be UTF-8
+boundaries. Use `next_offset_bytes` to continue after a rounded-down window.
+The 1 MiB response limit includes JSON escaping, metadata, the envelope and
+the final newline. A failed fetch returns no prefix of the requested
+documents.
+
+| Startup grant | Request | Effect |
+|---|---|---|
+| Neither | `status`, `fetch`, queries | `fixed_snapshot` keeps the startup reader. |
+| `--allow-activation` | `activate` with `receipt` and `expected_generation` | Admit a strictly newer receipt's source and Quill image, then switch this process. |
+| `--allow-updates` | `update` with `expected_generation`, new `index_dir`, `new_receipt` and either `changes` or `documents` | Build and select a successor only when the current receipt is standalone keyword. |
+
+Create a standalone receipt with `index --lexical-only`. For example, use
+`"changes":[{"op":"delete","id":"garden.md"}]` to remove one ID, or
+`"documents":[]` to replace the entire corpus with an empty one. Writes
+operate on the whole corpus, so grant them only to a trusted controller.
+On a hybrid receipt `updates_granted` can be true while `updates_enabled` is
+false. Check both flags and `activation_enabled` after a switch. Each grant
+works independently, and both can be supplied together.
+
+Missing files, stale predecessors and denied controls leave the selected
+reader in place. After a successful switch, repeat the search before fetching
+its results. Keep mapped Quill files immutable for all retained readers.
+`--allow-model-migration` is rejected in a keyword session.

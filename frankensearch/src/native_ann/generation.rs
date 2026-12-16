@@ -197,12 +197,14 @@ impl NativeSourceWindow {
     /// # Errors
     /// Refuses serialization failure or overflow before returning any bytes.
     pub fn encode_reply(value: &impl Serialize, pretty: bool) -> SearchResult<Vec<u8>> {
+        // Reserve the line terminator up front. Overflow on that final byte
+        // must be a source-window encoding error, never a filesystem error.
+        const MAX_JSON_BYTES: usize = NativeSourceWindow::MAX_RESPONSE_BYTES - 1;
         struct ReplyBuffer(Vec<u8>);
 
         impl Write for ReplyBuffer {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                if bytes.len() > NativeSourceWindow::MAX_RESPONSE_BYTES.saturating_sub(self.0.len())
-                {
+                if bytes.len() > MAX_JSON_BYTES.saturating_sub(self.0.len()) {
                     return Err(io::Error::other("JSON output exceeds its byte limit"));
                 }
                 self.0.extend_from_slice(bytes);
@@ -224,7 +226,7 @@ impl NativeSourceWindow {
             subsystem: "native_ann.source_window",
             source: Box::new(source),
         })?;
-        output.write_all(b"\n")?;
+        output.0.push(b'\n');
         Ok(output.0)
     }
 }

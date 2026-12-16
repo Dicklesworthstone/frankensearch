@@ -165,14 +165,12 @@ fn visibility_source_windows_bound_repeated_metadata_and_the_actual_json_represe
             serde_json::to_vec_pretty(&rows).unwrap().len() + 1
                 > NativeSourceWindow::MAX_RESPONSE_BYTES
         );
-        assert_eq!(
-            scope
-                .source_windows_json(&cx, &windows, false)
-                .await
-                .unwrap()
-                .len(),
-            NativeSourceWindow::MAX_RESPONSE_BYTES
-        );
+        let exact = scope
+            .source_windows_json(&cx, &windows, false)
+            .await
+            .unwrap();
+        assert_eq!(exact.len(), NativeSourceWindow::MAX_RESPONSE_BYTES);
+        assert_eq!(exact.last(), Some(&b'\n'));
         assert!(
             scope
                 .source_windows_json(&cx, &windows, true)
@@ -180,13 +178,20 @@ fn visibility_source_windows_bound_repeated_metadata_and_the_actual_json_represe
                 .is_err()
         );
         windows[15] = source_window("a", 0, last_bytes + 1, false);
-        assert!(scope.source_windows(&cx, &windows).await.is_err());
-        assert!(
-            scope
-                .source_windows_json(&cx, &windows, false)
-                .await
-                .is_err()
-        );
+        // The JSON alone now fills the buffer. Both APIs must classify
+        // the missing newline space just like any other oversized reply.
+        for error in [
+            scope.source_windows(&cx, &windows).await.err(),
+            scope.source_windows_json(&cx, &windows, false).await.err(),
+        ] {
+            assert!(matches!(
+                error,
+                Some(crate::SearchError::SubsystemError {
+                    subsystem: "native_ann.source_window",
+                    ..
+                })
+            ));
+        }
         assert_eq!(fixture.fast.calls.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.quality.calls.load(Ordering::SeqCst), 0);
     });

@@ -347,10 +347,21 @@ receipt is created and synced only after complete sealing. Failed output after
 that persistence does not undo the completed snapshot. Old receipts, mapped files,
 live selections and retained readers remain untouched.
 
-Rebuild does not activate a running server. A same-producer successor can be
-explicitly activated through the existing exact-predecessor control. A model
-migration requires opening a new search/server handle with the new receipt and
-matching models; live activation never substitutes its configured producers.
+Rebuild leaves a running server on its existing snapshot. For a same-producer
+successor, use `activate` with `--allow-activation`. For replacement producers,
+open the new receipt with matching models or grant `serve --allow-model-migration`
+to a trusted controller. These grants are independent.
+
+Send `op: "activate_model_migration"` with the complete `expected_generation`
+from the running session, the new `receipt`, `model_dir` and a required Boolean
+`exact` matching the rebuild's `--exact` choice. Include `quality_backend` and
+`quality_model_dir` when using a native quality model. The candidate must be
+strictly newer, keep the same layout and match the entire retained source.
+Failure to load a producer, a stale generation or an invalid receipt leaves
+the old serving snapshot in place. After success, fetches naming its predecessor
+fail. Search again for the new generation before requesting source windows.
+Existing independent readers retain their own snapshots.
+
 No durable CURRENT authority, antirollback floor, backup of damaged source data,
 cleanup permission or measured performance claim follows from recovery.
 

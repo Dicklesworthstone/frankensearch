@@ -442,21 +442,23 @@ input; inference errors still fail the build instead of silently dropping IDs.
 
 ```sh
 ./target/release/frankensearch-native authority-index \
-  --root /absolute/private/search/partial-root \
-  --work-dir /absolute/private/search/partial-work \
-  --receipt /absolute/private/search/partial.json \
-  --tier partial --quality-ids '["document-a","document-b"]' \
+  --root "$HOME/frankensearch-authority/partial-root" \
+  --work-dir "$HOME/frankensearch-authority/partial-work" \
+  --receipt "$HOME/frankensearch-authority/partial.json" \
+  --tier partial --quality-ids '["retry.rs"]' --retrieval hnsw \
   --source-low 1 --source-high 42 --cooperative-local \
   --input ./documents.jsonl --model-dir /absolute/path/to/installed/models
 ./target/release/frankensearch-native authority-search \
-  --receipt /absolute/private/search/partial.json \
+  --receipt "$HOME/frankensearch-authority/partial.json" \
   --model-dir /absolute/path/to/installed/models \
   --mode partial --query 'retry network requests' --stream
 ```
 
 `--quality-ids` must contain unique, existing document IDs and select a nonempty
-proper subset of the input. Empty quality belongs to `--tier fast`; full quality
-belongs to `--tier full`. Invalid selections fail before document inference or
+proper subset of the input. Here `retry.rs` has both vectors and `garden.md`
+has only a fast vector. The CLI rejects `[]` and a list containing both IDs.
+Omit the list and use `--tier fast` for no quality rows or `--tier full` for
+complete coverage. Invalid selections fail before document inference or
 creation of the work directory. Both providers retain complete independent
 identities and can have different dimensions. `--retrieval hnsw` builds each graph
 against its actual vector owner, including the smaller quality document set.
@@ -535,18 +537,22 @@ Buffered one-shot queries admit both producers up front. A warm
 
 `authority-search` and `authority-serve` can apply an explicitly selected local
 cross-encoder to fast-only or quality-only retrieval, including an individual
-tier selected from a full generation:
+tier selected from a full generation. Use the separate `full-g1.json` built
+above for quality. The fast-only `g1.json` refuses `--mode quality` with
+`query_tier_unavailable`. Build with `--features hybrid,rerank` for this
+example. The earlier `hybrid` build alone cannot run a cross-encoder.
 
 ```sh
 ./target/release/frankensearch-native authority-search \
-  --receipt "$HOME/frankensearch-authority/g1.json" \
+  --receipt "$HOME/frankensearch-authority/full-g1.json" \
+  --model-dir /absolute/path/to/installed/models \
   --mode quality --query 'retry network requests' \
   --reranker-dir /absolute/local/cross-encoder --rerank-window 50 \
   --timeout-ms 5000 --stream
 ```
 
-The binary requires the existing `native` or `rerank` feature and the local
-embedding model for the selected tier. One-shot search loads no unused embedding
+The `native` alias also enables reranking. Supply the local embedding
+model for the selected tier. One-shot search loads no unused embedding
 producer. Streaming delivers `initial` for fast retrieval or `quality` for
 quality retrieval, then `reranked` after successful cross-encoder inference.
 Buffered requests deliver only the final successful page. Quality scores and
@@ -624,41 +630,45 @@ retained source, reuses the fast vectors and exact lexical image, and publishes
 one successor at the same source checkpoint. Without a backfill option it
 completes all missing quality rows and produces a full generation. For partial
 quality, existing quality vectors are reused. Original JSONL files are
-unnecessary, and the fast model performs no document inference.
+unnecessary, and the fast model performs no document inference. Choose either
+full completion or the bounded backfill below on a fresh `g1.json`. Successful
+publication advances the authority, so subsequent commands need the new receipt.
 
 ```sh
 ./target/release/frankensearch-native authority-complete-quality \
-  --from-receipt "$HOME/frankensearch-authority/fast.json" \
+  --from-receipt "$HOME/frankensearch-authority/g1.json" \
   --work-dir "$HOME/frankensearch-authority/full-work" \
   --receipt "$HOME/frankensearch-authority/full.json" \
   --model-dir /absolute/path/to/installed/models \
-  --quality-backend native-int8 \
-  --quality-model-dir /absolute/path/to/verified/native-quality-model \
   --retrieval hnsw
 ```
 
 For bounded backfill, add `--quality-ids` with the **complete successor quality
 membership**, including every previously covered ID. The list must add at least
-one uncovered source ID while leaving at least one source document uncovered:
+one uncovered source ID while leaving at least one source document uncovered.
+For example, on a fresh fast-only `g1.json`, cover just `retry.rs`.
 
 ```sh
 ./target/release/frankensearch-native authority-complete-quality \
-  --from-receipt "$HOME/frankensearch-authority/partial.json" \
+  --from-receipt "$HOME/frankensearch-authority/g1.json" \
   --work-dir "$HOME/frankensearch-authority/partial-backfill-work" \
   --receipt "$HOME/frankensearch-authority/partial-next.json" \
   --model-dir /absolute/path/to/installed/models \
-  --quality-ids '["document-a","document-b","document-c"]'
+  --quality-ids '["retry.rs"]'
 ```
 
-Use the predecessor's matching quality backend and model-directory options when
-it has a native quality tier. Only newly selected rows require quality inference.
+To choose native quality for a fast-only predecessor, add `--quality-backend
+native-int8 --quality-model-dir /absolute/path/to/verified/native-quality-model`.
+If a quality tier already exists, match its backend and model directory.
+Only newly selected rows require quality inference.
 Empty, duplicate, unknown, unchanged or shrinking selections refuse before model
 loading or staging, as does a selection that drops a previously covered ID even
 when its count increases. A list covering the entire source also refuses; omit
 `--quality-ids` to request full completion explicitly. Repeated bounded backfills
 can resume from each newly published receipt until the remaining rows are ready
 for full completion. This also supports starting with a fast-only predecessor,
-whose existing quality membership is empty.
+whose existing quality membership is empty. In the two-document example only
+`garden.md` remains uncovered, so the next step is full completion without a list.
 
 To advance by a bounded number of documents without maintaining an ID list, use
 `--max-new-quality-documents N` instead of `--quality-ids`:
@@ -784,8 +794,10 @@ its original documents and metadata.
 The selected receipt fixes the root, topology, and cooperative-local security
 profile. The work directory and output receipt must be new, separate paths
 outside the root. Both source boundaries must be at least their previous values;
-an unchanged source cut is allowed. Empty corpora remain unsupported by this
-route's metadata contract. Rebuild advances both the artifact generation and
+an unchanged source cut is allowed. An empty replacement input publishes an
+empty single-tier or full generation. A partial rebuild still needs a nonempty
+proper subset, and a validation query requires a nonempty source.
+Rebuild advances both the artifact generation and
 authority sequence, refusing exhausted counters before inference.
 
 Rebuild preserves each stored tier's retrieval policy independently, including
@@ -1253,8 +1265,8 @@ avoid document inference. For example:
 Both input modes preserve the selected producers, topology, precision and
 retrieval policy, with the same source/record/image budgets and expected-old
 publication. An empty replacement publishes a complete empty single-tier or
-full generation. Partial replacements must retain a nonempty proper quality
-subset; new IDs remain fast-only. A complete inventory never implicitly
+full generation. By default partial replacements must retain a nonempty proper
+quality subset. New IDs remain fast-only. A complete inventory never implicitly
 changes models or expands quality coverage.
 
 For a partial quality predecessor, membership follows the selected generation:
@@ -1328,12 +1340,13 @@ through a new, higher-sequence activation.
 
 The selected generation fixes the root, security profile, topology, complete
 producer identities, F16/F32 vector encodings, and each tier's retrieval policy,
-including all HNSW parameters and seeds. Batches containing an upsert require
-the matching local models, including metadata-only updates; quality-only
-generations load their quality model directly. Deletion-only batches copy
-authenticated stored vectors without a provider. Full generations independently reuse each tier's unchanged vectors;
-metadata-only edits perform no document inference in either tier. New or changed
-content is embedded by both producers. Use `authority-rebuild` for an intentional producer migration or
+including all HNSW parameters and seeds, subject to the explicit partial
+coverage transition above. Deletions, empty batches and final upserts of
+existing IDs with byte-identical bodies reuse authenticated vectors without
+loading a model, even when titles or metadata change. This also applies to
+replacement inventories. New IDs or changed bodies require matching local
+models. In a full generation both producers embed changed content, while
+partial generations use quality only for covered IDs. Use `authority-rebuild` for an intentional producer migration or
 retrieval-policy change. Original input files and original build work
 directories are unnecessary.
 
@@ -1707,6 +1720,7 @@ Each update is one JSON object with these fields:
 | `source_low`, `source_high` | The explicit inclusive source checkpoint, with neither boundary moving backward |
 | `changes` | Incremental array of upsert/delete objects, mutually exclusive with `documents` |
 | `documents` | Complete replacement array of ordinary index documents, mutually exclusive with `changes` |
+| `allow_coverage_transition` | Optional Boolean for partial predecessors only. Defaults to false. |
 
 An update contains at most 1,000 mutation records, counting overwritten edits,
 and must fit within the existing 1 MiB request limit. Every record is validated;
@@ -1720,7 +1734,10 @@ cohort. `edited_ids` includes both supplied documents and omitted predecessor
 IDs, so this count can exceed the input-array length. Larger complete rescans
 use the one-shot `--replace-source` command and its existing JSONL limits.
 Single-tier and full sessions may produce an empty cohort. Partial sessions
-must preserve a nonempty proper quality subset. Every result satisfies the same
+must preserve a nonempty proper quality subset unless the request explicitly
+sets `"allow_coverage_transition":true`. If every surviving ID was covered, the
+successor is full. If no covered ID survives, including an empty result, it
+is fast-only. Every result satisfies the same
 100,000-document, 16 MiB record and 256 MiB encoded-source limits as the one-shot
 command. Destinations must be UTF-8 paths of at most 4,096 bytes, outside the
 selected root and separate from each other. `--batch-size` on the server
@@ -1729,15 +1746,15 @@ and selected source retrieval when writes are disabled.
 
 The server verifies that its retained authority pair is still current before
 source export or inference. It preserves that exact pair throughout the build.
-The original topology, producer identities, F16/F32 encodings, retrieval policy
-and graph parameters remain fixed. Full sessions retain both producers and reuse
+The surviving tiers keep their producer identities, F16/F32 encodings,
+retrieval policy and graph parameters. Full sessions retain both producers and reuse
 each tier's stored vector for unchanged content. Metadata-only edits therefore
 perform no document inference in either tier; each final changed document is
 embedded once by each producer. Complete successor images are built and admitted
-through the same path as `authority-update`. Partial sessions use the restricted
-subset-preserving builder: only changed covered documents reach quality
-inference, and new or uncovered documents remain fast-only. The server keeps
-both query embedding caches and recomputes the fixed source scope against the
+through the same path as `authority-update`. In partial sessions only changed
+covered documents reach quality inference. New or uncovered documents remain
+fast-only. A transition to fast-only drops the quality producer and its query
+cache. The partial server retains the fast cache and recomputes the fixed scope against the
 successor. Existing retained readers keep their original source and coverage.
 
 The new recovery receipt is synced before publication. A successful update
