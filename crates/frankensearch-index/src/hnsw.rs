@@ -6020,8 +6020,8 @@ mod tests {
         let after = ready_generation_paths(&metadata_path, ann.vector_fingerprint);
         assert_eq!(
             after.len(),
-            2,
-            "invalid retained generation must remain untouched while a fresh one is published"
+            1,
+            "publish must reclaim the superseded topologically invalid generation"
         );
         let metadata: HnswMeta =
             serde_json::from_slice(&std::fs::read(&metadata_path).expect("read metadata"))

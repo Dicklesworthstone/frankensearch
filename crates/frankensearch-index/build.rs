@@ -138,8 +138,6 @@ fn workspace_source_receipt(workspace: &Path) -> WorkspaceSourceReceipt {
     files.sort();
     files.dedup();
 
-    let mut aggregate = Sha256::new();
-    aggregate.update(WORKSPACE_SOURCE_RECEIPT_SCHEMA.as_bytes());
     let mut inputs = Vec::with_capacity(files.len());
     for path in files {
         println!("cargo:rerun-if-changed={}", path.display());
@@ -172,19 +170,26 @@ fn workspace_source_receipt(workspace: &Path) -> WorkspaceSourceReceipt {
         let byte_len =
             u64::try_from(bytes.len()).expect("workspace build input length must fit u64");
         let sha256 = sha256_bytes(&bytes);
-        aggregate.update(
-            u64::try_from(relative.len())
-                .expect("workspace build input path length must fit u64")
-                .to_le_bytes(),
-        );
-        aggregate.update(relative.as_bytes());
-        aggregate.update(byte_len.to_le_bytes());
-        aggregate.update(sha256.as_bytes());
         inputs.push(WorkspaceSourceInput {
             path: relative,
             byte_len,
             sha256,
         });
+    }
+    inputs.sort_by(|left, right| left.path.cmp(&right.path));
+    inputs.dedup_by(|left, right| left.path == right.path);
+
+    let mut aggregate = Sha256::new();
+    aggregate.update(WORKSPACE_SOURCE_RECEIPT_SCHEMA.as_bytes());
+    for input in &inputs {
+        aggregate.update(
+            u64::try_from(input.path.len())
+                .expect("workspace build input path length must fit u64")
+                .to_le_bytes(),
+        );
+        aggregate.update(input.path.as_bytes());
+        aggregate.update(input.byte_len.to_le_bytes());
+        aggregate.update(input.sha256.as_bytes());
     }
 
     let cargo_lock_sha256 = inputs

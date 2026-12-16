@@ -4609,6 +4609,8 @@ fn workspace_source_receipt_from_paths(
             sha256,
         });
     }
+    inputs.sort_by(|left, right| left.path.cmp(&right.path));
+    inputs.dedup_by(|left, right| left.path == right.path);
     let cargo_lock_sha256 = inputs
         .iter()
         .find(|input| input.path == "Cargo.lock")
@@ -4875,21 +4877,6 @@ fn command_output_in(program: &str, args: &[&str], cwd: &Path) -> Result<Vec<u8>
         .into());
     }
     Ok(output.stdout)
-}
-
-fn command_status_in(
-    program: &str,
-    args: &[&str],
-    cwd: &Path,
-) -> Result<std::process::ExitStatus, DynError> {
-    let mut command = Command::new(program);
-    if program == "git" {
-        command
-            .arg("-c")
-            .arg(format!("safe.directory={}", cwd.display()))
-            .env("LC_ALL", "C");
-    }
-    Ok(command.args(args).current_dir(cwd).status()?)
 }
 
 fn command_text_in(
@@ -6133,16 +6120,32 @@ checksum = "{BASELINE_CHECKSUM}"
         let directory = tempfile::tempdir().unwrap();
         let lock = directory.path().join("Cargo.lock");
         let manifest = directory.path().join("Cargo.toml");
+        let stem_file = directory.path().join("stem.rs");
+        let stem_dir = directory.path().join("stem");
+        fs::create_dir(&stem_dir).unwrap();
+        let stem_child = stem_dir.join("child.rs");
         fs::write(&lock, b"lock-v1").unwrap();
         fs::write(&manifest, b"manifest-v1").unwrap();
+        fs::write(&stem_file, b"stem-file").unwrap();
+        fs::write(&stem_child, b"stem-child").unwrap();
         let left = workspace_source_receipt_from_paths(
             directory.path(),
-            vec![manifest.clone(), lock.clone()],
+            vec![
+                stem_child.clone(),
+                manifest.clone(),
+                stem_file.clone(),
+                lock.clone(),
+            ],
         )
         .unwrap();
         let right = workspace_source_receipt_from_paths(
             directory.path(),
-            vec![lock.clone(), manifest.clone()],
+            vec![
+                lock.clone(),
+                stem_file.clone(),
+                manifest.clone(),
+                stem_child.clone(),
+            ],
         )
         .unwrap();
         assert_eq!(left, right);
@@ -6152,7 +6155,7 @@ checksum = "{BASELINE_CHECKSUM}"
                 .iter()
                 .map(|input| input.path.as_str())
                 .collect::<Vec<_>>(),
-            ["Cargo.lock", "Cargo.toml"]
+            ["Cargo.lock", "Cargo.toml", "stem.rs", "stem/child.rs"]
         );
 
         fs::write(&manifest, b"manifest-v2").unwrap();
@@ -6449,14 +6452,14 @@ checksum = "{BASELINE_CHECKSUM}"
     }
 
     #[test]
-    fn lock_attestation_requires_registry_checksum_and_exact_git_revision() {
-        let lock = format!(
+    fn lock_attestation_requires_pinned_registry_pair_and_rejects_git_hnsw_rs() {
+        let legacy_git_lock = format!(
             r#"
 [[package]]
 name = "hnsw_rs"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43a5258f079b97bf2e8311ff9579e903c899dcbac0d9a138d62e9a066778bd07"
+checksum = "{BASELINE_CHECKSUM}"
 
 [[package]]
 name = "hnsw_rs"
@@ -6464,8 +6467,31 @@ version = "0.3.4"
 source = "git+https://github.com/Dicklesworthstone/hnswlib-rs?rev={CANDIDATE_REV}#{CANDIDATE_REV}"
 "#
         );
-        assert_eq!(resolved_hnsw_packages(&lock).unwrap().len(), 2);
-        assert!(resolved_hnsw_packages(&lock.replace(CANDIDATE_REV, "deadbeef")).is_err());
+        assert!(resolved_hnsw_packages(&legacy_git_lock).is_err());
+
+        let pinned_registry_lock = format!(
+            r#"
+[[package]]
+name = "{BASELINE_PACKAGE}"
+version = "{BASELINE_VERSION}"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{BASELINE_CHECKSUM}"
+
+[[package]]
+name = "{CANDIDATE_PACKAGE}"
+version = "{CANDIDATE_VERSION}"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{CANDIDATE_CHECKSUM}"
+"#
+        );
+        assert_eq!(
+            resolved_hnsw_packages(&pinned_registry_lock).unwrap().len(),
+            2
+        );
+        assert!(
+            resolved_hnsw_packages(&pinned_registry_lock.replace(CANDIDATE_CHECKSUM, "deadbeef"))
+                .is_err()
+        );
     }
 
     #[test]
@@ -7360,6 +7386,7 @@ source = "git+https://github.com/Dicklesworthstone/hnswlib-rs?rev={CANDIDATE_REV
     }
 
     #[cfg(unix)]
+    #[allow(clippy::literal_string_with_formatting_args)]
     fn fake_ssh_tools(root: &Path) -> (PathBuf, PathBuf) {
         let ssh = root.join("fake-ssh");
         let scp = root.join("fake-scp");
