@@ -428,6 +428,7 @@ pub async fn run_with_controls<'l, R: BufRead, W: Write>(
         "documents": index.document_count(),
         "quality": index.has_quality(),
         "fast_native_hnsw": index.all_native_hnsw(false),
+        "quality_native_hnsw": index.all_native_hnsw(true),
         "activation_enabled": controls.controls.activation,
         "updates_enabled": controls.controls.updates,
         "model_migration_enabled": controls.migration.is_some(),
@@ -439,6 +440,7 @@ pub async fn run_with_controls<'l, R: BufRead, W: Write>(
         "maximum_timeout_ms": policy.maximum_ms(),
         "query_tuning_enabled": policy.query_overrides_enabled(),
         "reranker": policy.rerank.as_ref().map(|r| r.model.id()),
+        "reranker_registered": policy.rerank.as_ref().map(|r| r.registered),
         "full_mode_reranker": policy.rerank.as_ref().map(|r| r.model.id()),
         "rerank_modes": if policy.rerank.is_some() {
             if index.has_quality() {

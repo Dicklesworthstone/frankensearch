@@ -274,8 +274,8 @@ impl Policy {
             ));
         }
         Ok(Some(super::Rerank {
-            model: base.model.clone(),
             window,
+            ..base.clone()
         }))
     }
 

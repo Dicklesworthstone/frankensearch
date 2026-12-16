@@ -3,6 +3,7 @@
 //! activation are deliberately outside the timed future: they cannot be undone.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use super::cohort::Phase as NativeSearchPhase;
@@ -12,7 +13,7 @@ use frankensearch::Reranker;
 use frankensearch::SearchError;
 use frankensearch::native_ann::builder::deadline::NativeSearchDeadline;
 
-use super::{Arc, Cx, Error, Mode, Path, Result, SCHEMA, bad, cohort, filter, validate_query};
+use super::{Arc, Cx, Error, Mode, Result, SCHEMA, bad, cohort, filter, validate_query};
 
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
 
@@ -78,12 +79,36 @@ impl Policy {
     }
 }
 
+/// Startup chooses the trust policy explicitly. A directory name cannot
+/// establish provenance, and a failed verification must never try custom weights.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RerankerSource {
+    Custom(PathBuf),
+    Registered(PathBuf),
+}
+
+impl RerankerSource {
+    pub(super) fn select(slot: &mut Option<Self>, flag: &str, directory: String) -> Result<()> {
+        if slot.is_some() {
+            return Err(bad("choose only one reranker directory"));
+        }
+        *slot = Some(match flag {
+            "--registered-reranker-dir" => Self::Registered(directory.into()),
+            "--reranker-dir" => Self::Custom(directory.into()),
+            _ => return Err(bad("unknown reranker source")),
+        });
+        Ok(())
+    }
+}
+
 /// One explicitly loaded model reused by every semantic-mode request. Sources come
 /// only from the query's retained hybrid cohort, never from mutable file paths.
 #[derive(Clone)]
 pub struct Rerank {
     pub(super) model: Arc<dyn Reranker>,
     pub(super) window: usize,
+    pub(super) registered: bool,
 }
 
 impl Rerank {
@@ -97,15 +122,22 @@ impl Rerank {
         if window == 0 || window > 1_000 {
             return Err(bad("rerank window must be between 1 and 1000"));
         }
-        Ok(Self { model, window })
+        Ok(Self {
+            model,
+            window,
+            registered: false,
+        })
     }
 
-    pub(super) fn load(
+    pub(super) async fn load(
         cx: &Cx,
-        directory: &Path,
+        source: Option<&RerankerSource>,
         window: usize,
         pool: Option<BlockingPoolHandle>,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
+        let Some(source) = source else {
+            return Ok(None);
+        };
         cx.checkpoint().map_err(|_| SearchError::Cancelled {
             phase: "native_cli.rerank.load".to_owned(),
             reason: "reranker loading cancelled".to_owned(),
@@ -114,16 +146,26 @@ impl Rerank {
         {
             let pool =
                 pool.ok_or_else(|| bad("native reranking requires the caller's blocking pool"))?;
-            let model = frankensearch::NativeReranker::load(directory)?.with_blocking_pool(pool);
+            let model = match source {
+                RerankerSource::Custom(directory) => {
+                    frankensearch::NativeReranker::load(directory)?.with_blocking_pool(pool)
+                }
+                RerankerSource::Registered(directory) => {
+                    frankensearch::NativeReranker::load_registered_on_pool(cx, directory, pool)
+                        .await?
+                }
+            };
             cx.checkpoint().map_err(|_| SearchError::Cancelled {
                 phase: "native_cli.rerank.loaded".to_owned(),
                 reason: "reranker loading cancelled".to_owned(),
             })?;
-            Self::new(Arc::new(model), window)
+            let mut loaded = Self::new(Arc::new(model), window)?;
+            loaded.registered = matches!(source, RerankerSource::Registered(_));
+            Ok(Some(loaded))
         }
         #[cfg(not(any(feature = "native", feature = "rerank", feature = "native-runtime")))]
         {
-            let _ = (directory, window, pool);
+            let _ = (source, window, pool);
             Err(bad(
                 "native reranking is not compiled in; build with --features hybrid,rerank",
             ))
@@ -132,6 +174,7 @@ impl Rerank {
 
     pub(super) fn annotate(&self, payload: &mut serde_json::Value) {
         payload["reranker"] = serde_json::json!(self.model.id());
+        payload["reranker_registered"] = serde_json::json!(self.registered);
         payload["rerank_window"] = serde_json::json!(self.window);
     }
 }

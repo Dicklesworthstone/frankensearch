@@ -116,7 +116,7 @@ const HELP: &str = "Fixed AUTHORITY search (explicit fast, quality, full, or par
       [--max-image-bytes N]\n\
       [--query TEXT --rollback-receipt NEW_JSON [--mode partial]\n\
        [--filter JSON] [--limit N] [--stream] [--timeout-ms N]\n\
-       [--full-query JSON] [--reranker-dir DIR] [--rerank-window N]]\n\n\
+       [--full-query JSON] [--reranker-dir DIR | --registered-reranker-dir DIR] [--rerank-window N]]\n\n\
   authority-update --from-receipt OLD_JSON --work-dir NEW_DIR --receipt NEW_JSON\n\
       --source-low N --source-high N [--input JSONL] [--replace-source]\n\
       [--allow-coverage-transition]\n\
@@ -133,7 +133,7 @@ const HELP: &str = "Fixed AUTHORITY search (explicit fast, quality, full, or par
       [--current-receipt CURRENT_JSON]\n\
       [--model-dir DIR] [--quality-backend BACKEND] [--quality-model-dir DIR]\n\
       [--mode fast|quality|full|partial|lexical] [--stream] [--filter JSON] [--timeout-ms N]\n\
-      [--full-query JSON] [--reranker-dir DIR] [--rerank-window N]\n\
+      [--full-query JSON] [--reranker-dir DIR | --registered-reranker-dir DIR] [--rerank-window N]\n\
       [--max-source-bytes N] [--max-image-bytes N]\n\n\
   authority-export --receipt JSON [--current-receipt CURRENT_JSON]\n\
       [--max-source-bytes N] [--max-image-bytes N]\n\n\
@@ -145,7 +145,7 @@ const HELP: &str = "Fixed AUTHORITY search (explicit fast, quality, full, or par
       [--current-receipt CURRENT_JSON]\n\
       [--allow-model-activation]\n\
       [--lexical-only] [--timeout-ms N] [--query-cache-entries N]\n\
-      [--full-query JSON] [--reranker-dir DIR] [--rerank-window N]\n\
+      [--full-query JSON] [--reranker-dir DIR | --registered-reranker-dir DIR] [--rerank-window N]\n\
       [--model-dir DIR] [--quality-backend BACKEND] [--quality-model-dir DIR]\n\
       [--filter JSON] [--max-source-bytes N] [--max-image-bytes N] [--batch-size N]\n\n\
   authority-recover --receipt JSON [--max-image-bytes N]\n\n\
@@ -163,8 +163,9 @@ does not turn a completed final page into a timeout. A warm request's timeout_ms
 can shorten the server's --timeout-ms ceiling. A timed-out query leaves the\n\
 retained authority and warm models available for subsequent requests.\n\
 --full-query uses the ordinary CLI's validated fusion, candidate and graph-beam\n\
-settings for full and explicit partial mode. Reranking requires a local --reranker-dir;\n\
-its window defaults to 50 (1..1000). Only final eligible candidate source is\n\
+settings for full and explicit partial mode. Use --registered-reranker-dir for verified\n\
+MS MARCO or --reranker-dir for custom weights. The rerank window defaults to 50\n\
+(1..1000). Only final eligible candidate source is\n\
 read, bounded by --max-source-bytes, from the same retained authority. Streaming\n\
 delivers Initial, Refined and, when performed, Reranked; buffered search requires\n\
 every configured stage to succeed. The original timeout also covers reranking.\n\
@@ -534,7 +535,7 @@ struct Options {
     stream: bool,
     timeout_ms: Option<u64>,
     full_query: Option<query::FullQuery>,
-    reranker_dir: Option<PathBuf>,
+    reranker: Option<query::RerankerSource>,
     rerank_window: usize,
     query_cache: query_cache::Config,
     retrieval: Option<NativeBuildRetrieval>,
@@ -624,7 +625,7 @@ impl Options {
             stream: false,
             timeout_ms: None,
             full_query: None,
-            reranker_dir: None,
+            reranker: None,
             rerank_window: 50,
             query_cache: query_cache::Config::default(),
             retrieval: None,
@@ -946,10 +947,10 @@ impl Options {
                 {
                     options.full_query = Some(query::FullQuery::parse(&value(&mut args)?)?);
                 }
-                "--reranker-dir"
+                "--reranker-dir" | "--registered-reranker-dir"
                     if matches!(command, Command::Search | Command::Serve | Command::Rebuild) =>
                 {
-                    options.reranker_dir = Some(PathBuf::from(value(&mut args)?));
+                    query::RerankerSource::select(&mut options.reranker, &flag, value(&mut args)?)?;
                 }
                 "--rerank-window"
                     if matches!(command, Command::Search | Command::Serve | Command::Rebuild) =>
@@ -998,7 +999,7 @@ impl Options {
                 || options.quality.backend.is_some()
                 || options.quality.directory.is_some()
                 || options.full_query.is_some()
-                || options.reranker_dir.is_some()
+                || options.reranker.is_some()
                 || options.query_cache.enabled()
                 || seen.contains("--rerank-window")
                 || options.allow_model_activation)
@@ -1007,8 +1008,8 @@ impl Options {
                 "--lexical-only excludes model options, query caching, full-query tuning, reranking, and model activation",
             ));
         }
-        if seen.contains("--rerank-window") && options.reranker_dir.is_none() {
-            return Err(bad("--rerank-window requires --reranker-dir"));
+        if seen.contains("--rerank-window") && options.reranker.is_none() {
+            return Err(bad("--rerank-window requires a reranker directory"));
         }
         if command == Command::Search
             && options.mode.is_some_and(|mode| !mode.is_progressive())
@@ -1096,7 +1097,7 @@ impl Options {
                     || options.stream
                     || options.timeout_ms.is_some()
                     || options.full_query.is_some()
-                    || options.reranker_dir.is_some()
+                    || options.reranker.is_some()
                     || seen.contains("--limit")
                 {
                     return Err(bad(
@@ -3567,7 +3568,7 @@ where
     };
     // Admitting the images, scope and initial models is startup. A streaming
     // two-tier query loads quality under this deadline after Initial flushes.
-    let policy = query_controls::load_policy(cx, options)?;
+    let policy = query_controls::load_policy(cx, options).await?;
     let deadline = policy.start(cx, None)?;
     let plan = QueryPlan {
         text: query,
@@ -3719,7 +3720,7 @@ async fn search_current_keywords(
     output: &mut impl Write,
 ) -> Result<()> {
     let reader = receipt.open_current_keywords(cx, options.max_image_bytes)?;
-    let policy = query_controls::load_policy(cx, options)?;
+    let policy = query_controls::load_policy(cx, options).await?;
     let deadline = policy.start(cx, None)?;
     let (hits, eligible) = query::within(cx, deadline.as_ref(), async {
         if let Some(filter) = &options.filter {
@@ -5077,7 +5078,7 @@ async fn serve(
     session.scope = scope;
     session.fixed_filter = options.filter.clone();
     session.max_source_bytes = options.max_source_bytes;
-    session.query_policy = query_controls::load_policy(cx, options)?;
+    session.query_policy = query_controls::load_policy(cx, options).await?;
     serve_session(cx, &mut session, &mut io::stdin().lock(), output).await
 }
 

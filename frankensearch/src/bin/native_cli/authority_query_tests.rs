@@ -737,7 +737,16 @@ fn query_control_options_and_request_envelopes_are_explicit_bounded_and_strict()
     .unwrap();
     assert_eq!(options.rerank_window, 3);
     assert!(options.full_query.is_some());
+    let registered = parsed(&["--registered-reranker-dir", "pinned"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        registered.reranker,
+        Some(query::RerankerSource::Registered("pinned".into()))
+    );
     for extra in [
+        vec!["--registered-reranker-dir", "m", "--reranker-dir", "m"],
+        vec!["--registered-reranker-dir", "m", "--mode", "lexical"],
         vec!["--rerank-window", "3"],
         vec!["--reranker-dir", "m", "--rerank-window", "0"],
         vec!["--reranker-dir", "m", "--rerank-window", "1001"],
@@ -754,7 +763,7 @@ fn query_control_options_and_request_envelopes_are_explicit_bounded_and_strict()
         let selected = parsed(&["--reranker-dir", "m", "--mode", mode])
             .unwrap()
             .unwrap();
-        assert!(selected.reranker_dir.is_some());
+        assert!(selected.reranker.is_some());
         query_controls::validate_startup(&selected, selected.mode.unwrap()).unwrap();
     }
     let partial = parsed(&["--mode", "partial", "--full-query", TUNED])
@@ -1719,7 +1728,9 @@ fn caller_pool_reaches_every_authority_query_mode_and_preserves_retained_results
                 let pool = BlockingPool::new(0, 2);
                 let pooled_cx = cx.clone().with_blocking_pool_handle(Some(pool.handle()));
                 let options = parsed(&[]).unwrap().unwrap();
-                let policy = query_controls::load_policy(&pooled_cx, &options).unwrap();
+                let policy = query_controls::load_policy(&pooled_cx, &options)
+                    .await
+                    .unwrap();
                 assert!(policy.query_pool().is_some());
                 let mut requests = vec![
                     serde_json::json!({"query":"needle","mode":"fast"}),

@@ -36,21 +36,23 @@ pub(super) fn validate_startup(options: &Options, mode: QueryMode) -> Result<()>
             "full-query tuning requires two-tier search in full or partial mode",
         ));
     }
-    if options.reranker_dir.is_some() && mode == QueryMode::Lexical {
+    if options.reranker.is_some() && mode == QueryMode::Lexical {
         return Err(bad("authority reranking requires a semantic query mode"));
     }
     Ok(())
 }
 
-pub(super) fn load_policy(cx: &Cx, options: &Options) -> Result<query::Policy> {
+pub(super) async fn load_policy(cx: &Cx, options: &Options) -> Result<query::Policy> {
     let mut policy = query::Policy::new(cx, options.timeout_ms)?;
     policy.query_pool = cx.blocking_pool_handle();
     policy.full_query.clone_from(&options.full_query);
-    policy.rerank = options
-        .reranker_dir
-        .as_deref()
-        .map(|path| query::Rerank::load(cx, path, options.rerank_window, cx.blocking_pool_handle()))
-        .transpose()?;
+    policy.rerank = query::Rerank::load(
+        cx,
+        options.reranker.as_ref(),
+        options.rerank_window,
+        cx.blocking_pool_handle(),
+    )
+    .await?;
     checkpoint(cx)?;
     Ok(policy)
 }

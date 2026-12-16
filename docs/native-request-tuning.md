@@ -57,8 +57,10 @@ Missing/null rerank settings inherit the server, including its original window.
 {"op":"search","request":{"id":"small-rerank","query":"retry network","mode":"full"},"full_query":{"rerank_window":10,"candidate_multiplier":2}}
 ```
 
-The second request requires a server started with `--reranker-dir` and a window
-of at least 10. Candidate requests use the effective multiplier times the larger
+The second request requires a server started with `--registered-reranker-dir`
+(pinned MS MARCO) or `--reranker-dir` (custom) and a window of at least 10.
+Changing the window preserves the loader choice reported in
+`reranker_registered`. Candidate requests use the effective multiplier times the larger
 of the displayed limit and the effective rerank window. An opted-out request
 does not retain the larger rerank candidate budget. The next ordinary request
 again uses the original server reranker/window. Started and result frames name

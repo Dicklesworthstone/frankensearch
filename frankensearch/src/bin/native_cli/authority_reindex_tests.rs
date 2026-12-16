@@ -80,7 +80,9 @@ fn tuned_reindex_policy(
 ) -> (query::Policy, Arc<ReindexReranker>) {
     options.timeout_ms = Some(10);
     options.full_query = Some(query::FullQuery::parse(REINDEX_TUNING).unwrap());
-    options.reranker_dir = Some(PathBuf::from("private-reindex-reranker-source"));
+    options.reranker = Some(query::RerankerSource::Custom(
+        "private-reindex-reranker-source".into(),
+    ));
     options.rerank_window = 2;
     let clock = Arc::new(VirtualClock::new());
     let scorer = Arc::new(ReindexReranker {
@@ -619,7 +621,8 @@ fn bound_partial_reindex_preview_and_replay_failures_preserve_exact_partial_auth
 }
 
 #[test]
-fn bound_partial_reindex_requires_explicit_partial_mode_and_retained_source_before_loading_models() {
+fn bound_partial_reindex_requires_explicit_partial_mode_and_retained_source_before_loading_models()
+{
     asupersync::test_utils::run_test_with_cx(|cx| async move {
         let fixture = ReindexFixture::new(&cx, PARTIAL_REINDEX_TOPOLOGY, false).await;
         let authority = fs::read(fixture.selected.root.join("AUTHORITY")).unwrap();
@@ -1391,13 +1394,18 @@ fn bound_reindex_refuses_query_policy_substitution_before_preview_or_publication
         let (primary, quality, loaded) = fixture.replacements();
         let built = fixture.build(&cx, &loaded, false).await;
         let authority_before = fs::read(fixture.selected.root.join("AUTHORITY")).unwrap();
-        for changed in ["timeout", "fusion", "reranker", "window"] {
+        for changed in ["timeout", "fusion", "reranker", "verification", "window"] {
             let mut options = fixture.options();
             let (policy, scorer) = tuned_reindex_policy(&cx, &mut options, 0, [0, 0]);
             match changed {
                 "timeout" => options.timeout_ms = Some(11),
                 "fusion" => options.full_query = Some(query::FullQuery::parse("{}").unwrap()),
-                "reranker" => options.reranker_dir = None,
+                "reranker" => options.reranker = None,
+                "verification" => {
+                    options.reranker = Some(query::RerankerSource::Registered(
+                        "private-reindex-reranker-source".into(),
+                    ));
+                }
                 "window" => options.rerank_window = 3,
                 _ => unreachable!("fixture mode"),
             }

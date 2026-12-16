@@ -1132,8 +1132,8 @@ fn rebuild_query_requires_explicit_migration_and_a_distinct_compensation_receipt
         assert_eq!(options.timeout_ms, Some(1000));
         assert!(options.full_query.is_some());
         assert_eq!(
-            options.reranker_dir.as_deref(),
-            Some(Path::new("local-reranker"))
+            options.reranker,
+            Some(query::RerankerSource::Custom("local-reranker".into()))
         );
         assert_eq!(options.rerank_window, 4);
         assert!(options.mode.is_none());

@@ -1025,6 +1025,7 @@ fn warm_sharded_server_activates_complete_successors_and_refreshes_scopes_withou
             assert_eq!(frames[0]["layout"], "sharded");
             assert_eq!(frames[0]["partitions"], 8);
             assert_eq!(frames[0]["fast_native_hnsw"], !exact);
+            assert_eq!(frames[0]["quality_native_hnsw"], !exact);
             assert_eq!(frames[0]["updates_enabled"], false);
             let current = live.snapshot(&cx).await.unwrap();
             assert_eq!(current.generation(), next_selection.generation);

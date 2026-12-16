@@ -92,12 +92,12 @@ const HELP: &str = "frankensearch-native: native HNSW + FSVI v2 + Quill\n\n\
          Write original documents as index JSONL in ID order. Resume after the last emitted ID.\n\
   search --receipt JSON --query TEXT [--model-dir DIR]\n\
          [--mode full|fast|quality] [--limit N] [--stream] [--filter JSON]\n\
-         [--timeout-ms N] [--reranker-dir DIR] [--rerank-window N]\n\
+         [--timeout-ms N] [--reranker-dir DIR | --registered-reranker-dir DIR] [--rerank-window N]\n\
          [--lexical-only (no model options, --mode, or reranking)]\n\
   serve  --receipt JSON [--model-dir DIR] [--mode full|fast|quality] [--limit N]\n\
          [--allow-activation] [--allow-updates] [--filter JSON] [--timeout-ms N]\n\
          [--allow-model-migration (sealed model replacement or quality completion)]\n\
-         [--reranker-dir DIR] [--rerank-window N]\n\
+         [--reranker-dir DIR | --registered-reranker-dir DIR] [--rerank-window N]\n\
          [--query-cache-entries N (0..1024 per model, default 0)]\n\
          [--lexical-only (model-free; --allow-activation enables receipt switching;\n\
            --allow-updates permits edits to standalone keyword receipts)]\n\n\
@@ -123,6 +123,7 @@ Full-mode query tuning (search/serve, not with --lexical-only):\n\
   Fast/quality-only serve requests retain their ordinary policy. Tuned full\n\
   queries use progressive candidate reuse, including buffered collection.\n\n\
 Reranking supports fast, quality and full requests on single and sharded cohorts.\n\
+Use --registered-reranker-dir for verified MS MARCO or --reranker-dir for custom weights.\n\
 Fast/quality use only the selected query model, then lazily rerank retained source.\n\
 The original query deadline covers all requested phases.\n\n\
 Input: one {\"id\":\"...\",\"content\":\"...\",\"title\":null,\"metadata\":{}} per line.\n\
@@ -206,7 +207,7 @@ struct Options {
     allow_model_migration: bool,
     filter: Option<filter::Filter>,
     timeout_ms: Option<u64>,
-    reranker_dir: Option<PathBuf>,
+    reranker: Option<query::RerankerSource>,
     rerank_window: usize,
     full_query: Option<query::FullQuery>,
     query_cache: query_cache::Config,
@@ -265,7 +266,7 @@ impl Options {
             allow_model_migration: false,
             filter: None,
             timeout_ms: None,
-            reranker_dir: None,
+            reranker: None,
             rerank_window: 50,
             full_query: None,
             query_cache: query_cache::Config::default(),
@@ -421,8 +422,10 @@ impl Options {
                     query::validate_timeout(Some(milliseconds))?;
                     options.timeout_ms = Some(milliseconds);
                 }
-                "--reranker-dir" if matches!(command, Command::Search | Command::Serve) => {
-                    options.reranker_dir = Some(PathBuf::from(value(&mut args)?));
+                "--reranker-dir" | "--registered-reranker-dir"
+                    if matches!(command, Command::Search | Command::Serve) =>
+                {
+                    query::RerankerSource::select(&mut options.reranker, &flag, value(&mut args)?)?;
                 }
                 "--rerank-window" if matches!(command, Command::Search | Command::Serve) => {
                     options.rerank_window = positive(&value(&mut args)?, 1_000)?;
@@ -468,6 +471,7 @@ impl Options {
                 "--quality-model-dir",
                 "--mode",
                 "--reranker-dir",
+                "--registered-reranker-dir",
                 "--rerank-window",
                 "--allow-model-migration",
                 "--full-query",
@@ -485,8 +489,8 @@ impl Options {
         {
             return Err(bad("--full-query requires search --mode full"));
         }
-        if seen.contains("--rerank-window") && options.reranker_dir.is_none() {
-            return Err(bad("--rerank-window requires --reranker-dir"));
+        if seen.contains("--rerank-window") && options.reranker.is_none() {
+            return Err(bad("--rerank-window requires a reranker directory"));
         }
         if matches!(
             command,
@@ -1019,11 +1023,13 @@ async fn execute(
                     "use --lexical-only to search this keyword index, or rebuild it with embedding models",
                 ));
             }
-            let rerank = options
-                .reranker_dir
-                .as_deref()
-                .map(|path| query::Rerank::load(cx, path, options.rerank_window, pool.clone()))
-                .transpose()?;
+            let rerank = query::Rerank::load(
+                cx,
+                options.reranker.as_ref(),
+                options.rerank_window,
+                pool.clone(),
+            )
+            .await?;
             let models = models::load(
                 cx,
                 options.models.as_deref(),

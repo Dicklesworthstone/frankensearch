@@ -332,7 +332,15 @@ fn rerank_options_require_explicit_local_model_and_accept_every_query_tier() {
         "25",
     ]);
     assert_eq!(opts.rerank_window, 25);
-    assert_eq!(opts.reranker_dir.as_deref(), Some(Path::new("model")));
+    assert_eq!(
+        opts.reranker,
+        Some(query::RerankerSource::Custom("model".into()))
+    );
+    let registered = options(&["serve", "--receipt", "r", "--registered-reranker-dir", "m"]);
+    assert_eq!(
+        registered.reranker,
+        Some(query::RerankerSource::Registered("m".into()))
+    );
     assert_eq!(
         options(&["serve", "--receipt", "r", "--reranker-dir", "model"]).rerank_window,
         50
@@ -350,7 +358,7 @@ fn rerank_options_require_explicit_local_model_and_accept_every_query_tier() {
             mode,
         ]);
         assert_eq!(parsed.mode, Mode::parse(mode).unwrap());
-        assert!(parsed.reranker_dir.is_some());
+        assert!(parsed.reranker.is_some());
     }
     for args in [
         vec![
@@ -394,11 +402,58 @@ fn rerank_options_require_explicit_local_model_and_accept_every_query_tier() {
     }
     assert!(query::Rerank::new(Arc::new(Scorer::default()), 0).is_err());
     assert!(query::Rerank::new(Arc::new(Scorer::default()), 1001).is_err());
-    #[cfg(not(any(feature = "native", feature = "rerank", feature = "native-runtime")))]
-    assert!(
-        matches!(query::Rerank::load(&Cx::for_testing(), Path::new("absent"), 2, None),
-        Err(error) if error.to_string().contains("not compiled"))
-    );
+    for extra in [
+        vec!["--registered-reranker-dir", "m", "--reranker-dir", "m"],
+        vec!["--reranker-dir", "m", "--registered-reranker-dir", "m"],
+        vec!["--registered-reranker-dir", "m", "--lexical-only"],
+    ] {
+        let args = ["serve", "--receipt", "r"].into_iter().chain(extra);
+        assert!(Options::parse(args.map(str::to_owned)).is_err());
+    }
+}
+
+#[test]
+fn reranker_sources_require_the_feature_and_a_host_pool() {
+    run_test_with_cx(|cx| async move {
+        for source in [
+            query::RerankerSource::Custom("absent".into()),
+            query::RerankerSource::Registered("absent".into()),
+        ] {
+            let expected = if cfg!(any(
+                feature = "native",
+                feature = "rerank",
+                feature = "native-runtime"
+            )) {
+                "blocking pool"
+            } else {
+                "not compiled"
+            };
+            assert!(matches!(
+                query::Rerank::load(&cx, Some(&source), 2, None).await,
+                Err(error) if error.to_string().contains(expected)
+            ));
+        }
+    });
+}
+
+#[cfg(any(feature = "native", feature = "rerank", feature = "native-runtime"))]
+#[test]
+fn registered_reranker_refuses_preferred_shadow_weights_before_parsing() {
+    asupersync::test_utils::run_test(|| async {
+        let cx = Cx::current().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let shadow = directory.path().join("model_f32.safetensors");
+        std::fs::write(&shadow, b"unregistered weights").unwrap();
+        let pool = asupersync::runtime::blocking_pool::BlockingPool::new(0, 1);
+        let source = query::RerankerSource::Registered(directory.path().to_owned());
+        let result = query::Rerank::load(&cx, Some(&source), 2, Some(pool.handle())).await;
+        let error = result.err().expect("shadow weights must prevent startup");
+        assert!(matches!(
+            error.downcast_ref::<frankensearch::SearchError>(),
+            Some(frankensearch::SearchError::ModelLoadFailed { path, .. }) if *path == shadow
+        ));
+        assert!(pool.shutdown_and_wait(std::time::Duration::from_secs(10)));
+    });
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

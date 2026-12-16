@@ -77,7 +77,7 @@ pub(super) async fn execute(
     loaded: &Models,
     output: &mut impl Write,
 ) -> Result<()> {
-    let policy = query_controls::load_policy(cx, options)?;
+    let policy = query_controls::load_policy(cx, options).await?;
     Box::pin(execute_with_policy(
         cx, options, root, selected, previous, built, loaded, &policy, output,
     ))
@@ -121,11 +121,13 @@ pub(super) async fn execute_with_policy(
     query_controls::validate_startup(options, mode)?;
     if policy.maximum_ms() != options.timeout_ms
         || policy.full_query != options.full_query
-        || policy.rerank.is_some() != options.reranker_dir.is_some()
-        || policy
-            .rerank
-            .as_ref()
-            .is_some_and(|rerank| rerank.window != options.rerank_window)
+        || policy.rerank.as_ref().map(|r| (r.window, r.registered))
+            != options.reranker.as_ref().map(|source| {
+                (
+                    options.rerank_window,
+                    matches!(source, query::RerankerSource::Registered(_)),
+                )
+            })
     {
         return Err(bad(
             "reindex query policy differs from its authorized options",
@@ -508,7 +510,7 @@ impl Inputs<'_> {
             "reranker": self.query_policy.rerank.as_ref().map(|rerank| {
                 serde_json::json!({
                     "id": rerank.model.id(), "window": rerank.window,
-                    "source": self.options.reranker_dir,
+                    "source": self.options.reranker,
                 })
             }),
             "max_source_bytes": self.options.max_source_bytes,

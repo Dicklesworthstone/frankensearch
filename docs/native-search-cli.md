@@ -1018,7 +1018,8 @@ materialization for that scope. Blank queries, zero limits and empty scopes
 cannot substitute for semantic validation. Preview failure or cancellation leaves
 the old authority selected.
 
-An explicit `--reranker-dir` and `--rerank-window` also apply to fast-only and
+An explicit `--registered-reranker-dir` or `--reranker-dir` and the selected
+`--rerank-window` also apply to fast-only and
 quality-only recovery and to explicit partial-quality recovery. Both preview and
 replay must complete the requested cross-encoder stage using the same retained
 source, scope and model policy.
@@ -2250,9 +2251,9 @@ a new receipt. Old receipts and live readers are not rewritten or relabelled.
 Warm serving retains both loaded models, including the native quality pool,
 through query phases and live activation. Activation cannot select a different
 backend or load a model from a request-supplied path. Native cross-encoder
-reranking can also be enabled with `--reranker-dir` in this profile; its directory
-is separate from the sentence embedder's directory. Startup model verification
-and loading remain synchronous and outside the per-query deadline.
+reranking can also be enabled with `--registered-reranker-dir` or `--reranker-dir`
+in this profile. Its directory is separate from the sentence embedder's directory.
+Startup verification and loading run outside the per-query deadline.
 
 Cargo features are additive. Building with `hybrid`, `full`, `fastembed`, or an
 ONNX-enabled workspace member as well can still link ONNX. Inspect the isolated
@@ -2582,24 +2583,36 @@ wrapped in a timeout that could falsely claim visible effects were undone.
 
 ## Native cross-encoder reranking
 
-Build with the existing optional reranker feature and explicitly select a local
-cross-encoder directory (not the embedding-model directory):
+To use the pinned MS MARCO cross-encoder, build with the optional reranker
+feature and select its local directory. Keep it separate from the embedding models.
 
 ```sh
 cargo build -p frankensearch --features hybrid,rerank --bin frankensearch-native --release
 ./target/release/frankensearch-native search --receipt ./native-receipts/g1.json \
-  --query 'retry network requests' --reranker-dir /absolute/local/cross-encoder \
+  --query 'retry network requests' --registered-reranker-dir /absolute/local/ms-marco-MiniLM-L-6-v2 \
   --rerank-window 50 --timeout-ms 5000 --stream
 ./target/release/frankensearch-native serve --receipt ./native-receipts/g1.json \
-  --reranker-dir /absolute/local/cross-encoder --rerank-window 50 --timeout-ms 5000
+  --registered-reranker-dir /absolute/local/ms-marco-MiniLM-L-6-v2 \
+  --rerank-window 50 --timeout-ms 5000
 ```
 
-This loads the existing pure-Rust `NativeReranker` once and attaches the command's
-asupersync blocking pool. There is no download, ONNX reranker substitution, or
-model loading per query/activation. A missing feature, model or blocking pool
-fails startup rather than silently disabling requested reranking. Model loading
-is startup work outside the per-query budget. The ordinary quality *embedder*
-is unchanged and may still use ONNX Runtime.
+The registered loader runs on the command's asupersync blocking pool. It
+checks the sizes and SHA-256 hashes of the exact tokenizer and weight bytes
+it consumes. A competing `model_f32.safetensors` file causes startup to fail,
+even if the registered files are intact. The loader never downloads a model
+or retries with custom weights.
+
+For a trusted custom model, use `--reranker-dir DIR` instead. This route
+prefers `model_f32.safetensors` over `model.safetensors` and makes no
+registered provenance check. The two flags are mutually exclusive. Check
+`reranker_registered` on frames that report the active reranker. Only
+`true` confirms registered loading. The model name alone cannot establish it.
+
+The same choice applies to ordinary and sharded search and serving,
+`authority-search`, `authority-serve`, and the query stage of an authorized
+`authority-rebuild`. The server loads the cross-encoder once at startup,
+outside the per-query budget. Tuning and activation keep that choice.
+The ordinary quality embedder may still use ONNX Runtime.
 
 Full-mode requests run Initial, any configured quality refinement, then native
 reranking of the retained retrieval window. A fast-only built cohort can also
