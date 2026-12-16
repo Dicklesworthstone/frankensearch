@@ -1507,7 +1507,12 @@ seals the prepared ordinary candidate before installation.
 Set `MINILM_FIXTURE_DIR` to the registered native MiniLM F32 bundle and
 `FRANKENSEARCH_RERANK_MODEL_DIR` to the registered MS MARCO safetensors
 and tokenizer directory. Run `bash scripts/check_native_runtime.sh` from
-the checkout. No models are downloaded by the test.
+the checkout. Run it again with `--durability` to send the same page to the
+sharded receiver with two lost symbols and a duplicate. The test first
+rejects a corrupted page, then checks the recovered metadata, source offset
+and reranked hits against the direct path. Both runs report whether Rayon
+appears in the build graph and check that its global pool stays unused.
+No models are downloaded by the test.
 
 For lossy transport, enable `native-runtime,durability`. On a CPU worker,
 call `NativeChangeBatch::protect` with a `CodecFacade` and the explicit predecessor

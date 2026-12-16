@@ -150,7 +150,8 @@ fn native_runtime_change_feed_parity() {
                     }),
                     Ok(NativeChange::Upsert {
                         sequence: 22,
-                        document: IndexableDocument::new(DOCS[0].0, DOCS[0].1),
+                        document: IndexableDocument::new(DOCS[0].0, DOCS[0].1)
+                            .with_metadata("source", "λ\n".repeat(900)),
                     }),
                 ],
                 limits,
@@ -249,6 +250,7 @@ fn native_runtime_change_feed_parity() {
         let pinned = sharded.snapshot(&cx).await.unwrap();
         assert_eq!(pinned.source_offset(), Some(20));
         assert_eq!(pinned.index().vectors().partitions().len(), 2);
+        #[cfg(not(feature = "durability"))]
         let candidate = Box::pin(sharded.prepare_changes(
             &cx,
             initial,
@@ -260,6 +262,58 @@ fn native_runtime_change_feed_parity() {
         ))
         .await
         .unwrap();
+        #[cfg(feature = "durability")]
+        let candidate = {
+            use frankensearch::durability::{
+                CodecFacade, DefaultSymbolCodec, DurabilityConfig, DurabilityMetrics,
+            };
+
+            let codec = CodecFacade::new(
+                Arc::new(DefaultSymbolCodec),
+                DurabilityConfig {
+                    symbol_size: 256,
+                    ..Default::default()
+                },
+                Arc::new(DurabilityMetrics::default()),
+            )
+            .unwrap();
+            let batch = page(20).unwrap();
+            let sender = codec.clone();
+            let mut worker = cx
+                .clone()
+                .with_blocking_pool_handle(Some(pool.clone()))
+                .spawn_blocking_drained(move |child| {
+                    batch.protect(&child, &sender, initial, successor)
+                })
+                .unwrap();
+            let (receipt, wire) = worker.join().await.unwrap().unwrap();
+            assert!(wire.k_source > 5);
+            let prepare = |symbols| {
+                receipt.prepare_sharded(
+                    &cx,
+                    &sharded,
+                    root.path().join("sharded-next"),
+                    codec.clone(),
+                    symbols,
+                    limits,
+                    1,
+                    pool.clone(),
+                )
+            };
+            let mut corrupt = wire.source_symbols.clone();
+            corrupt[0].1[0] ^= 1;
+            assert!(Box::pin(prepare(corrupt)).await.is_err());
+            assert!(!root.path().join("sharded-next").exists());
+            assert_eq!(
+                sharded.snapshot(&cx).await.unwrap().source_offset(),
+                Some(20)
+            );
+            let mut lossy = wire.source_symbols[2..].to_vec();
+            lossy.extend(wire.repair_symbols);
+            lossy.reverse();
+            lossy.push(lossy[0].clone());
+            Box::pin(prepare(lossy)).await.unwrap()
+        };
         assert_eq!(sharded.snapshot(&cx).await.unwrap().generation(), initial);
         let next = sharded.install(&cx, &candidate).await.unwrap();
         assert_eq!(next.generation(), installed.generation());
@@ -267,6 +321,15 @@ fn native_runtime_change_feed_parity() {
         assert_eq!(pinned.source_offset(), Some(20));
         assert!(pinned.index().vectors().document("removed").is_some());
         assert!(next.index().vectors().document("removed").is_none());
+        assert_eq!(
+            next.index().vectors().document(DOCS[0].0).unwrap().metadata,
+            installed
+                .index()
+                .vectors()
+                .document(DOCS[0].0)
+                .unwrap()
+                .metadata
+        );
         assert_eq!(
             next.index().vectors().document(DOCS[0].0).unwrap().content,
             DOCS[0].1
@@ -291,6 +354,8 @@ fn native_runtime_change_feed_parity() {
         }
         assert_eq!(results.len(), ranked.len());
         assert!(query.next_phase().await.unwrap().is_none());
+        #[cfg(feature = "durability")]
+        eprintln!("RaptorQ corrupt=refused lost=2 duplicate=1 offset=22 reranked={evaluated}");
         assert!(
             Box::pin(sharded.apply_changes(
                 &cx,
