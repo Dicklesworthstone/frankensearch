@@ -247,8 +247,15 @@ retention, hints/backend failures during probes, cancellation and outside
 publications at the idle, settling and precommit boundaries. These are not a
 real-model performance qualification or proof of bounded freshness under churn.
 
-The restart-reuse additions were prepared without Rust compiler, Cargo, rustfmt,
-Clippy, UBS or RCH execution. The new Rust tests have not been run in the editing
-environment. Earlier execution receipts for watch or serving do not qualify this
-new revision; compilation, formatting, real-model restart qualification and
-performance measurements remain outstanding.
+To check both upgrade policies on Linux, run the changed-image control
+alongside the two policy tests. The three parent tests check refusal under
+the default, explicit contract reuse across executable changes, and rejection
+when configuration, contract or full-reindex policy rules out reuse.
+
+```sh
+cargo test --locked -p frankensearch-fsfs --lib -- \
+  restart_changed_executable_bytes restart_cli_upgrade_policy_
+```
+
+These synthetic restart tests leave real-model upgrade qualification and
+performance measurement to the release checks.

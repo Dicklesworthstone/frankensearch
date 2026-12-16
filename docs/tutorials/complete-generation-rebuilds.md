@@ -44,8 +44,9 @@ fsfs-import-model --model potion-base-8m \
 index directory. The command adds the model's conventional subdirectory. For
 example, `--model all-minilm-l6-v2-native` uses `all-MiniLM-L6-v2-native`, separate
 from the ONNX model. The bundle must contain the selected model's pinned artifact
-tree. This command always stays offline; `--offline` is an optional explicit
-acknowledgement. It does not change configuration or select a different model.
+tree. The `--from-dir` route stays offline. Adding `--offline` makes that
+choice explicit. This route does not change configuration or select a
+different model.
 
 Import uses the frozen manifest to verify the files, executes the registered
 loader's golden-vector certificate, and checks the loaded producer's full
@@ -59,8 +60,32 @@ manifest fingerprint, local-bundle or warm-cache provenance, and
 `requires_reindex: true`. Success means **acquired-needs-reindex**: existing
 index compatibility has not been assessed. Use the source-rebuild preview below
 to regenerate vectors with the configured model and inspect results before
-publication. The importer does not execute or bypass the core recovery planner's
-scoped authorization guards.
+publication.
+
+### Plan a network acquisition separately
+
+The importer's `--network` route excludes `--from-dir` and `--offline`.
+Inspect the plan before authorizing any transfer.
+
+```sh
+fsfs-import-model --model potion-base-8m --network \
+  --output /home/me/.local/share/frankensearch/models --plan --format json
+```
+
+Planning leaves the cache unchanged. Review the exact model, canonical
+cache destination and permitted HTTPS hosts. By default only the initial
+manifest hosts are allowed. Unapproved redirects are refused before contact.
+For additional approved redirect hosts, pass the full list of comma-separated
+authorities with `--source-hosts` during both planning and execution. Wildcards
+are refused.
+
+Save only the reviewed `authorization` object to a file. To execute an
+approved plan before expiry, repeat the same inputs and replace `--plan`
+with `--authorization FILE`. A different scope needs a fresh plan and
+approval. Generic download consent is insufficient. The ordinary
+`fsfs search --recover-source` command has its own acquisition option below.
+
+### Model-free indexes
 
 The model-free lite build (`--no-default-features`, the MUSL and Intel macOS
 release assets) publishes lexical-only generations with no vector tier. As on
@@ -389,8 +414,19 @@ replacing each other's daemon; give one of them a named `--daemon-socket`.
 A search through a named `--daemon-socket` with no daemon listening starts one
 on that socket the same way, but never searches in process: if none comes up
 in time, or the one listening runs with another configuration, it fails
-closed. Forwarding refuses
-`--expand`. For progressive delivery, use `--daemon --stream` with
+closed.
+
+Complete-generation CLI forwarding supports `--expand` in buffered and
+streamed searches. The client owns the expansion provider and credentials
+and sends query variants to the daemon. The daemon keeps one admitted
+generation and its models for the whole request. A concurrent publication
+can serve later requests without changing the generation used for expansion.
+The expanded result bypasses the ordinary query cache. The client rejects
+a reply bound to a different request. Keep this CLI exchange distinct from
+the raw socket request below. Adding an expansion field to a raw request
+does not perform the client handshake.
+
+For progressive delivery, use `--daemon --stream` with
 `--format jsonl` or `--format toon`. The client validates request identity,
 frame sequence, and terminal completion; once a connection is accepted, a
 transport failure never retries the query locally. Direct `--no-daemon
@@ -463,9 +499,11 @@ notification queue, source recheck, framed receipts and remaining update costs.
 Buffered and progressive Unix-socket serving preserve the daemon shutdown path.
 
 Complete-generation stores also support:
-- `fsfs tui` (pins one admitted generation for the dashboard session),
+- `fsfs tui` (the operations dashboard, which pins one generation for the session),
+- `fsfs-live` (a separate read-only search terminal that follows publications from another process),
+- `fsfs live-search --tui` (the editable subscription in the main executable, with optional `--watch-source` publication),
 - `fsfs explain <rank>` and `fsfs search --explain`,
-- `fsfs search --expand` (pins one generation across query variants; executes directly in process rather than through daemon forwarding),
+- `fsfs search --expand` (pins a single generation across variants with either direct or daemon execution),
 - `fsfs append-batch`, `fsfs delete` (exact IDs and `--prefix`), and `fsfs compact` (each publishes a new complete successor generation while existing readers keep their bundle),
 - `fsfs flush` (revalidates and synchronizes the selected generation, inventory, and selection descriptor), and
 - `fsfs-recover` (`inspect`, `prepare`, `apply`, `confirm-durability`, and explicit `.fec` RaptorQ reconstruction with `--repair-vectors` or `--repair-artifacts`; workspace binary target `crates/frankensearch-fsfs/src/bin/fsfs-recover.rs`).
