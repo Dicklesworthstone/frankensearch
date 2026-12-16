@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import check_fsfs_acquisition as acquisition
 import check_fsfs_dsr_release as check
 
 
@@ -141,6 +142,66 @@ class DsrReleaseTests(unittest.TestCase):
         metadata[key] = value
         self.files[path] = json.dumps(metadata).encode()
         refresh_checksums(self.files)
+
+    def test_downloaded_profile_binds_release_hashes_and_revision(self):
+        self.materialize()
+        assets = [{"name": name, "digest": "sha256:" + digest(data)}
+                  for name, data in self.files.items() if name.startswith(LITE_STEM)]
+        release = dict(tag_name="v" + VERSION, assets=assets, body="x" * check.MAX_TEXT_BYTES)
+        snapshot = self.directory / "release.json"
+        snapshot.write_text(json.dumps(release))
+
+        def verify(source=SOURCE, profile="lite"):
+            with mock.patch.object(check, "MinisignVerifier", FixtureVerifier):
+                return acquisition.check_binary(self.directory, VERSION, source, profile,
+                                                "x86_64-unknown-linux-musl")
+
+        self.assertEqual(verify()["binary_sha256"], digest(fake_binary("x86_64-unknown-linux-musl")))
+        self.assertEqual(len(FixtureVerifier.calls), 2)
+        with self.assertRaisesRegex(check.ReleaseError, "unsupported_variant"):
+            verify(profile="default")
+        with self.assertRaisesRegex(check.ReleaseError, "metadata_field"):
+            verify(source="b" * 40)
+        snapshot.write_text(json.dumps(dict(release, tag_name="v1.12.0")))
+        with self.assertRaisesRegex(check.ReleaseError, "release_tag"):
+            verify()
+        assets[0]["digest"] = "sha256:" + "0" * 64
+        snapshot.write_text(json.dumps(release))
+        with self.assertRaisesRegex(check.ReleaseError, "release_digest"):
+            verify()
+        snapshot.write_text(json.dumps(dict(release, body="x" * 1024**2)))
+        with self.assertRaisesRegex(check.ReleaseError, "oversized_record"):
+            verify()
+
+    def test_registry_pin_checks_packaged_features_and_vcs_independently(self):
+        name, version, revision = "frankensearch", "0.8.0", "b" * 40
+        prefix = f"{name}-{version}"
+        path = self.directory / (prefix + ".crate")
+        manifest = f'[package]\nname = "{name}"\nversion = "{version}"\n[features]\nhybrid = []\n'
+        with tarfile.open(path, "w:gz") as archive:
+            for key, data in [("Cargo.toml", manifest.encode()),
+                              (".cargo_vcs_info.json", json.dumps(dict(git=dict(sha1=revision))).encode())]:
+                entry = tarfile.TarInfo(f"{prefix}/{key}")
+                entry.size = len(data)
+                archive.addfile(entry, io.BytesIO(data))
+        record = dict(name=name, vers=version, yanked=False, cksum=check.digest_file(path))
+        index = self.directory / (name + "-index.json")
+        index.write_text(json.dumps(record))
+
+        def verify(source=revision, feature="hybrid"):
+            return acquisition.check_package(self.directory, name, version, source, [feature])
+
+        self.assertEqual(verify()["features"], ["hybrid"])
+        with self.assertRaisesRegex(check.ReleaseError, "package_revision"):
+            verify(source=SOURCE)
+        with self.assertRaisesRegex(check.ReleaseError, "unavailable_feature"):
+            verify(feature="native-runtime")
+        index.write_text(json.dumps(dict(record, yanked=True)))
+        with self.assertRaisesRegex(check.ReleaseError, "registry_version"):
+            verify()
+        index.write_text(json.dumps(dict(record, cksum="0" * 64)))
+        with self.assertRaisesRegex(check.ReleaseError, "package_checksum"):
+            verify()
 
     def test_positive_exact_inventory_and_no_execution_claim(self):
         result = self.validate()

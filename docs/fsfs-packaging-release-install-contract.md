@@ -860,6 +860,39 @@ publication approval remain separate requirements. This path preserves the
 historical schema cases and does not close the outstanding full Windows or
 full Linux ARM delivery obligations.
 
+### Check the downloads named in the README
+
+Use Python 3.11 or newer and Minisign. For a single target, put the versioned
+`.tar.xz`, `.metadata.json`, and both corresponding `.minisig` files in a
+private snapshot directory. Save the GitHub release response as
+`release.json` (up to 1 MiB), or keep just `tag_name` and `assets`.
+Each asset needs its GitHub `name` and `digest`. A mapping
+from name to `sha256:…` digest works too. For each of `frankensearch` and
+`frankensearch-fsfs`, save the chosen crates.io sparse index **row** as
+`NAME-index.json` and the original package as `NAME-VERSION.crate`. Use
+independently obtained release and registry records. Keep the snapshots
+and the date they were fetched for offline replay.
+
+This example checks the December 15 inventory. Each pair pins its own version
+and full source commit. Update the pair for the channel being reviewed.
+
+```sh
+python3 scripts/check_fsfs_acquisition.py --snapshot "$SNAPSHOT" \
+  --binary 1.13.1 8bb81d0c5ab4dc4851d0b5ea1dc08d1adab1113f \
+  --facade 0.8.0 d1b9da15b384f587a0acaca3173756417aa557b4 \
+  --cli 1.13.0 d1b9da15b384f587a0acaca3173756417aa557b4 \
+  --facade-feature hybrid --profile default --target x86_64-unknown-linux-gnu
+```
+
+Use `--profile lite --target x86_64-unknown-linux-musl` for the Linux lite
+archive. Repeat `--facade-feature` for each required Cargo feature. For
+example, requesting `native-runtime` fails on 0.8.0. The checker reads the
+packaged Cargo manifests and VCS records, verifies both signed payloads and
+prints the archived executable's SHA-256. Compare it with the executable
+actually used by the consumer. It never executes downloaded code or contacts
+the network. A match only covers the selected files and saved records.
+Run the staged inventory and native tests separately.
+
 ### Execute the staged binary through proxies
 
 The packaging checker also accepts an explicit executable whose SHA-256 must
