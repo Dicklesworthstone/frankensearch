@@ -1,7 +1,7 @@
 {
   // The static build in `out/` (`bun run build`), served as Workers static
   // assets at frankensearch.com. worker.js runs first and sends www. to the
-  // apex; everything else goes straight to the assets.
+  // apex, then handles conditional requests for HTML served by ASSETS.
   "name": "frankensearch",
   "main": "worker.js",
   "compatibility_date": "2026-11-01",

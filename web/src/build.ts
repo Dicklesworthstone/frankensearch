@@ -150,8 +150,14 @@ function share(card: keyof typeof CARDS): Shell["share"] {
   };
   return { src: file(card), wide: file(`${card}-wide`), alt: CARDS[card] };
 }
-const page = (o: Omit<Shell, "version" | "share">, card: keyof typeof CARDS) =>
+// The edge can strip the asset ETag from HTML. Give browsers a second
+// validator fixed at build time, scoped to the rendered pages only.
+const builtAt = new Date().toUTCString();
+const pageHeaders: string[] = [];
+const page = (o: Omit<Shell, "version" | "share">, card: keyof typeof CARDS) => {
   emit(`${o.path}index.html`, shell({ ...o, share: share(card), version: asset }));
+  pageHeaders.push(o.path, `  Last-Modified: ${builtAt}`);
+};
 // The class is set before the first paint, so content waits for its entrance only where scripts run.
 const js = `<script>document.documentElement.classList.add("js")</script>`;
 
@@ -203,6 +209,7 @@ emit(
     "  X-Content-Type-Options: nosniff",
     "  Referrer-Policy: strict-origin-when-cross-origin",
     "  Content-Security-Policy: frame-ancestors 'none'",
+    ...pageHeaders,
     "/assets/*",
     "  Cache-Control: public, max-age=31536000, immutable",
     "/fonts/*",
