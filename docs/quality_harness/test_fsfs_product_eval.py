@@ -69,6 +69,29 @@ class Protocol(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(product.InvalidRun):
                 self.observe(bad)
 
+    def test_raw_envelope_and_normalized_payloads_are_both_exact(self):
+        for raw, normalized in (
+                ("Input from  mental care", "Input from mental care"),
+                ('find  "two  words"  here', 'find "two  words" here'),
+                ("can't  quit  'two  words'", "can't quit 'two  words'"),
+                (r'field:  "a\"  b"  x\  z', r'field:  "a\"  b" x\  z'),
+                ("score:>=  7   IN  [one  two]", "score:>=  7 IN  [one  two]"),
+                ("α\t\x80β\u3000γ", "α β γ"),
+                ("🦊" * 4095 + " tail", "🦊" * 4095),
+                ("🦊" * 4096 + "x", "🦊" * 4096)):
+            self.request["query"] = raw
+            first = dict(self.initial, query=normalized)
+            last = dict(self.empty, query=normalized)
+            good = dict(reply(first, last), query=raw)
+            with self.subTest(query=raw[:30]):
+                self.assertEqual(self.observe(good)[1], "refined")
+                for bad in (dict(good, query=normalized),
+                            dict(good, payloads=[dict(first, query=raw), last]),
+                            dict(good, payloads=[first, dict(last, query=raw)]),
+                            dict(good, payloads=[dict(first, query=normalized + " ")])):
+                    with self.assertRaises(product.InvalidRun):
+                        self.observe(bad)
+
     def test_lexical_control_never_accepts_a_second_phase(self):
         self.request["mode"] = "lexical_only"
         control = dict(reply(self.initial), mode="lexical_only")
@@ -109,6 +132,12 @@ class Protocol(unittest.TestCase):
         stage["reranked_hits"] = 2
         self.assertEqual(self.observe(reply(self.initial, page("refined", "winner", rerank=stage)))[1],
                          "refined")
+        # The second candidate lies outside the returned page, but it still
+        # cannot have a higher score than the alleged winner.
+        inverted = [row, dict(stage["scores"][1], score=0.95)]
+        with self.assertRaisesRegex(product.InvalidRun, "invalid_rerank_evidence"):
+            self.observe(reply(self.initial, page("refined", "winner",
+                                                  rerank=dict(stage, scores=inverted))))
         stage["scores"][1]["original_rank"] = 2
         with self.assertRaisesRegex(product.InvalidRun, "invalid_rerank_evidence"):
             self.observe(reply(self.initial, page("refined", "winner", rerank=stage)))
@@ -373,7 +402,7 @@ class InstalledProduct(unittest.TestCase):
                 "piano": "Major and minor chords", "orbit": "The moon orbits the earth"}
         for key, body in docs.items():
             (tree / (key + ".md")).write_text(body + "\n")
-        query = "how to handle a dropped connection"
+        query = "how to  handle a dropped connection"
         (self.root / "code.jsonl").write_text(json.dumps(dict(id="q1", query=query, relevant=["retry.md"])))
         (self.root / "queries.jsonl").write_text(json.dumps(dict(_id="q1", text=query)))
         (self.root / "qrels/test.tsv").write_text("query-id\tcorpus-id\tscore\nq1\tretry\t1\n")
@@ -397,6 +426,8 @@ class InstalledProduct(unittest.TestCase):
             self.assertEqual(len(frames), len(requests))
             for request, frame in zip(requests, frames, strict=True):
                 self.assertEqual((frame["query"], frame["mode"]), (query, request["mode"]))
+                for payload in frame.get("payloads", []):
+                    self.assertEqual(payload["query"], "how to handle a dropped connection")
             phases = [[p["phase"] for p in f.get("payloads", [])] for f in frames]
             target = {"full": ["initial", "refined"], "fast": ["initial"], "missing": []}[case]
             self.assertEqual(phases, [["initial"], target, target, target])

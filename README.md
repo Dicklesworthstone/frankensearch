@@ -1617,11 +1617,22 @@ on all three corpora. Initial trailed lexical on SciFact and NFCorpus and
 led on ArguAna. The table alone cannot establish which queries completed
 refinement.
 
+In a [separate SciFact run on fsfs 1.13.1](docs/quality_harness/README.md#scifact-on-fsfs-1131),
+all 300 queries completed both phases. Lexical scored 0.6526, Initial
+0.5901 and Refined 0.6918. Compared with lexical, Refined improved 72
+queries, tied on 203 and lost on 25.
+
 With a raised `rerank_timeout_ms` and a limit of 10, the same experiment
 reported nDCG@10 changes of +0.021 on SciFact, +0.016 on NFCorpus and
 −0.013 on ArguAna for `--rerank` (ms-marco-MiniLM-L-6-v2). Those changes
 do not establish how often reranking finishes at the default deadline of
 300 ms. Reranking remains opt-in.
+
+For [code search on fsfs 1.13.1](docs/quality_harness/README.md#code-search-on-fsfs-1131),
+all 253 rerank requests timed out at 300 ms on a busy shared host.
+With a 60-second deadline all completed, but enabling reranking reduced
+nDCG@10 from 0.5851 to 0.5176 at limit 10. The switch also changes the
+candidate pool. Test both quality and completion rates on your workload.
 
 ## Limits and Tradeoffs
 

@@ -32,11 +32,12 @@ use the Python 3.10+ standard library and POSIX pipes.
 
 The default comparison requires successful replies matching the query and
 mode, ordered phases and actual reranker application where requested.
-The model, candidate budget, score count and ranked paths must support an
-applied rerank. A scored head can extend beyond the returned page. An
-empty Refined ranking earns zero. Missing stages or service errors invalidate
-the comparison and return exit 2. The rerank comparison uses depth ten,
-including recall. The other commands request 100 hits.
+The model, candidate budget, score count, nonincreasing scores and ranked
+paths must support an applied rerank. A scored head can extend beyond the
+returned page. An empty Refined ranking earns zero. Missing stages or
+service errors invalidate the comparison and return exit 2. The rerank
+comparison uses depth ten, including recall. The other commands request
+100 hits.
 
 The `rerank` command reports two different comparisons. Ordinary Refined
 versus reranked measures the effect of switching on the feature. That
@@ -55,6 +56,13 @@ The delivered report omits significance tests. A malformed, truncated or
 unmatched response invalidates either mode. Both v45 and v47 echo the query
 and mode without a request ID, so the evaluator sends one request at a time.
 It limits each frame to 16 MiB and each request to 120 seconds.
+
+Send the dataset text unchanged. The reply envelope must echo it exactly.
+Each result page must instead match the query the product prepared for
+search. The evaluator checks the same control-character, fragment-spacing
+and 4,096-character rules as `FsfsRuntime::normalize_search_query`.
+Whitespace inside a quoted phrase can change its meaning. A simple split
+and join gives a different answer on 50 ArguAna test queries.
 
 Save stderr separately as JSONL. It includes hashed query IDs, phase counts,
 policy and model fingerprints, warm-up status and reason codes. Each measured
@@ -102,6 +110,32 @@ Both use the same metrics and paired bootstrap (10,000 resamples, seed
 must come out at 0.0000 when a change should be neutral somewhere, and do not
 retune on these judgments.
 
+## SciFact on fsfs 1.13.1
+
+On 2026-12-17 UTC we ran `ablate` offline on the Linux x86-64 release
+at `8bb81d0c`, with `indexing.fast_window_max_per_file = 128` and default
+deadlines. The [SciFact archive](https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/scifact.zip)
+had SHA-256 `536e14446a0ba56ed1398ab1055f39fe852686ecad24a6306c80c490fa8e0165`.
+All 5,183 documents were indexed. The 5,958 windows covered every canonical
+character. The test split had 339 positive judgments on 300 queries.
+
+| Stage | Completed | nDCG@10 | MRR@10 | Recall@100 |
+|---|---:|---:|---:|---:|
+| Lexical | 300 | 0.6526 | 0.6153 | 0.8742 |
+| Initial | 300 | 0.5901 | 0.5496 | 0.9197 |
+| Refined | 300 | 0.6918 | 0.6568 | 0.9560 |
+
+Relative to lexical, Initial lost 0.0626 nDCG@10. Refined gained 0.0391
+(descriptive paired query interval +0.0175 to +0.0612), with 72 wins,
+203 ties and 25 losses. These results cover this release and corpus only.
+
+The first run stopped after 137 pairs because the evaluator expected raw
+text on the result pages. Queries 637 and 1395 each contain a double space.
+Both gained over lexical after refinement (+0.2976 and +0.5000). Initial
+tied lexical on both. The complete replay matched the ordered document IDs
+of all 411 earlier pages. Only the complete run contributes to the table.
+Two further runs of the full arm matched all 600 Initial and Refined pages.
+
 ## Code search on fsfs 1.13.1
 
 On 2026-12-17 UTC we ran the default Linux x86-64 release at `8bb81d0c`
@@ -136,6 +170,26 @@ The earlier September window experiment reported 579 files and Refined
 nDCG@10 of 0.349 with prefixes and 0.581 with windows, versus 0.590 lexical.
 Its per-request phase coverage is unknown. The release run above measures
 the frozen queries on a different binary and file selection.
+
+We also compared ordinary Refined with `--rerank` (MS MARCO MiniLM L6 v2)
+on the windowed index with a request limit of ten. The host was shared.
+Both arms completed refinement on every request at both settings.
+
+| Deadlines | Rerank applied | Ordinary nDCG@10 | Delivered with reranking enabled | Recall@10 ordinary / enabled |
+|---|---:|---:|---:|---:|
+| Default, 300 ms for reranking | 0/253 | 0.5851 | 0.5983 (fallback) | 0.7025 / 0.7194 |
+| Quality and reranking each 60 s | 253/253 | 0.5851 | 0.5176 | 0.7025 / 0.6324 |
+
+Every default rerank timed out. The strict comparison was refused. The
+unobserved rerank mean is bounded only by [0, 1]. Even the fallback
+pages differed from ordinary Refined on 252 of 253 ordered lists.
+Enabling the feature can widen the candidate pool from ten to thirty.
+
+With the longer deadlines, enabling the feature lost 0.0675 nDCG@10
+(descriptive query interval −0.1088 to −0.0260), with 85 wins, 55 ties
+and 113 losses. The collector used for these runs predates the same-request
+control above. These numbers measure the whole switch. They cannot isolate
+the cross-encoder's effect on a fixed pool.
 
 ## Historical reproduction environment
 

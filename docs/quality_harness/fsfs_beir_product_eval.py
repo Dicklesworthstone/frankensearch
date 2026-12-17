@@ -229,16 +229,18 @@ def check_rerank(stage, hits):
         raise InvalidRun("invalid_rerank_evidence")
     seen = set()
     positions = set()
+    previous_score = 1
     for rank, row in enumerate(scores, 1):
         if (not isinstance(row, dict) or type(row.get("rank")) is not int or row["rank"] != rank
                 or type(row.get("original_rank")) is not int or not 1 <= row["original_rank"] <= budget
                 or row["original_rank"] in positions
                 or not isinstance(row.get("path"), str) or not row["path"] or row["path"] in seen
-                or type(row.get("score")) not in (int, float) or not 0 <= row["score"] <= 1
+                or type(row.get("score")) not in (int, float) or not 0 <= row["score"] <= previous_score
                 or (rank <= len(hits) and hits[rank - 1]["path"] != row["path"])):
             raise InvalidRun("invalid_rerank_evidence")
         seen.add(row["path"])
         positions.add(row["original_rank"])
+        previous_score = row["score"]
 
 
 def original_page(payload, doc_id):
@@ -252,6 +254,82 @@ def original_page(payload, doc_id):
     if not all(rank in by_rank for rank in ranks):
         return None
     return [by_rank[rank] for rank in ranks]
+
+
+FIELD_PREFIX = re.compile(r"""(?:\\.|[^\\\s:+^\x60{}"'()\[\]!*])+\s*:""")
+COMPARISON = re.compile(r"[<>]=?\s*")
+SET_OPEN = re.compile(r"IN\s+(?=\[)")
+
+
+def payload_query(raw):
+    """Predict FsfsRuntime::normalize_search_query without rewriting the request.
+
+    Match parsed_query::normalize_query_whitespace. Only whitespace *between*
+    fragments collapses. Quoted phrases, escaped spaces, field operators and
+    typed literals can all contain meaningful whitespace.
+    """
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", raw)
+    fragments = []
+    i = 0
+    while i < len(text):
+        if text[i].isspace():
+            i += 1
+            continue
+        start = field = i
+        operand = True
+        quote = None
+        literal = False
+        while i < len(text):
+            ch = text[i]
+            if ch == "\\":
+                i += 2
+                operand = False
+                continue
+            if quote:
+                if ch == quote:
+                    quote = None
+            elif literal:
+                if ch in "\"'":
+                    quote = ch
+                elif ch in "]}":
+                    literal, operand, field = False, True, i + 1
+            elif operand and ch in "<>" and (field is None or not FIELD_PREFIX.match(text, i)):
+                i = COMPARISON.match(text, i).end()
+                operand, field = False, None
+                continue
+            elif operand and (match := SET_OPEN.match(text, i)):
+                i = match.end()  # process the opening bracket as a literal next
+                continue
+            elif ch.isspace():
+                end = i + 1
+                while end < len(text) and text[end].isspace():
+                    end += 1
+                if end == len(text):
+                    break
+                before_colon = field is not None and i > field and text[end] == ":"
+                after_colon = operand and field is None
+                if not (before_colon or after_colon):
+                    break
+                i = end
+                continue
+            elif operand and ch in "[{\"'":
+                literal = ch in "[{"
+                quote = None if literal else ch
+                operand, field = False, None
+            elif ch in "()":
+                operand, field = True, i + 1
+            elif operand and ch in "+-" and field is not None:
+                field = i + 1
+            elif ch == ":" and field is not None and i > field:
+                operand, field = True, None
+            else:
+                operand = False
+                if ch in "+^\x60{}\"'[]!*:":
+                    field = None
+            i += 1
+        fragments.append(text[start:i])
+    normalized = " ".join(fragments)
+    return normalized[:4096].rstrip() if len(normalized) > 4096 else normalized
 
 
 def observe(reply, request, doc_id):
@@ -274,6 +352,7 @@ def observe(reply, request, doc_id):
         allowed.extend([["initial", "refined"], ["initial", "refinement_failed"]])
     if phases not in allowed:
         raise InvalidRun("invalid_phase_order")
+    expected_query = payload_query(request["query"])
     rankings = {}
     for p in payloads:
         if p is not payloads[-1] and p.get("rerank") is not None:
@@ -281,7 +360,7 @@ def observe(reply, request, doc_id):
             if not isinstance(stage, dict) or stage.get("status") == "applied":
                 raise InvalidRun("unexpected_rerank")
         hits = p.get("hits")
-        if (p.get("query") != request["query"] or not isinstance(hits, list)
+        if (p.get("query") != expected_query or not isinstance(hits, list)
                 or type(p.get("returned_hits")) is not int
                 or len(hits) > request["limit"] or p.get("returned_hits") != len(hits)):
             raise InvalidRun("invalid_payload")
