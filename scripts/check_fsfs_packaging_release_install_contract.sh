@@ -1526,6 +1526,7 @@ check_model_features() {
   if python3 - "$ROOT_DIR" <<'PY'
 import pathlib
 import re
+import shlex
 import sys
 import tomllib
 
@@ -1770,12 +1771,35 @@ if all(command in quality for command in (default_check, provision, embedded_che
 
 missing_e2e = "loader_only::default_build_without_models_fails_closed_with_actionable_guidance"
 real_e2e = "loader_only::default_build_indexes_and_returns_a_real_hybrid_result"
+
+
+def runs_stock_e2e(script: str) -> bool:
+    # Verify the invocation as a unit. Flags in comments, skipped stages or a
+    # second cargo command cannot count towards the real-model run.
+    stage = script.partition("if want e2e; then")[2].partition("\nfi")[0]
+    commands = [shlex.split(line, comments=True)
+                for line in stage.replace("\\\n", " ").splitlines()
+                if line.lstrip().startswith("run_stage e2e ")]
+    if len(commands) != 1:
+        return False
+    command = commands[0]
+    environment = {"FSFS_DEFAULT_E2E_MODEL_DIR=$MODEL_DIR",
+                   "FRANKENSEARCH_RECOVERY_E2E_MODEL_DIR=$MODEL_DIR",
+                   "FRANKENSEARCH_REQUIRE_SEMANTIC_E2E=1"}
+    if (command[:3] != ["run_stage", "e2e", "env"] or set(command[3:6]) != environment
+            or command[6:11] != ["cargo", "test", "--locked", "-p", "frankensearch-fsfs"]
+            or command[-2:] != ["--", "--include-ignored"]):
+        return False
+    selectors = command[11:-2]
+    return (selectors[::2] == ["--test"] * (len(selectors) // 2)
+            and {"default_build_quickstart", "recovery_cli"} <= set(selectors[1::2]))
+
+
 require(
     missing_e2e.removeprefix("loader_only::") in quickstart
     and real_e2e.removeprefix("loader_only::") in quickstart
-    and 'FRANKENSEARCH_REQUIRE_SEMANTIC_E2E=1' in dsr_quality
-    and 'cargo test --locked -p frankensearch-fsfs --test default_build_quickstart -- --include-ignored' in dsr_quality,
-    "real-host DSR must execute the real-model and missing-model quickstart tests",
+    and runs_stock_e2e(dsr_quality),
+    "real-host DSR must run locked stock quickstart and recovery_cli tests with registered models and --include-ignored",
 )
 require(
     'scripts/check_fsfs_executable_quickstart.sh --negative-probes --require-source --keep-artifacts' in dsr_quality
@@ -1911,11 +1935,18 @@ require(
     and artifact_section.index(provision_call) < artifact_section.index(source_install),
     "ordinary release artifact installation must verify semantic models before replacing the destination binary",
 )
-require(
-    "plain build" in crate_readme
-    and "fsfs download-models potion-multilingual-128m" in crate_readme,
-    "crate README must document the no-feature default semantic provisioning path",
-)
+def documents_stock_setup(readme: str) -> bool:
+    blocks = re.findall(r"^```(?:bash|sh)\n(.*?)^```$", readme, re.MULTILINE | re.DOTALL)
+    commands = iter(line.strip() for block in blocks for line in block.splitlines())
+    models = ("potion-multilingual-128m", "all-minilm-l6-v2")
+    expected = ["cargo build --locked -p frankensearch-fsfs --bin fsfs",
+                *(f"fsfs download-models {model}" for model in models),
+                *(f"fsfs download-models {model} --verify-loader --offline" for model in models)]
+    return all(command in commands for command in expected)
+
+
+require(documents_stock_setup(crate_readme),
+        "crate README must show a stock build, both downloads and offline loader verification in order")
 require(
     "Building default semantic-loader variant" in installer
     and "download-models potion-multilingual-128m" in installer,
@@ -2031,10 +2062,22 @@ require(
     and embed_manifest.count("write_verification_marker_atomic(") == 2,
     "only the full-SHA verification boundary may call the private atomic receipt writer",
 )
+def verifies_installed_model(source: str) -> bool:
+    # Tie the verification receipt to the registered cache path, including
+    # an alternate installation. A call in a test or a status probe is insufficient.
+    body = source.partition("async fn collect_download_models_payload(")[2].partition("let entry = match operation")[0]
+    resolved = re.search(r"(?m)^\s*let (\w+) = Self::registered_model_cache_path\(&manifest, &model_root\)\?;", body)
+    if not resolved:
+        return False
+    verify = re.search(r'(?m)^\s*} else if operation == "verify" \{\s*'
+                       r'verify_dir_and_record\(&manifest, &(\w+)\)\?;', body[resolved.end():])
+    return verify is not None and verify[1] == resolved[1]
+
+
 require(
     "verify_dir_and_record(self, staged_dir)?" in embed_manifest
     and "verify_dir_and_record(manifest, model_dir)" in bundled_models
-    and "verify_dir_and_record(&manifest, &destination)?" in runtime,
+    and verifies_installed_model(runtime),
     "explicit verification, staged download promotion, and bundled promotion must mint through one boundary",
 )
 collect_model_statuses = runtime[
