@@ -1673,15 +1673,18 @@ do not establish how often reranking finishes at the default deadline of
 On a shared host, we tested `fsfs` 1.13.1 at a limit of ten. Every rerank
 timed out at the 300 ms default. With 60 seconds allowed for each of
 refinement and reranking, every rerank completed. The scores below are
-nDCG@10 from the longer runs.
+nDCG@10. Ordinary and completed scores come from the longer runs.
+The fallback column shows what users received when reranking timed out.
 
-| Workload | Completed at 300 ms | Completed at 60 s | Ordinary Refined | With `--rerank` |
-|---|---:|---:|---:|---:|
-| [NFCorpus](docs/quality_harness/README.md#nfcorpus-on-fsfs-1131) | 0/323 | 323/323 | 0.3403 | 0.3583 |
-| [Code search](docs/quality_harness/README.md#code-search-on-fsfs-1131) | 0/253 | 253/253 | 0.5851 | 0.5176 |
+| Workload | Completed at 300 ms | Completed at 60 s | Ordinary Refined | Timeout fallback | Completed rerank |
+|---|---:|---:|---:|---:|---:|
+| [NFCorpus](docs/quality_harness/README.md#nfcorpus-on-fsfs-1131) | 0/323 | 323/323 | 0.3403 | 0.3394 | 0.3583 |
+| [Code search](docs/quality_harness/README.md#code-search-on-fsfs-1131) | 0/253 | 253/253 | 0.5851 | 0.5983 | 0.5176 |
 
-The switch also changes the candidate pool. Test both quality and
-completion rates on your workload.
+Enabling reranking can widen the candidate pool. On the code queries,
+the timeout fallback scored higher than ordinary search even though no
+model scores were applied. Completed reranking scored lower. Check both stage
+completion and ranking quality on your workload.
 
 ## Limits and Tradeoffs
 

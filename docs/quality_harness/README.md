@@ -280,6 +280,19 @@ and 113 losses. The collector used for these runs predates the same-request
 control above. These numbers measure the whole switch. They cannot isolate
 the cross-encoder's effect on a fixed pool.
 
+A follow-up used the same signed binary, index and 60-second settings.
+The evaluator reconstructed the top ten before reranking from the
+`original_rank` of each scored candidate. Ten complete batches covered
+the first 190 queries in order, excluding one warm-up per process.
+All 190 reconstructed orders matched their earlier timeout fallbacks.
+Both ordinary and reranked orders also matched the earlier long run.
+
+Host memory exhaustion interrupted the repeat. We excluded the interrupted
+attempts and refused a full same-request comparison. With 63 pairs missing
+and each unobserved nDCG@10 in [0, 1], the mean change from reordering
+alone could range from −0.3129 to +0.1853 (bounds rounded outward).
+The default-deadline row above still describes a separate run.
+
 ## Historical reproduction environment
 
 These scripts require a separate Python research environment with `model2vec`,
