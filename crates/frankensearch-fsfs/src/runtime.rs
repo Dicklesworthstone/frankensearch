@@ -20139,12 +20139,8 @@ impl FsfsRuntime {
             ));
         }
 
-        // 6. Disk space check
-        let cwd = std::env::current_dir().unwrap_or_default();
-        checks.push(disk_space_doctor_check(
-            &cwd,
-            Disks::new_with_refreshed_list(),
-        ));
+        // 6. Report the same filesystem used for index write admission.
+        checks.push(disk_space_doctor_check(probe_available_space(&index_root)));
 
         // 7. Config sources
         let config_summary = self.status_config_source_summary()?;
@@ -31741,25 +31737,56 @@ fn looks_like_fsfs_index_root(path: &Path) -> bool {
         })
 }
 
-fn disk_space_doctor_check(cwd: &Path, disks: Result<Disks, sysinfo::Error>) -> DoctorCheck {
-    let unavailable = |detail| DoctorCheck {
-        name: "disk_space".to_owned(),
-        verdict: DoctorVerdict::Warn,
-        detail,
-        suggestion: Some("check disk free space before model downloads or indexing".to_owned()),
-    };
-    let disks = match disks {
-        Ok(disks) => disks,
-        Err(error) => return unavailable(format!("disk inventory unavailable: {error}")),
-    };
-    let Some(disk) = disks
+fn inventory_available_space(
+    probe: &Path,
+    disks: Result<Disks, sysinfo::Error>,
+) -> Result<u64, String> {
+    disks
+        .map_err(|error| format!("disk inventory unavailable: {error}"))?
         .iter()
-        .filter(|disk| cwd.starts_with(disk.mount_point()))
+        .filter(|disk| probe.starts_with(disk.mount_point()))
         .max_by_key(|disk| disk.mount_point().as_os_str().len())
-    else {
-        return unavailable("no disk inventory entry matches the working directory".to_owned());
+        .map(sysinfo::Disk::available_space)
+        .ok_or_else(|| "no disk inventory entry matches the index directory".to_owned())
+}
+
+fn probe_available_space(path: &Path) -> Result<u64, String> {
+    let probe = nearest_existing_path(path);
+    // The inventory can omit tmpfs and nested mounts. Ask the filesystem
+    // directly, following symlinks and excluding blocks reserved for root.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    match rustix::fs::statvfs(&probe) {
+        Ok(stats) => {
+            let unit = if stats.f_frsize == 0 {
+                stats.f_bsize
+            } else {
+                stats.f_frsize
+            };
+            return stats
+                .f_bavail
+                .checked_mul(unit)
+                .ok_or_else(|| "available disk space exceeds u64 bytes".to_owned());
+        }
+        Err(rustix::io::Errno::NOSYS) => {}
+        Err(error) => return Err(format!("index disk space unavailable: {error}")),
+    }
+    inventory_available_space(&probe, Disks::new_with_refreshed_list())
+}
+
+fn disk_space_doctor_check(available: Result<u64, String>) -> DoctorCheck {
+    let available = match available {
+        Ok(bytes) => bytes,
+        Err(detail) => {
+            return DoctorCheck {
+                name: "disk_space".to_owned(),
+                verdict: DoctorVerdict::Warn,
+                detail,
+                suggestion: Some(
+                    "check disk free space before model downloads or indexing".to_owned(),
+                ),
+            };
+        }
     };
-    let available = disk.available_space();
     let min_required: u64 = 500 * 1024 * 1024;
     if available >= min_required {
         DoctorCheck {
@@ -31784,24 +31811,7 @@ fn disk_space_doctor_check(cwd: &Path, disks: Result<Disks, sysinfo::Error>) -> 
 
 #[must_use]
 fn available_space_for_path(path: &Path) -> Option<u64> {
-    let probe = nearest_existing_path(path);
-    let disks = Disks::new_with_refreshed_list().ok()?;
-    let mut best_match: Option<(usize, u64)> = None;
-
-    for disk in &disks {
-        let mount_point = disk.mount_point();
-        if probe.starts_with(mount_point) {
-            let depth = mount_point.components().count();
-            match best_match {
-                Some((best_depth, _)) if depth <= best_depth => {}
-                _ => best_match = Some((depth, disk.available_space())),
-            }
-        }
-    }
-
-    best_match
-        .map(|(_, bytes)| bytes)
-        .or_else(|| disks.iter().map(sysinfo::Disk::available_space).max())
+    probe_available_space(path).ok()
 }
 
 fn absolutize_path(path: &Path) -> SearchResult<PathBuf> {
@@ -54658,13 +54668,30 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disk_space_follows_the_mount_of_an_uncreated_index() {
+        // procfs has zero available blocks. Its parent in the disk inventory
+        // typically has plenty. A symlink also defeats lexical prefix matching.
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("other-mount");
+        std::os::unix::fs::symlink("/proc/self", &link).unwrap();
+        let target = link.join("missing-fsfs-dir/index");
+        assert_eq!(super::available_space_for_path(&target), Some(0));
+        let check = super::disk_space_doctor_check(super::probe_available_space(&target));
+        assert!(matches!(check.verdict, super::DoctorVerdict::Warn));
+        assert!(check.detail.contains("only 0 B available"));
+        assert!(!target.exists());
+    }
+
     #[test]
     fn doctor_unavailable_disk_inventory_never_reports_enough_space() {
         for error in [
             sysinfo::Error::Unsupported,
             sysinfo::Error::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
         ] {
-            let check = super::disk_space_doctor_check(Path::new("/"), Err(error));
+            let available = super::inventory_available_space(Path::new("/"), Err(error));
+            let check = super::disk_space_doctor_check(available);
             assert_eq!(check.name, "disk_space");
             assert!(matches!(check.verdict, super::DoctorVerdict::Warn));
             assert!(check.detail.starts_with("disk inventory unavailable:"));
@@ -54674,7 +54701,8 @@ mod tests {
 
     #[test]
     fn doctor_missing_disk_inventory_entry_never_reports_enough_space() {
-        let check = super::disk_space_doctor_check(Path::new("/"), sysinfo::Disks::new());
+        let available = super::inventory_available_space(Path::new("/"), sysinfo::Disks::new());
+        let check = super::disk_space_doctor_check(available);
         assert_eq!(check.name, "disk_space");
         assert!(matches!(check.verdict, super::DoctorVerdict::Warn));
         assert!(check.detail.contains("no disk inventory entry matches"));
