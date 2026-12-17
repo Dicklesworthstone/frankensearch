@@ -582,7 +582,8 @@ def verified_index(index_dir, sources):
         if "FSFS-REUSE.json" not in state["files"]:
             raise InvalidRun("missing_source_evidence")
         root = store / "generations" / state["generation"]
-        checkpoint = upgrade.read(root / "FSFS-REUSE.json")["checkpoint"]
+        receipt = upgrade.read(root / "FSFS-REUSE.json", expected=state["files"]["FSFS-REUSE.json"])
+        checkpoint = receipt["checkpoint"]
         files = checkpoint["files"]
         cap = checkpoint.get("fast_window_max_per_file")
         uses_hash = checkpoint.get("embedder_is_hash_fallback")
@@ -597,6 +598,8 @@ def verified_index(index_dir, sources):
             if row["content_hash_hex"] != sources[key]:
                 raise InvalidRun("index_source_mismatch")
     except upgrade.Failure as exc:
+        if str(exc) == "current_pointer_changed":
+            raise InvalidRun("index_changed") from None
         if str(exc) == "corpus_coverage":
             raise InvalidRun("index_membership_mismatch") from None
         raise InvalidRun("invalid_index_bundle") from None

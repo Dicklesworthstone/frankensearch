@@ -4,6 +4,7 @@
 import argparse
 import datetime
 from decimal import Decimal
+import hashlib
 import json
 import math
 import os
@@ -55,9 +56,14 @@ def write(path, value):
         stream.write("\n")
 
 
-def read(path):
+def read(path, *, expected=None, mismatch="artifact_drift"):
+    # Hash the buffer we parse. Reopening the path after checking its digest
+    # could admit a different manifest during publication.
+    data = path.read_bytes()
+    if expected is not None:
+        require(hashlib.sha256(data).hexdigest() == expected, mismatch)
     try:
-        return json.loads(path.read_bytes(), object_pairs_hook=dsr.unique_object)
+        return json.loads(data, object_pairs_hook=dsr.unique_object)
     except (ValueError, dsr.ReleaseError) as exc:
         raise Failure(f"invalid_json.{path.name}") from exc
 
@@ -152,17 +158,16 @@ def decode_pointer(raw):
 
 def snapshot(store, members):
     pointer = store / "FSFS-CURRENT"
-    generation, digest, activation = decode_pointer(pointer.read_bytes())
+    selection = pointer.read_bytes()
+    generation, digest, activation = decode_pointer(selection)
     if activation:
         path = store / "activation-history" / f"{activation}.json"
-        require(dsr.digest_file(path) == activation, "activation_digest")
-        record = read(path)
+        record = read(path, expected=activation, mismatch="activation_digest")
         require(record["generation"] == generation and record["manifest_sha256"] == digest,
                 "wrong_activation")
     root = store / "generations" / generation
     manifest = root / "FSFS-BUNDLE.json"
-    require(dsr.digest_file(manifest) == digest, "manifest_digest")
-    bundle = read(manifest)
+    bundle = read(manifest, expected=digest, mismatch="manifest_digest")
     require(bundle["generation"] == generation, "wrong_generation")
     hashes = {}
     for entry in bundle["files"]:
@@ -172,14 +177,17 @@ def snapshot(store, members):
                 and path.resolve().is_relative_to(root.resolve()) and name not in hashes, "bundle_path")
         hashes[name] = dsr.digest_file(path)
         require(hashes[name] == entry["sha256"] and path.stat().st_size == entry["bytes"], "artifact_drift")
+    expected_keys = sorted(members)
     for tier in ("vector", "lexical"):
         name = f"{tier}/index_manifest.json"
         require(name in hashes, "missing_manifest")
-        keys = sorted(item["file_key"] for item in read(root / name))
-        require(keys == sorted(members), "corpus_coverage")
+        keys = sorted(item["file_key"] for item in read(root / name, expected=hashes[name]))
+        require(keys == expected_keys, "corpus_coverage")
     require({"vector/index.fsvi", "vector/quality.fsvi"} <= hashes.keys()
             and any(key.endswith(".fslx") for key in hashes), "missing_index")
-    return dict(generation=generation, manifest=digest, pointer=dsr.digest_file(pointer), files=hashes)
+    require(pointer.read_bytes() == selection, "current_pointer_changed")
+    return dict(generation=generation, manifest=digest,
+                pointer=hashlib.sha256(selection).hexdigest(), files=hashes)
 
 
 def environment(root, models, complete):

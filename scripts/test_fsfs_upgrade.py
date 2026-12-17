@@ -1,5 +1,8 @@
 """Failure controls for the published-binary migration runner."""
 
+import hashlib
+from pathlib import Path
+import tempfile
 import unittest
 
 import check_fsfs_upgrade as upgrade
@@ -18,6 +21,46 @@ class UpgradeTests(unittest.TestCase):
                     v1.replace(digest, "f"), v1.replace("\n", "\r\n")):
             with self.subTest(raw=raw), self.assertRaisesRegex(upgrade.Failure, "current_pointer"):
                 upgrade.decode_pointer(raw.encode())
+
+    def test_snapshot_rejects_pointer_drift_during_membership_check(self):
+        store = Path(tempfile.mkdtemp(prefix="fsfs-snapshot-"))
+        generation = "g-" + "a" * 32 + "-" + "b" * 8 + "-" + "0" * 16
+        root = store / "generations" / generation
+        files = []
+        for tier in ("vector", "lexical"):
+            (root / tier).mkdir(parents=True)
+            upgrade.write(root / tier / "index_manifest.json", [{"file_key": "doc"}])
+        for name in ("vector/index.fsvi", "vector/quality.fsvi", "lexical/segment.fslx"):
+            with (root / name).open("xb") as stream:
+                stream.write(b"fixture")
+        for path in sorted(root.glob("*/*")):
+            data = path.read_bytes()
+            files.append(dict(path=path.relative_to(root).as_posix(), bytes=len(data),
+                              sha256=hashlib.sha256(data).hexdigest()))
+        bundle = root / "FSFS-BUNDLE.json"
+        upgrade.write(bundle, dict(generation=generation, files=files))
+        digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        pointer = store / "FSFS-CURRENT"
+        frame = f"FSFS-COMPLETE-GENERATION-v1\n{generation}\n{digest}\n".encode()
+        with pointer.open("xb") as stream:
+            stream.write(frame)
+        self.assertEqual(upgrade.snapshot(store, ["doc"])["pointer"], hashlib.sha256(frame).hexdigest())
+
+        # Exercise drift deterministically between selection and receipt, without a sleep.
+        class ChangingMembers:
+            def __iter__(self):
+                with pointer.open("ab") as stream:
+                    stream.write(b"changed")
+                yield "doc"
+
+        with self.assertRaisesRegex(upgrade.Failure, "current_pointer_changed"):
+            upgrade.snapshot(store, ChangingMembers())
+
+        # Valid JSON with identical meaning must still match the attested bytes.
+        with bundle.open("ab") as stream:
+            stream.write(b" ")
+        with self.assertRaisesRegex(upgrade.Failure, "manifest_digest"):
+            upgrade.read(bundle, expected=digest, mismatch="manifest_digest")
 
     def test_graded_result_order(self):
         query = "BM25 ranking"
