@@ -42,7 +42,8 @@ const server = Bun.serve({
   },
 });
 const base = `http://127.0.0.1:${server.port}`;
-const browser = await chromium.launch({ channel: "chrome" });
+// Match the browser selected for the local smoke test.
+const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL ?? "chrome" });
 
 /* ---------- The map, alone ---------- */
 // The phone layout fades the map's edges with a mask and tucks the map up under the copy; the poster is drawn without

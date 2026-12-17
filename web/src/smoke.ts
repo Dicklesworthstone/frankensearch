@@ -22,7 +22,8 @@ const server = Bun.serve({
   },
 });
 const base = `http://localhost:${server.port}`;
-const browser = await chromium.launch({ channel: "chrome" });
+// Use CHROME_CHANNEL=chromium on hosts with Playwright's pinned browser.
+const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL ?? "chrome" });
 const sizes = [
   { name: "desktop", width: 1440, height: 900, mobile: false },
   { name: "tablet", width: 820, height: 1180, mobile: true },

@@ -62,28 +62,44 @@ function body(source: string) {
   return source.slice(start);
 }
 
-export function render() {
-  const tokens = md.parse(body(readme), {});
+export function render(source = readme) {
+  const tokens = md.parse(body(source), {});
   const slug = slugger();
   const headings: Heading[] = [];
   // Slugs for the README's own headings before the cut, so that numbering of repeats matches GitHub.
   // A `#` line inside a code fence is a comment, not a heading.
   let fenced = false;
-  for (const line of readme.slice(0, readme.indexOf("\n## Install In One Line")).split("\n")) {
+  for (const line of source.slice(0, source.indexOf("\n## Install In One Line")).split("\n")) {
     if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
     const m = fenced ? null : line.match(/^#{1,6} (.+)$/);
     if (m) slug(m[1]!.replace(/`/g, ""));
   }
+  // Release history and the registry can name older versions. Only the
+  // binary tag linked from the installation table identifies this build.
+  let builds = false;
+  const releases = new Set<string>();
+  const prefix = repo + "/releases/tag/v";
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i]!;
+    if (builds && t.type === "inline") {
+      for (const child of t.children ?? []) {
+        if (child.type !== "link_open") continue;
+        const href = child.attrGet("href");
+        if (typeof href !== "string" || !href.startsWith(prefix)) continue;
+        const tag = href.slice(prefix.length);
+        if (/^\d+\.\d+\.\d+$/.test(tag)) releases.add(tag);
+      }
+    }
     if (t.type !== "heading_open") continue;
     const text = tokens[i + 1]!.children!.map((c) => c.content).join("");
+    builds = text === "Choose the right build";
     const id = slug(text);
     t.attrSet("id", id);
     const level = Number(t.tag.slice(1));
     if (level === 2 || level === 3) headings.push({ level, text, id });
   }
-  return { html: md.renderer.render(tokens, md.options, {}), headings };
+  if (releases.size !== 1) throw new Error("Expected one fsfs release tag under 'Choose the right build'.");
+  return { html: md.renderer.render(tokens, md.options, {}), headings, version: [...releases][0]! };
 }
 
 export const manual = render();
@@ -95,9 +111,7 @@ export function ref(heading: string) {
   return `/docs/#${id}`;
 }
 
-const release = readme.match(/fsfs (\d+\.\d+\.\d+) release/);
-if (!release) throw new Error("README.md no longer names the current fsfs release ('fsfs X.Y.Z release').");
-export const version = release[1]!;
+export const version = manual.version;
 
 export function docsPage() {
   const toc = manual.headings

@@ -3,6 +3,7 @@
  * if a port drifts from the Rust code or a recording changes, the build that ships the claim fails.
  */
 import { describe, expect, test } from "bun:test";
+import { render } from "./docs";
 import { users } from "./facts";
 import { budgets, classify, type QueryClass } from "./figures/classify";
 import { share } from "./figures/fuse";
@@ -14,6 +15,20 @@ import explain from "./recorded/explain.json";
 import data from "./recorded/searches.json";
 
 const queries = data.queries as Recorded[];
+
+test("the install table selects the binary tag independently of crate and historical versions", () => {
+  const tag = (v: string) => `[fsfs ${v}](https://github.com/Dicklesworthstone/frankensearch/releases/tag/v${v})`;
+  const page = (links: string) => `# Search
+## Install In One Line
+fsfs 1.2.3 release
+### Choose the right build
+[crate](https://crates.io/crates/frankensearch-fsfs/2.0.0) ${links}
+## History
+${tag("1.2.3")}`;
+  expect(render(page(tag("2.1.7"))).version).toBe("2.1.7");
+  expect(() => render(page(""))).toThrow("one fsfs release tag");
+  expect(() => render(page(tag("2.1.7") + tag("2.1.8")))).toThrow("one fsfs release tag");
+});
 
 describe("reciprocal rank fusion", () => {
   test("K = 60 reproduces every recorded first-pass score to six decimals (the figure's JavaScript merge)", () => {
