@@ -42,6 +42,7 @@ use frankensearch_core::filter::{BuildIdentityHasherU64, SearchFilter, fnv1a_has
 use frankensearch_core::generation::EmbeddingSpaceIdentityV1;
 use frankensearch_core::{SearchError, SearchResult, VectorHit};
 use half::f16;
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 #[cfg(any(test, target_os = "linux"))]
 use sha2::{Digest, Sha256};
@@ -2917,41 +2918,44 @@ impl InMemoryVectorIndex {
         // the parallel section) so pass-1 pre-screens by a hash lookup instead of
         // re-hashing each doc_id string per vector.
         let doc_id_hashes = filter.map(|_| self.doc_id_hashes());
-        let partials: SearchResult<Vec<BinaryHeap<HeapEntry>>> = (0..chunk_count)
-            .into_par_iter()
-            .map(|chunk_index| {
-                let start = chunk_index * chunk_size;
-                let end = (start + chunk_size).min(count);
-                let mut heap = bounded_heap(candidate_count.min(end - start), "int8_partial_heap")?;
-                let mut cutoff = f32::NEG_INFINITY;
-                for index in start..end {
-                    if let Some(f) = filter {
-                        let passed = doc_id_hashes
-                            .and_then(|h| f.matches_doc_id_hash(h[index], None))
-                            .unwrap_or_else(|| f.matches(&self.doc_ids[index], None));
-                        if !passed {
-                            continue;
-                        }
-                    }
-                    let offset = index * self.dimension;
-                    let stored = &vectors_i8[offset..offset + self.dimension];
-                    let score = dot_i8_i8(stored, &query_i8) as f32;
-                    // Skip the insert_candidate call for scores that cannot enter the
-                    // full bounded heap — the same cutoff fast-path scan_range uses,
-                    // which the int8 pass-1 previously lacked. Result is unchanged
-                    // (a sub-cutoff score never makes the bounded heap anyway).
-                    if heap.len() < candidate_count || score_key(score) >= cutoff {
-                        insert_candidate(&mut heap, HeapEntry::new(index, score), candidate_count);
-                        if heap.len() >= candidate_count
-                            && let Some(&worst) = heap.peek()
-                        {
-                            cutoff = score_key(worst.score);
-                        }
+        let scan_chunk = |chunk_index: usize| {
+            let start = chunk_index * chunk_size;
+            let end = (start + chunk_size).min(count);
+            let mut heap = bounded_heap(candidate_count.min(end - start), "int8_partial_heap")?;
+            let mut cutoff = f32::NEG_INFINITY;
+            for index in start..end {
+                if let Some(f) = filter {
+                    let passed = doc_id_hashes
+                        .and_then(|h| f.matches_doc_id_hash(h[index], None))
+                        .unwrap_or_else(|| f.matches(&self.doc_ids[index], None));
+                    if !passed {
+                        continue;
                     }
                 }
-                Ok(heap)
-            })
-            .collect();
+                let offset = index * self.dimension;
+                let stored = &vectors_i8[offset..offset + self.dimension];
+                let score = dot_i8_i8(stored, &query_i8) as f32;
+                // Skip the insert_candidate call for scores that cannot enter the
+                // full bounded heap — the same cutoff fast-path scan_range uses,
+                // which the int8 pass-1 previously lacked. Result is unchanged
+                // (a sub-cutoff score never makes the bounded heap anyway).
+                if heap.len() < candidate_count || score_key(score) >= cutoff {
+                    insert_candidate(&mut heap, HeapEntry::new(index, score), candidate_count);
+                    if heap.len() >= candidate_count
+                        && let Some(&worst) = heap.peek()
+                    {
+                        cutoff = score_key(worst.score);
+                    }
+                }
+            }
+            Ok(heap)
+        };
+        #[cfg(feature = "parallel")]
+        let partials: SearchResult<Vec<BinaryHeap<HeapEntry>>> =
+            (0..chunk_count).into_par_iter().map(scan_chunk).collect();
+        #[cfg(not(feature = "parallel"))]
+        let partials: SearchResult<Vec<BinaryHeap<HeapEntry>>> =
+            (0..chunk_count).map(scan_chunk).collect();
         let candidate_heap = merge_partial_heaps(partials?, candidate_count)?;
 
         // Pass 2: exact f16 rescore of the candidates through the SAME bounded-heap
@@ -3037,37 +3041,40 @@ impl InMemoryVectorIndex {
         let chunk_size = PARALLEL_CHUNK_SIZE;
         let chunk_count = count.div_ceil(chunk_size);
         let doc_id_hashes = filter.map(|_| self.doc_id_hashes());
-        let partials: SearchResult<Vec<BinaryHeap<HeapEntry>>> = (0..chunk_count)
-            .into_par_iter()
-            .map(|chunk_index| {
-                let start = chunk_index * chunk_size;
-                let end = (start + chunk_size).min(count);
-                let mut heap = bounded_heap(candidate_count.min(end - start), "4bit_partial_heap")?;
-                let mut cutoff = f32::NEG_INFINITY;
-                for index in start..end {
-                    if let Some(f) = filter {
-                        let passed = doc_id_hashes
-                            .and_then(|h| f.matches_doc_id_hash(h[index], None))
-                            .unwrap_or_else(|| f.matches(&self.doc_ids[index], None));
-                        if !passed {
-                            continue;
-                        }
-                    }
-                    let offset = index * bytes_per_vector;
-                    let stored = &nibbles[offset..offset + bytes_per_vector];
-                    let score = dot_4bit_prepared(stored, &query_prepared) as f32;
-                    if heap.len() < candidate_count || score_key(score) >= cutoff {
-                        insert_candidate(&mut heap, HeapEntry::new(index, score), candidate_count);
-                        if heap.len() >= candidate_count
-                            && let Some(&worst) = heap.peek()
-                        {
-                            cutoff = score_key(worst.score);
-                        }
+        let scan_chunk = |chunk_index: usize| {
+            let start = chunk_index * chunk_size;
+            let end = (start + chunk_size).min(count);
+            let mut heap = bounded_heap(candidate_count.min(end - start), "4bit_partial_heap")?;
+            let mut cutoff = f32::NEG_INFINITY;
+            for index in start..end {
+                if let Some(f) = filter {
+                    let passed = doc_id_hashes
+                        .and_then(|h| f.matches_doc_id_hash(h[index], None))
+                        .unwrap_or_else(|| f.matches(&self.doc_ids[index], None));
+                    if !passed {
+                        continue;
                     }
                 }
-                Ok(heap)
-            })
-            .collect();
+                let offset = index * bytes_per_vector;
+                let stored = &nibbles[offset..offset + bytes_per_vector];
+                let score = dot_4bit_prepared(stored, &query_prepared) as f32;
+                if heap.len() < candidate_count || score_key(score) >= cutoff {
+                    insert_candidate(&mut heap, HeapEntry::new(index, score), candidate_count);
+                    if heap.len() >= candidate_count
+                        && let Some(&worst) = heap.peek()
+                    {
+                        cutoff = score_key(worst.score);
+                    }
+                }
+            }
+            Ok(heap)
+        };
+        #[cfg(feature = "parallel")]
+        let partials: SearchResult<Vec<BinaryHeap<HeapEntry>>> =
+            (0..chunk_count).into_par_iter().map(scan_chunk).collect();
+        #[cfg(not(feature = "parallel"))]
+        let partials: SearchResult<Vec<BinaryHeap<HeapEntry>>> =
+            (0..chunk_count).map(scan_chunk).collect();
         let candidate_heap = merge_partial_heaps(partials?, candidate_count)?;
 
         // Pass 2: exact f16 rescore of the candidates (same selection + tie-break).
@@ -3185,23 +3192,26 @@ impl InMemoryVectorIndex {
         let groups_per_chunk = row_chunk_size.div_ceil(sidecar.lanes).max(1);
         let remaining_groups = groups.saturating_sub(probe_end);
         let chunk_count = remaining_groups.div_ceil(groups_per_chunk);
-        let partials: SearchResult<Vec<ResidualScanOutcome>> = (0..chunk_count)
-            .into_par_iter()
-            .map(|chunk_index| {
-                let first_group = probe_end + chunk_index * groups_per_chunk;
-                let end_group = (first_group + groups_per_chunk).min(groups);
-                self.scan_exact_residual_sidecar_groups(
-                    query,
-                    limit,
-                    filter,
-                    sidecar,
-                    &transformed,
-                    first_group,
-                    end_group,
-                    false,
-                )
-            })
-            .collect();
+        let scan_chunk = |chunk_index: usize| {
+            let first_group = probe_end + chunk_index * groups_per_chunk;
+            let end_group = (first_group + groups_per_chunk).min(groups);
+            self.scan_exact_residual_sidecar_groups(
+                query,
+                limit,
+                filter,
+                sidecar,
+                &transformed,
+                first_group,
+                end_group,
+                false,
+            )
+        };
+        #[cfg(feature = "parallel")]
+        let partials: SearchResult<Vec<ResidualScanOutcome>> =
+            (0..chunk_count).into_par_iter().map(scan_chunk).collect();
+        #[cfg(not(feature = "parallel"))]
+        let partials: SearchResult<Vec<ResidualScanOutcome>> =
+            (0..chunk_count).map(scan_chunk).collect();
         let mut census = probe.census;
         let mut heaps = Vec::new();
         heaps
@@ -3396,14 +3406,17 @@ impl InMemoryVectorIndex {
     ) -> SearchResult<BinaryHeap<HeapEntry>> {
         let count = self.record_count();
         let chunk_count = count.div_ceil(chunk_size);
-        let partial_heaps: SearchResult<Vec<BinaryHeap<HeapEntry>>> = (0..chunk_count)
-            .into_par_iter()
-            .map(|chunk_index| {
-                let start = chunk_index * chunk_size;
-                let end = (start + chunk_size).min(count);
-                self.scan_range(start, end, query, limit, filter)
-            })
-            .collect();
+        let scan_chunk = |chunk_index: usize| {
+            let start = chunk_index * chunk_size;
+            let end = (start + chunk_size).min(count);
+            self.scan_range(start, end, query, limit, filter)
+        };
+        #[cfg(feature = "parallel")]
+        let partial_heaps: SearchResult<Vec<BinaryHeap<HeapEntry>>> =
+            (0..chunk_count).into_par_iter().map(scan_chunk).collect();
+        #[cfg(not(feature = "parallel"))]
+        let partial_heaps: SearchResult<Vec<BinaryHeap<HeapEntry>>> =
+            (0..chunk_count).map(scan_chunk).collect();
 
         merge_partial_heaps(partial_heaps?, limit)
     }
@@ -3460,8 +3473,14 @@ impl InMemoryVectorIndex {
         parallel_chunk_size: Option<usize>,
     ) -> SearchResult<BinaryHeap<HeapEntry>> {
         if let Some(chunk_size) = parallel_chunk_size.filter(|&size| positions.len() > size) {
+            #[cfg(feature = "parallel")]
             let partials: SearchResult<Vec<BinaryHeap<HeapEntry>>> = positions
                 .par_chunks(chunk_size)
+                .map(|chunk| self.gather_range(chunk, query, limit))
+                .collect();
+            #[cfg(not(feature = "parallel"))]
+            let partials: SearchResult<Vec<BinaryHeap<HeapEntry>>> = positions
+                .chunks(chunk_size)
                 .map(|chunk| self.gather_range(chunk, query, limit))
                 .collect();
             return merge_partial_heaps(partials?, limit);
@@ -3706,9 +3725,15 @@ impl InMemoryVectorIndex {
         // below it the rayon overhead is not worth it. Bit-identical — the same
         // gated lever as `search.rs:183` (`compare_best_first` is a strict total
         // order, so the parallel sort yields the same unique order).
+        #[cfg(feature = "parallel")]
         if winners.len() >= PAR_SORT_THRESHOLD {
             winners.par_sort_unstable_by(compare_best_first);
         } else {
+            winners.sort_unstable_by(compare_best_first);
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            let _ = PAR_SORT_THRESHOLD;
             winners.sort_unstable_by(compare_best_first);
         }
         let mut hits = Vec::with_capacity(winners.len());

@@ -24,7 +24,11 @@ use asupersync::Cx;
 use asupersync::runtime::blocking_pool::BlockingPoolHandle;
 use asupersync::sync::{LockError, Mutex as AsyncMutex, OwnedMutexGuard};
 
-use tokenizers::Tokenizer;
+#[cfg(not(feature = "native-runtime"))]
+use tokenizers::{Tokenizer, TruncationParams};
+
+#[cfg(feature = "native-runtime")]
+use crate::native::tokenizer::{NativeTokenizer as Tokenizer, TruncationParams};
 
 use frankensearch_core::error::{SearchError, SearchResult};
 use frankensearch_core::generation::{EmbeddingIdentityBundleV1, QuantizationFormat};
@@ -304,7 +308,7 @@ impl NativeEmbedder {
                 source: format!("tokenizer load failed: {e}").into(),
             })?;
         tokenizer
-            .with_truncation(Some(tokenizers::TruncationParams {
+            .with_truncation(Some(TruncationParams {
                 max_length: profile.max_length(),
                 ..Default::default()
             }))
@@ -491,6 +495,15 @@ impl NativeEmbedder {
             },
         )
         .await
+    }
+
+    /// Tokenize one text into model token IDs (including special tokens)
+    /// using the exact truncation policy executed by embedding inference.
+    ///
+    /// # Errors
+    /// Returns [`SearchError::EmbeddingFailed`] if tokenization fails.
+    pub fn tokenize_ids(&self, text: &str) -> SearchResult<Vec<i64>> {
+        self.tokenize(text)
     }
 
     /// Tokenize one text to token ids (with `[CLS]`/`[SEP]`), truncated to `max_length`.

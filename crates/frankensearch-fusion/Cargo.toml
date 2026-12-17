@@ -7,7 +7,8 @@ license-file.workspace = true
 repository.workspace = true
 
 [features]
-default = []
+default = ["parallel"]
+parallel = ["dep:rayon", "frankensearch-index/parallel"]
 tantivy-bench = ["dep:frankensearch-lexical"]
 quill = ["dep:frankensearch-quill"]
 rerank = ["dep:frankensearch-rerank"]
@@ -29,7 +30,7 @@ frankensearch-quill = { workspace = true, optional = true }
 frankensearch-rerank = { workspace = true, optional = true }
 asupersync = { workspace = true }
 ahash = { workspace = true }
-rayon = { workspace = true }
+rayon = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

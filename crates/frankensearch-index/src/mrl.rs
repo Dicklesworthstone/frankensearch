@@ -34,6 +34,7 @@ use std::collections::BinaryHeap;
 use frankensearch_core::config::ZeroSignalReason;
 use frankensearch_core::filter::SearchFilter;
 use frankensearch_core::{SearchError, SearchResult, VectorHit};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -535,24 +536,27 @@ impl VectorIndex {
         }
         let chunk_size = params.parallel_chunk_size.max(1);
         let chunk_count = count.div_ceil(chunk_size);
-        let partials: SearchResult<Vec<BinaryHeap<MrlHeapEntry>>> = (0..chunk_count)
-            .into_par_iter()
-            .map(|chunk_index| {
-                let start = chunk_index * chunk_size;
-                let end = start.saturating_add(chunk_size).min(count);
-                self.mrl_scan_chunk(
-                    start,
-                    end,
-                    query_truncated,
-                    partial_bytes,
-                    stride,
-                    dot,
-                    limit,
-                    filter,
-                    cancel,
-                )
-            })
-            .collect();
+        let scan_chunk = |chunk_index: usize| {
+            let start = chunk_index * chunk_size;
+            let end = start.saturating_add(chunk_size).min(count);
+            self.mrl_scan_chunk(
+                start,
+                end,
+                query_truncated,
+                partial_bytes,
+                stride,
+                dot,
+                limit,
+                filter,
+                cancel,
+            )
+        };
+        #[cfg(feature = "parallel")]
+        let partials: SearchResult<Vec<BinaryHeap<MrlHeapEntry>>> =
+            (0..chunk_count).into_par_iter().map(scan_chunk).collect();
+        #[cfg(not(feature = "parallel"))]
+        let partials: SearchResult<Vec<BinaryHeap<MrlHeapEntry>>> =
+            (0..chunk_count).map(scan_chunk).collect();
         merge_mrl_partials(partials?, limit, cancel)
     }
 

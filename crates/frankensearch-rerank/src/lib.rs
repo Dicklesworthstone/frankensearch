@@ -8,10 +8,9 @@
 //!
 //! `native-runtime` exposes the same native drivers using a single caller
 //! thread for synchronous calls and a caller-owned blocking pool for async
-//! calls. Quantization, attention, and projection stay on that worker. This
+//! calls. Tokenization, quantization, attention, and projection all run in
+//! pure Rust on that worker without linking Rayon or `tokenizers`. This
 //! profile takes precedence over `native` if Cargo unifies both features.
-//! The tokenizer and vector index still depend on Rayon, but the drivers in
-//! this profile do not initialize it or dispatch work to it.
 //!
 //! [`rerank_step_sync_with_combine_and_admission`] runs the same pipeline with a
 //! [`frankensearch_core::traits::SyncRerank`] model on the caller's thread. Its

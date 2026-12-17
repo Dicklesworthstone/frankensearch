@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Replay the native-only consumer with preinstalled, pinned artifacts.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 features=native-runtime
 if [[ $# == 1 && $1 == --durability ]]; then
     features+=,durability
@@ -10,23 +10,21 @@ elif [[ $# != 0 ]]; then
     exit 2
 fi
 profile=(--locked -p frankensearch --no-default-features --features "$features")
+revision=${FRANKENSEARCH_REVISION:-$(git rev-parse HEAD 2>/dev/null || echo "untracked-snapshot")}
 printf 'revision=%s target=%s features=%s\n' \
-    "$(git rev-parse HEAD)" "$(rustc -vV | sed -n 's/^host: //p')" "$features"
+    "$revision" "$(rustc -vV | sed -n 's/^host: //p')" "$features"
 echo "replay=bash scripts/check_native_runtime.sh $*"
 sha256sum frankensearch/tests/native_runtime_feed.rs
 
 tree=$(cargo tree "${profile[@]}" --edges normal,build --prefix none --format '{p} {f}')
-if grep -Eq '^(fastembed|ort|ort-sys|onnxruntime|notify|onig|onig_sys|frankentorch-[^ ]+) v' <<< "$tree" ||
-    ! grep -Eq '^tokenizers v[^ ]+ fancy-regex( |$)' <<< "$tree"; then
+if grep -Eq '^(rayon|rayon-core|rayon-cond|raptorq|tokenizers|fastembed|ort|ort-sys|onnxruntime|notify|onig|onig_sys|esaxx-rs|frankentorch-[^ ]+) v' <<< "$tree"; then
     echo "profile=failed models=unrun feed=unrun" >&2
     exit 1
 fi
 echo "profile=passed"
-if grep -q '^rayon v' <<< "$tree"; then
-    echo "rayon_dependency=present"
-else
-    echo "rayon_dependency=absent"
-fi
+echo "rayon_dependency=absent"
+echo "external_raptorq_dependency=absent"
+echo "tokenizers_crate_dependency=absent"
 if [[ -z ${MINILM_FIXTURE_DIR:-} || -z ${FRANKENSEARCH_RERANK_MODEL_DIR:-} ]]; then
     echo "models=unrun feed=unrun reason=missing-fixture-directories" >&2
     exit 2

@@ -1765,11 +1765,17 @@ impl HnswIndex {
     }
 }
 
+#[cfg(feature = "parallel")]
 fn should_use_parallel_insert(point_count: usize) -> bool {
     let remaining_points = point_count.saturating_sub(1);
     let minimum_parallel_batch =
         rayon::current_num_threads().saturating_mul(HNSW_PARALLEL_INSERT_MIN_POINTS_PER_THREAD);
     remaining_points >= minimum_parallel_batch
+}
+
+#[cfg(not(feature = "parallel"))]
+const fn should_use_parallel_insert(_point_count: usize) -> bool {
+    false
 }
 
 fn construct_hnsw_graph(

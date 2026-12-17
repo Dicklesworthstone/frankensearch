@@ -7,7 +7,12 @@ license-file.workspace = true
 repository.workspace = true
 
 [features]
-default = ["hash"]
+default = ["hash", "parallel"]
+parallel = [
+    "frankensearch-index/parallel",
+    "frankensearch-fusion/parallel",
+    "frankensearch-quill?/parallel",
+]
 bench-internals = ["frankensearch-core/bench-internals"]
 # Dev-only scorer diagnostics; never enabled by shipping feature bundles.
 pruning-conformance = [
@@ -39,13 +44,13 @@ durability = [
     "frankensearch-quill?/durability",
 ]
 fts5 = ["storage", "frankensearch-storage/fts5"]
-rerank = ["dep:frankensearch-rerank", "frankensearch-rerank/native", "frankensearch-fusion/rerank"]
-native = ["dep:frankensearch-rerank", "frankensearch-rerank/native", "frankensearch-fusion/rerank"]
+rerank = ["dep:frankensearch-rerank", "frankensearch-rerank/native", "frankensearch-fusion/rerank", "parallel"]
+native = ["dep:frankensearch-rerank", "frankensearch-rerank/native", "frankensearch-fusion/rerank", "parallel"]
 fastembed-reranker = ["rerank", "frankensearch-rerank/fastembed-reranker"]
 ann = ["frankensearch-index/ann"]
 download = ["frankensearch-embed/download"]
 api = ["frankensearch-embed/api"]
-semantic = ["hash", "model2vec", "fastembed"]
+semantic = ["hash", "model2vec", "fastembed", "parallel"]
 hybrid = ["semantic", "lexical"]
 # Explicit native-quality executable/library profile; does not enable ONNX.
 # Features are additive: adding hybrid/full/fastembed still links those backends.
@@ -116,6 +121,10 @@ required-features = ["hash"]
 name = "visibility_scope_qualification"
 required-features = ["quill"]
 
+[[test]]
+name = "ucr29_event_native_qualification"
+required-features = ["native-runtime"]
+
 [[example]]
 name = "basic_search"
 required-features = ["hash"]
@@ -139,6 +148,10 @@ required-features = ["hash"]
 [[example]]
 name = "validate_full_pipeline"
 required-features = ["hash"]
+
+[[example]]
+name = "ucr29_event_native_consumer"
+required-features = ["native-runtime"]
 
 [[bench]]
 name = "search_bench"

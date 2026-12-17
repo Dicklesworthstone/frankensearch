@@ -3,12 +3,13 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
+use asupersync::raptorq::decoder::{DecodeError, InactivationDecoder, ReceivedSymbol};
+use asupersync::raptorq::gf256::gf256_addmul_slice;
 use frankensearch_core::{SearchError, SearchResult};
 use fsqlite_core::raptorq_integration::{
     CodecDecodeResult, CodecEncodeResult, DecodeFailureReason, SymbolCodec,
 };
 use fsqlite_types::cx::Cx;
-use raptorq::{Decoder, Encoder, EncodingPacket, ObjectTransmissionInformation, PayloadId};
 use tracing::{debug, warn};
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -37,7 +38,7 @@ pub type RepairCodecConfig = DurabilityConfig;
 
 /// Default in-process symbol codec used by frankensearch durability wiring.
 ///
-/// This codec is backed by the `raptorq` crate (RFC 6330 `RaptorQ` fountain
+/// This codec is backed by `asupersync::raptorq` (RFC 6330 `RaptorQ` fountain
 /// codes). It keeps compatibility with the `SymbolCodec` interface while
 /// providing real erasure recovery: any `k_source` of the generated source+
 /// repair symbols can reconstruct the original payload.
@@ -48,12 +49,22 @@ pub struct DefaultSymbolCodec;
 pub(crate) const MAX_SOURCE_SYMBOLS_PER_BLOCK: u32 = 56403;
 
 impl DefaultSymbolCodec {
-    fn object_transmission_info(
-        transfer_length: u64,
-        symbol_size: u16,
-    ) -> ObjectTransmissionInformation {
-        // Single source block, single sub-block, alignment of 1 byte.
-        ObjectTransmissionInformation::new(transfer_length, symbol_size, 1, 1, 1)
+    fn split_source_chunks(
+        source_data: &[u8],
+        k_source: usize,
+        symbol_size: usize,
+    ) -> Vec<Vec<u8>> {
+        let mut chunks = Vec::with_capacity(k_source);
+        for index in 0..k_source {
+            let start = index * symbol_size;
+            let end = start.saturating_add(symbol_size).min(source_data.len());
+            let mut chunk = vec![0_u8; symbol_size];
+            if start < end {
+                chunk[..end - start].copy_from_slice(&source_data[start..end]);
+            }
+            chunks.push(chunk);
+        }
+        chunks
     }
 
     fn encode_symbols(
@@ -69,13 +80,14 @@ impl DefaultSymbolCodec {
                 value: "0".to_owned(),
             });
         }
-        let symbol_size_u16 =
+        let _symbol_size_u16 =
             u16::try_from(symbol_size).map_err(|_| fsqlite_error::FrankenError::OutOfRange {
                 what: "symbol_size as u16".to_owned(),
                 value: symbol_size.to_string(),
             })?;
+        let symbol_size_usize = symbol_size as usize;
 
-        let k_source = source_data.len().div_ceil(symbol_size as usize).max(1);
+        let k_source = source_data.len().div_ceil(symbol_size_usize).max(1);
         let k_source_u32 =
             u32::try_from(k_source).map_err(|_| fsqlite_error::FrankenError::OutOfRange {
                 what: "k_source as u32".to_owned(),
@@ -103,17 +115,6 @@ impl DefaultSymbolCodec {
             });
         }
 
-        // Encode over the symbol-aligned length; the final short symbol is
-        // zero-padded by the encoder. The caller truncates decoded output back
-        // to the original `source_data.len()` using the stored source hash.
-        let transfer_length = u64::try_from(k_source.saturating_mul(symbol_size as usize))
-            .map_err(|_| fsqlite_error::FrankenError::OutOfRange {
-                what: "transfer_length".to_owned(),
-                value: format!("{}*{}", k_source, symbol_size),
-            })?;
-        let config = Self::object_transmission_info(transfer_length, symbol_size_u16);
-        let encoder = Encoder::new(source_data, config);
-
         let requested_repair = if repair_overhead.is_finite() && repair_overhead > 0.0 {
             let requested = (f64::from(k_source_u32) * repair_overhead).ceil();
             format!("{requested:.0}").parse::<u32>().map_err(|_| {
@@ -125,42 +126,127 @@ impl DefaultSymbolCodec {
         } else {
             0
         };
-
         let requested_repair = requested_repair.min(repair_limit);
-        let packets = if include_sources {
-            encoder.get_encoded_packets(requested_repair)
-        } else {
-            // Sidecars need only repairs. Avoid source_packets(), which copies
-            // the complete padded source into owned packets before discarding it.
-            encoder
-                .get_block_encoders()
-                .iter()
-                .flat_map(|block| block.repair_packets(0, requested_repair))
-                .collect()
-        };
-        let mut source_symbols = Vec::new();
-        let mut repair_symbols = Vec::new();
-        for packet in packets {
-            // The encoder already owns each payload. Transfer it instead of
-            // copying every source and repair symbol a second time.
-            let (payload_id, data) = packet.split();
-            let esi = payload_id.encoding_symbol_id();
-            if esi < k_source_u32 {
-                source_symbols.push((esi, data));
-            } else {
+
+        let chunks = Self::split_source_chunks(source_data, k_source, symbol_size_usize);
+        let mut repair_symbols = Vec::with_capacity(usize::try_from(requested_repair).unwrap_or(0));
+
+        if requested_repair > 0 {
+            let decoder =
+                InactivationDecoder::try_new(k_source, symbol_size_usize, 0).map_err(|err| {
+                    fsqlite_error::FrankenError::OutOfRange {
+                        what: "asupersync raptorq source block".to_owned(),
+                        value: format!("{err:?}"),
+                    }
+                })?;
+            let mut equations = decoder.constraint_symbols();
+            equations.reserve(k_source);
+            for (index, chunk) in chunks.iter().enumerate() {
+                let esi = u32::try_from(index).expect("k_source validated against u32");
+                equations.push(ReceivedSymbol::source(esi, chunk.clone()));
+            }
+            let solved = decoder.decode(&equations).map_err(|err| {
+                fsqlite_error::FrankenError::Internal(format!(
+                    "asupersync raptorq intermediate solve failed: {err:?}"
+                ))
+            })?;
+            for repair_idx in 0..requested_repair {
+                let esi = k_source_u32.checked_add(repair_idx).ok_or_else(|| {
+                    fsqlite_error::FrankenError::OutOfRange {
+                        what: "encoding_symbol_id".to_owned(),
+                        value: format!("{k_source_u32}+{repair_idx}"),
+                    }
+                })?;
+                if esi >= (1 << 24) {
+                    return Err(fsqlite_error::FrankenError::OutOfRange {
+                        what: "encoding_symbol_id (exceeds 24-bit RaptorQ limit)".to_owned(),
+                        value: esi.to_string(),
+                    });
+                }
+                let (columns, coefficients) = decoder.repair_equation(esi).map_err(|err| {
+                    fsqlite_error::FrankenError::OutOfRange {
+                        what: "repair_equation".to_owned(),
+                        value: format!("esi={esi}: {err:?}"),
+                    }
+                })?;
+                let mut data = vec![0_u8; symbol_size_usize];
+                for (&col, &coeff) in columns.iter().zip(coefficients.iter()) {
+                    gf256_addmul_slice(&mut data, &solved.intermediate[col], coeff);
+                }
                 repair_symbols.push((esi, data));
             }
         }
 
-        // Deterministic order makes tests and repair-symbol comparison stable.
-        source_symbols.sort_by_key(|(esi, _)| *esi);
-        repair_symbols.sort_by_key(|(esi, _)| *esi);
+        let source_symbols = if include_sources {
+            chunks
+                .into_iter()
+                .enumerate()
+                .map(|(index, data)| {
+                    let esi = u32::try_from(index).expect("k_source validated against u32");
+                    (esi, data)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         Ok(CodecEncodeResult {
             source_symbols,
             repair_symbols,
             k_source: k_source_u32,
         })
+    }
+
+    fn try_decode_subset(
+        decoder: &InactivationDecoder,
+        base_constraints: &[ReceivedSymbol],
+        unique_symbols: &[(u32, &[u8])],
+        k_source: u32,
+        symbol_size: usize,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, DecodeFailureReason> {
+        let mut received = Vec::with_capacity(base_constraints.len() + limit);
+        received.extend(base_constraints.iter().cloned());
+        for &(esi, payload) in unique_symbols.iter().take(limit) {
+            if esi < k_source {
+                received.push(ReceivedSymbol::source(esi, payload.to_vec()));
+            } else {
+                let Ok((columns, coefficients)) = decoder.repair_equation(esi) else {
+                    return Err(DecodeFailureReason::InsufficientSymbols);
+                };
+                received.push(ReceivedSymbol::repair(
+                    esi,
+                    columns,
+                    coefficients,
+                    payload.to_vec(),
+                ));
+            }
+        }
+        match decoder.decode(&received) {
+            Ok(outcome) => {
+                let mut data = Vec::with_capacity(k_source as usize * symbol_size);
+                for symbol in outcome.source {
+                    data.extend_from_slice(&symbol);
+                }
+                Ok(Some(data))
+            }
+            Err(
+                DecodeError::InsufficientSymbols { .. }
+                | DecodeError::SingularMatrix { .. }
+                | DecodeError::CorruptDecodedOutput { .. },
+            ) => Ok(None),
+            Err(DecodeError::SymbolSizeMismatch { .. }) => {
+                Err(DecodeFailureReason::SymbolSizeMismatch)
+            }
+            Err(
+                DecodeError::ComputeBudgetExhausted { .. }
+                | DecodeError::EsiRateLimitExceeded { .. }
+                | DecodeError::SymbolEquationArityMismatch { .. }
+                | DecodeError::ColumnIndexOutOfRange { .. }
+                | DecodeError::SourceEsiOutOfRange { .. }
+                | DecodeError::InvalidSourceSymbolEquation { .. },
+            ) => Err(DecodeFailureReason::InsufficientSymbols),
+        }
     }
 }
 
@@ -197,7 +283,7 @@ impl SymbolCodec for DefaultSymbolCodec {
                 k_required: k_source,
             });
         }
-        let symbol_size_u16 =
+        let _symbol_size_u16 =
             u16::try_from(symbol_size).map_err(|_| fsqlite_error::FrankenError::OutOfRange {
                 what: "symbol_size as u16".to_owned(),
                 value: symbol_size.to_string(),
@@ -223,8 +309,7 @@ impl SymbolCodec for DefaultSymbolCodec {
                     k_required: k_source,
                 });
             }
-            // PayloadId::new asserts this RFC 6330 bound rather than returning
-            // an error. Sidecar ESIs are untrusted u32 values at this boundary.
+            // Preserve RFC 6330 24-bit ESI bounds before any decoder dispatch.
             if *esi >= (1 << 24) {
                 return Err(fsqlite_error::FrankenError::OutOfRange {
                     what: "encoding_symbol_id (exceeds 24-bit RaptorQ limit)".to_owned(),
@@ -243,28 +328,109 @@ impl SymbolCodec for DefaultSymbolCodec {
             });
         }
 
-        let transfer_length = u64::from(k_source) * u64::from(symbol_size);
-        let config = Self::object_transmission_info(transfer_length, symbol_size_u16);
-        let mut decoder = Decoder::new(config);
+        let k_source_usize = k_source as usize;
+        let symbols_received = u32::try_from(symbols.len()).unwrap_or(u32::MAX);
 
+        // Deduplicate by ESI in arrival order (matching RFC 6330 packet
+        // ingestion: first copy wins if identical; keep conflicting copies
+        // visible to the solver).
+        let mut seen: HashMap<u32, &[u8]> = HashMap::with_capacity(symbols.len());
+        let mut unique_symbols: Vec<(u32, &[u8])> = Vec::with_capacity(symbols.len());
+        let mut source_present = 0_usize;
+        let mut has_conflict = false;
         for (esi, payload) in symbols {
-            let payload_id = PayloadId::new(0, *esi);
-            let packet = EncodingPacket::new(payload_id, payload.clone());
-            if let Some(data) = decoder.decode(packet) {
-                // RaptorQ caches completed blocks but builds a fresh full output
-                // Vec on every later decode call. Stop once the object is complete.
-                return Ok(CodecDecodeResult::Success {
-                    data,
-                    symbols_used: k_source,
-                    peeled_count: 0,
-                    inactivated_count: 0,
-                });
+            if let Some(&existing) = seen.get(esi) {
+                if existing != payload.as_slice() {
+                    has_conflict = true;
+                    unique_symbols.push((*esi, payload.as_slice()));
+                }
+            } else {
+                seen.insert(*esi, payload.as_slice());
+                if *esi < k_source {
+                    source_present += 1;
+                }
+                unique_symbols.push((*esi, payload.as_slice()));
+            }
+        }
+
+        // Systematic fast path: all K source symbols received without conflict.
+        if !has_conflict && source_present == k_source_usize {
+            let mut data = Vec::with_capacity(k_source_usize * symbol_size_usize);
+            for esi in 0..k_source {
+                data.extend_from_slice(seen[&esi]);
+            }
+            return Ok(CodecDecodeResult::Success {
+                data,
+                symbols_used: k_source,
+                peeled_count: 0,
+                inactivated_count: 0,
+            });
+        }
+
+        if seen.len() < k_source_usize {
+            return Ok(CodecDecodeResult::Failure {
+                reason: DecodeFailureReason::InsufficientSymbols,
+                symbols_received,
+                k_required: k_source,
+            });
+        }
+
+        let decoder =
+            InactivationDecoder::try_new(k_source_usize, symbol_size_usize, 0).map_err(|err| {
+                fsqlite_error::FrankenError::OutOfRange {
+                    what: "asupersync raptorq source block".to_owned(),
+                    value: format!("{err:?}"),
+                }
+            })?;
+        let base_constraints = decoder.constraint_symbols();
+
+        // Feed progressively larger prefixes so surplus repair streams decode
+        // immediately once full rank is reached without blowing the solver's
+        // dense compute budget.
+        let total_unique = unique_symbols.len();
+        let mut limits = [
+            k_source_usize.saturating_add(2).min(total_unique),
+            k_source_usize.saturating_add(8).min(total_unique),
+            k_source_usize.saturating_add(24).min(total_unique),
+            total_unique,
+        ];
+        limits.sort_unstable();
+        let mut last_tried = 0_usize;
+        for limit in limits {
+            if limit <= last_tried || limit < k_source_usize {
+                continue;
+            }
+            last_tried = limit;
+            match Self::try_decode_subset(
+                &decoder,
+                &base_constraints,
+                &unique_symbols,
+                k_source,
+                symbol_size_usize,
+                limit,
+            ) {
+                Ok(Some(data)) => {
+                    return Ok(CodecDecodeResult::Success {
+                        data,
+                        symbols_used: k_source,
+                        peeled_count: 0,
+                        inactivated_count: 0,
+                    });
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    return Ok(CodecDecodeResult::Failure {
+                        reason,
+                        symbols_received,
+                        k_required: k_source,
+                    });
+                }
             }
         }
 
         Ok(CodecDecodeResult::Failure {
             reason: DecodeFailureReason::InsufficientSymbols,
-            symbols_received: u32::try_from(symbols.len()).unwrap_or(u32::MAX),
+            symbols_received,
             k_required: k_source,
         })
     }
@@ -1529,14 +1695,14 @@ mod tests {
                 .encode(&cx, &source, u32::from(symbol_size), repair_overhead)
                 .expect("encode source");
             let expected_k = source_len.div_ceil(u32::from(symbol_size));
-            let config = super::ObjectTransmissionInformation::new(
+            let config = raptorq::ObjectTransmissionInformation::new(
                 u64::from(expected_k) * u64::from(symbol_size),
                 symbol_size,
                 1,
                 1,
                 1,
             );
-            let reference = super::Encoder::new(&source, config);
+            let reference = raptorq::Encoder::new(&source, config);
             let packets = reference.get_encoded_packets(repair_count);
             let expected: Vec<_> = packets
                 .iter()

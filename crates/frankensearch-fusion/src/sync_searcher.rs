@@ -3666,7 +3666,7 @@ mod tests {
                     assert!(results[0].quality_score.is_some());
                     assert!(results[0].index.is_none());
                     assert!(phases.next().is_none());
-                    if parallel == Some(true) {
+                    if cfg!(feature = "parallel") && parallel == Some(true) {
                         assert!(observed.worker_visits.load(Ordering::Relaxed) > 0);
                     } else {
                         assert!(observed.caller_visits.load(Ordering::Relaxed) > 0);

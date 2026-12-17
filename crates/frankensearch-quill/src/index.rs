@@ -54,6 +54,7 @@ use frankensearch_core::{
 };
 #[cfg(feature = "durability")]
 use frankensearch_durability::FileProtector;
+#[cfg(any(feature = "parallel", test))]
 use rayon::prelude::*;
 #[cfg(feature = "pruning-conformance")]
 use serde::{Deserialize, Serialize};
@@ -135,9 +136,33 @@ const MIN_ARENA_CHUNK_BYTES: usize = 4096;
 const INTERNAL_PARALLEL_INGEST_SHARDS: usize = 4;
 const CONTENT_HASH_DOMAIN: &[u8] = b"frankensearch.quill.idmap-content.v2\0";
 
-fn ingest_parallelism_at_construction() -> usize {
-    if rayon::current_thread_index().is_some() {
+#[inline]
+fn active_parallel_threads() -> usize {
+    #[cfg(feature = "parallel")]
+    {
         rayon::current_num_threads()
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        1
+    }
+}
+
+#[inline]
+fn active_parallel_thread_index() -> Option<usize> {
+    #[cfg(feature = "parallel")]
+    {
+        rayon::current_thread_index()
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        None
+    }
+}
+
+fn ingest_parallelism_at_construction() -> usize {
+    if active_parallel_thread_index().is_some() {
+        active_parallel_threads()
     } else {
         std::thread::available_parallelism().map_or(1, usize::from)
     }
@@ -2554,7 +2579,7 @@ struct ParallelBatchObservation {
 
 impl Default for ParallelBatchObservation {
     fn default() -> Self {
-        Self::with_pool_threads(rayon::current_num_threads())
+        Self::with_pool_threads(active_parallel_threads())
     }
 }
 
@@ -2597,7 +2622,7 @@ impl ParallelBatchObservation {
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
         self.peak_in_flight.fetch_max(in_flight, Ordering::AcqRel);
-        match rayon::current_thread_index() {
+        match active_parallel_thread_index() {
             Some(worker) => match self.worker_ids.lock() {
                 Ok(mut ids) => ids.push(worker),
                 // Fail closed: the identity is lost, so say so rather than
@@ -8302,10 +8327,10 @@ impl QuillWriterState {
                 document_bounds.clear();
                 document_bounds.resize_with(wave.len(), || None);
                 let documents_per_worker = wave.len().div_ceil(active_shards).max(1);
-                document_bounds
-                    .par_chunks_mut(documents_per_worker)
-                    .zip(wave.par_chunks(documents_per_worker))
-                    .for_each(|(slots, chunk)| {
+                type BudgetBoundSlot =
+                    Option<Result<Option<ParallelDocumentBudgetBound>, QuillIndexError>>;
+                let analyze_chunk =
+                    |(slots, chunk): (&mut [BudgetBoundSlot], &[IndexableDocument])| {
                         #[cfg(test)]
                         let shard_guard = budget_observation.enter_shard();
                         let mut analyzer = FrankensearchTokenizer::default();
@@ -8346,7 +8371,17 @@ impl QuillWriterState {
                         }
                         #[cfg(test)]
                         shard_guard.completed();
-                    });
+                    };
+                #[cfg(feature = "parallel")]
+                document_bounds
+                    .par_chunks_mut(documents_per_worker)
+                    .zip(wave.par_chunks(documents_per_worker))
+                    .for_each(analyze_chunk);
+                #[cfg(not(feature = "parallel"))]
+                document_bounds
+                    .chunks_mut(documents_per_worker)
+                    .zip(wave.chunks(documents_per_worker))
+                    .for_each(analyze_chunk);
                 for document_bound in &mut document_bounds {
                     let Some(document_bound) = document_bound.take() else {
                         return Err(invalid_state(
@@ -9070,30 +9105,36 @@ impl QuillWriterState {
             observation.arm_rendezvous(plan.active_shards);
         }
         observation.set_route(QuillScaleoutRoute::SharedNothing);
+        let run_internal_shard = |mut work: ParallelShardWork| {
+            // Started/in-flight/worker-id are recorded HERE, before any
+            // fallible step, and the guard decrements on every exit — so a
+            // shard that panics or is cancelled still shows up as started
+            // and never as completed.
+            let shard_guard = observation.enter_shard();
+            catch_parallel_ingest_worker(work.shard, || {
+                Self::accumulate_parallel_shard(
+                    &mut work.state,
+                    documents,
+                    None,
+                    #[cfg(test)]
+                    None,
+                    work.assignment,
+                    cx,
+                    &checkpoint,
+                )
+            })?;
+            shard_guard.completed();
+            Ok(work)
+        };
+        #[cfg(feature = "parallel")]
         let completed = work
             .into_par_iter()
-            .map(|work| {
-                let mut work = work;
-                // Started/in-flight/worker-id are recorded HERE, before any
-                // fallible step, and the guard decrements on every exit — so a
-                // shard that panics or is cancelled still shows up as started
-                // and never as completed.
-                let shard_guard = observation.enter_shard();
-                catch_parallel_ingest_worker(work.shard, || {
-                    Self::accumulate_parallel_shard(
-                        &mut work.state,
-                        documents,
-                        None,
-                        #[cfg(test)]
-                        None,
-                        work.assignment,
-                        cx,
-                        &checkpoint,
-                    )
-                })?;
-                shard_guard.completed();
-                Ok(work)
-            })
+            .map(run_internal_shard)
+            .collect::<Result<Vec<_>, QuillIndexError>>()?;
+        #[cfg(not(feature = "parallel"))]
+        let completed = work
+            .into_iter()
+            .map(run_internal_shard)
             .collect::<Result<Vec<_>, QuillIndexError>>()?;
         checkpoint.check(cx)?;
         #[cfg(test)]
@@ -9128,8 +9169,14 @@ impl QuillWriterState {
                 seal_seq,
             });
         }
+        #[cfg(feature = "parallel")]
         let built = flush_plans
             .par_iter()
+            .map(Self::build_planned_shard_flush)
+            .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(not(feature = "parallel"))]
+        let built = flush_plans
+            .iter()
             .map(Self::build_planned_shard_flush)
             .collect::<Result<Vec<_>, _>>()?;
         checkpoint.check(cx)?;
@@ -9211,7 +9258,7 @@ impl QuillWriterState {
             planner_version: plan.planner_version,
             route: plan.route,
             configured_width: plan.configured_width,
-            verified_pool_capacity: rayon::current_num_threads(),
+            verified_pool_capacity: active_parallel_threads(),
             eligible_shards: plan.eligible_shards,
             active_shards: plan.active_shards,
             logical_budget_bytes,
@@ -9241,7 +9288,7 @@ impl QuillWriterState {
         if !replacement_ids.is_empty() || self.shard_router.is_deterministic() {
             return Ok(None);
         }
-        let verified_pool_capacity = rayon::current_num_threads();
+        let verified_pool_capacity = active_parallel_threads();
         let plan = plan_parallel_ingest(documents.len(), shard_count, verified_pool_capacity)?;
         if plan.route == ParallelIngestRoute::Serial {
             return Ok(None);
@@ -9356,31 +9403,37 @@ impl QuillWriterState {
             observation.arm_rendezvous(plan.active_shards);
         }
         observation.set_route(QuillScaleoutRoute::SharedNothing);
+        let run_shard = |mut work: ParallelShardWork| {
+            // Started/in-flight/worker-id are recorded HERE, before any
+            // fallible step, and the guard decrements on every exit — so a
+            // shard that panics or is cancelled still shows up as started
+            // and never as completed.
+            let shard_guard = observation.enter_shard();
+            catch_parallel_ingest_worker(work.shard, || {
+                let prepared_metadata = work.prepared_metadata.take();
+                Self::accumulate_parallel_shard(
+                    &mut work.state,
+                    documents,
+                    prepared_metadata,
+                    #[cfg(test)]
+                    Some(observation),
+                    work.assignment,
+                    cx,
+                    &checkpoint,
+                )
+            })?;
+            shard_guard.completed();
+            Ok(work)
+        };
+        #[cfg(feature = "parallel")]
         let completed = work
             .into_par_iter()
-            .map(|work| {
-                let mut work = work;
-                // Started/in-flight/worker-id are recorded HERE, before any
-                // fallible step, and the guard decrements on every exit — so a
-                // shard that panics or is cancelled still shows up as started
-                // and never as completed.
-                let shard_guard = observation.enter_shard();
-                catch_parallel_ingest_worker(work.shard, || {
-                    let prepared_metadata = work.prepared_metadata.take();
-                    Self::accumulate_parallel_shard(
-                        &mut work.state,
-                        documents,
-                        prepared_metadata,
-                        #[cfg(test)]
-                        Some(observation),
-                        work.assignment,
-                        cx,
-                        &checkpoint,
-                    )
-                })?;
-                shard_guard.completed();
-                Ok(work)
-            })
+            .map(run_shard)
+            .collect::<Result<Vec<_>, QuillIndexError>>()?;
+        #[cfg(not(feature = "parallel"))]
+        let completed = work
+            .into_iter()
+            .map(run_shard)
             .collect::<Result<Vec<_>, QuillIndexError>>()?;
         checkpoint.check(cx)?;
         #[cfg(test)]
@@ -9620,7 +9673,7 @@ impl QuillWriterState {
             // Do not construct a global worker pool just to record telemetry.
             let observation = if self.shard_router.is_deterministic()
                 && matches!(&self.backend, IndexBackend::Durable(_))
-                && rayon::current_thread_index().is_none()
+                && active_parallel_thread_index().is_none()
             {
                 ParallelBatchObservation::with_pool_threads(1)
             } else {
@@ -10093,6 +10146,7 @@ impl QuillWriterState {
         shard_count: usize,
         observation: &ParallelBatchObservation,
     ) -> Result<(usize, usize), QuillIndexError> {
+        #[cfg(feature = "parallel")]
         use rayon::prelude::*;
 
         // Admission already ran, for the whole batch, before any state was
@@ -10220,16 +10274,26 @@ impl QuillWriterState {
                     if force_overlap {
                         observation.arm_rendezvous(work.len());
                     }
-                    work.into_par_iter()
-                        .map(|(state, assigned, span)| {
-                            let shard_guard = observation.enter_shard();
-                            let run = accumulate_shard_run(state, assigned, span);
-                            if run.is_ok() {
-                                shard_guard.completed();
-                            }
-                            run
-                        })
-                        .collect::<Vec<_>>()
+                    let run_fanout_shard = |(state, assigned, span): (
+                        &mut ScribeShardState,
+                        IngestBatch<'_>,
+                        DocIdSpan,
+                    )| {
+                        let shard_guard = observation.enter_shard();
+                        let run = accumulate_shard_run(state, assigned, span);
+                        if run.is_ok() {
+                            shard_guard.completed();
+                        }
+                        run
+                    };
+                    #[cfg(feature = "parallel")]
+                    let outcomes = work
+                        .into_par_iter()
+                        .map(run_fanout_shard)
+                        .collect::<Vec<_>>();
+                    #[cfg(not(feature = "parallel"))]
+                    let outcomes = work.into_iter().map(run_fanout_shard).collect::<Vec<_>>();
+                    outcomes
                 };
                 for outcome in outcomes {
                     let (bytes_used, bytes_reserved) = outcome?;
@@ -11745,7 +11809,7 @@ impl QuillWriterState {
         // so its independent encodes may be built together without changing
         // their identities or seal sequence.
         if shards.len() < 2
-            || rayon::current_num_threads() < 2
+            || active_parallel_threads() < 2
             || (allow_automatic_publication && self.config.bulk_load_mode)
         {
             for &shard in shards {
@@ -11760,10 +11824,20 @@ impl QuillWriterState {
         check_cancel(cx, "parallel flush")?;
         let built = {
             let plans = self.plan_parallel_shard_flushes(shards)?;
-            plans
-                .par_iter()
-                .map(Self::build_planned_shard_flush)
-                .collect::<Result<Vec<_>, _>>()?
+            #[cfg(feature = "parallel")]
+            {
+                plans
+                    .par_iter()
+                    .map(Self::build_planned_shard_flush)
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            #[cfg(not(feature = "parallel"))]
+            {
+                plans
+                    .iter()
+                    .map(Self::build_planned_shard_flush)
+                    .collect::<Result<Vec<_>, _>>()?
+            }
         };
 
         for built in built {
@@ -13462,69 +13536,77 @@ impl QuillReader {
                 ConformancePruningExecutionMode::Serial
             })?;
         }
-        if fan_out {
+        if cfg!(feature = "parallel") && fan_out {
             check_cancel(cx, "search")?;
             let collector_shape = &*collector;
             let schema = self.schema;
             let glob_expansion_limit = self.config.glob_expansion_limit;
             let segment_count = keeper.segments().len();
+            let score_segment = |(segment_ordinal, segment): (usize, &RecoveredSegment)| {
+                debug_assert!(segment_ordinal < segment_count);
+                checkpoint.admit(QueryWorkKind::Segment, 1)?;
+                #[cfg(feature = "profile-internals")]
+                if let Some(profile) = profile {
+                    profile.record_segment_lowered(1);
+                }
+                let mut local = collector_shape.empty_like()?;
+                let score_span = tracing::info_span!(
+                    target: crate::tracing_conventions::TARGET,
+                    crate::tracing_conventions::ARGUS_SCORE,
+                    phase = "score",
+                    segment_id = segment.manifest().segment_id,
+                    doc_count = segment.doc_count(),
+                    plan = tracing::field::Empty,
+                    segments_touched = 1_u64,
+                    pruning_windows = tracing::field::Empty,
+                    blocks_skipped = tracing::field::Empty,
+                    candidate_docs = tracing::field::Empty,
+                    duration_us = tracing::field::Empty,
+                );
+                let _score_timer = crate::tracing_conventions::StageTimer::new(&score_span);
+                let _score_entered = score_span.enter();
+                let mut scorer = lower_query(
+                    cx,
+                    checkpoint,
+                    query,
+                    1.0,
+                    QueryLeaf::Sealed(segment),
+                    snapshot,
+                    prepared_doc_freqs,
+                    schema,
+                    glob_expansion_limit,
+                    rank_pruning,
+                    topdocs_root,
+                )?;
+                local.collect(&mut scorer, &snapshot.sealed_live_docs(segment))?;
+                record_pruning_telemetry(&score_span, scorer.pruning_telemetry());
+                #[cfg(feature = "pruning-conformance")]
+                if let Some(trace) = pruning_trace {
+                    trace.record_and_checkpoint(
+                        u64::try_from(segment_ordinal)
+                            .map_err(|_| invalid_state("Quill segment ordinal does not fit u64"))?,
+                        u64::from(segment.doc_count()),
+                        scorer.conformance_union_refills(),
+                        &self.conformance_controller,
+                        cx,
+                    )?;
+                    check_cancel(cx, "search")?;
+                }
+                Ok(local)
+            };
+            #[cfg(feature = "parallel")]
             let partials = keeper
                 .segments()
                 .par_iter()
                 .enumerate()
-                .map(|(segment_ordinal, segment)| {
-                    debug_assert!(segment_ordinal < segment_count);
-                    checkpoint.admit(QueryWorkKind::Segment, 1)?;
-                    #[cfg(feature = "profile-internals")]
-                    if let Some(profile) = profile {
-                        profile.record_segment_lowered(1);
-                    }
-                    let mut local = collector_shape.empty_like()?;
-                    let score_span = tracing::info_span!(
-                        target: crate::tracing_conventions::TARGET,
-                        crate::tracing_conventions::ARGUS_SCORE,
-                        phase = "score",
-                        segment_id = segment.manifest().segment_id,
-                        doc_count = segment.doc_count(),
-                        plan = tracing::field::Empty,
-                        segments_touched = 1_u64,
-                        pruning_windows = tracing::field::Empty,
-                        blocks_skipped = tracing::field::Empty,
-                        candidate_docs = tracing::field::Empty,
-                        duration_us = tracing::field::Empty,
-                    );
-                    let _score_timer = crate::tracing_conventions::StageTimer::new(&score_span);
-                    let _score_entered = score_span.enter();
-                    let mut scorer = lower_query(
-                        cx,
-                        checkpoint,
-                        query,
-                        1.0,
-                        QueryLeaf::Sealed(segment),
-                        snapshot,
-                        prepared_doc_freqs,
-                        schema,
-                        glob_expansion_limit,
-                        rank_pruning,
-                        topdocs_root,
-                    )?;
-                    local.collect(&mut scorer, &snapshot.sealed_live_docs(segment))?;
-                    record_pruning_telemetry(&score_span, scorer.pruning_telemetry());
-                    #[cfg(feature = "pruning-conformance")]
-                    if let Some(trace) = pruning_trace {
-                        trace.record_and_checkpoint(
-                            u64::try_from(segment_ordinal).map_err(|_| {
-                                invalid_state("Quill segment ordinal does not fit u64")
-                            })?,
-                            u64::from(segment.doc_count()),
-                            scorer.conformance_union_refills(),
-                            &self.conformance_controller,
-                            cx,
-                        )?;
-                        check_cancel(cx, "search")?;
-                    }
-                    Ok(local)
-                })
+                .map(score_segment)
+                .collect::<Result<Vec<_>, QuillIndexError>>()?;
+            #[cfg(not(feature = "parallel"))]
+            let partials = keeper
+                .segments()
+                .iter()
+                .enumerate()
+                .map(score_segment)
                 .collect::<Result<Vec<_>, QuillIndexError>>()?;
             check_cancel(cx, "search")?;
             for partial in partials {
@@ -13603,46 +13685,54 @@ impl QuillReader {
         fan_out: bool,
     ) -> Result<(), QuillIndexError> {
         let keeper = snapshot.keeper_snapshot();
-        if fan_out {
+        if cfg!(feature = "parallel") && fan_out {
             check_cancel(cx, "collect_docids")?;
             let schema = self.schema;
             let glob_expansion_limit = self.config.glob_expansion_limit;
+            let collect_segment = |segment: &RecoveredSegment| {
+                checkpoint.admit(QueryWorkKind::Segment, 1)?;
+                let mut local = DocSetCollector::new();
+                let score_span = tracing::info_span!(
+                    target: crate::tracing_conventions::TARGET,
+                    crate::tracing_conventions::ARGUS_SCORE,
+                    phase = "score",
+                    collector = "docset",
+                    segment_id = segment.manifest().segment_id,
+                    doc_count = segment.doc_count(),
+                    plan = "unscored",
+                    segments_touched = 1_u64,
+                    pruning_windows = 0_u64,
+                    blocks_skipped = 0_u64,
+                    candidate_docs = 0_u64,
+                    duration_us = tracing::field::Empty,
+                );
+                let _score_timer = crate::tracing_conventions::StageTimer::new(&score_span);
+                let _score_entered = score_span.enter();
+                let mut scorer = lower_query_unscored(
+                    cx,
+                    checkpoint,
+                    query,
+                    1.0,
+                    QueryLeaf::Sealed(segment),
+                    snapshot,
+                    prepared_doc_freqs,
+                    schema,
+                    glob_expansion_limit,
+                )?;
+                local.collect(&mut scorer, &snapshot.sealed_live_docs(segment))?;
+                Ok(local)
+            };
+            #[cfg(feature = "parallel")]
             let partials = keeper
                 .segments()
                 .par_iter()
-                .map(|segment| {
-                    checkpoint.admit(QueryWorkKind::Segment, 1)?;
-                    let mut local = DocSetCollector::new();
-                    let score_span = tracing::info_span!(
-                        target: crate::tracing_conventions::TARGET,
-                        crate::tracing_conventions::ARGUS_SCORE,
-                        phase = "score",
-                        collector = "docset",
-                        segment_id = segment.manifest().segment_id,
-                        doc_count = segment.doc_count(),
-                        plan = "unscored",
-                        segments_touched = 1_u64,
-                        pruning_windows = 0_u64,
-                        blocks_skipped = 0_u64,
-                        candidate_docs = 0_u64,
-                        duration_us = tracing::field::Empty,
-                    );
-                    let _score_timer = crate::tracing_conventions::StageTimer::new(&score_span);
-                    let _score_entered = score_span.enter();
-                    let mut scorer = lower_query_unscored(
-                        cx,
-                        checkpoint,
-                        query,
-                        1.0,
-                        QueryLeaf::Sealed(segment),
-                        snapshot,
-                        prepared_doc_freqs,
-                        schema,
-                        glob_expansion_limit,
-                    )?;
-                    local.collect(&mut scorer, &snapshot.sealed_live_docs(segment))?;
-                    Ok(local)
-                })
+                .map(collect_segment)
+                .collect::<Result<Vec<_>, QuillIndexError>>()?;
+            #[cfg(not(feature = "parallel"))]
+            let partials = keeper
+                .segments()
+                .iter()
+                .map(collect_segment)
                 .collect::<Result<Vec<_>, QuillIndexError>>()?;
             check_cancel(cx, "collect_docids")?;
             for partial in partials {

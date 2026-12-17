@@ -1,13 +1,13 @@
 //! CPU operations local to the calling worker.
 //!
-//! A FrankenTorch session configures Rayon when constructed. Even a one-head
+//! A `FrankenTorch` session configures Rayon when constructed. Even a one-head
 //! BMM can initialize a global pool while choosing a tile layout. Keep the
 //! original row arithmetic and matrixmultiply SGEMM, using safe, contiguous
 //! ndarray views and the shared encoder without constructing a tape.
 
 use ndarray::{ArrayView2, ArrayViewMut2, linalg::general_mat_mul};
-use tokenizers::{PaddingDirection, PaddingParams, PaddingStrategy};
 
+use super::tokenizer::{PaddingDirection, PaddingParams, PaddingStrategy};
 use super::{EPS_F32, FUSED_ATTN_MAX_SEQ, H, Model, SearchResult, SharedWeights, rerank_err};
 
 pub(super) fn matmul(
@@ -61,7 +61,7 @@ pub(super) fn add_layer_norm(
     let reciprocal = 1.0 / H as f32;
     let mut out: Vec<f32> = Vec::with_capacity(a.len());
     out.extend(a.iter().zip(b).map(|(x, y)| x + y));
-    for row in out.chunks_exact_mut(H) {
+    for row in out.as_chunks_mut::<H>().0 {
         let mean = row.iter().fold(0.0_f32, |sum, x| sum + x) * reciprocal;
         let spread = row.iter().fold(0.0_f32, |sum, x| {
             let delta = x - mean;
@@ -75,7 +75,7 @@ pub(super) fn add_layer_norm(
     Ok(out)
 }
 
-pub(crate) fn build_model(shared: SharedWeights) -> SearchResult<Model> {
+pub fn build_model(shared: SharedWeights) -> SearchResult<Model> {
     let mut raw_params = std::collections::HashMap::with_capacity(shared.f32_params.len());
     for (name, (values, shape)) in shared.f32_params {
         if shape.iter().copied().try_fold(1_usize, usize::checked_mul) != Some(values.len())
@@ -182,13 +182,14 @@ pub(super) fn pad_ids(
         PaddingStrategy::BatchLongest => ids.len(),
         PaddingStrategy::Fixed(size) => size,
     };
-    let target = if let Some(multiple) = padding.pad_to_multiple_of.filter(|&v| v != 0) {
-        target
-            .checked_next_multiple_of(multiple)
-            .unwrap_or(usize::MAX)
-    } else {
-        target
-    };
+    let target = padding
+        .pad_to_multiple_of
+        .filter(|&v| v != 0)
+        .map_or(target, |multiple| {
+            target
+                .checked_next_multiple_of(multiple)
+                .unwrap_or(usize::MAX)
+        });
     let count = target.saturating_sub(ids.len()).min(max_len);
     if count == 0 {
         return;
@@ -251,7 +252,6 @@ mod tests {
                 pad_to_multiple_of: Some(2),
                 pad_id: 9,
                 pad_type_id: 8,
-                ..PaddingParams::default()
             };
             let (mut ids, mut types) = (vec![1, 2], vec![0, 1]);
             pad_ids(&mut ids, &mut types, &padding, 5);
@@ -339,8 +339,8 @@ mod tests {
         let first = 1.0 / (H as f32).sqrt();
         for (row, expected) in vectors.iter().zip([first, -first]) {
             assert_eq!(row.len(), H);
-            for pair in row.chunks_exact(2) {
-                assert_eq!(pair, [expected, -expected]);
+            for pair in row.as_chunks::<2>().0 {
+                assert_eq!(*pair, [expected, -expected]);
             }
         }
         let logits = model

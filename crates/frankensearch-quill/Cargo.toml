@@ -13,7 +13,8 @@ readme = "README.md"
 autobenches = false
 
 [features]
-default = []
+default = ["parallel"]
+parallel = ["dep:rayon", "frankensearch-index/parallel"]
 # Optional FSLX/MANIFEST repair sidecars. Tantivy integration remains outside
 # Quill's dependency graph even when durability is enabled.
 durability = ["dep:frankensearch-durability"]
@@ -46,7 +47,7 @@ asupersync = { workspace = true }
 arc-swap = { workspace = true }
 wide = { workspace = true }
 bytemuck = { workspace = true }
-rayon = { workspace = true }
+rayon = { workspace = true, optional = true }
 compact_str = { workspace = true }
 ahash = { workspace = true }
 crc32fast = { workspace = true }
@@ -78,6 +79,7 @@ rustix = { version = "1.1.5", features = ["time"] }
 [dev-dependencies]
 # Deterministic LabRuntime helpers remain test-only.
 asupersync = { workspace = true, features = ["test-internals"] }
+rayon = { workspace = true }
 criterion = { workspace = true }
 tempfile = "3.27"
 # Parses the workspace manifest in tests/asupersync_floor.rs (gh#44).

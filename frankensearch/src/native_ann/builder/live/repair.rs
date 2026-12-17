@@ -47,7 +47,7 @@ fn refused(reason: &str) -> SearchError {
 
 impl NativeChangeBatch {
     /// Encode one admitted page on a caller-controlled CPU lane. Sorted
-    /// metadata makes the wire image independent of each HashMap's seed.
+    /// metadata makes the wire image independent of each `HashMap`'s seed.
     /// Retain the receipt and distribute source and repair symbols separately.
     ///
     /// # Errors

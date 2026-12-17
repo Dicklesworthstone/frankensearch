@@ -6819,11 +6819,17 @@ async fn poll_initial_lanes<E: Send, L: Send>(
     let terminal_embedding =
         |error: &SearchError| embedding_required || terminal_query_embedding_error(error);
     let mut first_poll = true;
+    #[cfg(not(feature = "parallel"))]
+    let _ = static_first_poll;
     std::future::poll_fn(|task| {
+        #[cfg(feature = "parallel")]
         let ambient = (first_poll && static_first_poll)
             .then(Cx::current)
             .flatten();
+        #[cfg(not(feature = "parallel"))]
+        let ambient: Option<Cx> = None;
         first_poll = false;
+        #[cfg(feature = "parallel")]
         if let Some(ambient) = ambient {
             // Context is not Sync, but its Waker can be shared for this poll.
             // Preserve the caller's ambient capability restrictions in both
@@ -6842,6 +6848,16 @@ async fn poll_initial_lanes<E: Send, L: Send>(
                 },
             );
         } else {
+            embedding.poll(task);
+            if !embedding.has_error(terminal_embedding)
+                && let Some(lane) = lexical.as_mut()
+            {
+                lane.poll(task);
+            }
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            let _ = ambient;
             embedding.poll(task);
             if !embedding.has_error(terminal_embedding)
                 && let Some(lane) = lexical.as_mut()

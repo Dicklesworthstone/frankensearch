@@ -44,6 +44,7 @@ use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::ops::Range;
 
 use frankensearch_core::DocId;
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use thiserror::Error;
 use wide::u8x32;
@@ -5258,9 +5259,15 @@ fn partition_flush_rows<A: TokenAnalyzer>(
         })?;
     spans.extend(accumulator.fields().iter().map(FlushTokenSpan::of_field));
     let chunk_count = match mode {
+        #[cfg(feature = "parallel")]
         FlushMode::Automatic => rayon::current_num_threads()
             .min(row_count.div_ceil(PARALLEL_RADIX_ROWS_PER_CHUNK))
             .max(1),
+        #[cfg(not(feature = "parallel"))]
+        FlushMode::Automatic => {
+            let _ = PARALLEL_RADIX_ROWS_PER_CHUNK;
+            1
+        }
         FlushMode::Scalar => 1,
     };
     stable_radix_partition_spans(&spans, row_count, accumulator.terms().len(), chunk_count)
@@ -5345,10 +5352,19 @@ fn stable_radix_partition_spans(
     let chunks = if chunk_total == 1 {
         vec![partition_chunk(0)?]
     } else {
-        (0..chunk_total)
-            .into_par_iter()
-            .map(partition_chunk)
-            .collect::<Result<Vec<_>, FlushError>>()?
+        #[cfg(feature = "parallel")]
+        {
+            (0..chunk_total)
+                .into_par_iter()
+                .map(partition_chunk)
+                .collect::<Result<Vec<_>, FlushError>>()?
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            (0..chunk_total)
+                .map(partition_chunk)
+                .collect::<Result<Vec<_>, FlushError>>()?
+        }
     };
     Ok(ChunkedRadixPartition { chunks })
 }

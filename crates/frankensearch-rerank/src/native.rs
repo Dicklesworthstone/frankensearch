@@ -35,7 +35,8 @@ use ft_api::{FrankenTorchSession, quantize_per_output_channel_i8};
 use ft_autograd::TensorNodeId;
 #[cfg(not(feature = "native-runtime"))]
 use ft_core::{DType, Device, ExecutionMode, TensorMeta};
-use tokenizers::Tokenizer;
+#[cfg(not(feature = "native-runtime"))]
+use tokenizers::{Tokenizer, TruncationParams};
 use wide::f32x8;
 
 use frankensearch_core::error::{SearchError, SearchResult};
@@ -44,9 +45,13 @@ use frankensearch_core::traits::{RerankDocument, RerankScore, SyncRerank};
 #[cfg(feature = "native-runtime")]
 mod runtime;
 #[cfg(feature = "native-runtime")]
+pub(crate) mod tokenizer;
+#[cfg(feature = "native-runtime")]
 pub(crate) use runtime::build_model;
 #[cfg(feature = "native-runtime")]
 use runtime::quantize_per_output_channel_i8;
+#[cfg(feature = "native-runtime")]
+use tokenizer::{NativeTokenizer as Tokenizer, PaddingParams, TruncationParams};
 
 /// Observation of the existing public certificate execution, never another engine.
 #[cfg(test)]
@@ -1688,6 +1693,7 @@ impl Model {
     /// The caller chunks the batch so `Σlenₙ` stays bounded (attention
     /// intermediates for the whole chunk co-exist on the tape until the final
     /// truncate); see [`MAX_BATCH_TOKENS`].
+    #[cfg_attr(feature = "native-runtime", allow(clippy::needless_pass_by_ref_mut))]
     fn forward_batch(&mut self, batch: &[(Vec<i64>, Vec<i64>)]) -> SearchResult<Vec<f32>> {
         let n_docs = batch.len();
         let lens: Vec<usize> = batch.iter().map(|(ids, _)| ids.len()).collect();
@@ -1870,6 +1876,7 @@ impl Model {
     /// Every input is ≤ `DEFAULT_MAX_LENGTH` (callers truncate at tokenization), so the
     /// whole batch goes through the tape-free raw path; there is no CLS-only shortcut
     /// because mean-pooling needs every token's final hidden state.
+    #[cfg_attr(feature = "native-runtime", allow(clippy::needless_pass_by_ref_mut))]
     pub(crate) fn embed_forward(&mut self, batch: &[Vec<i64>]) -> SearchResult<Vec<Vec<f32>>> {
         let n_docs = batch.len();
         let lens: Vec<usize> = batch.iter().map(Vec::len).collect();
@@ -2028,7 +2035,7 @@ pub struct NativeReranker {
     inner: Arc<Mutex<Model>>,
     tokenizer: Arc<Tokenizer>,
     #[cfg(feature = "native-runtime")]
-    padding: Option<tokenizers::PaddingParams>,
+    padding: Option<PaddingParams>,
     admission: Arc<AsyncMutex<()>>,
     blocking_pool: Option<BlockingPoolHandle>,
     max_length: usize,
@@ -2222,7 +2229,7 @@ impl NativeReranker {
         shared: SharedWeights,
     ) -> SearchResult<Self> {
         tokenizer
-            .with_truncation(Some(tokenizers::TruncationParams {
+            .with_truncation(Some(TruncationParams {
                 max_length: DEFAULT_MAX_LENGTH,
                 ..Default::default()
             }))
@@ -2829,6 +2836,35 @@ fn rerank_native_batches(
 }
 
 impl NativeReranker {
+    /// Tokenize a `(query, document)` pair into `(input_ids, token_type_ids)`
+    /// using the exact truncation and padding policy executed by reranking.
+    ///
+    /// # Errors
+    /// Returns [`SearchError::RerankFailed`] if tokenization fails.
+    pub fn tokenize_pair_ids(
+        &self,
+        query: &str,
+        document: &str,
+    ) -> SearchResult<(Vec<i64>, Vec<i64>)> {
+        let encoding = self
+            .tokenizer
+            .encode((query, document), true)
+            .map_err(|e| rerank_err("tokenize", e))?;
+        // Bound the materialized i64 ids before applying any native
+        // serial padding. Both profiles preserve their tokenizer policy.
+        let ids = crate::ids_to_truncated_i64(encoding.get_ids(), self.max_length);
+        let typ = crate::ids_to_truncated_i64(encoding.get_type_ids(), self.max_length);
+        #[cfg(feature = "native-runtime")]
+        let (ids, typ) = {
+            let (mut ids, mut typ) = (ids, typ);
+            if let Some(padding) = &self.padding {
+                runtime::pad_ids(&mut ids, &mut typ, padding, self.max_length);
+            }
+            (ids, typ)
+        };
+        Ok((ids, typ))
+    }
+
     fn rerank_checked(
         &self,
         query: &str,
@@ -2846,25 +2882,7 @@ impl NativeReranker {
         let logits = rerank_native_batches(
             documents,
             &checkpoint,
-            |doc| {
-                let encoding = self
-                    .tokenizer
-                    .encode((query, doc.text.as_str()), true)
-                    .map_err(|e| rerank_err("tokenize", e))?;
-                // Bound the materialized i64 ids before applying any native
-                // serial padding. Both profiles preserve their tokenizer policy.
-                let ids = crate::ids_to_truncated_i64(encoding.get_ids(), self.max_length);
-                let typ = crate::ids_to_truncated_i64(encoding.get_type_ids(), self.max_length);
-                #[cfg(feature = "native-runtime")]
-                let (ids, typ) = {
-                    let (mut ids, mut typ) = (ids, typ);
-                    if let Some(padding) = &self.padding {
-                        runtime::pad_ids(&mut ids, &mut typ, padding, self.max_length);
-                    }
-                    (ids, typ)
-                };
-                Ok((ids, typ))
-            },
+            |doc| self.tokenize_pair_ids(query, doc.text.as_str()),
             |batch| {
                 if model.is_none() {
                     model = Some(self.inner.lock().map_err(|error| {

@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 default = []
-fastembed-reranker = ["dep:fastembed"]
+fastembed-reranker = ["dep:fastembed", "dep:tokenizers"]
 # Pure-Rust frankentorch cross-encoder reranker backend (no ONNX/ort).
 native = [
     "dep:bytemuck",
@@ -17,10 +17,12 @@ native = [
     "dep:ft-api",
     "dep:ft-autograd",
     "dep:ft-core",
+    "dep:tokenizers",
     "dep:wide",
     "dep:rayon",
 ]
-# Use the host's worker for the entire forward, including matrix products.
+# Use the host's worker for the entire forward, including matrix products and
+# pure-Rust tokenizer.json execution without Rayon or HuggingFace tokenizers.
 # If both native profiles are enabled the runtime-owned execution policy wins.
 native-runtime = [
     "dep:bytemuck",
@@ -28,6 +30,9 @@ native-runtime = [
     "dep:frankensearch-index",
     "dep:wide",
     "dep:ndarray",
+    "dep:unicode-normalization",
+    "dep:unicode_categories",
+    "dep:unicode-segmentation",
 ]
 
 [dependencies]
@@ -37,7 +42,10 @@ frankensearch-embed = { workspace = true, default-features = false, optional = t
 frankensearch-index = { workspace = true, optional = true }
 asupersync = { workspace = true }
 bytemuck = { workspace = true, optional = true }
-tokenizers = { workspace = true }
+tokenizers = { workspace = true, optional = true }
+unicode-normalization = { workspace = true, optional = true }
+unicode_categories = { version = "0.1.1", optional = true }
+unicode-segmentation = { version = "1.13.3", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
@@ -58,6 +66,8 @@ rayon = { workspace = true, optional = true }
 asupersync = { workspace = true, features = ["test-internals"] }
 # Fresh-process test asserts the global pool is still uninitialized after inference.
 rayon = { workspace = true }
+# Differential tokenizer parity tests compare native-runtime tokenization against tokenizers.
+tokenizers = { workspace = true }
 tempfile = "3"
 criterion = { workspace = true }
 

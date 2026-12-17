@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use frankensearch_index::mapped_file::ReadOnlyMappedFile;
+#[cfg(any(feature = "parallel", test))]
 use rayon::prelude::*;
 
 use super::{
@@ -244,14 +245,14 @@ impl KeeperSnapshot {
         validate_loaded_schema(directory, schema_id, &loaded)?;
         validate_recovery_claims(directory, &loaded)?;
         let records = &loaded.manifest.segments;
+        #[cfg(feature = "parallel")]
         let pool = receipt_pool();
-        let candidates = ReceiptCandidates::select(
-            records,
-            receipt_guard_budget(
-                records.len(),
-                pool.map_or(1, rayon::ThreadPool::current_num_threads),
-            ),
-        );
+        #[cfg(feature = "parallel")]
+        let pool_threads = pool.map_or(1, rayon::ThreadPool::current_num_threads);
+        #[cfg(not(feature = "parallel"))]
+        let pool_threads = 1;
+        let candidates =
+            ReceiptCandidates::select(records, receipt_guard_budget(records.len(), pool_threads));
         let candidate_count = candidates.len(records.len());
         if candidate_count == 0 {
             // Release even the cache-directory descriptor before strict open.
@@ -274,10 +275,14 @@ impl KeeperSnapshot {
         // Keep indexed MANIFEST order. A skipped entry is strictly after an
         // actual retained error; flattening cannot turn failure into success.
         // Do not use parallel Result collection, whose chosen error can race.
+        #[cfg(feature = "parallel")]
         let opened: Vec<Option<Result<AdmittedSegment, KeeperError>>> = pool.map_or_else(
             || records.iter().enumerate().map(&open).collect(),
             |pool| pool.install(|| records.par_iter().enumerate().map(&open).collect()),
         );
+        #[cfg(not(feature = "parallel"))]
+        let opened: Vec<Option<Result<AdmittedSegment, KeeperError>>> =
+            records.iter().enumerate().map(&open).collect();
         let mut segments: Vec<RecoveredSegment> = Vec::new();
         let mut guards = Vec::new();
         segments
@@ -369,6 +374,7 @@ fn descriptor_pressure(error: &KeeperError) -> bool {
     false
 }
 
+#[cfg(feature = "parallel")]
 fn receipt_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {

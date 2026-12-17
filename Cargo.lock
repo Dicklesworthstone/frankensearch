@@ -1794,6 +1794,7 @@ dependencies = [
 name = "frankensearch-durability"
 version = "0.5.0"
 dependencies = [
+ "asupersync",
  "crc32fast",
  "criterion",
  "frankensearch-core",
@@ -2061,6 +2062,9 @@ dependencies = [
  "tempfile",
  "tokenizers",
  "tracing",
+ "unicode-normalization",
+ "unicode-segmentation",
+ "unicode_categories",
  "wide 1.7.1",
 ]
 

@@ -28,7 +28,10 @@
 //!   pool, indexed by [`VectorHit::index`].
 
 use frankensearch_core::VectorHit;
-use frankensearch_index::{PARALLEL_THRESHOLD, dot_product_f32_f32};
+#[cfg(any(feature = "parallel", test))]
+use frankensearch_index::PARALLEL_THRESHOLD;
+use frankensearch_index::dot_product_f32_f32;
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 /// Parameters for [`apply_hubness_penalty`] / [`compute_query_hubness`].
@@ -111,18 +114,20 @@ pub fn compute_query_hubness(doc_vecs: &[&[f32]], query_sample: &[&[f32]], kq: u
         return vec![0.0; doc_vecs.len()];
     }
     let k = kq.min(query_sample.len());
-    let work = doc_vecs.len().saturating_mul(query_sample.len());
-    if work >= PARALLEL_THRESHOLD {
-        doc_vecs
-            .par_iter()
-            .map(|d| doc_hubness(d, query_sample, k))
-            .collect()
-    } else {
-        doc_vecs
-            .iter()
-            .map(|d| doc_hubness(d, query_sample, k))
-            .collect()
+    #[cfg(feature = "parallel")]
+    {
+        let work = doc_vecs.len().saturating_mul(query_sample.len());
+        if work >= PARALLEL_THRESHOLD {
+            return doc_vecs
+                .par_iter()
+                .map(|d| doc_hubness(d, query_sample, k))
+                .collect();
+        }
     }
+    doc_vecs
+        .iter()
+        .map(|d| doc_hubness(d, query_sample, k))
+        .collect()
 }
 
 /// One doc's `r_d`: the mean cosine to its `k` nearest queries in the sample.

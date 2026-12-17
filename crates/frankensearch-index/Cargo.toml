@@ -11,9 +11,10 @@ repository.workspace = true
 autobenches = false
 
 [features]
-default = []
+default = ["parallel"]
+parallel = ["dep:rayon"]
 ann = ["dep:hnsw_rs", "dep:serde_json"]
-hnsw-patch-ab = ["ann", "dep:hnsw_rs_034"]
+hnsw-patch-ab = ["ann", "dep:hnsw_rs_034", "parallel"]
 # Shared null-control bench harness (frankensearch_core::bench_support). Never a shipping profile.
 bench-internals = ["frankensearch-core/bench-internals"]
 
@@ -24,7 +25,7 @@ wide = { workspace = true }
 bytemuck = "1"
 memmap2 = { workspace = true }
 crc32fast = { workspace = true }
-rayon = { workspace = true }
+rayon = { workspace = true, optional = true }
 ahash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true }
@@ -46,6 +47,7 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 asupersync = { workspace = true, features = ["test-internals"] }
+rayon = { workspace = true }
 serde_json = { workspace = true }
 proptest = { workspace = true }
 criterion = { workspace = true }

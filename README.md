@@ -1502,8 +1502,9 @@ frankensearch = { path = "../frankensearch/frankensearch", default-features = fa
 
 For a host with its own change log and CPU pool, enable `native-runtime` with
 default features disabled. This selects Quill, native MiniLM embeddings and
-MS MARCO reranking without ONNX, a file watcher or a FrankenTorch session.
-Rayon remains a transitive dependency. The two drivers run their kernels on
+MS MARCO reranking with pure-Rust tokenization and without ONNX, Rayon, a file
+watcher, external `tokenizers`/`onig`/`esaxx-rs`, or a FrankenTorch session.
+The two drivers run their kernels on
 the host worker. Construct them with `NativeEmbedder::load_model_on_pool` and
 `NativeReranker::load_registered_on_pool` to run model verification, parsing,
 quantization and conformance probes on the supplied blocking pool. Both async
@@ -1550,20 +1551,26 @@ at a time; it no longer retains tokenized pairs for the entire candidate list.
 This bounds pending token IDs, not caller-owned document text or tokenizer
 scratch space for an individual input.
 
-The [consumer test](frankensearch/tests/native_runtime_feed.rs) applies a
-delete and insertion to ordinary and sharded indexes, checks preparation before
-installation and replay refusal, compares both model heads with fixed references,
-then reranks the updated documents on one worker. On Linux and macOS it also
-seals the prepared ordinary candidate before installation.
+The [consumer test](frankensearch/tests/native_runtime_feed.rs),
+[qualification suite](frankensearch/tests/ucr29_event_native_qualification.rs),
+and [reproducible consumer example](frankensearch/examples/ucr29_event_native_consumer.rs)
+apply deletes, upserts, duplicate/out-of-order/gap refusals, explicit resync,
+and in-flight batch cancellation with capacity recovery to ordinary and sharded
+indexes, check preparation before installation and replay refusal, compare both
+model heads and exact token IDs against fixed references, then rerank the
+updated documents on one bounded worker. On Linux and macOS the consumer also
+seals prepared candidates before installation.
 Set `MINILM_FIXTURE_DIR` to the registered native MiniLM F32 bundle and
 `FRANKENSEARCH_RERANK_MODEL_DIR` to the registered MS MARCO safetensors
-and tokenizer directory. Run `bash scripts/check_native_runtime.sh` from
-the checkout. Run it again with `--durability` to send the same page to the
-sharded receiver with two lost symbols and a duplicate. The test first
-rejects a corrupted page, then checks the recovered metadata, source offset
-and reranked hits against the direct path. Both runs report whether Rayon
-appears in the build graph and check that its global pool stays unused.
-No models are downloaded by the test.
+and tokenizer directory. Run `bash scripts/verify_ucr29_event_native.sh` (or
+`bash scripts/check_native_runtime.sh` / `--durability`) from
+the checkout. The durability path uses `asupersync::raptorq` (with no external
+`raptorq` crate in the build graph) to send the same page to the sharded
+receiver with two lost symbols and a duplicate, rejecting a corrupted page
+before checking the recovered metadata, source offset and reranked hits against
+the direct path. Both scripts verify that Rayon, ONNX, watchers, external
+`raptorq`, and disallowed tokenizer build paths are absent from the dependency
+closure. No models are downloaded by the test.
 
 For lossy transport, enable `native-runtime,durability`. On a CPU worker,
 call `NativeChangeBatch::protect` with a `CodecFacade` and the explicit predecessor

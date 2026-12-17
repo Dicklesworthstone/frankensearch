@@ -10,6 +10,7 @@ use ahash::AHashSet;
 use frankensearch_core::config::ZeroSignalReason;
 use frankensearch_core::filter::{DocIdHashSet, ExcludeDocIdsFilter, SearchFilter, fnv1a_hash};
 use frankensearch_core::{Cx, SearchError, SearchResult, VectorHit};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 use crate::simd::{dot_i8x4_i8, quantize_f16_le_bytes_to_i8_controlled};
@@ -1026,9 +1027,15 @@ impl VectorIndex {
             // rayon overhead is not worth it, so stay serial. Bit-identical either
             // way — `compare_best_first` is a strict total order.
             cancel.checkpoint()?;
+            #[cfg(feature = "parallel")]
             if use_parallel && winners.len() >= PAR_SORT_THRESHOLD {
                 winners.par_sort_unstable_by(compare_best_first);
             } else {
+                winners.sort_unstable_by(compare_best_first);
+            }
+            #[cfg(not(feature = "parallel"))]
+            {
+                let _ = (use_parallel, PAR_SORT_THRESHOLD);
                 winners.sort_unstable_by(compare_best_first);
             }
             cancel.checkpoint()?;
@@ -1228,26 +1235,29 @@ impl VectorIndex {
             }
         } else {
             let chunk_count = count.div_ceil(INT8_PARALLEL_CHUNK_SIZE);
-            let partials: SearchResult<Vec<BinaryHeap<Int8HeapKey>>> = (0..chunk_count)
-                .into_par_iter()
-                .map(|chunk_index| {
-                    let start = chunk_index * INT8_PARALLEL_CHUNK_SIZE;
-                    let end = (start + INT8_PARALLEL_CHUNK_SIZE).min(count);
-                    if ROW_BLOCKED {
-                        self.int8_scan_range(slab, &query_i8, start, end, candidate_count, cancel)
-                    } else {
-                        self.int8_scan_range_orig::<MADDUBS>(
-                            slab,
-                            &query_i8,
-                            q_bias128,
-                            start,
-                            end,
-                            candidate_count,
-                            cancel,
-                        )
-                    }
-                })
-                .collect();
+            let scan_chunk = |chunk_index: usize| {
+                let start = chunk_index * INT8_PARALLEL_CHUNK_SIZE;
+                let end = (start + INT8_PARALLEL_CHUNK_SIZE).min(count);
+                if ROW_BLOCKED {
+                    self.int8_scan_range(slab, &query_i8, start, end, candidate_count, cancel)
+                } else {
+                    self.int8_scan_range_orig::<MADDUBS>(
+                        slab,
+                        &query_i8,
+                        q_bias128,
+                        start,
+                        end,
+                        candidate_count,
+                        cancel,
+                    )
+                }
+            };
+            #[cfg(feature = "parallel")]
+            let partials: SearchResult<Vec<BinaryHeap<Int8HeapKey>>> =
+                (0..chunk_count).into_par_iter().map(scan_chunk).collect();
+            #[cfg(not(feature = "parallel"))]
+            let partials: SearchResult<Vec<BinaryHeap<Int8HeapKey>>> =
+                (0..chunk_count).map(scan_chunk).collect();
             merge_int8_partial_heaps(partials?, candidate_count, cancel)?
         };
 
@@ -1588,21 +1598,23 @@ impl VectorIndex {
             )
         } else {
             let chunk_count = count.div_ceil(PARALLEL_CHUNK_SIZE);
-            let partials: Vec<BinaryHeap<HeapEntry>> = (0..chunk_count)
-                .into_par_iter()
-                .map(|chunk_index| {
-                    let start = chunk_index * PARALLEL_CHUNK_SIZE;
-                    let end = (start + PARALLEL_CHUNK_SIZE).min(count);
-                    self.nibble_scan_range(
-                        slab,
-                        &query_prepared,
-                        bytes_per_vector,
-                        start,
-                        end,
-                        candidate_count,
-                    )
-                })
-                .collect();
+            let scan_chunk = |chunk_index: usize| {
+                let start = chunk_index * PARALLEL_CHUNK_SIZE;
+                let end = (start + PARALLEL_CHUNK_SIZE).min(count);
+                self.nibble_scan_range(
+                    slab,
+                    &query_prepared,
+                    bytes_per_vector,
+                    start,
+                    end,
+                    candidate_count,
+                )
+            };
+            #[cfg(feature = "parallel")]
+            let partials: Vec<BinaryHeap<HeapEntry>> =
+                (0..chunk_count).into_par_iter().map(scan_chunk).collect();
+            #[cfg(not(feature = "parallel"))]
+            let partials: Vec<BinaryHeap<HeapEntry>> = (0..chunk_count).map(scan_chunk).collect();
             merge_partial_heaps(partials, candidate_count, UncancelledScan)?
         };
 
@@ -1696,26 +1708,22 @@ impl VectorIndex {
     ) -> SearchResult<BinaryHeap<HeapEntry>> {
         cancel.checkpoint()?;
         let chunk_count = self.record_count().div_ceil(chunk_size);
-        let partial_heaps: SearchResult<Vec<BinaryHeap<HeapEntry>>> = (0..chunk_count)
-            .into_par_iter()
-            .map(|chunk_index| {
-                let start = chunk_index * chunk_size;
-                let end = (start + chunk_size).min(self.record_count());
-                filter.map_or_else(
-                    || self.scan_range_chunk(start, end, query, limit, cancel),
-                    |active_filter| {
-                        self.scan_range_chunk_filtered(
-                            start,
-                            end,
-                            query,
-                            limit,
-                            active_filter,
-                            cancel,
-                        )
-                    },
-                )
-            })
-            .collect();
+        let scan_chunk = |chunk_index: usize| {
+            let start = chunk_index * chunk_size;
+            let end = (start + chunk_size).min(self.record_count());
+            filter.map_or_else(
+                || self.scan_range_chunk(start, end, query, limit, cancel),
+                |active_filter| {
+                    self.scan_range_chunk_filtered(start, end, query, limit, active_filter, cancel)
+                },
+            )
+        };
+        #[cfg(feature = "parallel")]
+        let partial_heaps: SearchResult<Vec<BinaryHeap<HeapEntry>>> =
+            (0..chunk_count).into_par_iter().map(scan_chunk).collect();
+        #[cfg(not(feature = "parallel"))]
+        let partial_heaps: SearchResult<Vec<BinaryHeap<HeapEntry>>> =
+            (0..chunk_count).map(scan_chunk).collect();
 
         merge_partial_heaps(partial_heaps?, limit, cancel)
     }
@@ -1728,14 +1736,16 @@ impl VectorIndex {
     ) -> SearchResult<Vec<HeapEntry>> {
         cancel.checkpoint()?;
         let chunk_count = self.record_count().div_ceil(chunk_size);
-        let partial: SearchResult<Vec<Vec<HeapEntry>>> = (0..chunk_count)
-            .into_par_iter()
-            .map(|chunk_index| {
-                let start = chunk_index * chunk_size;
-                let end = (start + chunk_size).min(self.record_count());
-                self.scan_range_collect_all(start, end, query, cancel)
-            })
-            .collect();
+        let scan_chunk = |chunk_index: usize| {
+            let start = chunk_index * chunk_size;
+            let end = (start + chunk_size).min(self.record_count());
+            self.scan_range_collect_all(start, end, query, cancel)
+        };
+        #[cfg(feature = "parallel")]
+        let partial: SearchResult<Vec<Vec<HeapEntry>>> =
+            (0..chunk_count).into_par_iter().map(scan_chunk).collect();
+        #[cfg(not(feature = "parallel"))]
+        let partial: SearchResult<Vec<Vec<HeapEntry>>> = (0..chunk_count).map(scan_chunk).collect();
 
         let partial = partial?;
         let mut total = 0;
@@ -2010,8 +2020,14 @@ impl VectorIndex {
         if let Some(chunk_size) = parallel_chunk_size
             && positions.len() > chunk_size
         {
+            #[cfg(feature = "parallel")]
             let partials: SearchResult<Vec<BinaryHeap<HeapEntry>>> = positions
                 .par_chunks(chunk_size)
+                .map(|chunk| self.gather_range(chunk, query, limit, cancel))
+                .collect();
+            #[cfg(not(feature = "parallel"))]
+            let partials: SearchResult<Vec<BinaryHeap<HeapEntry>>> = positions
+                .chunks(chunk_size)
                 .map(|chunk| self.gather_range(chunk, query, limit, cancel))
                 .collect();
             return merge_partial_heaps(partials?, limit, cancel);

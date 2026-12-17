@@ -85,9 +85,9 @@ required-features = ["embedded-models"]
 frankensearch = { path = "../../frankensearch", version = "0.8.0", default-features = false, features = ["quill"] }
 frankensearch-core = { workspace = true }
 frankensearch-embed = { workspace = true, default-features = false, features = ["hash", "download"] }
-frankensearch-fusion = { workspace = true }
-frankensearch-index = { workspace = true }
-frankensearch-quill = { workspace = true, features = ["durability"] }
+frankensearch-fusion = { workspace = true, features = ["parallel"] }
+frankensearch-index = { workspace = true, features = ["parallel"] }
+frankensearch-quill = { workspace = true, features = ["durability", "parallel"] }
 rustix = { version = "1.1.5", features = ["event", "fs", "net", "process", "termios"] }
 frankensearch-durability = { workspace = true }
 frankensearch-rerank = { workspace = true, optional = true, default-features = false, features = ["native"] }
