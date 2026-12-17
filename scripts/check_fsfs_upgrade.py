@@ -56,11 +56,14 @@ def write(path, value):
 
 
 def read(path):
-    return json.loads(path.read_bytes(), object_pairs_hook=dsr.unique_object)
+    try:
+        return json.loads(path.read_bytes(), object_pairs_hook=dsr.unique_object)
+    except (ValueError, dsr.ReleaseError) as exc:
+        raise Failure(f"invalid_json.{path.name}") from exc
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args], cwd=dsr.ROOT, text=True).strip()
+    return subprocess.check_output(["git", *args], cwd=dsr.ROOT, text=True, timeout=30).strip()
 
 
 def releases(directory, version):
@@ -135,11 +138,27 @@ def compare(before, after):
         require(set(left) == set(right), "result_identity_drift")
 
 
+def decode_pointer(raw):
+    # generation_store::decode_pointer uses LF framing. Only v2 carries history.
+    require(len(raw) <= 256, "current_pointer")
+    fields = raw.decode("ascii").split("\n")
+    v1 = len(fields) == 4 and fields[0] == "FSFS-COMPLETE-GENERATION-v1"
+    v2 = len(fields) == 5 and fields[0] == "FSFS-COMPLETE-GENERATION-v2"
+    require((v1 or v2) and fields[-1] == ""
+            and re.fullmatch(r"g-[0-9a-f]{32}-[0-9a-f]{8}-[0-9a-f]{16}", fields[1])
+            and all(re.fullmatch(r"[0-9a-f]{64}", field) for field in fields[2:-1]), "current_pointer")
+    return fields[1], fields[2], fields[3] if v2 else None
+
+
 def snapshot(store, members):
     pointer = store / "FSFS-CURRENT"
-    header, generation, digest, activation = pointer.read_text().splitlines()
-    require(header == "FSFS-COMPLETE-GENERATION-v2" and re.fullmatch(r"g-[a-f0-9-]+", generation)
-            and re.fullmatch(r"[0-9a-f]{64}", activation), "current_pointer")
+    generation, digest, activation = decode_pointer(pointer.read_bytes())
+    if activation:
+        path = store / "activation-history" / f"{activation}.json"
+        require(dsr.digest_file(path) == activation, "activation_digest")
+        record = read(path)
+        require(record["generation"] == generation and record["manifest_sha256"] == digest,
+                "wrong_activation")
     root = store / "generations" / generation
     manifest = root / "FSFS-BUNDLE.json"
     require(dsr.digest_file(manifest) == digest, "manifest_digest")
@@ -149,7 +168,8 @@ def snapshot(store, members):
     for entry in bundle["files"]:
         name = entry["path"]
         path = root / name
-        require(path.resolve().is_relative_to(root.resolve()) and name not in hashes, "bundle_path")
+        require(not Path(name).is_absolute() and ".." not in Path(name).parts
+                and path.resolve().is_relative_to(root.resolve()) and name not in hashes, "bundle_path")
         hashes[name] = dsr.digest_file(path)
         require(hashes[name] == entry["sha256"] and path.stat().st_size == entry["bytes"], "artifact_drift")
     for tier in ("vector", "lexical"):
@@ -177,6 +197,7 @@ def arguments(root):
 def observe(root, source, members, models, binary, version, step, build):
     receipt = root / step
     receipt.mkdir()
+    started_ns = time.monotonic_ns()
     store = root / "store"
     # Each restart must read the index. Keep any previous response cache as evidence.
     if (store / "query_cache").exists():
@@ -185,15 +206,18 @@ def observe(root, source, members, models, binary, version, step, build):
 
     def run(name, *args):
         usage = receipt / f"{name}.rss"
+        deadline = 1800 if name == "index" else 90
         command = ["time", "-f", "%M", "-o", usage, "timeout", "-k", "5",
-                   "1800" if name == "index" else "90", binary, *args, *arguments(root)]
+                   str(deadline), binary, *args, *arguments(root)]
         start = time.monotonic()
-        result = subprocess.run(command, cwd=root, env=environment(root, models, True), capture_output=True)
+        result = subprocess.run(command, cwd=root, env=environment(root, models, True),
+                                capture_output=True, timeout=deadline + 15)
         runtime = time.monotonic() - start
-        (receipt / f"{name}.out").write_bytes(result.stdout)
+        stdout = receipt / f"{name}.out"
+        stdout.write_bytes(result.stdout)
         (receipt / f"{name}.err").write_bytes(result.stderr)
         require(result.returncode == 0, f"{step}.{name}.exit_{result.returncode}")
-        payload = json.loads(result.stdout, object_pairs_hook=dsr.unique_object)
+        payload = read(stdout)
         require(payload["ok"] is True, f"{step}.{name}.failed")
         metrics[name] = dict(seconds=runtime, peak_bytes=int(usage.read_text()) * 1024)
         return payload["data"]
@@ -219,28 +243,37 @@ def observe(root, source, members, models, binary, version, step, build):
         require(set(paths) <= members and len(paths) == result["returned_hits"], "unexpected_hits")
         hits[query] = paths
     require(state == snapshot(store, members), "read_changed_index")
-    observation = dict(step=step, version=version, state=state, metrics=metrics, warnings=warnings,
-                       hits=hits, ndcg={q: ndcg(q, paths) for q, paths in hits.items()})
+    observation = dict(step=step, version=version, started_ns=started_ns, state=state,
+                       metrics=metrics, warnings=warnings, hits=hits,
+                       ndcg={q: ndcg(q, paths) for q, paths in hits.items()})
     write(receipt / "observation.json", observation)
     return observation
 
 
-def catalog(root, models, binary, step):
+def catalog(root, source, models, binary, step):
     """One-window watch batches exercise the actual storage queue and WAL."""
     receipt = root / step
     receipt.mkdir()
-    source = root / "source"
     command = [binary, "watch", source, *arguments(root)[:-1], "jsonl"]
     with (receipt / "watch.out").open("xb") as stdout, (receipt / "watch.err").open("xb") as stderr:
         with subprocess.Popen(command, cwd=root, env=environment(root, models, False),
                               stdout=stdout, stderr=stderr) as child:
             try:
                 deadline = time.monotonic() + 60
+                first = b""
                 while child.poll() is None and time.monotonic() < deadline:
-                    if (receipt / "watch.out").stat().st_size:
+                    with (receipt / "watch.out").open("rb") as output:
+                        first = output.readline()
+                    if first.endswith(b"\n"):
                         break
                     time.sleep(0.1)
-                require(child.poll() is None and (receipt / "watch.out").stat().st_size, "watch_start")
+                require(child.poll() is None and first.endswith(b"\n"), f"{step}.watch_start")
+                try:
+                    started = json.loads(first, object_pairs_hook=dsr.unique_object)
+                except (ValueError, dsr.ReleaseError) as exc:
+                    raise Failure(f"{step}.watch_invalid_response") from exc
+                require(started["ok"] is True and started["data"]["generation_complete"] is True,
+                        f"{step}.watch_incomplete")
                 wal = root / "store" / "catalog.db-wal"
                 size = wal.stat().st_size if wal.exists() else 0
                 item = source / f"event-{step}.md"
@@ -249,7 +282,7 @@ def catalog(root, models, binary, step):
                     if wal.exists() and wal.stat().st_size > size:
                         break
                     time.sleep(0.1)
-                require(child.poll() is None and time.monotonic() < deadline, "watch_ingestion")
+                require(child.poll() is None and time.monotonic() < deadline, f"{step}.watch_ingestion")
                 child.send_signal(signal.SIGINT)
                 require(child.wait(timeout=30) == 0, "watch_shutdown")
             finally:
@@ -275,14 +308,19 @@ def catalog(root, models, binary, step):
 
 
 def validate_steps(steps, rollback):
-    expected = ["baseline", "upgrade", "restart1", "restart2"]
+    expected = ["baseline", "open", "upgrade", "restart1", "restart2"]
     if rollback:
         expected.append("rollback")
-    require([step["step"] for step in steps] == expected, "missing_or_duplicate_receipt")
-    baseline, upgraded = steps[:2]
+    starts = [step["started_ns"] for step in steps]
+    require([step["step"] for step in steps] == expected and starts == sorted(set(starts)),
+            "missing_or_duplicate_receipt")
+    baseline, _, upgraded = steps[:3]
     for step in steps[1:]:
+        binary = baseline if step["step"] == "rollback" else upgraded
+        require(step["version"] == binary["version"], "wrong_step_version")
         compare(baseline["hits"], step["hits"])
-        require(step["state"] == upgraded["state"], "restart_or_rollback_changed_artifacts")
+        original = baseline if step["step"] == "open" else upgraded
+        require(step["state"] == original["state"], "restart_or_rollback_changed_artifacts")
         require(step["warnings"] == baseline["warnings"], "warning_drift")
 
 
@@ -307,7 +345,9 @@ def matrix(root, models, binaries, old, new, rollback, soak=None):
     hashes = {name: dsr.digest_file(path) for name, path in files.items()}
     write(root / "corpus.json", dict(sizes=sizes, sha256=hashes))
     steps = []
-    for step, version in (("baseline", old), ("upgrade", new), ("restart1", new), ("restart2", new)):
+    # Search the predecessor in place before allowing a rebuild to conceal incompatibility.
+    for step, version in (("baseline", old), ("open", new), ("upgrade", new),
+                          ("restart1", new), ("restart2", new)):
         steps.append(observe(root, source, members, models, binaries[version], version, step,
                              step in ("baseline", "upgrade")))
     if rollback:
@@ -316,26 +356,45 @@ def matrix(root, models, binaries, old, new, rollback, soak=None):
         shutil.copyfile(root / "config.toml", copy / "config.toml")
         shutil.copytree(root / "store", copy / "store")
         steps.append(observe(copy, source, members, models, binaries[old], old, "rollback", False))
-        require(snapshot(root / "store", members) == steps[1]["state"], "rollback_touched_original")
+        require(snapshot(root / "store", members) == steps[2]["state"], "rollback_touched_original")
     validate_steps(steps, rollback)
     require(all(dsr.digest_file(files[name]) == digest for name, digest in hashes.items()), "source_drift")
     return steps, sum(sizes.values())
 
 
-def check_catalog(root, models, binaries, old, new):
+def check_catalog(root, models, binaries, old, new, rollback):
     root.mkdir()
     (root / "config.toml").write_text("[indexing]\nfast_window_max_per_file = 1\n" + CONFIG)
-    (root / "source").mkdir()
-    (root / "source" / "base.md").write_text(DOCUMENTS["fruit.md"])
+    source = root / "source"
+    source.mkdir()
+    (source / "base.md").write_text(DOCUMENTS["fruit.md"])
     previous = None
     for step, version in (("baseline", old), ("upgrade", new), ("restart1", new), ("restart2", new)):
-        current = catalog(root, models, binaries[version], step)
+        current = catalog(root, source, models, binaries[version], step)
         if previous is not None:
             require(previous[2].items() <= current[2].items(), "catalog_row_loss")
             require(previous[1][-1] <= current[1][-1], "catalog_downgrade")
             if step.startswith("restart"):
                 require(previous[:2] == current[:2], "non_idempotent_schema")
         previous = current
+    if rollback:
+        isolated = root / "isolated"
+        isolated.mkdir()
+        shutil.copyfile(root / "config.toml", isolated / "config.toml")
+        # The index binds the absolute source root. Preserve the generated
+        # inputs and put their disposable copy at that same path. Never
+        # force a new corpus or change the predecessor's sentinel.
+        retained = root / "retained-source"
+        source.rename(retained)
+        shutil.copytree(retained, source)
+        store = root / "store"
+        original = {path: dsr.digest_file(path) for path in store.rglob("*") if path.is_file()}
+        shutil.copytree(store, isolated / "store")
+        rolled = catalog(isolated, source, models, binaries[old], "rollback")
+        require(original == {path: dsr.digest_file(path) for path in store.rglob("*") if path.is_file()},
+                "rollback_touched_original")
+        require(current[:2] == rolled[:2] and current[2].items() <= rolled[2].items(),
+                "upgrade.migration.rollback_verification_failed")
     return current[1][-1][0]
 
 
@@ -376,7 +435,7 @@ def main():
             try:
                 steps, _ = matrix(out / lane, models, binaries, old, new, lane == "n-1")
                 quality[lane] = {s["step"]: s["ndcg"] for s in steps}
-                schema = check_catalog(out / f"{lane}-db", models, binaries, old, new)
+                schema = check_catalog(out / f"{lane}-db", models, binaries, old, new, lane == "n-1")
                 schemas.add(schema)
                 invariants[lane] = dict(schema=schema, manifests=[s["state"]["manifest"] for s in steps])
                 results[lane] = dict(source=old, candidate=new, passed=True)
@@ -392,7 +451,7 @@ def main():
             source = args.soak.resolve(strict=True)
             require(not out.is_relative_to(source), "output_inside_corpus")
             steps, size = matrix(out / "soak", models, binaries, versions[1], new, False, source)
-            metrics = dict(corpus_bytes=size, **steps[1]["metrics"]["index"])
+            metrics = dict(corpus_bytes=size, **steps[2]["metrics"]["index"])
             write(out / "migration_soak_metrics.json", metrics)
             check_soak(metrics)
             results["soak"] = dict(passed=True)

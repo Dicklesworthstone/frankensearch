@@ -2143,10 +2143,13 @@ if [[ "$MODE" == "installer" || "$MODE" == "all" || "$MODE" == "model-features" 
   if [[ ! -f "$ROOT_DIR/Cargo.lock" ]]; then
     echo "[lockfile][FAIL] checked-in Cargo.lock is missing"
     FAILURES=$((FAILURES + 1))
-  elif (cd "$ROOT_DIR" && cargo metadata --locked --no-deps --format-version 1 >/dev/null); then
+  # Metadata does not compile. The native gate exports a compiler bypass
+  # that remote-only Cargo clients correctly reject before reading Cargo.lock.
+  elif (cd "$ROOT_DIR" && env -u RCH_DISABLE -u RCH_CARGO_WRAPPER_BYPASS \
+      cargo metadata --locked --no-deps --format-version 1 >/dev/null); then
     echo "[lockfile][OK]   checked-in dependency snapshot is current"
   else
-    echo "[lockfile][FAIL] checked-in Cargo.lock does not match the manifests"
+    echo "[lockfile][FAIL] cargo metadata could not validate the checked-in workspace"
     FAILURES=$((FAILURES + 1))
   fi
   check_installer_behavior
@@ -2159,6 +2162,9 @@ if [[ "$MODE" == "installer" || "$MODE" == "all" ]]; then
     check_installer_unsupported_native_e2e
   fi
   check_installer_release_policy
+  if ! python3 -B "$ROOT_DIR/scripts/test_fsfs_upgrade.py"; then
+    FAILURES=$((FAILURES + 1))
+  fi
   if [[ "$INSTALLER_EXPECTED_PROFILE" == "semantic-loaders" ]]; then
     check_installer_rollback_e2e
   fi

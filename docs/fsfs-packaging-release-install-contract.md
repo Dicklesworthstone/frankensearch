@@ -813,6 +813,44 @@ Each migration compatibility run MUST publish:
 - `migration_soak_metrics.json` (when soak lane runs)
 - `migration_replay_command.txt`
 
+### Running the published Linux upgrade check
+
+Use a checkout with release tags, Python 3.10+, Minisign, GNU time and
+timeout. Install both default semantic models in a dedicated offline model
+directory. The runner retains raw responses, copied databases with their
+WALs, configuration, isolated stores and verified executables. Use a fresh
+private output directory and synthetic or approved public inputs.
+
+For the candidate and at least its last two stable predecessors, save each
+GitHub release-by-tag JSON response as `RELEASES/VERSION.json` (for example
+`1.13.1.json`). Put the default `x86_64-unknown-linux-gnu` tar.xz and
+metadata.json assets plus both detached .minisig files under `RELEASES/dist/`
+with their original names. The runner selects by publication time, checks for
+gaps against local tags and verifies the signed source revision, platform,
+extracted binary digest and live version before indexing.
+
+```sh
+python3 -B scripts/check_fsfs_upgrade.py --version 1.13.1 \
+  --releases "$RELEASES" --models "$MODELS" --out "$OUTPUT" --soak "$CORPUS"
+```
+
+Use a read-only corpus of at least 2 GiB of indexable files, including the
+four exact UTF-8 documents in `DOCUMENTS` in the script at its root. All
+files must appear in both manifests. Keep the output outside the corpus.
+The N−1 soak measures the candidate index invocation with limits of 1,800
+seconds and 8 GiB peak RSS. Replace `--soak "$CORPUS"` with `--smoke` for
+the small matrix only. A successful smoke run exits 2 with an unrun soak
+and `passed: false`. Failures exit 1. Zero requires the complete Linux run.
+
+Each path compares independently executed, uncached searches before the
+upgrade, on opening the predecessor, after indexing and after two restarts.
+The runner checks each query's identities and graded nDCG@10. A separate
+single-window watch fixture exercises populated catalog migration and
+checks every retained document. Rollback uses disposable copies of both
+stores. The installer stage runs the checker’s failure controls. Other
+platforms, explicit Tantivy interoperability and release authorization
+remain separate checks.
+
 ## Release Workflow Ownership
 
 DSR and its host configuration own current build/release execution. The retained
