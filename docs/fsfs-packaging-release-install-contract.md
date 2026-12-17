@@ -835,8 +835,11 @@ python3 -B scripts/check_fsfs_upgrade.py --version 1.13.1 \
 ```
 
 Use a read-only corpus of at least 2 GiB of indexable files, including the
-four exact UTF-8 documents in `DOCUMENTS` in the script at its root. All
-files must appear in both manifests. Keep the output outside the corpus.
+four exact UTF-8 documents in `DOCUMENTS` in the script at its root. The
+checker rejects output inside the corpus before creating any files. Each
+file must appear in both manifests and match the content hash in the
+selected generation’s checkpoint. The checker verifies the executable
+digest for each build and checks the source files again at the end.
 The N−1 soak measures the candidate index invocation with limits of 1,800
 seconds and 8 GiB peak RSS. Replace `--soak "$CORPUS"` with `--smoke` for
 the small matrix only. A successful smoke run exits 2 with an unrun soak
@@ -844,9 +847,12 @@ and `passed: false`. Failures exit 1. Zero requires the complete Linux run.
 
 Each path compares independently executed, uncached searches before the
 upgrade, on opening the predecessor, after indexing and after two restarts.
-The runner checks each query's identities and graded nDCG@10. A separate
-single-window watch fixture exercises populated catalog migration and
-checks every retained document. Rollback uses disposable copies of both
+The runner checks result identities and graded nDCG@10 for each query.
+It requires the expected fast and quality models, a positive lexical
+score among the returned documents and a weighted quality score for each
+hit. A separate single-window watch fixture checks every catalog row’s
+preview and SHA-256 against the generated text, including documents
+retained across migrations. Rollback uses disposable copies of both
 stores. The installer stage runs the checker’s failure controls. Other
 platforms, explicit Tantivy interoperability and release authorization
 remain separate checks.

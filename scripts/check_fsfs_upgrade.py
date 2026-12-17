@@ -156,7 +156,8 @@ def decode_pointer(raw):
     return fields[1], fields[2], fields[3] if v2 else None
 
 
-def snapshot(store, members):
+def snapshot(store, sources):
+    """Verify one selected generation against the expected path-to-SHA256 map."""
     pointer = store / "FSFS-CURRENT"
     selection = pointer.read_bytes()
     generation, digest, activation = decode_pointer(selection)
@@ -177,7 +178,7 @@ def snapshot(store, members):
                 and path.resolve().is_relative_to(root.resolve()) and name not in hashes, "bundle_path")
         hashes[name] = dsr.digest_file(path)
         require(hashes[name] == entry["sha256"] and path.stat().st_size == entry["bytes"], "artifact_drift")
-    expected_keys = sorted(members)
+    expected_keys = sorted(sources)
     for tier in ("vector", "lexical"):
         name = f"{tier}/index_manifest.json"
         require(name in hashes, "missing_manifest")
@@ -185,9 +186,24 @@ def snapshot(store, members):
         require(keys == expected_keys, "corpus_coverage")
     require({"vector/index.fsvi", "vector/quality.fsvi"} <= hashes.keys()
             and any(key.endswith(".fslx") for key in hashes), "missing_index")
+    require("FSFS-REUSE.json" in hashes, "missing_source_evidence")
+    receipt = read(root / "FSFS-REUSE.json", expected=hashes["FSFS-REUSE.json"])
+    checkpoint = receipt["checkpoint"]
+    files = checkpoint["files"]
+    cap = checkpoint.get("fast_window_max_per_file")
+    uses_hash = checkpoint.get("embedder_is_hash_fallback")
+    require(isinstance(files, dict) and (cap is None or (type(cap) is int and cap >= 1))
+            and (uses_hash is None or type(uses_hash) is bool), "invalid_index_bundle")
+    require(files.keys() == sources.keys(), "index_membership_mismatch")
+    for key, row in files.items():
+        require(isinstance(row, dict) and row.get("lexical_indexed") is True
+                and row.get("semantic_indexed") is True, "incomplete_index")
+        require(row["content_hash_hex"] == sources[key], "index_source_mismatch")
     require(pointer.read_bytes() == selection, "current_pointer_changed")
     return dict(generation=generation, manifest=digest,
-                pointer=hashlib.sha256(selection).hexdigest(), files=hashes)
+                pointer=hashlib.sha256(selection).hexdigest(), files=hashes,
+                stored_fast_window_max_per_file=cap, indexed_with_hash=uses_hash,
+                embedder_id=checkpoint.get("embedder_id"), executable_sha256=receipt.get("executable_sha256"))
 
 
 def environment(root, models, complete):
@@ -202,7 +218,48 @@ def arguments(root):
             "--offline", "--format", "json"]
 
 
-def observe(root, source, members, models, binary, version, step, build):
+def finite_score(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def validate_publication(index, state, executable_sha256):
+    require(index["generation_id"] == state["generation"]
+            and index["manifest_sha256"] == state["manifest"], "wrong_publication")
+    require(state["executable_sha256"] == executable_sha256, "wrong_index_producer")
+    require(state["embedder_id"] == index["vector_generation"]["id"], "wrong_index_embedder")
+
+
+def checked_hits(result, query, hashes, fast, quality):
+    """A successful fallback cannot establish cross-version hybrid compatibility."""
+    require(result["phase"] == "refined" and result["query"] == query
+            and result.get("quality_timeout") is None and result.get("skip_reason") is None, "no_refinement")
+    paths = [hit["path"] for hit in result["hits"]]
+    require(set(paths) <= hashes.keys() and type(result["returned_hits"]) is int
+            and 0 < len(paths) == result["returned_hits"] <= 10,
+            "unexpected_hits")
+    blend = result.get("semantic_blend") or {}
+    # 1.12.3 spells the MiniLM model ID with mixed case.
+    require(isinstance(fast, str) and fast and isinstance(quality, str) and quality
+            and isinstance(blend, dict) and blend.get("fast_embedder") == result.get("vector_generation_id") == fast
+            and isinstance(blend.get("quality_embedder"), str)
+            and blend["quality_embedder"].casefold() == quality.casefold(),
+            "wrong_search_embedder")
+    require(result["index_freshness"]["degraded"] is False, "degraded_index")
+    evidence = blend.get("hits") or []
+    require(sorted(hit["path"] for hit in evidence) == sorted(paths), "missing_semantic_hits")
+    for hit in evidence:
+        component = hit.get("quality")
+        require(isinstance(component, dict) and finite_score(component.get("raw_score"))
+                and finite_score(component.get("weight")) and component["weight"] > 0,
+                "missing_quality_scores")
+    scores = result.get("lexical_scores") or {}
+    require(isinstance(scores, dict)
+            and any(finite_score(scores.get(path)) and scores[path] > 0 for path in paths),
+            "missing_lexical_scores")
+    return paths
+
+
+def observe(root, source, hashes, models, binary, version, step, *, build, quality=None):
     receipt = root / step
     receipt.mkdir()
     started_ns = time.monotonic_ns()
@@ -232,33 +289,43 @@ def observe(root, source, members, models, binary, version, step, build):
 
     if build:
         index = run("index", "index", str(source))
-        require(index["generation_complete"] is True and index["discovered_files"] == len(members)
+        require(index["generation_complete"] is True
+                and index["indexed_files"] == index["discovered_files"] == len(hashes)
                 and index["skipped_files"] == 0, "incomplete_index")
         for field in ("vector_generation", "quality_generation"):
             require(index[field]["is_hash_control"] is False, "missing_semantic_model")
+        quality = index["quality_generation"]["id"]
     status = run("status", "status")
     require(status["version"] == version and status["index"]["exists"] is True, "status_version")
     config = run("config", "config", "list")
     warnings = [(d["field"], d["reason_code"]) for d in config["diagnostics"] if d["severity"] == "warn"]
     require(("search.legacy_check", "config.unknown_key.warning") in warnings
             and config["values"]["search"]["quality_timeout_ms"] == 30000, "config_drift")
-    state = snapshot(store, members)
+    state = snapshot(store, hashes)
+    require(state["indexed_with_hash"] is False, "missing_semantic_model")
+    if build:
+        validate_publication(index, state, dsr.digest_file(binary))
     hits = {}
     for number, query in enumerate(JUDGMENTS):
         result = run(f"query{number}", "search", query, "--no-daemon", "--limit", "10")
-        require(result["phase"] == "refined" and result["query"] == query, "no_refinement")
-        paths = [hit["path"] for hit in result["hits"]]
-        require(set(paths) <= members and len(paths) == result["returned_hits"], "unexpected_hits")
-        hits[query] = paths
-    require(state == snapshot(store, members), "read_changed_index")
+        hits[query] = checked_hits(result, query, hashes, state["embedder_id"], quality)
+    require(state == snapshot(store, hashes), "read_changed_index")
     observation = dict(step=step, version=version, started_ns=started_ns, state=state,
-                       metrics=metrics, warnings=warnings, hits=hits,
+                       metrics=metrics, warnings=warnings, hits=hits, quality_embedder=quality,
                        ndcg={q: ndcg(q, paths) for q, paths in hits.items()})
     write(receipt / "observation.json", observation)
     return observation
 
 
-def catalog(root, source, models, binary, step):
+def validate_catalog(rows, documents):
+    require(rows.keys() == documents.keys(), "catalog_membership")
+    for name, text in documents.items():
+        preview, digest = rows[name]
+        require(preview == text and digest == hashlib.sha256(text.encode("utf-8")).hexdigest().upper(),
+                "catalog_content")
+
+
+def catalog(root, source, models, binary, step, documents):
     """One-window watch batches exercise the actual storage queue and WAL."""
     receipt = root / step
     receipt.mkdir()
@@ -285,7 +352,9 @@ def catalog(root, source, models, binary, step):
                 wal = root / "store" / "catalog.db-wal"
                 size = wal.stat().st_size if wal.exists() else 0
                 item = source / f"event-{step}.md"
-                item.write_text(f"Catalog event {step} from the migration test.")
+                documents[item.name] = f"Catalog event {step} from the migration test."
+                with item.open("x", encoding="utf-8") as stream:
+                    stream.write(documents[item.name])
                 while child.poll() is None and time.monotonic() < deadline:
                     if wal.exists() and wal.stat().st_size > size:
                         break
@@ -308,9 +377,9 @@ def catalog(root, source, models, binary, step):
         rows = {key: [preview, digest] for key, preview, digest in db.execute(
             "SELECT doc_id, content_preview, hex(content_hash) FROM documents")}
     require(versions and item.name in rows and "base.md" in rows, "catalog_empty")
-    for name, (preview, digest) in rows.items():
-        require(Path(name).name == name and preview == (source / name).read_text()
-                and len(digest) == 64, "catalog_content")
+    validate_catalog(rows, documents)
+    require(all((source / name).read_bytes() == text.encode("utf-8") for name, text in documents.items()),
+            "source_drift")
     write(receipt / "catalog.json", dict(schema=schema, versions=versions, rows=rows))
     return schema, versions, rows
 
@@ -332,6 +401,12 @@ def validate_steps(steps, rollback):
         require(step["warnings"] == baseline["warnings"], "warning_drift")
 
 
+def corpus_files(source):
+    files = {str(path.relative_to(source)): path for path in source.rglob("*") if path.is_file()}
+    require(all(not path.is_symlink() for path in files.values()), "symlink_in_fixture")
+    return files
+
+
 def matrix(root, models, binaries, old, new, rollback, soak=None):
     root.mkdir()
     (root / "config.toml").write_text(CONFIG)
@@ -342,13 +417,12 @@ def matrix(root, models, binaries, old, new, rollback, soak=None):
             (source / name).write_text(text)
     else:
         source = soak
-    files = {str(path.relative_to(source)): path for path in source.rglob("*") if path.is_file()}
-    members = set(files)
-    require(all(not path.is_symlink() for path in files.values()), "symlink_in_fixture")
+    files = corpus_files(source)
     sizes = {name: path.stat().st_size for name, path in files.items()}
     if soak is not None:
         require(sum(sizes.values()) >= SOAK_BYTES, "undersized_soak")
-        require(all(name in files and files[name].read_text() == text for name, text in DOCUMENTS.items()),
+        require(all(name in files and files[name].read_bytes() == text.encode("utf-8")
+                    for name, text in DOCUMENTS.items()),
                 "missing_soak_judgments")
     hashes = {name: dsr.digest_file(path) for name, path in files.items()}
     write(root / "corpus.json", dict(sizes=sizes, sha256=hashes))
@@ -356,17 +430,20 @@ def matrix(root, models, binaries, old, new, rollback, soak=None):
     # Search the predecessor in place before allowing a rebuild to conceal incompatibility.
     for step, version in (("baseline", old), ("open", new), ("upgrade", new),
                           ("restart1", new), ("restart2", new)):
-        steps.append(observe(root, source, members, models, binaries[version], version, step,
-                             step in ("baseline", "upgrade")))
+        steps.append(observe(root, source, hashes, models, binaries[version], version, step,
+                             build=step in ("baseline", "upgrade"),
+                             quality=steps[-1]["quality_embedder"] if steps else None))
     if rollback:
         copy = root / "isolated"
         copy.mkdir()
         shutil.copyfile(root / "config.toml", copy / "config.toml")
         shutil.copytree(root / "store", copy / "store")
-        steps.append(observe(copy, source, members, models, binaries[old], old, "rollback", False))
-        require(snapshot(root / "store", members) == steps[2]["state"], "rollback_touched_original")
+        steps.append(observe(copy, source, hashes, models, binaries[old], old, "rollback",
+                             build=False, quality=steps[-1]["quality_embedder"]))
+        require(snapshot(root / "store", hashes) == steps[2]["state"], "rollback_touched_original")
     validate_steps(steps, rollback)
-    require(all(dsr.digest_file(files[name]) == digest for name, digest in hashes.items()), "source_drift")
+    require(corpus_files(source) == files
+            and all(dsr.digest_file(files[name]) == digest for name, digest in hashes.items()), "source_drift")
     return steps, sum(sizes.values())
 
 
@@ -375,10 +452,11 @@ def check_catalog(root, models, binaries, old, new, rollback):
     (root / "config.toml").write_text("[indexing]\nfast_window_max_per_file = 1\n" + CONFIG)
     source = root / "source"
     source.mkdir()
-    (source / "base.md").write_text(DOCUMENTS["fruit.md"])
+    documents = {"base.md": DOCUMENTS["fruit.md"]}
+    (source / "base.md").write_text(documents["base.md"], encoding="utf-8")
     previous = None
     for step, version in (("baseline", old), ("upgrade", new), ("restart1", new), ("restart2", new)):
-        current = catalog(root, source, models, binaries[version], step)
+        current = catalog(root, source, models, binaries[version], step, documents)
         if previous is not None:
             require(previous[2].items() <= current[2].items(), "catalog_row_loss")
             require(previous[1][-1] <= current[1][-1], "catalog_downgrade")
@@ -398,7 +476,7 @@ def check_catalog(root, models, binaries, old, new, rollback):
         store = root / "store"
         original = {path: dsr.digest_file(path) for path in store.rglob("*") if path.is_file()}
         shutil.copytree(store, isolated / "store")
-        rolled = catalog(isolated, source, models, binaries[old], "rollback")
+        rolled = catalog(isolated, source, models, binaries[old], "rollback", documents.copy())
         require(original == {path: dsr.digest_file(path) for path in store.rglob("*") if path.is_file()},
                 "rollback_touched_original")
         require(current[:2] == rolled[:2] and current[2].items() <= rolled[2].items(),
@@ -423,6 +501,8 @@ def main():
     mode.add_argument("--soak", type=Path, help="read-only fixture directory with at least 2 GiB of documents")
     args = parser.parse_args()
     out = args.out.resolve()
+    if args.soak and out.is_relative_to(args.soak.resolve()):
+        parser.exit(1, "output_inside_corpus\n")
     out.mkdir(mode=0o700)
     replay = [str(Path(__file__).resolve()), "--version", args.version,
               "--releases", str(args.releases.resolve()), "--models", str(args.models.resolve()),
@@ -447,7 +527,8 @@ def main():
                 schemas.add(schema)
                 invariants[lane] = dict(schema=schema, manifests=[s["state"]["manifest"] for s in steps])
                 results[lane] = dict(source=old, candidate=new, passed=True)
-            except (Failure, OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            except (Failure, OSError, ValueError, KeyError, TypeError, OverflowError,
+                    sqlite3.Error, subprocess.SubprocessError) as exc:
                 results[lane] = dict(source=old, candidate=new, passed=False, reason=str(exc))
             print(lane, results[lane], flush=True)
         require(all(r["passed"] for r in results.values()), "upgrade.migration.matrix_failed")
@@ -457,14 +538,13 @@ def main():
             status = 2
         else:
             source = args.soak.resolve(strict=True)
-            require(not out.is_relative_to(source), "output_inside_corpus")
             steps, size = matrix(out / "soak", models, binaries, versions[1], new, False, source)
             metrics = dict(corpus_bytes=size, **steps[2]["metrics"]["index"])
             write(out / "migration_soak_metrics.json", metrics)
             check_soak(metrics)
             results["soak"] = dict(passed=True)
             status = 0
-    except (Failure, OSError, ValueError, KeyError, subprocess.SubprocessError, ProbeError,
+    except (Failure, OSError, ValueError, KeyError, TypeError, OverflowError, subprocess.SubprocessError, ProbeError,
             tarfile.TarError, dsr.ReleaseError) as exc:
         results["failure"] = str(exc)
         print(exc, file=sys.stderr)

@@ -2,6 +2,8 @@
 
 import hashlib
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -22,7 +24,7 @@ class UpgradeTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaisesRegex(upgrade.Failure, "current_pointer"):
                 upgrade.decode_pointer(raw.encode())
 
-    def test_snapshot_rejects_pointer_drift_during_membership_check(self):
+    def fixture(self, row):
         store = Path(tempfile.mkdtemp(prefix="fsfs-snapshot-"))
         generation = "g-" + "a" * 32 + "-" + "b" * 8 + "-" + "0" * 16
         root = store / "generations" / generation
@@ -37,6 +39,11 @@ class UpgradeTests(unittest.TestCase):
             data = path.read_bytes()
             files.append(dict(path=path.relative_to(root).as_posix(), bytes=len(data),
                               sha256=hashlib.sha256(data).hexdigest()))
+        if row is not None:
+            receipt = root / "FSFS-REUSE.json"
+            upgrade.write(receipt, dict(checkpoint=dict(files={"doc": row})))
+            data = receipt.read_bytes()
+            files.append(dict(path=receipt.name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
         bundle = root / "FSFS-BUNDLE.json"
         upgrade.write(bundle, dict(generation=generation, files=files))
         digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
@@ -44,23 +51,113 @@ class UpgradeTests(unittest.TestCase):
         frame = f"FSFS-COMPLETE-GENERATION-v1\n{generation}\n{digest}\n".encode()
         with pointer.open("xb") as stream:
             stream.write(frame)
-        self.assertEqual(upgrade.snapshot(store, ["doc"])["pointer"], hashlib.sha256(frame).hexdigest())
+        return store, pointer, bundle, frame, digest
+
+    def test_snapshot_rejects_pointer_drift_during_membership_check(self):
+        sources = {"doc": hashlib.sha256(b"source bytes").hexdigest()}
+        store, pointer, bundle, frame, digest = self.fixture(
+            dict(content_hash_hex=sources["doc"], lexical_indexed=True, semantic_indexed=True))
+        self.assertEqual(upgrade.snapshot(store, sources)["pointer"], hashlib.sha256(frame).hexdigest())
 
         # Exercise drift deterministically between selection and receipt, without a sleep.
-        class ChangingMembers:
+        class ChangingMembers(dict):
             def __iter__(self):
                 with pointer.open("ab") as stream:
                     stream.write(b"changed")
                 yield "doc"
 
         with self.assertRaisesRegex(upgrade.Failure, "current_pointer_changed"):
-            upgrade.snapshot(store, ChangingMembers())
+            upgrade.snapshot(store, ChangingMembers(sources))
 
         # Valid JSON with identical meaning must still match the attested bytes.
         with bundle.open("ab") as stream:
             stream.write(b" ")
         with self.assertRaisesRegex(upgrade.Failure, "manifest_digest"):
             upgrade.read(bundle, expected=digest, mismatch="manifest_digest")
+
+    def test_matching_manifests_cannot_hide_stale_or_partial_source_bytes(self):
+        digest = hashlib.sha256(b"current").hexdigest()
+        row = dict(content_hash_hex=digest, lexical_indexed=True, semantic_indexed=True)
+        for invalid, reason in [
+            (None, "missing_source_evidence"),
+            (dict(row, content_hash_hex=hashlib.sha256(b"old").hexdigest()), "index_source_mismatch"),
+            (dict(row, lexical_indexed=False), "incomplete_index"),
+            (dict(row, semantic_indexed=False), "incomplete_index"),
+        ]:
+            with self.subTest(row=invalid):
+                store, *_ = self.fixture(invalid)
+                with self.assertRaisesRegex(upgrade.Failure, reason):
+                    upgrade.snapshot(store, {"doc": digest})
+
+    def test_published_generation_has_to_match_the_index_command(self):
+        index = dict(generation_id="new", manifest_sha256="abc", vector_generation=dict(id="potion"))
+        state = dict(generation="new", manifest="abc", embedder_id="potion", executable_sha256="candidate")
+        upgrade.validate_publication(index, state, "candidate")
+        for change, reason in [
+            (dict(generation="old"), "wrong_publication"),
+            (dict(manifest="other"), "wrong_publication"),
+            (dict(executable_sha256="old"), "wrong_index_producer"),
+            (dict(embedder_id="hash"), "wrong_index_embedder"),
+        ]:
+            with self.subTest(change=change), self.assertRaisesRegex(upgrade.Failure, reason):
+                upgrade.validate_publication(index, state | change, "candidate")
+
+    def test_catalog_detects_wrong_digest_even_with_an_intact_preview(self):
+        documents = {"base.md": "café"}
+        digest = hashlib.sha256(b"caf\xc3\xa9").hexdigest().upper()
+        rows = {"base.md": ["café", digest]}
+        upgrade.validate_catalog(rows, documents)
+        for invalid in [{}, rows | {"foreign.md": rows["base.md"]},
+                        {"base.md": ["café", "0" * 64]}, {"base.md": ["other", digest]}]:
+            with self.subTest(rows=invalid), self.assertRaisesRegex(upgrade.Failure, "catalog_"):
+                upgrade.validate_catalog(invalid, documents)
+
+    def test_refined_label_requires_the_expected_models_and_live_lexical_scores(self):
+        query = "fruit salad recipe"
+        sources = {"fruit.md": hashlib.sha256(b"fruit").hexdigest()}
+        hit = dict(path="fruit.md", quality=dict(raw_score=0.23, weight=1.0))
+        blend = dict(fast_embedder="fast", quality_embedder="all-MiniLM-L6-v2", hits=[hit])
+        result = dict(phase="refined", query=query, returned_hits=1, hits=[dict(path="fruit.md")],
+                      semantic_blend=blend, vector_generation_id="fast",
+                      index_freshness=dict(degraded=False), lexical_scores={"fruit.md": 1.2})
+        args = query, sources, "fast", "all-minilm-l6-v2"
+        self.assertEqual(upgrade.checked_hits(result, *args), ["fruit.md"])
+        for change, reason in [
+            (dict(phase="initial"), "no_refinement"),
+            (dict(quality_timeout={}), "no_refinement"),
+            (dict(skip_reason="quality_disabled"), "no_refinement"),
+            (dict(returned_hits=True), "unexpected_hits"),
+            (dict(semantic_blend=None), "wrong_search_embedder"),
+            (dict(semantic_blend=dict(blend, quality_embedder=1)), "wrong_search_embedder"),
+            (dict(semantic_blend=dict(blend, quality_embedder="hash")), "wrong_search_embedder"),
+            (dict(semantic_blend=dict(blend, hits=[])), "missing_semantic_hits"),
+            (dict(semantic_blend=dict(blend, hits=[dict(hit, path="other.md")])), "missing_semantic_hits"),
+            (dict(semantic_blend=dict(blend, hits=[dict(hit, quality=None)])), "missing_quality_scores"),
+            (dict(semantic_blend=dict(blend, hits=[dict(hit, quality=dict(raw_score=1, weight=0))])),
+             "missing_quality_scores"),
+            (dict(vector_generation_id="other"), "wrong_search_embedder"),
+            (dict(index_freshness=dict(degraded=True)), "degraded_index"),
+            (dict(lexical_scores={}), "missing_lexical_scores"),
+            (dict(lexical_scores={"fruit.md": True}), "missing_lexical_scores"),
+            (dict(lexical_scores={"other.md": 2}), "missing_lexical_scores"),
+            (dict(lexical_scores={"fruit.md": float("inf")}), "missing_lexical_scores"),
+        ]:
+            with self.subTest(change=change), self.assertRaisesRegex(upgrade.Failure, reason):
+                upgrade.checked_hits(result | change, *args)
+
+    def test_output_under_soak_is_rejected_before_any_write(self):
+        root = Path(tempfile.mkdtemp(prefix="fsfs-source-"))
+        corpus = root / "corpus"
+        corpus.mkdir()
+        alias = root / "alias"
+        alias.symlink_to(corpus, target_is_directory=True)
+        for source in (corpus, alias):
+            result = subprocess.run([sys.executable, "-B", upgrade.__file__, "--version", "1.13.1",
+                                     "--releases", root, "--models", root, "--out", source / "output",
+                                     "--soak", corpus], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stderr.strip(), "output_inside_corpus")
+            self.assertEqual(list(corpus.iterdir()), [])
 
     def test_graded_result_order(self):
         query = "BM25 ranking"

@@ -579,36 +579,22 @@ def verified_index(index_dir, sources):
         raise InvalidRun("missing_generation_pointer")
     try:
         state = upgrade.snapshot(store, sources)
-        if "FSFS-REUSE.json" not in state["files"]:
-            raise InvalidRun("missing_source_evidence")
-        root = store / "generations" / state["generation"]
-        receipt = upgrade.read(root / "FSFS-REUSE.json", expected=state["files"]["FSFS-REUSE.json"])
-        checkpoint = receipt["checkpoint"]
-        files = checkpoint["files"]
-        cap = checkpoint.get("fast_window_max_per_file")
-        uses_hash = checkpoint.get("embedder_is_hash_fallback")
-        if ((cap is not None and (type(cap) is not int or cap < 1))
-                or (uses_hash is not None and type(uses_hash) is not bool)):
-            raise InvalidRun("invalid_index_bundle")
-        if files.keys() != sources.keys():
-            raise InvalidRun("index_membership_mismatch")
-        for key, row in files.items():
-            if row["lexical_indexed"] is not True or row["semantic_indexed"] is not True:
-                raise InvalidRun("incomplete_index")
-            if row["content_hash_hex"] != sources[key]:
-                raise InvalidRun("index_source_mismatch")
     except upgrade.Failure as exc:
         if str(exc) == "current_pointer_changed":
             raise InvalidRun("index_changed") from None
         if str(exc) == "corpus_coverage":
             raise InvalidRun("index_membership_mismatch") from None
+        if str(exc) in {"missing_source_evidence", "index_membership_mismatch",
+                        "incomplete_index", "index_source_mismatch"}:
+            raise InvalidRun(str(exc)) from None
         raise InvalidRun("invalid_index_bundle") from None
     except (KeyError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
         raise InvalidRun("invalid_index_bundle") from None
     # An existing index retains its indexing settings even when a search
     # points at a config with a different cap. Report what was actually built.
-    return dict(selection_sha256=state["pointer"], stored_fast_window_max_per_file=cap,
-                indexed_with_hash=uses_hash)
+    return dict(selection_sha256=state["pointer"],
+                stored_fast_window_max_per_file=state["stored_fast_window_max_per_file"],
+                indexed_with_hash=state["indexed_with_hash"])
 
 
 def checked_ids(sources, doc_id):
