@@ -14571,6 +14571,18 @@ impl QuillSearchIndex {
         self.reader.pin_session(cx)
     }
 
+    /// The exact immutable Keeper snapshot retained by the current publication.
+    ///
+    /// # Errors
+    /// Returns a typed reconciliation-required failure when publication
+    /// authority cannot prove the process-local snapshot readable.
+    pub fn snapshot(&self) -> Result<Arc<KeeperSnapshot>, QuillIndexError> {
+        Ok(self
+            .reader
+            .checked_published_snapshot()?
+            .keeper_snapshot_arc())
+    }
+
     /// Actual prefix hashes in this handle's snapshot, for Linux receipt regressions.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn authenticated_file_witness_hash_count(&self) -> u64 {
@@ -15360,6 +15372,21 @@ impl QuillIndex {
         Ok(QuillSearchSession {
             reader: self.reader.clone(),
             snapshot,
+        })
+    }
+
+    /// Convert a committed in-memory index into a read-only [`QuillSearchIndex`]
+    /// bound to its current published snapshot (no directory or refresh path).
+    ///
+    /// # Errors
+    /// Returns typed cancellation or publication-state admission failures.
+    pub fn into_in_memory_search_index(self, cx: &Cx) -> Result<QuillSearchIndex, QuillIndexError> {
+        check_cancel(cx, "pin lexical search")?;
+        let _ = self.checked_published_snapshot()?;
+        check_cancel(cx, "pin lexical search")?;
+        Ok(QuillSearchIndex {
+            reader: self.reader,
+            directory: PathBuf::new(),
         })
     }
 

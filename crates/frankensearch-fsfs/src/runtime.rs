@@ -369,6 +369,8 @@ fn filter_language_extensions(value: &str) -> Vec<String> {
 
 #[path = "runtime/search_filter.rs"]
 mod search_filter;
+#[path = "runtime/visibility_lexical.rs"]
+mod visibility_lexical;
 pub use search_filter::SearchFilterExpr;
 
 const DISK_BUDGET_RATIO_DIVISOR: u64 = 10;
@@ -1738,6 +1740,7 @@ struct SearchServeOptions {
     persist_explain_session: bool,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 struct SearchCacheKey {
     /// Bind persisted answers to the registered local producers without
@@ -1750,6 +1753,10 @@ struct SearchCacheKey {
     requested_limit: usize,
     mode: SearchExecutionMode,
     filter: Option<String>,
+    /// Pre-scoring visibility isolation never shares answers with unfiltered or
+    /// post-filtered queries (and explicitly bypasses shared result caches).
+    #[serde(default)]
+    visibility_scope: bool,
     fast_only: bool,
     ranking_priors: bool,
     /// Profiles change retrieval fanout and prior weights even when quality
@@ -1837,6 +1844,9 @@ struct SearchServeRequest {
     mode: Option<String>,
     #[serde(default)]
     filter: Option<String>,
+    /// Apply pre-scoring visibility isolation and bypass shared daemon caches.
+    #[serde(default)]
+    visibility_scope: bool,
     /// Client's effective `search.rerank`; `None` keeps the daemon's own.
     #[serde(default)]
     rerank: Option<bool>,
@@ -10833,6 +10843,7 @@ impl FsfsRuntime {
                 limit: None,
                 mode: None,
                 filter: None,
+                visibility_scope: false,
                 rerank: None,
                 rerank_timeout_ms: None,
                 quality_weight: None,
@@ -11062,6 +11073,7 @@ impl FsfsRuntime {
         let mut runtime = self.clone();
         let mut cli = runtime.cli_input.clone();
         cli.filter.clone_from(&request.filter);
+        cli.visibility_scope = request.visibility_scope;
         cli.quality_only = matches!(
             parse_search_execution_mode(request.mode.as_deref())?,
             SearchExecutionMode::QualityOnly
@@ -11148,13 +11160,12 @@ impl FsfsRuntime {
             .await?;
         let cache_key = runtime.search_cache_key(&request.query, requested_limit, mode)?;
 
+        let hot_cache_enabled = options.hot_cache_enabled && !request.visibility_scope;
         // Every failed replay must invalidate the request-local entry, including
         // failures in attestation or a phase sink. Shared complete-generation
         // servers merge these removals with an expected-value comparison.
         let response = async {
-            let cached = if options.hot_cache_enabled
-                && let Some(payloads) = hot_cache.get(&cache_key)
-            {
+            let cached = if hot_cache_enabled && let Some(payloads) = hot_cache.get(&cache_key) {
                 match Box::pin(
                     runtime.admit_cached_search_producers(cx, resources, &cache_key, payloads),
                 )
@@ -11267,7 +11278,7 @@ impl FsfsRuntime {
                     "failed to persist cached daemon search explanation context"
                 );
             }
-            if options.hot_cache_enabled
+            if hot_cache_enabled
                 && !cached
                 && Self::search_payloads_cacheable(&payloads)
                 && serde_json::to_writer(&mut SearchServeFrameBuffer::default(), &payloads).is_ok()
@@ -11666,6 +11677,7 @@ impl FsfsRuntime {
                 limit: Some(limit),
                 mode: Some(mode.label().to_owned()),
                 filter: self.cli_input.filter.clone(),
+                visibility_scope: self.cli_input.visibility_scope,
                 rerank: Some(self.reranking_enabled_by_policy()),
                 rerank_timeout_ms: Some(self.config.search.rerank_timeout_ms),
                 quality_weight: Some(self.config.search.quality_weight),
@@ -13641,7 +13653,12 @@ impl FsfsRuntime {
             Self::semantic_retry_checkpoint(cx, "reranker_initialization")?;
         }
         let key = prepared.search_cache_key(query, limit, mode)?;
-        match self.try_load_search_payload_cache(&key, &lookup_fingerprint) {
+        let disk_cache_lookup = if self.cli_input.visibility_scope {
+            Ok(None)
+        } else {
+            self.try_load_search_payload_cache(&key, &lookup_fingerprint)
+        };
+        match disk_cache_lookup {
             Ok(Some(payloads)) => {
                 // A persisted semantic answer does not establish that its
                 // exact producers are still available in this process or at
@@ -14749,6 +14766,7 @@ impl FsfsRuntime {
             requested_limit,
             mode,
             filter: self.cli_input.filter.clone(),
+            visibility_scope: self.cli_input.visibility_scope,
             fast_only: self.quality_disabled_by_policy(),
             ranking_priors: self.config.search.ranking_priors,
             pressure_profile: self.config.pressure.profile,
@@ -14807,6 +14825,7 @@ impl FsfsRuntime {
         hasher.update(key.requested_limit.to_le_bytes());
         hasher.update(key.mode.label().as_bytes());
         hasher.update(key.filter.as_deref().unwrap_or("").as_bytes());
+        hasher.update([u8::from(key.visibility_scope)]);
         hasher.update([u8::from(key.fast_only)]);
         hasher.update([u8::from(key.ranking_priors)]);
         hasher.update(format!("{:?}", key.pressure_profile).as_bytes());
@@ -15492,6 +15511,9 @@ impl FsfsRuntime {
         key: &SearchCacheKey,
         expected_fingerprint: &str,
     ) -> SearchResult<Option<Vec<SearchPayload>>> {
+        if key.visibility_scope {
+            return Ok(None);
+        }
         let cache_path = self.search_cache_path(key)?;
         if !self.admit_complete_search_cache_directory(false)? {
             return Ok(None);
@@ -15543,7 +15565,8 @@ impl FsfsRuntime {
         payloads: &[SearchPayload],
         index_fingerprint: &str,
     ) -> SearchResult<()> {
-        if !Self::search_payloads_cacheable(payloads)
+        if key.visibility_scope
+            || !Self::search_payloads_cacheable(payloads)
             || !Self::cached_answer_matches_request(payloads, key)
         {
             return Ok(());
@@ -16328,12 +16351,60 @@ impl FsfsRuntime {
         flags: SearchExecutionFlags,
         phase_sink: Option<SearchPhaseSink<'_>>,
     ) -> SearchResult<Vec<SearchPhaseArtifact>> {
+        let scoped_override = if self.cli_input.visibility_scope {
+            let effective_mode = self.search_mode_for_query(query, mode)?;
+            self.validate_semantic_model_selection(effective_mode)?;
+            self.rebind_search_resources_if_generation_changed(cx, effective_mode, resources)
+                .await?;
+            let filter_expr =
+                SearchFilterExpr::parse(self.cli_input.filter.as_deref().unwrap_or(""))?;
+            if let (Some(filter), Some(lexical)) =
+                (filter_expr.as_ref(), resources.lexical_index.as_ref())
+            {
+                let scoped =
+                    visibility_lexical::build_visibility_scoped_lexical_index(cx, lexical, filter)
+                        .await?;
+                let original_lexical = resources.lexical_index.replace(scoped);
+                let original_shadow = resources.shadow_observer.take();
+                Some((original_lexical, original_shadow))
+            } else {
+                let original_shadow = resources.shadow_observer.take();
+                original_shadow.map(|shadow| (resources.lexical_index.clone(), Some(shadow)))
+            }
+        } else {
+            None
+        };
+        struct RestoreLexical<'a> {
+            resources: &'a mut SearchExecutionResources,
+            saved: Option<(
+                Option<QuillSearchIndex>,
+                Option<frankensearch_core::ShadowLexicalObserver>,
+            )>,
+        }
+        impl Drop for RestoreLexical<'_> {
+            fn drop(&mut self) {
+                if let Some((lexical, shadow)) = self.saved.take() {
+                    self.resources.lexical_index = lexical;
+                    self.resources.shadow_observer = shadow;
+                }
+            }
+        }
+        let guard = RestoreLexical {
+            resources,
+            saved: scoped_override,
+        };
         // Boxed: the multi-stage search future carries initial, quality, and
         // rerank state and would otherwise inflate every caller's future past
         // the `large_futures` budget.
         Box::pin(
             self.execute_search_phase_artifacts_with_mode_using_resources_inner(
-                cx, query, limit, mode, resources, flags, phase_sink,
+                cx,
+                query,
+                limit,
+                mode,
+                guard.resources,
+                flags,
+                phase_sink,
             ),
         )
         .await
@@ -39451,6 +39522,7 @@ mod tests {
                 limit: Some(10),
                 mode: Some(mode.to_owned()),
                 filter: None,
+                visibility_scope: false,
                 rerank: Some(false),
                 rerank_timeout_ms: None,
                 quality_weight: None,
@@ -40714,6 +40786,7 @@ mod tests {
                 limit: Some(1),
                 mode: Some("fast_only".to_owned()),
                 filter: None,
+                visibility_scope: false,
                 rerank: Some(false),
                 rerank_timeout_ms: None,
                 quality_weight: None,
@@ -40775,6 +40848,7 @@ mod tests {
                     limit: Some(10),
                     mode: Some("full".to_owned()),
                     filter: None,
+                    visibility_scope: false,
                     rerank: Some(false),
                     rerank_timeout_ms: None,
                     quality_weight: Some(f64::from(weight)),
@@ -41175,6 +41249,7 @@ mod tests {
                             limit: Some(10),
                             mode: Some("fast_only".to_owned()),
                             filter: None,
+                            visibility_scope: false,
                             rerank: Some(false),
                             rerank_timeout_ms: None,
                             quality_weight: None,
@@ -41237,6 +41312,7 @@ mod tests {
                     limit: Some(10),
                     mode: Some("full".to_owned()),
                     filter: None,
+                    visibility_scope: false,
                     rerank: Some(true),
                     rerank_timeout_ms: rerank,
                     quality_weight: None,
@@ -42039,6 +42115,7 @@ mod tests {
                             limit: Some(10),
                             mode: Some("full".to_owned()),
                             filter: None,
+                            visibility_scope: false,
                             rerank: None,
                             rerank_timeout_ms: None,
                             quality_weight: None,
@@ -42222,6 +42299,7 @@ mod tests {
                 limit: Some(10),
                 mode: Some("full".to_owned()),
                 filter: None,
+                visibility_scope: false,
                 rerank: None,
                 rerank_timeout_ms: None,
                 quality_weight: None,
@@ -42415,6 +42493,7 @@ mod tests {
                             limit: Some(10),
                             mode: Some("full".to_owned()),
                             filter: None,
+                            visibility_scope: false,
                             rerank: None,
                             rerank_timeout_ms: None,
                             quality_weight: None,
@@ -48103,6 +48182,7 @@ mod tests {
             limit: Some(10),
             mode: Some("full".to_owned()),
             filter: None,
+            visibility_scope: false,
             rerank: Some(true),
             rerank_timeout_ms: None,
             quality_weight: None,
@@ -51499,6 +51579,7 @@ mod tests {
                 limit: Some(10),
                 mode: Some("full".to_owned()),
                 filter: Some("ext:rs".to_owned()),
+                visibility_scope: false,
                 rerank: Some(true),
                 rerank_timeout_ms: None,
                 quality_weight: None,
@@ -52825,6 +52906,7 @@ mod tests {
                 limit: Some(10),
                 mode: Some("lexical_only".to_owned()),
                 filter: None,
+                visibility_scope: false,
                 rerank: None,
                 rerank_timeout_ms: None,
                 quality_weight: None,
@@ -74913,6 +74995,264 @@ mod tests {
     }
 
     #[test]
+    fn visibility_scope_isolates_ordinary_lexical_scoring_and_bypasses_shared_caches() {
+        run_test_with_cx(|cx| async move {
+            // In the eligible-only corpus, `alpha` has DF=1/3 while `beta` has
+            // DF=2/3, so query `"alpha beta"` must rank `public/alpha.rs` #1.
+            // Adding hidden `secret/` documents containing `alpha` makes `alpha`
+            // common in the full corpus (DF=13/15), flipping full-corpus BM25
+            // ranking so post-filtered search ranks `public/beta.rs` #1 instead.
+            let eligible_docs = vec![
+                IndexableDocument::new("public/alpha.rs", "alpha protocol handler")
+                    .with_title("Public Doc"),
+                IndexableDocument::new("public/beta.rs", "beta worker scheduler")
+                    .with_title("Public Doc"),
+                IndexableDocument::new("public/gamma.rs", "beta botany garden")
+                    .with_title("Public Doc"),
+            ];
+            let mut polluted_docs = eligible_docs.clone();
+            for idx in 0..12 {
+                polluted_docs.push(
+                    IndexableDocument::new(
+                        format!("secret/hidden-dup-{idx:02}.rs"),
+                        format!("alpha secret filler record {idx}"),
+                    )
+                    .with_title("Secret Doc"),
+                );
+            }
+
+            async fn build_lexical_runtime(
+                cx: &Cx,
+                root: &Path,
+                docs: &[IndexableDocument],
+            ) -> (FsfsRuntime, SearchExecutionResources) {
+                let lexical_dir = root.join("lexical");
+                let writer = create_test_quill(cx, &lexical_dir).await;
+                for doc in docs {
+                    writer.index_document(cx, doc).await.unwrap();
+                }
+                writer.commit(cx).await.unwrap();
+                drop(writer);
+                let lexical = QuillSearchIndex::open(cx, &lexical_dir, QuillConfig::default())
+                    .await
+                    .unwrap();
+                let resources = SearchExecutionResources {
+                    index_root: root.to_path_buf(),
+                    generation_fingerprint: FsfsRuntime::search_index_fingerprint_at_root(root)
+                        .unwrap(),
+                    resource_mode: SearchExecutionMode::LexicalOnly,
+                    lexical_index: Some(lexical),
+                    shadow_observer: None,
+                    shadow_pressure_sampler: None,
+                    vector_index: None,
+                    fast_window_mapping: None,
+                    quality_vector_index: None,
+                    fast_embedder: None,
+                    #[cfg(feature = "semantic-support")]
+                    cached_fast_producer: None,
+                    quality_embedder: None,
+                    fast_embedder_attempted: true,
+                    quality_embedder_attempted: true,
+                    degradation_advice: Vec::new(),
+                };
+                let mut config = FsfsConfig::default();
+                config.storage.index_dir = root.display().to_string();
+                config.pressure.degradation_override = DegradationOverrideMode::ForceLexicalOnly;
+                let runtime = FsfsRuntime::new(config).with_cli_input(CliInput {
+                    index_dir: Some(root.to_path_buf()),
+                    ..CliInput::default()
+                });
+                (runtime, resources)
+            }
+
+            let clean_dir = tempfile::tempdir().unwrap();
+            let dirty_dir = tempfile::tempdir().unwrap();
+            let (clean_runtime, mut clean_resources) =
+                build_lexical_runtime(&cx, clean_dir.path(), &eligible_docs).await;
+            let (dirty_runtime, mut dirty_resources) =
+                build_lexical_runtime(&cx, dirty_dir.path(), &polluted_docs).await;
+
+            // Warm BOTH disk query_cache and daemon hot_cache on the polluted
+            // runtime with a post-filtered (`visibility_scope: false`) request.
+            let mut hot_cache = HashMap::new();
+            let post_filtered_req: SearchServeRequest = serde_json::from_value(serde_json::json!({
+                "query": "alpha beta",
+                "mode": "lexical",
+                "limit": 10,
+                "filter": "path:public",
+                "rerank": false,
+            }))
+            .unwrap();
+            let post_first = dirty_runtime
+                .execute_search_serve_request_with_sink(
+                    &cx,
+                    post_filtered_req.clone(),
+                    &mut dirty_resources,
+                    &mut hot_cache,
+                    super::SearchServeOptions {
+                        hot_cache_enabled: true,
+                        persist_explain_session: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!post_first.cached);
+            assert_eq!(hot_cache.len(), 1);
+            let post_second = dirty_runtime
+                .execute_search_serve_request_with_sink(
+                    &cx,
+                    post_filtered_req,
+                    &mut dirty_resources,
+                    &mut hot_cache,
+                    super::SearchServeOptions {
+                        hot_cache_enabled: true,
+                        persist_explain_session: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                post_second.cached,
+                "control: ordinary post-filtered request warms and replays hot_cache"
+            );
+
+            // Compute exact independent eligible-only reference answer.
+            let mut clean_hot_cache = HashMap::new();
+            let clean_req: SearchServeRequest = serde_json::from_value(serde_json::json!({
+                "query": "alpha beta",
+                "mode": "lexical",
+                "limit": 10,
+                "visibility_scope": true,
+                "rerank": false,
+            }))
+            .unwrap();
+            let clean_resp = clean_runtime
+                .execute_search_serve_request_with_sink(
+                    &cx,
+                    clean_req,
+                    &mut clean_resources,
+                    &mut clean_hot_cache,
+                    super::SearchServeOptions {
+                        hot_cache_enabled: true,
+                        persist_explain_session: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!clean_resp.cached);
+            assert!(clean_hot_cache.is_empty());
+
+            // Now execute `visibility_scope: true` + `filter: "path:public"` on
+            // the polluted runtime with warmed hot_cache & disk query_cache.
+            let scoped_req: SearchServeRequest = serde_json::from_value(serde_json::json!({
+                "query": "alpha beta",
+                "mode": "lexical",
+                "limit": 10,
+                "filter": "path:public",
+                "visibility_scope": true,
+                "rerank": false,
+            }))
+            .unwrap();
+            let scoped_first = dirty_runtime
+                .execute_search_serve_request_with_sink(
+                    &cx,
+                    scoped_req.clone(),
+                    &mut dirty_resources,
+                    &mut hot_cache,
+                    super::SearchServeOptions {
+                        hot_cache_enabled: true,
+                        persist_explain_session: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                !scoped_first.cached,
+                "visibility_scope must bypass warmed hot_cache and disk cache"
+            );
+            assert_eq!(
+                hot_cache.len(),
+                1,
+                "visibility_scope must never write scoped answers into shared hot_cache"
+            );
+            let scoped_second = dirty_runtime
+                .execute_search_serve_request_with_sink(
+                    &cx,
+                    scoped_req,
+                    &mut dirty_resources,
+                    &mut hot_cache,
+                    super::SearchServeOptions {
+                        hot_cache_enabled: true,
+                        persist_explain_session: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                !scoped_second.cached,
+                "repeated visibility_scope queries must stay uncached"
+            );
+            assert_eq!(hot_cache.len(), 1);
+
+            // Exact parity with independent clean eligible-only index AND
+            // non-vacuity proof that hidden docs flip rank #1 under post-filtering!
+            let clean_hits = &clean_resp.payloads[0].hits;
+            let scoped_hits = &scoped_first.payloads[0].hits;
+            let post_hits = &post_first.payloads[0].hits;
+            assert_eq!(clean_hits[0].path, "public/alpha.rs");
+            assert_eq!(
+                post_hits[0].path, "public/beta.rs",
+                "non-vacuity: hidden docs must distort full-corpus IDF and flip post-filtered rank #1"
+            );
+            assert_eq!(scoped_hits.len(), clean_hits.len());
+            for (s, c) in scoped_hits.iter().zip(clean_hits) {
+                assert_eq!(s.path, c.path);
+                assert_eq!(
+                    s.score.to_bits(),
+                    c.score.to_bits(),
+                    "scoped scores must match independent eligible-only index bit-for-bit"
+                );
+            }
+
+            // Verify RAII restoration: resources.lexical_index still holds the
+            // full corpus for subsequent unrestricted requests.
+            let unrestricted_req: SearchServeRequest = serde_json::from_value(serde_json::json!({
+                "query": "alpha beta",
+                "mode": "lexical",
+                "limit": 20,
+                "rerank": false,
+            }))
+            .unwrap();
+            let unrestricted = dirty_runtime
+                .execute_search_serve_request_with_sink(
+                    &cx,
+                    unrestricted_req,
+                    &mut dirty_resources,
+                    &mut hot_cache,
+                    super::SearchServeOptions {
+                        hot_cache_enabled: true,
+                        persist_explain_session: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                unrestricted.payloads[0]
+                    .hits
+                    .iter()
+                    .any(|hit| hit.path.starts_with("secret/")),
+                "original lexical_index must be restored after scoped request"
+            );
+        });
+    }
+
+    #[test]
     fn search_payload_cache_cannot_relabel_stale_results_as_the_new_generation() {
         run_test_with_cx(|_cx| async move {
             let temp = tempfile::tempdir().expect("tempdir");
@@ -76988,6 +77328,7 @@ mod tests {
                         limit: Some(10),
                         mode: Some("lexical_only".to_owned()),
                         filter: None,
+                        visibility_scope: false,
                         rerank: None,
                         rerank_timeout_ms: None,
                         quality_weight: None,
@@ -77013,6 +77354,7 @@ mod tests {
                             limit: Some(10),
                             mode: Some(mode.to_owned()),
                             filter: None,
+                            visibility_scope: false,
                             rerank: None,
                             rerank_timeout_ms: None,
                             quality_weight: None,
@@ -77100,6 +77442,7 @@ mod tests {
                         limit: Some(10),
                         mode: Some("lexical_only".to_owned()),
                         filter: None,
+                        visibility_scope: false,
                         rerank: None,
                         rerank_timeout_ms: None,
                         quality_weight: None,
@@ -77137,6 +77480,7 @@ mod tests {
                         limit: Some(10),
                         mode: Some("full".to_owned()),
                         filter: None,
+                        visibility_scope: false,
                         rerank: None,
                         rerank_timeout_ms: None,
                         quality_weight: None,

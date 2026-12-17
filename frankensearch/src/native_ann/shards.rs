@@ -442,6 +442,41 @@ impl NativeShardSet {
         self.shards.iter().map(|shard| shard.retrieval_mode())
     }
 
+    /// Retain the same admitted FSVI owners with exact retrieval on every shard.
+    ///
+    /// No vector slabs are copied or reopened; approximate HNSW graphs are
+    /// omitted so filtered candidate selection cannot depend on hidden neighbors
+    /// or shard-local graph entry points.
+    ///
+    /// # Errors
+    /// Propagates cancellation or exact-view construction errors.
+    pub fn with_exact_retrieval(&self, cx: &Cx) -> SearchResult<Self> {
+        checkpoint(cx, "native_ann.shards.exact_view")?;
+        let mut shards = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            checkpoint(cx, "native_ann.shards.exact_partition")?;
+            shards.push(Arc::new(NativeAnnIndex::exact(
+                cx,
+                Arc::clone(&shard.owner),
+            )?));
+        }
+        Ok(Self {
+            shards,
+            live_count: self.live_count,
+            physical_count: self.physical_count,
+        })
+    }
+
+    /// Check whether `doc_id` currently has a live row in any admitted shard.
+    pub(in crate::native_ann) fn contains_live_doc(&self, doc_id: &str) -> SearchResult<bool> {
+        for shard in &self.shards {
+            if shard.owner.find_live_row_by_doc_id(doc_id)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Execute one admitted bound query across every partition.
     ///
     /// A local top-k from each disjoint shard contains every possible global

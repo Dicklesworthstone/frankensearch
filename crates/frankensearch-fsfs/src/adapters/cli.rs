@@ -293,6 +293,9 @@ pub struct CliInput {
     pub result_id: Option<String>,
     /// Filter expression (for search command).
     pub filter: Option<String>,
+    /// Apply pre-scoring visibility isolation before BM25 statistics, candidate
+    /// generation, reranking, and cache lookup (for search command).
+    pub visibility_scope: bool,
     /// Route search requests through a long-lived daemon transport.
     pub daemon: bool,
     /// Optional daemon socket override (search/serve commands).
@@ -454,6 +457,7 @@ impl CliInput {
             || self.query.is_some()
             || self.result_id.is_some()
             || self.filter.is_some()
+            || self.visibility_scope
             || self.stream
             || (self.command != CliCommand::Export && self.overrides.limit.is_some())
             || self.overrides.explain.is_some()
@@ -742,6 +746,10 @@ impl CliInput {
             && self.authority_current_receipt.is_some()
         {
             Some("source-only keyword search requires the current authority receipt")
+        } else if self.visibility_scope && self.authority_mode.as_deref() == Some("source-only") {
+            Some(
+                "--visibility-scope requires a complete native snapshot; source-only keyword mode cannot construct a visibility scope",
+            )
         } else if self.authority_max_image_bytes == Some(0)
             || self.authority_max_source_bytes == Some(0)
         {
@@ -1843,6 +1851,17 @@ where
                 input.filter = Some(value.to_string());
                 idx += 2;
             }
+            "--visibility-scope" => {
+                if command != CliCommand::Search {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.visibility_scope".into(),
+                        value: flag.into(),
+                        reason: "--visibility-scope is only valid with `search`".into(),
+                    });
+                }
+                input.visibility_scope = true;
+                idx += 1;
+            }
             "--after-id" if command == CliCommand::Export => {
                 let value = expect_value(&tokens, idx, flag)?;
                 if input
@@ -2701,6 +2720,7 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "-q"
                 | "--no-color"
                 | "--filter"
+                | "--visibility-scope"
                 | "--profile"
                 | "--theme"
                 | "--config"
@@ -6477,6 +6497,67 @@ mod tests {
     fn parse_filter_flag() {
         let input = parse_cli_args(["search", "query", "--filter", "type:rs"]).unwrap();
         assert_eq!(input.filter.as_deref(), Some("type:rs"));
+        assert!(!input.visibility_scope);
+    }
+
+    #[test]
+    fn parse_visibility_scope_flag_and_reject_invalid_combinations() {
+        let input = parse_cli_args([
+            "search",
+            "query",
+            "--filter",
+            "path:public",
+            "--visibility-scope",
+        ])
+        .unwrap();
+        assert!(input.visibility_scope);
+        assert_eq!(input.filter.as_deref(), Some("path:public"));
+
+        let flag_first = parse_cli_args([
+            "search",
+            "--visibility-scope",
+            "--filter",
+            "path:public",
+            "query",
+        ])
+        .unwrap();
+        assert!(flag_first.visibility_scope);
+        assert_eq!(flag_first.query.as_deref(), Some("query"));
+        assert_eq!(flag_first.filter.as_deref(), Some("path:public"));
+
+        let authority = parse_cli_args([
+            "search",
+            "query",
+            "--authority-receipt",
+            "/tmp/receipt.json",
+            "--authority-mode",
+            "lexical",
+            "--visibility-scope",
+        ])
+        .unwrap();
+        assert!(authority.visibility_scope);
+
+        let non_search = parse_cli_args(["status", "--visibility-scope"]).expect_err("must fail");
+        assert!(
+            non_search
+                .to_string()
+                .contains("--visibility-scope is only valid with `search`")
+        );
+
+        let err = parse_cli_args([
+            "search",
+            "query",
+            "--authority-receipt",
+            "/tmp/receipt.json",
+            "--authority-mode",
+            "source-only",
+            "--visibility-scope",
+        ])
+        .expect_err("must fail");
+        assert!(
+            err.to_string()
+                .contains("--visibility-scope requires a complete native snapshot")
+        );
     }
 
     #[test]

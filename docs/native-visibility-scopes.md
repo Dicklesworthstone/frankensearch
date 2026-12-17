@@ -13,6 +13,11 @@ The public types are exported from `frankensearch::native_ann::builder`:
 - `NativeVisibilityRevisionProvider`
 - `NativeVisibilityScope`
 - `NativeVisibilitySearch`
+- `NativeVisibilityCursor`
+- `NativeVisibilityPage`
+- `NativeVisibilityPageOptions`
+- `NativeShardedVisibilityScope`
+- `NativeShardedVisibilitySearch`
 
 ## Build the readable corpus
 
@@ -98,6 +103,63 @@ unavailable-revision error. Cancellation from the caller's `Cx` remains a
 cancellation. Synchronous work cannot be preempted; construction and queries
 still need an appropriate execution lane.
 
+## Revocable pagination, explanations, and sharded inventories
+
+`NativeVisibilityScope` also exposes:
+
+- `NativeGenerationSnapshot::visibility_scope_by_doc_id`: filters live document IDs
+  under a checked revision before hydrating any source body.
+- `eligible_count()`: exact number of deduplicated live documents readable in this scope.
+- `explain_lexical_document(cx, query, doc_id)`: explains BM25 term contributions
+  strictly against the scope's private eligible-only lexical publication; hidden
+  and missing document IDs both return `Ok(None)`.
+- `search_lexical_page`, `search_tier_page`, `search_progressive_with_quality_page`,
+  and `search_progressive_with_partial_quality_page`: return a `NativeVisibilityPage`
+  containing `results` (`index == None`), exact eligible `total_count`, `offset`,
+  and an optional opaque `NativeVisibilityCursor`.
+
+`NativeVisibilityCursor` stores no document IDs, scores, or physical row
+coordinates. It cryptographically binds the snapshot generation, authorization
+revision, scope membership, and query specification (lane, query text, producer
+fingerprints, reranker, explanation flag, and candidate multiplier). Any
+revocation, membership change, generation rebuild, or query mismatch fails
+closed without revealing previously visible records.
+
+For partitioned inventories, `NativeBuiltShardedHybridIndex::visibility_scope`
+and `NativeShardedVisibilityScope::from_shard_sets` deduplicate eligible live
+documents into a single private in-memory lexical publication ordered by
+`(fnv1a_hash(doc_id), doc_id)` and switch every vector shard to exact retrieval
+(`NativeShardSet::with_exact_retrieval`) without copying vector slabs. Because
+membership is checked before each dot product and ties break by
+`(score desc, doc_id asc)`, ordered identifiers, exact BM25 and vector scores,
+ties, total counts, and page boundaries remain invariant across shard
+repartitioning and shard reordering. Physical shard ordinals and row indices are
+never exported.
+
+## `fsfs search --visibility-scope`
+
+In `fsfs`, ordinary `--filter` queries keep their existing full-corpus lexical
+statistics for backward compatibility. Passing `--visibility-scope` opts into
+pre-scoring visibility isolation:
+
+- **Authority search (`--authority-receipt ... --visibility-scope`)**: routes
+  through `NativeGenerationSnapshot::visibility_scope_by_doc_id`, isolating
+  lexical BM25 statistics, exact vector candidates, cross-encoder reranking text,
+  retrieval explanations (`doc_freq`, `idf`), and snippet hydration to eligible
+  documents, and reports `"scope": { "pre_scoring_visibility": true, ... }` with
+  `"total_documents"` equal to the eligible count. Programmatic callers can also
+  pass a revocable `NativeVisibilityRevisionProvider` directly to
+  `run_authority_visibility_search_with_writer_and_loader`.
+- **Ordinary CLI and daemon search (`search --visibility-scope`)**: constructs an
+  ephemeral deduplicated eligible-only in-memory lexical index before BM25
+  scoring and explicitly bypasses both the shared on-disk `query_cache/` and the
+  daemon `hot_cache` (neither reading nor writing scoped answers into shared
+  caches).
+
+`--visibility-scope` scopes search statistics and candidate retrieval to the
+supplied filter/membership predicate; it does not replace an application's
+authentication or policy-decision service.
+
 ## Fetch readable source for display or RAG
 
 Search and source retrieval use the same revocable scope. After selecting a hit,
@@ -178,10 +240,12 @@ the host's authorization service. Topology admission is still observable:
 requesting a missing tier or using the wrong complete/partial API fails even
 for an empty scope or zero result limit.
 
-The ordinary `scope` methods and request filters retain their existing frozen
-membership and full-corpus lexical statistics. Applications requiring the
-semantics described here must select `visibility_scope` explicitly. This
-library API does not add authorization middleware to the native CLI or fsfs.
+The ordinary `scope` methods and `fsfs` `--filter` queries without
+`--visibility-scope` retain their existing frozen membership and full-corpus
+lexical statistics. Applications requiring the pre-scoring semantics described
+here must select `visibility_scope` (in Rust) or `fsfs search --visibility-scope`
+explicitly. Neither the library nor `fsfs` adds an external authentication or
+policy-decision service.
 
 ## Exact views preserve persisted generation policy
 

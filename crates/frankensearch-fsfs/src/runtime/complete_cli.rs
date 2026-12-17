@@ -1461,8 +1461,9 @@ impl FsfsRuntime {
         // Inline explanations need live fused-candidate evidence, just as on
         // the complete daemon. Never store presentation-specific explanations
         // in the ordinary answer cache. Expansion has its own retained route.
-        let cache_enabled =
-            std::env::var_os("FSFS_DISABLE_QUERY_CACHE").is_none() && !self.config.search.explain;
+        let cache_enabled = std::env::var_os("FSFS_DISABLE_QUERY_CACHE").is_none()
+            && !self.config.search.explain
+            && !self.cli_input.visibility_scope;
         let fingerprint = resources.generation_fingerprint.clone();
         let mut prepared = self.clone();
         prepared

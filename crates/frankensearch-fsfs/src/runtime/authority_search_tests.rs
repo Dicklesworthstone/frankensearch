@@ -2561,3 +2561,254 @@ fn authority_rerank_uses_its_own_deadline_after_quality_is_delivered() {
         fixture.receipt.open(&cx, IMAGE_BUDGET).unwrap();
     });
 }
+
+#[test]
+fn authority_visibility_scope_matches_independent_eligible_only_generation_and_isolates_bm25_and_explanations() {
+    run_test_with_cx(|cx| async move {
+        let eligible = vec![
+            IndexableDocument::new("public/alpha.rs", "ordinary-anchor retry backoff alpha")
+                .with_title("Public Alpha")
+                .with_metadata("path", "public/alpha.rs"),
+            IndexableDocument::new("public/beta.rs", "fast-anchor retry resilience beta")
+                .with_title("Public Beta")
+                .with_metadata("path", "public/beta.rs"),
+            IndexableDocument::new("public/gamma.rs", "garden flower cultivation")
+                .with_title("Public Gamma")
+                .with_metadata("path", "public/gamma.rs"),
+        ];
+        let mut polluted = eligible.clone();
+        // Hidden duplicates & heavily weighted hidden neighbors that alter
+        // full-corpus BM25 DF/IDF and avgdl if not excluded before scoring.
+        for idx in 0..8 {
+            polluted.push(
+                IndexableDocument::new(
+                    format!("secret/hidden-dup-{idx}.rs"),
+                    format!(
+                        "fast-anchor quality-anchor {}",
+                        "retry backoff resilience ".repeat(10 + idx)
+                    ),
+                )
+                .with_title(format!("Secret Neighbor {idx}"))
+                .with_metadata("path", format!("secret/hidden-dup-{idx}.rs")),
+            );
+        }
+
+        let clean = Fixture::with_documents(&cx, Topology::Full, eligible).await;
+        let dirty = Fixture::with_documents(&cx, Topology::Full, polluted).await;
+
+        // First prove non-vacuity: ordinary `--filter path:public` (without
+        // `--visibility-scope`) keeps full-corpus `total_documents == 11` and
+        // different BM25 scores / doc_freq than the clean eligible-only index.
+        let mut ordinary_rt = dirty.runtime(Some("lexical"), "retry", 10);
+        ordinary_rt.cli_input.filter = Some("path:public".into());
+        ordinary_rt.cli_input.overrides.explain = Some(true);
+        let mut ordinary_out = Vec::new();
+        ordinary_rt
+            .run_authority_search_with_writer_and_loader(&cx, &mut ordinary_out, |_| async {
+                panic!("lexical mode must not load embedders")
+            })
+            .await
+            .unwrap();
+        let ordinary_page = payload(&ordinary_out);
+        assert_eq!(ordinary_page["total_documents"], 11);
+        assert_eq!(ordinary_page["scope"]["eligible_documents"], 3);
+        let ordinary_alpha_score = ordinary_page["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["doc_id"] == "public/alpha.rs")
+            .unwrap()["score"]
+            .as_f64()
+            .unwrap();
+
+        // Now run `--visibility-scope --filter path:public` on the polluted
+        // generation and compare bit-for-bit against the clean eligible-only
+        // generation across lexical, fast, quality, and full modes with explain!
+        for mode in ["lexical", "fast", "quality", "full"] {
+            let query = if mode == "lexical" {
+                "retry"
+            } else {
+                "semantic-query retry"
+            };
+            let mut clean_rt = clean.runtime(Some(mode), query, 10);
+            clean_rt.cli_input.visibility_scope = true;
+            clean_rt.cli_input.overrides.explain = Some(true);
+            let mut clean_out = Vec::new();
+            clean_rt
+                .run_authority_search_with_writer_and_loader(&cx, &mut clean_out, |tier| {
+                    let producer: Arc<dyn Embedder> = match tier {
+                        EmbedderTierTag::Fast => clean.fast.clone(),
+                        EmbedderTierTag::Quality => clean.quality.clone(),
+                    };
+                    ready(Ok(producer))
+                })
+                .await
+                .unwrap();
+            let clean_page = payload(&clean_out);
+
+            let mut dirty_rt = dirty.runtime(Some(mode), query, 10);
+            dirty_rt.cli_input.filter = Some("path:public".into());
+            dirty_rt.cli_input.visibility_scope = true;
+            dirty_rt.cli_input.overrides.explain = Some(true);
+            let mut dirty_out = Vec::new();
+            dirty_rt
+                .run_authority_search_with_writer_and_loader(&cx, &mut dirty_out, |tier| {
+                    let producer: Arc<dyn Embedder> = match tier {
+                        EmbedderTierTag::Fast => dirty.fast.clone(),
+                        EmbedderTierTag::Quality => dirty.quality.clone(),
+                    };
+                    ready(Ok(producer))
+                })
+                .await
+                .unwrap();
+            let dirty_page = payload(&dirty_out);
+
+            assert_eq!(dirty_page["total_documents"], 3);
+            assert_eq!(dirty_page["scope"]["eligible_documents"], 3);
+            assert_eq!(dirty_page["scope"]["pre_scoring_visibility"], true);
+            assert_eq!(dirty_page["returned_hits"], clean_page["returned_hits"]);
+
+            let clean_hits = clean_page["results"].as_array().unwrap();
+            let dirty_hits = dirty_page["results"].as_array().unwrap();
+            assert_eq!(dirty_hits.len(), clean_hits.len());
+            for (d, c) in dirty_hits.iter().zip(clean_hits) {
+                assert_eq!(d["doc_id"], c["doc_id"]);
+                assert_eq!(
+                    (d["score"].as_f64().unwrap() as f32).to_bits(),
+                    (c["score"].as_f64().unwrap() as f32).to_bits(),
+                    "mode {mode}: score bits must match independent eligible-only generation"
+                );
+                assert_eq!(d["lexical_score"], c["lexical_score"]);
+                assert_eq!(d["fast_score"], c["fast_score"]);
+                assert_eq!(d["quality_score"], c["quality_score"]);
+                assert_eq!(d["explanation"], c["explanation"]);
+            }
+
+            if mode == "lexical" {
+                let isolated_alpha_score = dirty_hits
+                    .iter()
+                    .find(|hit| hit["doc_id"] == "public/alpha.rs")
+                    .unwrap()["score"]
+                    .as_f64()
+                    .unwrap();
+                assert_ne!(
+                    (ordinary_alpha_score as f32).to_bits(),
+                    (isolated_alpha_score as f32).to_bits(),
+                    "pre-scoring visibility scope must eliminate hidden-corpus BM25 skew"
+                );
+                let explanation: frankensearch_core::HitExplanation =
+                    serde_json::from_value(dirty_hits[0]["explanation"].clone()).unwrap();
+                let retry_term = explanation
+                    .components
+                    .iter()
+                    .find_map(|component| match &component.source {
+                        frankensearch_core::ExplainedSource::LexicalBm25 { terms } => {
+                            terms.iter().find(|t| t.term == "retry")
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(retry_term.doc_freq, Some(2));
+            }
+        }
+    });
+}
+
+#[test]
+fn authority_visibility_scope_revocation_and_unavailable_policy_provider_fail_closed() {
+    use frankensearch::native_ann::builder::{
+        NativeVisibilityRevision, NativeVisibilityRevisionProvider,
+    };
+
+    const SECRET_PROVIDER_MSG: &str = "secret-authority-policy-backend-token";
+
+    struct SwitchableProvider {
+        state: std::sync::Mutex<Result<NativeVisibilityRevision, &'static str>>,
+    }
+
+    impl NativeVisibilityRevisionProvider for SwitchableProvider {
+        fn current_revision<'a>(&'a self, _: &'a Cx) -> SearchFuture<'a, NativeVisibilityRevision> {
+            let state = *self.state.lock().unwrap();
+            Box::pin(async move {
+                match state {
+                    Ok(rev) => Ok(rev),
+                    Err(secret) => Err(SearchError::InvalidConfig {
+                        field: "policy.provider".to_owned(),
+                        value: secret.to_owned(),
+                        reason: secret.to_owned(),
+                    }),
+                }
+            })
+        }
+    }
+
+    run_test_with_cx(|cx| async move {
+        let fixture = Fixture::new(&cx, Topology::Full).await;
+        let rev_current = NativeVisibilityRevision::new([0x33; 32]);
+        let rev_stale = NativeVisibilityRevision::new([0x44; 32]);
+        let provider = Arc::new(SwitchableProvider {
+            state: std::sync::Mutex::new(Ok(rev_current)),
+        });
+
+        let mut runtime = fixture.runtime(Some("lexical"), "retry", 10);
+        runtime.cli_input.visibility_scope = true;
+        runtime.cli_input.filter = Some("path:ordinary".into());
+
+        // Current revision succeeds.
+        let mut out = Vec::new();
+        runtime
+            .run_authority_visibility_search_with_writer_and_loader(
+                &cx,
+                &mut out,
+                rev_current,
+                provider.clone(),
+                |_| async { panic!("lexical mode must not load embedders") },
+            )
+            .await
+            .unwrap();
+        let ok_page = payload(&out);
+        assert_eq!(ok_page["returned_hits"], 1);
+        assert_eq!(ok_page["results"][0]["doc_id"], "ordinary");
+
+        // Stale revision fails closed without releasing results.
+        *provider.state.lock().unwrap() = Ok(rev_stale);
+        let mut stale_out = Vec::new();
+        let err_stale = runtime
+            .run_authority_visibility_search_with_writer_and_loader(
+                &cx,
+                &mut stale_out,
+                rev_current,
+                provider.clone(),
+                |_| async { panic!("lexical mode must not load embedders") },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_stale,
+            SearchError::InvalidConfig { ref field, ref value, .. }
+                if field == "native_ann.visibility.revision" && value == "stale"
+        ));
+        assert!(stale_out.is_empty());
+
+        // Unavailable policy provider fails closed without leaking secret detail.
+        *provider.state.lock().unwrap() = Err(SECRET_PROVIDER_MSG);
+        let mut unavail_out = Vec::new();
+        let err_unavail = runtime
+            .run_authority_visibility_search_with_writer_and_loader(
+                &cx,
+                &mut unavail_out,
+                rev_current,
+                provider.clone(),
+                |_| async { panic!("lexical mode must not load embedders") },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_unavail,
+            SearchError::InvalidConfig { ref field, ref value, .. }
+                if field == "native_ann.visibility.revision" && value == "unavailable"
+        ));
+        assert!(!err_unavail.to_string().contains(SECRET_PROVIDER_MSG));
+        assert!(unavail_out.is_empty());
+    });
+}

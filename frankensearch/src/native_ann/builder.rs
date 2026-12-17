@@ -85,8 +85,9 @@ pub mod scope;
 pub mod visibility;
 #[cfg(feature = "quill")]
 pub use visibility::{
-    NativeVisibilityRevision, NativeVisibilityRevisionProvider, NativeVisibilityScope,
-    NativeVisibilitySearch,
+    NativeShardedVisibilityScope, NativeShardedVisibilitySearch, NativeVisibilityCursor,
+    NativeVisibilityPage, NativeVisibilityPageOptions, NativeVisibilityRevision,
+    NativeVisibilityRevisionProvider, NativeVisibilityScope, NativeVisibilitySearch,
 };
 
 /// Persisted vector precision; neither option changes the producing model.

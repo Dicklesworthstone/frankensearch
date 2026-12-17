@@ -112,6 +112,10 @@ required-features = ["hash"]
 name = "cross_component"
 required-features = ["hash"]
 
+[[test]]
+name = "visibility_scope_qualification"
+required-features = ["quill"]
+
 [[example]]
 name = "basic_search"
 required-features = ["hash"]

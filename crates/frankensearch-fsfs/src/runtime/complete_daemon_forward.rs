@@ -77,6 +77,7 @@ struct ForwardedSearch {
     search: SearchRequest,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SearchRequest {
@@ -84,6 +85,8 @@ struct SearchRequest {
     limit: usize,
     quality_only: bool,
     filter: Option<String>,
+    #[serde(default)]
+    visibility_scope: bool,
     explain: bool,
     expand: bool,
     store_root: PathBuf,
@@ -133,6 +136,7 @@ impl SearchRequest {
             limit: Some(self.limit),
             mode: Some(mode.label().to_owned()),
             filter: self.filter.clone(),
+            visibility_scope: self.visibility_scope,
             rerank: None,
             rerank_timeout_ms: None,
             quality_weight: None,
@@ -357,6 +361,7 @@ fn make_request(
             limit,
             quality_only: runtime.cli_input.quality_only,
             filter: runtime.cli_input.filter.clone(),
+            visibility_scope: runtime.cli_input.visibility_scope,
             explain: runtime.config.search.explain,
             expand: runtime.cli_input.expand,
             store_root: std::fs::canonicalize(root)?,
@@ -586,6 +591,7 @@ fn query_runtime(
     query_runtime.cli_input.quality_only = request.quality_only;
     query_runtime.cli_input.query = Some(request.query.clone());
     query_runtime.cli_input.filter.clone_from(&request.filter);
+    query_runtime.cli_input.visibility_scope = request.visibility_scope;
     query_runtime.cli_input.daemon = false;
     query_runtime.cli_input.daemon_socket = None;
     query_runtime.cli_input.stream = stream;
@@ -654,7 +660,7 @@ async fn execute(
                 &mut session.reader.resources,
                 cache,
                 SearchServeOptions {
-                    hot_cache_enabled: cache_enabled,
+                    hot_cache_enabled: cache_enabled && !request.search.visibility_scope,
                     persist_explain_session: true,
                 },
                 None,
@@ -2316,6 +2322,7 @@ mod buffered_transport_tests {
                 limit: 3,
                 quality_only: false,
                 filter: Some("ext:rs".to_owned()),
+                visibility_scope: false,
                 explain: false,
                 expand: false,
                 store_root: PathBuf::from("/transport-fixture"),

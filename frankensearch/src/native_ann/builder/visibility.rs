@@ -21,21 +21,28 @@
 //! There is no shared result cache or unguarded source-reader escape hatch.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::sync::Arc;
 
 use asupersync::runtime::blocking_pool::BlockingPoolHandle;
-use frankensearch_core::generation::EmbedderTierTag;
+use frankensearch_core::ParsedQuery;
+use frankensearch_core::generation::{ArtifactGenerationIdentityV1, EmbedderTierTag};
 use frankensearch_core::with_cancellation;
-use frankensearch_quill::{QuillConfig, QuillIndex, QuillSearchSession};
+use frankensearch_quill::{QuillConfig, QuillIndex, QuillScoreExplanation, QuillSearchSession};
+use sha2::{Digest, Sha256};
 
 use crate::native_ann::{
     NativeGenerationSnapshot, NativeProgressiveSearch, NativeSearchPhase, NativeSourceWindow,
     NativeSourceWindowResult, checkpoint, invalid,
 };
 use crate::{
-    Cx, Embedder, IndexableDocument, LexicalRead, LexicalWrite, Reranker, ScoredResult,
-    SearchFuture, SearchResult,
+    Cx, Embedder, IndexableDocument, LexicalRead, LexicalWrite, Reranker, ScoreSource,
+    ScoredResult, SearchFuture, SearchResult,
 };
+
+/// Sharded revocable visibility scopes invariant to shard partitioning and ordering.
+pub mod sharded;
+pub use sharded::{NativeShardedVisibilityScope, NativeShardedVisibilitySearch};
 
 type VisibilityText = dyn Fn(&str) -> Option<String> + Send + Sync;
 
@@ -69,6 +76,97 @@ pub trait NativeVisibilityRevisionProvider: Send + Sync {
     fn current_revision<'a>(&'a self, cx: &'a Cx) -> SearchFuture<'a, NativeVisibilityRevision>;
 }
 
+/// Opaque pagination cursor bound to one generation, visibility scope, rights
+/// revision, and query specification.
+///
+/// The cursor stores no document identifiers, scores, or physical row
+/// coordinates. Any revocation, scope change, generation rebuild, or query
+/// mismatch invalidates the cursor and fails closed without revealing records.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeVisibilityCursor {
+    generation: ArtifactGenerationIdentityV1,
+    revision: NativeVisibilityRevision,
+    scope_binding: [u8; 32],
+    query_binding: [u8; 32],
+    next_offset: usize,
+}
+
+impl NativeVisibilityCursor {
+    /// Zero-based rank offset that this cursor will request on the next page.
+    #[must_use]
+    pub const fn offset(&self) -> usize {
+        self.next_offset
+    }
+}
+
+impl fmt::Debug for NativeVisibilityCursor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NativeVisibilityCursor")
+            .field("offset", &self.next_offset)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One authorized page of ranked results with exact eligible total count and an
+/// optional revocable cursor for the next page.
+#[derive(Debug, Clone)]
+pub struct NativeVisibilityPage {
+    /// Authorized results for this page (`index` is always `None`).
+    pub results: Vec<ScoredResult>,
+    /// Exact total number of matching eligible documents within this scope.
+    pub total_count: u64,
+    /// Zero-based rank offset of the first result in this page.
+    pub offset: usize,
+    /// Opaque revocable cursor for the next page, when additional eligible hits exist.
+    pub next_cursor: Option<NativeVisibilityCursor>,
+}
+
+/// Optional execution settings for paginated hybrid/semantic visibility queries.
+#[derive(Default)]
+pub struct NativeVisibilityPageOptions<'a> {
+    reranker: Option<(&'a dyn Reranker, usize)>,
+    explanations: bool,
+    candidate_multiplier: Option<usize>,
+    pool: Option<BlockingPoolHandle>,
+}
+
+impl<'a> NativeVisibilityPageOptions<'a> {
+    /// Create default pagination options (no reranker, no explanations, no pool).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attach lazy reranking over retained eligible source text.
+    #[must_use]
+    pub fn with_reranker(mut self, reranker: &'a dyn Reranker, top_k: usize) -> Self {
+        self.reranker = Some((reranker, top_k));
+        self
+    }
+
+    /// Include native score explanations computed strictly from eligible candidates.
+    #[must_use]
+    pub const fn with_explanations(mut self, enabled: bool) -> Self {
+        self.explanations = enabled;
+        self
+    }
+
+    /// Configure the retrieval candidate multiplier before query execution.
+    #[must_use]
+    pub const fn with_candidate_multiplier(mut self, multiplier: usize) -> Self {
+        self.candidate_multiplier = Some(multiplier);
+        self
+    }
+
+    /// Execute vector traversal on the caller-owned blocking pool.
+    #[must_use]
+    pub fn with_pool(mut self, pool: BlockingPoolHandle) -> Self {
+        self.pool = Some(pool);
+        self
+    }
+}
+
 /// An immutable eligible corpus with current-rights checks on every query.
 ///
 /// Construction retains an exact view of the admitted generation and a private
@@ -87,6 +185,8 @@ pub struct NativeVisibilityScope {
     documents: Arc<BTreeMap<String, IndexableDocument>>,
     text: Box<VisibilityText>,
     revision: NativeVisibilityRevision,
+    generation: ArtifactGenerationIdentityV1,
+    scope_binding: [u8; 32],
     provider: Arc<dyn NativeVisibilityRevisionProvider>,
 }
 
@@ -133,46 +233,31 @@ impl NativeGenerationSnapshot {
                     ));
                 }
             }
-            let index = QuillIndex::in_memory(QuillConfig {
-                deterministic_ingest: true,
-                max_ingest_shards: 1,
-                ..QuillConfig::default()
-            })?;
-            // Native generations feed Quill in FSVI (hash, ID) order. Quill
-            // uses those ordinals to break ties, including at the k boundary.
-            // Derive that order solely from eligible IDs. The stable sort
-            // preserves the BTreeMap's exact ID order on hash collisions.
-            let mut ordered: Vec<_> = documents.values().collect();
-            ordered.sort_by_cached_key(|doc| frankensearch_core::fnv1a_hash(doc.id.as_bytes()));
-            for document in ordered {
-                checkpoint(cx, "native_ann.visibility.lexical")?;
-                LexicalWrite::index_document(&index, cx, document).await?;
-            }
-            LexicalWrite::commit(&index, cx).await?;
-            let lexical = index.pin_search(cx)?.with_serial_queries();
-            if LexicalRead::doc_count(&lexical)? != documents.len() {
-                return Err(invalid(
-                    "visibility.lexical",
-                    "document-count-mismatch",
-                    "private lexical publication must contain exactly the eligible source",
-                ));
-            }
-            let allowed = Arc::new(documents.keys().cloned().collect());
-            let documents = Arc::new(documents);
-            let rerank_documents = Arc::clone(&documents);
-            let text: Box<VisibilityText> = Box::new(move |id: &str| {
-                rerank_documents
-                    .get(id)
-                    .map(|document| document.content.clone())
-            });
+            let (lexical, allowed, documents, text) = build_private_lexical(cx, documents).await?;
             let snapshot = Arc::new(self.with_exact_retrieval(cx)?);
-            Ok((snapshot, lexical, allowed, documents, text))
+            let generation = snapshot.retained_snapshot().manifest().generation();
+            let scope_binding = compute_scope_binding(
+                "single-generation",
+                &snapshot.authority().canonical_bytes(),
+                generation,
+                revision,
+                allowed.as_ref(),
+            );
+            Ok((
+                snapshot,
+                lexical,
+                allowed,
+                documents,
+                text,
+                generation,
+                scope_binding,
+            ))
         }
         .await;
         // Revalidate even when construction failed: source diagnostics must not
         // take precedence over rights that changed during that construction.
         require_current(cx, revision, provider.as_ref()).await?;
-        let (snapshot, lexical, allowed, documents, text) = prepared?;
+        let (snapshot, lexical, allowed, documents, text, generation, scope_binding) = prepared?;
         Ok(NativeVisibilityScope {
             snapshot,
             lexical,
@@ -180,14 +265,104 @@ impl NativeGenerationSnapshot {
             documents,
             text,
             revision,
+            generation,
+            scope_binding,
             provider,
         })
+    }
+
+    /// Build a revocable eligible-only visibility scope by filtering live
+    /// document IDs with `accept` before hydrating any selected source body.
+    ///
+    /// Checks `revision` via `provider` before inspecting live IDs and again
+    /// before returning the scope, so revoked or unavailable rights never
+    /// enumerate or hydrate retained documents.
+    ///
+    /// # Errors
+    /// Same rights, cancellation, budget, and lexical construction errors as
+    /// [`Self::visibility_scope`].
+    pub async fn visibility_scope_by_doc_id(
+        self: &Arc<Self>,
+        cx: &Cx,
+        mut accept: impl FnMut(&str) -> bool,
+        revision: NativeVisibilityRevision,
+        provider: Arc<dyn NativeVisibilityRevisionProvider>,
+        max_source_bytes: usize,
+    ) -> SearchResult<NativeVisibilityScope> {
+        require_current(cx, revision, provider.as_ref()).await?;
+        let mut allowed = BTreeSet::new();
+        self.scope_readers().visit_live_ids(cx, |id| {
+            if accept(id) {
+                allowed.insert(id.to_owned());
+            }
+            Ok(())
+        })?;
+        self.visibility_scope(cx, &allowed, revision, provider, max_source_bytes)
+            .await
     }
 }
 
 impl NativeVisibilityScope {
+    /// Number of deduplicated live documents readable within this scope.
+    #[must_use]
+    pub fn eligible_count(&self) -> usize {
+        self.allowed.len()
+    }
+
     async fn require_current(&self, cx: &Cx) -> SearchResult<()> {
         require_current(cx, self.revision, self.provider.as_ref()).await
+    }
+
+    fn cursor_offset(
+        &self,
+        cursor: Option<&NativeVisibilityCursor>,
+        query_binding: [u8; 32],
+    ) -> SearchResult<usize> {
+        validate_cursor(
+            cursor,
+            self.generation,
+            self.revision,
+            self.scope_binding,
+            query_binding,
+        )
+    }
+
+    fn make_cursor(&self, query_binding: [u8; 32], next_offset: usize) -> NativeVisibilityCursor {
+        NativeVisibilityCursor {
+            generation: self.generation,
+            revision: self.revision,
+            scope_binding: self.scope_binding,
+            query_binding,
+            next_offset,
+        }
+    }
+
+    /// Explain lexical BM25 scoring strictly within this scope's private
+    /// eligible-only lexical publication.
+    ///
+    /// Excluded, missing, and non-matching document IDs all return `Ok(None)`
+    /// without inspecting the underlying full-corpus lexical index.
+    ///
+    /// # Errors
+    /// Refuses stale or unavailable rights before work and before delivery,
+    /// cancellation, or lexical explanation failures.
+    pub async fn explain_lexical_document(
+        &self,
+        cx: &Cx,
+        text: &str,
+        document_id: &str,
+    ) -> SearchResult<Option<QuillScoreExplanation>> {
+        self.require_current(cx).await?;
+        let outcome = if !self.allowed.contains(document_id) {
+            Ok(None)
+        } else {
+            let rendered = LexicalRead::query_text(&self.lexical, text);
+            self.lexical
+                .explain_document(cx, &rendered, document_id)
+                .map_err(Into::into)
+        };
+        self.require_current(cx).await?;
+        outcome
     }
 
     fn resolve_source_windows<'a>(
@@ -364,6 +539,264 @@ impl NativeVisibilityScope {
         outcome
     }
 
+    /// Search one revocable page of the private eligible-only lexical corpus
+    /// with exact eligible `total_count` and an opaque scope-bound cursor.
+    ///
+    /// # Errors
+    /// Refuses stale or unavailable rights before work and before delivery,
+    /// invalid/mismatched cursors, cancellation, lexical failures, or an
+    /// inconsistent eligible result.
+    pub async fn search_lexical_page(
+        &self,
+        cx: &Cx,
+        text: &str,
+        page_size: usize,
+        cursor: Option<&NativeVisibilityCursor>,
+    ) -> SearchResult<NativeVisibilityPage> {
+        self.require_current(cx).await?;
+        let query_binding = compute_query_binding("lexical", text, &[], None, false, None);
+        let offset = self.cursor_offset(cursor, query_binding)?;
+        let outcome = with_cancellation(cx, "native_ann.visibility.lexical_page", async {
+            let (mut results, total_count) = execute_lexical_page(
+                cx,
+                &self.lexical,
+                self.allowed.as_ref(),
+                text,
+                page_size,
+                offset,
+                || async {
+                    self.snapshot
+                        .scoped_lexical_text(cx, &self.lexical, text, self.allowed.len())
+                        .await
+                },
+            )
+            .await?;
+            self.prepare_results(&mut results)?;
+            let next_offset = offset.saturating_add(results.len());
+            let next_cursor = (page_size > 0
+                && u64::try_from(next_offset).is_ok_and(|next| next < total_count))
+            .then(|| self.make_cursor(query_binding, next_offset));
+            Ok(NativeVisibilityPage {
+                results,
+                total_count,
+                offset,
+                next_cursor,
+            })
+        })
+        .await;
+        self.require_current(cx).await?;
+        outcome
+    }
+
+    /// Execute one revocable page of a fast-only or quality-only hybrid query
+    /// over the private eligible-only corpus, with optional eligible-only reranking.
+    ///
+    /// When `page_size == 0`, validates rights, cursor, and producer identity
+    /// without starting model inference and returns an empty page with no cursor.
+    ///
+    /// # Errors
+    /// Refuses stale or unavailable rights, invalid/mismatched cursors,
+    /// cancellation, absent tiers, producer mismatches, or query failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_tier_page(
+        &self,
+        cx: &Cx,
+        tier: EmbedderTierTag,
+        embedder: &dyn Embedder,
+        text: &str,
+        page_size: usize,
+        cursor: Option<&NativeVisibilityCursor>,
+        options: NativeVisibilityPageOptions<'_>,
+    ) -> SearchResult<NativeVisibilityPage> {
+        self.require_current(cx).await?;
+        let identity = embedder.identity()?;
+        let lane = match tier {
+            EmbedderTierTag::Fast => "tier:fast",
+            EmbedderTierTag::Quality => "tier:quality",
+        };
+        let producer_fp = identity.producer.fingerprint();
+        let query_binding = compute_query_binding(
+            lane,
+            text,
+            &[producer_fp.as_str()],
+            options
+                .reranker
+                .map(|(reranker, top_k)| (reranker.id(), top_k)),
+            options.explanations,
+            options.candidate_multiplier,
+        );
+        let offset = self.cursor_offset(cursor, query_binding)?;
+        let limit = if page_size == 0 {
+            0
+        } else {
+            self.allowed.len()
+        };
+        let stream = self
+            .search_tier_progressive(cx, tier, embedder, text, limit, options.pool)
+            .await?;
+        self.finish_progressive_page(
+            cx,
+            stream,
+            page_size,
+            offset,
+            query_binding,
+            options.reranker,
+            options.explanations,
+            options.candidate_multiplier,
+        )
+        .await
+    }
+
+    /// Execute one revocable page of full progressive fast+quality retrieval
+    /// over the private eligible-only corpus, with optional eligible-only reranking.
+    ///
+    /// # Errors
+    /// Refuses stale or unavailable rights, invalid/mismatched cursors,
+    /// cancellation, topology/producer mismatches, or query failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_progressive_with_quality_page(
+        &self,
+        cx: &Cx,
+        fast: &dyn Embedder,
+        quality: &dyn Embedder,
+        text: &str,
+        page_size: usize,
+        cursor: Option<&NativeVisibilityCursor>,
+        options: NativeVisibilityPageOptions<'_>,
+    ) -> SearchResult<NativeVisibilityPage> {
+        self.require_current(cx).await?;
+        let fast_id = fast.identity()?;
+        let quality_id = quality.identity()?;
+        let fast_fp = fast_id.producer.fingerprint();
+        let quality_fp = quality_id.producer.fingerprint();
+        let query_binding = compute_query_binding(
+            "progressive:full",
+            text,
+            &[fast_fp.as_str(), quality_fp.as_str()],
+            options
+                .reranker
+                .map(|(reranker, top_k)| (reranker.id(), top_k)),
+            options.explanations,
+            options.candidate_multiplier,
+        );
+        let offset = self.cursor_offset(cursor, query_binding)?;
+        let limit = if page_size == 0 {
+            0
+        } else {
+            self.allowed.len()
+        };
+        let stream = self
+            .search_progressive_with_quality(cx, fast, quality, text, limit, options.pool)
+            .await?;
+        self.finish_progressive_page(
+            cx,
+            stream,
+            page_size,
+            offset,
+            query_binding,
+            options.reranker,
+            options.explanations,
+            options.candidate_multiplier,
+        )
+        .await
+    }
+
+    /// Execute one revocable page of partial-quality progressive retrieval
+    /// over the private eligible-only corpus, with optional eligible-only reranking.
+    ///
+    /// # Errors
+    /// Refuses stale or unavailable rights, invalid/mismatched cursors,
+    /// cancellation, topology/producer mismatches, or query failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_progressive_with_partial_quality_page(
+        &self,
+        cx: &Cx,
+        fast: &dyn Embedder,
+        quality: &dyn Embedder,
+        text: &str,
+        page_size: usize,
+        cursor: Option<&NativeVisibilityCursor>,
+        options: NativeVisibilityPageOptions<'_>,
+    ) -> SearchResult<NativeVisibilityPage> {
+        self.require_current(cx).await?;
+        let fast_id = fast.identity()?;
+        let quality_id = quality.identity()?;
+        let fast_fp = fast_id.producer.fingerprint();
+        let quality_fp = quality_id.producer.fingerprint();
+        let query_binding = compute_query_binding(
+            "progressive:partial",
+            text,
+            &[fast_fp.as_str(), quality_fp.as_str()],
+            options
+                .reranker
+                .map(|(reranker, top_k)| (reranker.id(), top_k)),
+            options.explanations,
+            options.candidate_multiplier,
+        );
+        let offset = self.cursor_offset(cursor, query_binding)?;
+        let limit = if page_size == 0 {
+            0
+        } else {
+            self.allowed.len()
+        };
+        let stream = self
+            .search_progressive_with_partial_quality(cx, fast, quality, text, limit, options.pool)
+            .await?;
+        self.finish_progressive_page(
+            cx,
+            stream,
+            page_size,
+            offset,
+            query_binding,
+            options.reranker,
+            options.explanations,
+            options.candidate_multiplier,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_progressive_page<'a>(
+        &self,
+        cx: &Cx,
+        mut stream: NativeVisibilitySearch<'a>,
+        page_size: usize,
+        offset: usize,
+        query_binding: [u8; 32],
+        reranker: Option<(&'a dyn Reranker, usize)>,
+        explanations: bool,
+        candidate_multiplier: Option<usize>,
+    ) -> SearchResult<NativeVisibilityPage> {
+        if explanations {
+            stream = stream.with_explanations(true)?;
+        }
+        if let Some(multiplier) = candidate_multiplier {
+            stream = stream.with_candidate_multiplier(multiplier)?;
+        }
+        if let Some((reranker, top_k)) = reranker {
+            stream = stream.with_reranker(reranker, top_k)?;
+        }
+        let all = stream.collect().await?;
+        self.require_current(cx).await?;
+        let total_count = u64::try_from(all.len()).unwrap_or(u64::MAX);
+        let mut results: Vec<ScoredResult> = if page_size == 0 || offset >= all.len() {
+            Vec::new()
+        } else {
+            all.into_iter().skip(offset).take(page_size).collect()
+        };
+        self.prepare_results(&mut results)?;
+        let next_offset = offset.saturating_add(results.len());
+        let next_cursor = (page_size > 0
+            && u64::try_from(next_offset).is_ok_and(|next| next < total_count))
+        .then(|| self.make_cursor(query_binding, next_offset));
+        Ok(NativeVisibilityPage {
+            results,
+            total_count,
+            offset,
+            next_cursor,
+        })
+    }
+
     /// Prepare an explicitly selected fast-only or quality-only hybrid query.
     ///
     /// Both candidate retrieval and BM25 statistics are restricted to eligible
@@ -529,6 +962,19 @@ impl<'a> NativeVisibilitySearch<'a> {
         Ok(self)
     }
 
+    /// Configure RRF and quality blend weights before executing the query.
+    ///
+    /// # Errors
+    /// Refuses invalid fusion settings or changes after query execution has started.
+    pub fn with_fusion(
+        mut self,
+        rrf: frankensearch_fusion::RrfConfig,
+        quality_weight: f32,
+    ) -> SearchResult<Self> {
+        self.inner = self.inner.with_fusion(rrf, quality_weight)?;
+        Ok(self)
+    }
+
     /// Set the candidate budget multiplier before executing the query.
     ///
     /// # Errors
@@ -604,6 +1050,228 @@ impl<'a> NativeVisibilitySearch<'a> {
         }
         Ok(results)
     }
+}
+
+#[allow(clippy::type_complexity)]
+async fn build_private_lexical(
+    cx: &Cx,
+    documents: BTreeMap<String, IndexableDocument>,
+) -> SearchResult<(
+    QuillSearchSession,
+    Arc<BTreeSet<String>>,
+    Arc<BTreeMap<String, IndexableDocument>>,
+    Box<VisibilityText>,
+)> {
+    let index = QuillIndex::in_memory(QuillConfig {
+        deterministic_ingest: true,
+        max_ingest_shards: 1,
+        ..QuillConfig::default()
+    })?;
+    // Native generations feed Quill in FSVI (hash, ID) order. Quill
+    // uses those ordinals to break ties, including at the k boundary.
+    // Derive that order solely from eligible IDs. The stable sort
+    // preserves the BTreeMap's exact ID order on hash collisions.
+    let mut ordered: Vec<_> = documents.values().collect();
+    ordered.sort_by_cached_key(|doc| frankensearch_core::fnv1a_hash(doc.id.as_bytes()));
+    for document in ordered {
+        checkpoint(cx, "native_ann.visibility.lexical")?;
+        LexicalWrite::index_document(&index, cx, document).await?;
+    }
+    LexicalWrite::commit(&index, cx).await?;
+    let lexical = index.pin_search(cx)?.with_serial_queries();
+    if LexicalRead::doc_count(&lexical)? != documents.len() {
+        return Err(invalid(
+            "visibility.lexical",
+            "document-count-mismatch",
+            "private lexical publication must contain exactly the eligible source",
+        ));
+    }
+    let allowed = Arc::new(documents.keys().cloned().collect());
+    let documents = Arc::new(documents);
+    let rerank_documents = Arc::clone(&documents);
+    let text: Box<VisibilityText> = Box::new(move |id: &str| {
+        rerank_documents
+            .get(id)
+            .map(|document| document.content.clone())
+    });
+    Ok((lexical, allowed, documents, text))
+}
+
+fn compute_scope_binding(
+    kind: &str,
+    identity_bytes: &[u8],
+    generation: ArtifactGenerationIdentityV1,
+    revision: NativeVisibilityRevision,
+    allowed: &BTreeSet<String>,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"frankensearch.visibility.scope.v1\0");
+    hasher.update(kind.as_bytes());
+    hasher.update([0]);
+    hasher.update((identity_bytes.len() as u64).to_le_bytes());
+    hasher.update(identity_bytes);
+    hasher.update(generation.sequence.to_le_bytes());
+    hasher.update(generation.nonce);
+    hasher.update(revision.0);
+    hasher.update((allowed.len() as u64).to_le_bytes());
+    for id in allowed {
+        hasher.update((id.len() as u64).to_le_bytes());
+        hasher.update(id.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+fn compute_query_binding(
+    lane: &str,
+    text: &str,
+    producer_fingerprints: &[&str],
+    reranker: Option<(&str, usize)>,
+    explanations: bool,
+    candidate_multiplier: Option<usize>,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"frankensearch.visibility.query.v1\0");
+    hasher.update((lane.len() as u64).to_le_bytes());
+    hasher.update(lane.as_bytes());
+    hasher.update((text.len() as u64).to_le_bytes());
+    hasher.update(text.as_bytes());
+    hasher.update((producer_fingerprints.len() as u64).to_le_bytes());
+    for fingerprint in producer_fingerprints {
+        hasher.update((fingerprint.len() as u64).to_le_bytes());
+        hasher.update(fingerprint.as_bytes());
+    }
+    match reranker {
+        Some((id, top_k)) => {
+            hasher.update([1]);
+            hasher.update((id.len() as u64).to_le_bytes());
+            hasher.update(id.as_bytes());
+            hasher.update((top_k as u64).to_le_bytes());
+        }
+        None => hasher.update([0]),
+    }
+    hasher.update([u8::from(explanations)]);
+    match candidate_multiplier {
+        Some(multiplier) => {
+            hasher.update([1]);
+            hasher.update((multiplier as u64).to_le_bytes());
+        }
+        None => hasher.update([0]),
+    }
+    hasher.finalize().into()
+}
+
+fn validate_cursor(
+    cursor: Option<&NativeVisibilityCursor>,
+    generation: ArtifactGenerationIdentityV1,
+    revision: NativeVisibilityRevision,
+    scope_binding: [u8; 32],
+    query_binding: [u8; 32],
+) -> SearchResult<usize> {
+    let Some(cursor) = cursor else {
+        return Ok(0);
+    };
+    if cursor.generation != generation {
+        return Err(invalid(
+            "visibility.cursor",
+            "generation-mismatch",
+            "pagination cursor belongs to a different snapshot generation",
+        ));
+    }
+    if cursor.revision != revision || cursor.scope_binding != scope_binding {
+        return Err(invalid(
+            "visibility.cursor",
+            "scope-mismatch",
+            "pagination cursor belongs to a different or revoked visibility scope",
+        ));
+    }
+    if cursor.query_binding != query_binding {
+        return Err(invalid(
+            "visibility.cursor",
+            "query-mismatch",
+            "pagination cursor does not match the requested query or retrieval mode",
+        ));
+    }
+    Ok(cursor.next_offset)
+}
+
+async fn execute_lexical_page<F, Fut>(
+    cx: &Cx,
+    lexical: &QuillSearchSession,
+    allowed: &BTreeSet<String>,
+    text: &str,
+    page_size: usize,
+    offset: usize,
+    negated_all: F,
+) -> SearchResult<(Vec<ScoredResult>, u64)>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = SearchResult<Vec<ScoredResult>>>,
+{
+    checkpoint(cx, "native_ann.visibility.lexical_page")?;
+    if ParsedQuery::parse(text).has_negations() {
+        let all = negated_all().await?;
+        let total_count = u64::try_from(all.len()).unwrap_or(u64::MAX);
+        let page = if page_size == 0 || offset >= all.len() {
+            Vec::new()
+        } else {
+            all.into_iter().skip(offset).take(page_size).collect()
+        };
+        return Ok((page, total_count));
+    }
+    let rendered = LexicalRead::query_text(lexical, text);
+    let bounded_limit = page_size.min(allowed.len());
+    let bounded_offset = offset.min(allowed.len());
+    let search = lexical.search_paginated(cx, &rendered, bounded_limit, bounded_offset, true)?;
+    let total_count = search.total_count.ok_or_else(|| {
+        invalid(
+            "visibility.lexical_page",
+            "missing-exact-count",
+            "exact lexical match count is required for visibility pagination",
+        )
+    })?;
+    if page_size == 0 || offset >= allowed.len() || search.hits.is_empty() {
+        return Ok((Vec::new(), total_count));
+    }
+    let mut seen = BTreeSet::new();
+    let mut doc_ids = Vec::with_capacity(search.hits.len());
+    for hit in search.hits.iter() {
+        checkpoint(cx, "native_ann.visibility.lexical_page_hit")?;
+        if !hit.score.is_finite()
+            || !allowed.contains(hit.document_id.as_str())
+            || !seen.insert(hit.document_id.as_str())
+        {
+            return Err(invalid(
+                "visibility.lexical_page",
+                "invalid-hit",
+                "private lexical page returned an invalid or ineligible hit",
+            ));
+        }
+        doc_ids.push(hit.document_id.as_str());
+    }
+    let metadata = lexical.metadata_for_documents(cx, &doc_ids)?;
+    if metadata.len() != search.hits.len() {
+        return Err(invalid(
+            "visibility.lexical_page",
+            "metadata-cardinality",
+            "private lexical metadata hydration changed page length",
+        ));
+    }
+    let mut results = Vec::with_capacity(search.hits.len());
+    for (hit, meta) in search.hits.iter().zip(metadata) {
+        results.push(ScoredResult {
+            doc_id: hit.document_id.clone().into(),
+            score: hit.score,
+            source: ScoreSource::Lexical,
+            index: None,
+            fast_score: None,
+            quality_score: None,
+            lexical_score: Some(hit.score),
+            rerank_score: None,
+            explanation: None,
+            metadata: meta,
+        });
+    }
+    Ok((results, total_count))
 }
 
 async fn require_current(

@@ -276,7 +276,7 @@ async fn serve_cached_search(
                 &mut session.reader.resources,
                 cache,
                 SearchServeOptions {
-                    hot_cache_enabled: cache_enabled,
+                    hot_cache_enabled: cache_enabled && !request.search.visibility_scope,
                     persist_explain_session: true,
                 },
                 Some(&mut sink),

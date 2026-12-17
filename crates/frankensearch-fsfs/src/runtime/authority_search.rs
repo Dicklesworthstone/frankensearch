@@ -50,6 +50,8 @@ const SNIPPET_CHARS: usize = 480;
 
 #[path = "authority_keyword_search.rs"]
 mod keywords;
+#[path = "authority_visibility_search.rs"]
+mod visibility;
 use keywords::AuthorityRead;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -527,6 +529,11 @@ impl FsfsRuntime {
         Fut: Future<Output = SearchResult<Arc<dyn Embedder>>>,
     {
         retained_search_checkpoint(cx)?;
+        if self.cli_input.visibility_scope {
+            return self
+                .execute_authority_visibility_query(cx, None, load, publish)
+                .await;
+        }
         self.cli_input.validate_authority_selection()?;
         let path = self
             .cli_input
