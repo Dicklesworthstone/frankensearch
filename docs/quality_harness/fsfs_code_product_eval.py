@@ -16,7 +16,8 @@ only; serving, metrics and the paired bootstrap come from fsfs_beir_product_eval
   fsfs_code_product_eval.py build --out QUERIES    # regenerate the set from history
 
 `materialize` writes the Rust files tracked under crates/ and frankensearch/ at REV
-to a new directory. Use a fresh destination for `build` too.
+to a new directory. `build` reads the committed Beads titles, status and Git history
+at the same revision. Use a fresh destination for `build` too.
 `ablate` compares lexical_only, the full-mode Initial payload and Refined (limit 100).
 `rerank` compares Refined with the applied cross-encoder at limit 10.
 `compare` pairs every arm with the first; each arm names its binary, so the same call serves
@@ -47,28 +48,39 @@ def git(*args):
     return subprocess.run(["git", "-C", ROOT, *args], check=True, capture_output=True, text=True).stdout
 
 
+def source_revision(args):
+    # Reject an occupied destination even in an exported tree without .git.
+    # Exclusive creation below remains essential if it appears after this check.
+    if os.path.lexists(args.out):
+        raise FileExistsError
+    # HEAD may move between listing the tree and reading hundreds of blobs.
+    return git("rev-parse", "--verify", "--end-of-options", f"{args.rev}^{{commit}}").strip()
+
+
 def rust_files(rev):
-    listed = git("ls-tree", "-r", "--name-only", rev, "--", "crates", "frankensearch").split("\n")
+    listed = git("ls-tree", "-rz", "--name-only", rev, "--", "crates", "frankensearch").split("\0")
     return [path for path in listed if path.endswith(".rs")]
 
 
 def materialize(args):
-    files = rust_files(args.rev)
+    rev = source_revision(args)
+    files = rust_files(rev)
     os.makedirs(args.out, exist_ok=False)
     for path in files:
         target = os.path.join(args.out, path)
         os.makedirs(os.path.dirname(target), exist_ok=True)
-        blob = subprocess.run(["git", "-C", ROOT, "show", f"{args.rev}:{path}"],
+        blob = subprocess.run(["git", "-C", ROOT, "cat-file", "blob", f"{rev}:{path}"],
                               check=True, capture_output=True).stdout
         with open(target, "xb") as handle:
             handle.write(blob)
-    print(f"{len(files)} files at {git('rev-parse', '--short', args.rev).strip()} -> {args.out}")
+    print(f"{len(files)} files at {rev} -> {args.out}")
 
 
 def build(args):
-    corpus = set(rust_files(args.rev))
+    rev = source_revision(args)
+    corpus = set(rust_files(rev))
     touched = {}
-    log = git("log", "--format=%x01%H%x00%s%n%b%x00", "--name-only", args.rev)
+    log = git("log", "--format=%x01%H%x00%s%n%b%x00", "--name-only", rev)
     for record in log.split("\x01")[1:]:
         head, _, rest = record.partition("\x00")
         message, _, files = rest.partition("\x00")
@@ -76,8 +88,9 @@ def build(args):
         for bead in set(BEAD.findall(head + "\n" + message)):
             touched.setdefault(bead, set()).update(changed)
     titles = {}
-    with open(os.path.join(ROOT, ".beads", "issues.jsonl")) as issues:
-        for line in issues:
+    # Later closures and retitled tasks must not leak into a historical query set.
+    for line in git("cat-file", "blob", f"{rev}:.beads/issues.jsonl").split("\n"):
+        if line:
             bead = json.loads(line)
             if bead.get("status") == "closed":
                 titles[bead["id"]] = bead["title"]
@@ -162,6 +175,8 @@ def main():
             return {"materialize": materialize, "build": build}[args.command](args)
         except FileExistsError:
             parser.error("output already exists, choose a fresh destination")
+        except subprocess.CalledProcessError:
+            parser.error("cannot read the requested Git revision or its required files")
 
     product.run(args, lambda: load(args.queries), str, lambda qrels: code_sources(args.tree, qrels))
 

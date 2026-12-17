@@ -189,6 +189,23 @@ provides no estimate of completed reranking quality.
 
 ## Code search on fsfs 1.13.1
 
+The frozen judgments and the tree searched here have different revisions.
+In a full checkout, run these commands from `docs/quality_harness` with
+a fresh output path to reproduce the 253 queries byte for byte.
+
+```bash
+python3 -B fsfs_code_product_eval.py build --rev 6e9ca0d1 --out rebuilt.jsonl
+cmp code_queries.jsonl rebuilt.jsonl
+```
+
+That commit has 579 candidate Rust files. The query file has SHA-256
+`325571680b84d717a2d397474ae0c8f6ea9ee561200f0cf9e8c781e25c680cb3`.
+This match establishes a reproducible input. The original index selection
+and phase coverage remain unknown. Building judgments at `be75d713`
+instead gives 261 queries, consistent with the record in `6060b0f8`.
+The builder reads closed issues from the selected commit. A later
+checkout can include newly closed issues for the same historical files.
+
 On 2026-12-17 UTC we ran the default Linux x86-64 release at `8bb81d0c`
 offline with potion-multilingual-128M and all-MiniLM-L6-v2. Use
 `fsfs_code_product_eval.py materialize --rev be75d713 --out TREE`, then

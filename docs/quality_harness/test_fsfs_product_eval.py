@@ -252,12 +252,13 @@ class Protocol(unittest.TestCase):
             affected_queries=2, unreachable_queries=1,
             affected_query_ids=[product.fingerprint(q) for q in ("b", "c")]))
 
-    def test_code_materialization_requires_a_new_root(self):
+    def test_code_commands_refuse_existing_outputs_before_resolving_the_revision(self):
         existing = Path(tempfile.mkdtemp(prefix="existing-code-"))
         marker = existing / "source.rs"
         marker.write_text("keep this text")
-        with self.assertRaises(FileExistsError):
-            code_product.materialize(SimpleNamespace(rev="HEAD", out=existing))
+        for command, output in ((code_product.materialize, existing), (code_product.build, marker)):
+            with self.subTest(command=command.__name__), self.assertRaises(FileExistsError):
+                command(SimpleNamespace(rev="invalid..revision", out=output))
         self.assertEqual(list(existing.iterdir()), [marker])
         self.assertEqual(marker.read_text(), "keep this text")
 
