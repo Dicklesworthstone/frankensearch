@@ -894,6 +894,8 @@ fn compact_envelope_success_has_expected_shape() {
             hits: vec![],
             ms: Some(42),
             phase: Some("fast".to_string()),
+            rerank: None,
+            quality_timeout: None,
             zero_signal: std::collections::BTreeMap::new(),
             recovery_plans: std::collections::BTreeMap::new(),
         }),

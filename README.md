@@ -605,6 +605,14 @@ runs. If it times out, the fused order from that wider pool can differ
 from a search with reranking disabled. Check the returned rerank status
 before attributing an order change to the cross-encoder.
 
+In a source build, the results table names the model and the number of
+candidates it scored. This can exceed the page size. On a scored hit,
+`rerank` is the model score, `fused` is the earlier retrieval score and
+`[was #5]` means the hit was fifth before reranking. Unscored hits keep
+their fused score. In full JSON, match `data.rerank.scores` to the
+returned hits by rank and path. The hits' own `score` fields keep their
+original meaning.
+
 If a search reports `query.stage.rerank.timeout`, the source checkout lets
 you retry with a longer deadline for that invocation.
 
@@ -2420,10 +2428,17 @@ Search still works using fast-tier and lexical paths; you get `RefinementFailed`
 
 ### Which output format should agents use?
 Use `jsonl` for streaming automation and `toon` if your downstream stack expects TOON semantics.
-Add `--compact` to `fsfs search` for the token-lean shape: each hit is `id` (the `R0`-style id
-`fsfs explain` takes), `doc`, `s` (score), `r` (0-based rank), `snip` and `line`, without the fusion
-and freshness diagnostics. A 10-hit result shrinks from about 8 KB to 3 KB of JSON; with
-`--format toon` the hits become one tabular row each.
+Add `--compact` to `fsfs search` for a smaller response. Hits include `id`
+(the `R0`-style ID that `fsfs explain` takes), `doc`, `s` (retrieval score)
+and `r` (zero-based rank). A snippet and line number appear when available
+as `snip` and `line`.
+
+In a source build, compact responses also preserve `data.quality_timeout`
+when refinement times out. For a requested rerank, check
+`data.rerank.status` and `data.rerank.reason_code`. Only scored hits get
+a separate `rerank_score`. Compact output omits the rest of the candidate
+list and raw logits. Use full JSON for these details or to inspect the
+stage outcome on 1.13.1.
 
 ### Is this tied to Tokio?
 No. Async/concurrency is built around `asupersync` and `Cx`.

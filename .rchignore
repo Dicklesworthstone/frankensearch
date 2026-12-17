@@ -1,0 +1,3 @@
+# Local worktrees can link outside the checkout. Cargo resolves sibling
+# dependencies separately, including the fast_cmaes workspace dependency.
+/.claude/worktrees/

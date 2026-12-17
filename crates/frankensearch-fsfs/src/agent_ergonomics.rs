@@ -18,7 +18,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::output_schema::{OutputEnvelope, OutputWarning, SearchPayload, SemanticZeroSignals};
+use crate::output_schema::{
+    OutputEnvelope, OutputWarning, QualityTimeoutPayload, RerankStageStatus, SearchPayload,
+    SemanticZeroSignals,
+};
 
 // ─── Compact Mode ───────────────────────────────────────────────────────────
 
@@ -67,8 +70,11 @@ pub struct CompactHit {
     pub id: String,
     /// Document identifier.
     pub doc: String,
-    /// Combined score.
+    /// Combined retrieval score before any cross-encoder reordering.
     pub s: f64,
+    /// Cross-encoder score for this hit, absent for an unscored tail.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub rerank_score: Option<f32>,
     /// Rank position (0-based).
     pub r: usize,
     /// Optional snippet (omitted if absent).
@@ -77,6 +83,18 @@ pub struct CompactHit {
     /// 1-based line of the snippet's first query word (omitted if unknown).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub line: Option<u32>,
+}
+
+/// Outcome for the requested stage, without the full candidate list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactRerank {
+    pub status: RerankStageStatus,
+    pub reason_code: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub model: Option<String>,
+    /// Includes candidates outside the displayed page.
+    pub reranked_hits: usize,
+    pub elapsed_ms: u64,
 }
 
 /// A compact search response wrapping results with minimal metadata.
@@ -92,6 +110,11 @@ pub struct CompactSearchResponse {
     /// Search phase of these hits: `initial`, `refined` or `refinement_failed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
+    /// A fallback page alone cannot distinguish a failed stage from an unrequested one.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub rerank: Option<CompactRerank>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub quality_timeout: Option<QualityTimeoutPayload>,
     /// Observed stage failures remain actionable in compact and minimal output.
     /// These serialized plans are diagnostic data, never recovery authority.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -424,9 +447,10 @@ pub fn compactify(
         };
     }
 
-    let hits: Vec<CompactHit> = envelope
-        .data
-        .iter()
+    let page = envelope.data.as_ref();
+    let rerank = page.and_then(|payload| payload.rerank.as_ref());
+    let hits: Vec<CompactHit> = page
+        .into_iter()
         .flat_map(|payload| &payload.hits)
         .map(|hit| {
             let rank = hit.rank.saturating_sub(1);
@@ -434,6 +458,9 @@ pub fn compactify(
                 id: result_id(rank),
                 doc: hit.path.clone(),
                 s: hit.score,
+                rerank_score: rerank
+                    .and_then(|stage| stage.score_for_hit(hit))
+                    .map(|row| row.score),
                 r: rank,
                 snip: match compact_level {
                     CompactLevel::Minimal => None,
@@ -455,18 +482,18 @@ pub fn compactify(
             n: hits.len(),
             hits,
             ms,
-            phase: envelope
-                .data
-                .as_ref()
-                .map(|payload| payload.phase.to_string()),
-            recovery_plans: envelope
-                .data
-                .as_ref()
+            phase: page.map(|payload| payload.phase.to_string()),
+            rerank: rerank.map(|stage| CompactRerank {
+                status: stage.status,
+                reason_code: stage.reason_code.clone(),
+                model: stage.model.clone(),
+                reranked_hits: stage.reranked_hits,
+                elapsed_ms: stage.elapsed_ms,
+            }),
+            quality_timeout: page.and_then(|payload| payload.quality_timeout.clone()),
+            recovery_plans: page
                 .map_or_else(BTreeMap::new, |payload| payload.recovery_plans.clone()),
-            zero_signal: envelope
-                .data
-                .as_ref()
-                .map_or_else(BTreeMap::new, |payload| payload.zero_signal.clone()),
+            zero_signal: page.map_or_else(BTreeMap::new, |payload| payload.zero_signal.clone()),
         }),
         err: None,
         w: compact_warnings(&envelope.warnings),
@@ -696,6 +723,96 @@ mod tests {
         assert_eq!(data.hits[0].line, Some(7));
     }
 
+    fn compact_pages(env: &OutputEnvelope<SearchPayload>) -> [CompactSearchResponse; 3] {
+        [
+            crate::OutputFormat::Json,
+            crate::OutputFormat::Jsonl,
+            crate::OutputFormat::Toon,
+        ]
+        .map(|format| {
+            let mut bytes = Vec::new();
+            assert!(
+                crate::adapters::format_emitter::emit_compact_search_envelope(
+                    env, format, &mut bytes,
+                )
+                .unwrap()
+            );
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let decoded: CompactEnvelope = if format == crate::OutputFormat::Toon {
+                let value = toon_format::decode_default::<serde_json::Value>(text).unwrap();
+                serde_json::from_value(value).unwrap()
+            } else {
+                serde_json::from_str(text).unwrap()
+            };
+            decoded.data.unwrap()
+        })
+    }
+
+    #[test]
+    fn compact_search_preserves_rerank_without_exposing_other_candidates() {
+        use crate::output_schema::{RerankHitScore, RerankStagePayload};
+
+        let mut env = search_envelope(
+            &[("shown.rs", 0.125, None, None)],
+            OutputMeta::new("search", "json"),
+        );
+        let mut stage = RerankStagePayload::skipped("query.stage.rerank.applied", 3);
+        stage.status = RerankStageStatus::Applied;
+        stage.model = Some("ms-marco-minilm-l-6-v2".to_owned());
+        stage.elapsed_ms = 37;
+        stage.reranked_hits = 2;
+        stage.scores = vec![
+            RerankHitScore {
+                rank: 1,
+                path: "shown.rs".to_owned(),
+                score: 0.75,
+                original_rank: 2,
+                logit: Some(1.1),
+            },
+            RerankHitScore {
+                rank: 2,
+                path: "outside.rs".to_owned(),
+                score: 0.5,
+                original_rank: 1,
+                logit: None,
+            },
+        ];
+        env.data.as_mut().unwrap().rerank = Some(stage);
+        let minimal = compactify(&env, CompactLevel::Minimal).data.unwrap();
+        for page in compact_pages(&env).into_iter().chain([minimal]) {
+            let json = serde_json::to_string(&page).unwrap();
+            assert!(!json.contains("outside.rs"));
+            assert!(!json.contains("logit"));
+            let stage = page.rerank.unwrap();
+            assert_eq!(stage.status, RerankStageStatus::Applied);
+            assert_eq!(stage.reranked_hits, 2);
+            assert_eq!(stage.elapsed_ms, 37);
+            assert_eq!(stage.model.as_deref(), Some("ms-marco-minilm-l-6-v2"));
+            assert_eq!(page.hits.len(), 1);
+            assert_eq!(page.hits[0].id, "R0");
+            assert_eq!(page.hits[0].s.to_bits(), 0.125_f64.to_bits());
+            assert_eq!(page.hits[0].rerank_score, Some(0.75));
+        }
+
+        for (status, reason) in [
+            (
+                RerankStageStatus::Skipped,
+                "query.stage.rerank.disabled.no_quality",
+            ),
+            (RerankStageStatus::Failed, "query.stage.rerank.timeout"),
+        ] {
+            let mut skipped = RerankStagePayload::skipped(reason, 3);
+            skipped.status = status;
+            env.data.as_mut().unwrap().rerank = Some(skipped);
+            for page in compact_pages(&env) {
+                assert_eq!(page.hits[0].rerank_score, None);
+                let outcome = page.rerank.unwrap();
+                assert_eq!(outcome.reason_code, reason);
+                assert_eq!(outcome.status, status);
+            }
+        }
+    }
+
     #[test]
     fn compact_search_preserves_stage_recovery_in_machine_formats() {
         use frankensearch_core::recovery_plan::{
@@ -755,26 +872,7 @@ mod tests {
         ]);
         payload.zero_signal.clone_from(&zero_signal);
 
-        for format in [
-            crate::OutputFormat::Json,
-            crate::OutputFormat::Jsonl,
-            crate::OutputFormat::Toon,
-        ] {
-            let mut bytes = Vec::new();
-            assert!(
-                crate::adapters::format_emitter::emit_compact_search_envelope(
-                    &env, format, &mut bytes,
-                )
-                .unwrap()
-            );
-            let text = std::str::from_utf8(&bytes).unwrap();
-            let decoded: CompactEnvelope = if format == crate::OutputFormat::Toon {
-                let value = toon_format::decode_default::<serde_json::Value>(text).unwrap();
-                serde_json::from_value(value).unwrap()
-            } else {
-                serde_json::from_str(text).unwrap()
-            };
-            let data = decoded.data.unwrap();
+        for data in compact_pages(&env) {
             assert_eq!(data.phase.as_deref(), Some("refinement_failed"));
             assert_eq!(data.recovery_plans, plans);
             assert_eq!(data.zero_signal, zero_signal);
@@ -786,6 +884,28 @@ mod tests {
         assert_eq!(minimal.zero_signal, zero_signal);
         assert!(minimal.ms.is_none());
         assert!(minimal.hits[0].snip.is_none());
+    }
+
+    #[test]
+    fn compact_search_retains_the_expired_quality_budget() {
+        let mut env = search_envelope(
+            &[("retained.rs", 0.2, None, None)],
+            OutputMeta::new("search", "json"),
+        );
+        let timeout = QualityTimeoutPayload {
+            budget_ms: 500,
+            elapsed_ms: 541,
+            reason_code: "query.quality.timeout".to_owned(),
+        };
+        let payload = env.data.as_mut().unwrap();
+        payload.phase = SearchOutputPhase::RefinementFailed;
+        payload.quality_timeout = Some(timeout.clone());
+        let minimal = compactify(&env, CompactLevel::Minimal).data.unwrap();
+        for data in compact_pages(&env).into_iter().chain([minimal]) {
+            assert_eq!(data.quality_timeout.as_ref(), Some(&timeout));
+            assert!(data.rerank.is_none());
+            assert_eq!(data.hits[0].doc, "retained.rs");
+        }
     }
 
     #[test]
@@ -858,6 +978,7 @@ mod tests {
             id: "R0".into(),
             doc: "doc-a".into(),
             s: 0.95,
+            rerank_score: None,
             r: 0,
             snip: None,
             line: None,
@@ -870,6 +991,7 @@ mod tests {
             id: "R1".into(),
             doc: "doc-b".into(),
             s: 0.87,
+            rerank_score: None,
             r: 1,
             snip: Some("matched text".into()),
             line: Some(3),
@@ -889,12 +1011,15 @@ mod tests {
                     id: "R0".into(),
                     doc: "doc-a".into(),
                     s: 0.95,
+                    rerank_score: None,
                     r: 0,
                     snip: None,
                     line: None,
                 }],
                 ms: Some(15),
                 phase: Some("initial".into()),
+                rerank: None,
+                quality_timeout: None,
                 recovery_plans: BTreeMap::new(),
                 zero_signal: BTreeMap::new(),
             }),
@@ -908,6 +1033,8 @@ mod tests {
         assert!(!json.contains("\"w\""));
         assert!(!json.contains("recovery_plans"));
         assert!(!json.contains("zero_signal"));
+        assert!(!json.contains("rerank"));
+        assert!(!json.contains("quality_timeout"));
         assert!(json.contains("\"ok\":true"));
         assert!(json.contains("\"id\":\"R0\""));
         let legacy: CompactEnvelope = serde_json::from_str(&json).unwrap();

@@ -603,6 +603,21 @@ pub struct RerankStagePayload {
 }
 
 impl RerankStagePayload {
+    /// Look up this page hit in the scored head, which can be shorter or longer
+    /// than the page. Never attribute another path's score to a displayed hit.
+    #[must_use]
+    pub(crate) fn score_for_hit(&self, hit: &SearchHitPayload) -> Option<&RerankHitScore> {
+        if self.status != RerankStageStatus::Applied || hit.rank > self.reranked_hits {
+            return None;
+        }
+        self.scores.get(hit.rank.checked_sub(1)?).filter(|row| {
+            row.rank == hit.rank
+                && row.path == hit.path
+                && (1..=self.candidate_budget).contains(&row.original_rank)
+                && (0.0..=1.0).contains(&row.score)
+        })
+    }
+
     /// A stage that did not run, with the planner or runtime reason.
     #[must_use]
     pub fn skipped(reason_code: impl Into<String>, candidate_budget: usize) -> Self {

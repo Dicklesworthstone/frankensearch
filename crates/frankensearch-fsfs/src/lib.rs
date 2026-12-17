@@ -97,7 +97,7 @@ pub use adapters::tui::{
     TuiPaletteModel,
 };
 pub use agent_ergonomics::{
-    CompactEnvelope, CompactError, CompactHit, CompactLevel, CompactSearchResponse,
+    CompactEnvelope, CompactError, CompactHit, CompactLevel, CompactRerank, CompactSearchResponse,
     QUERY_TEMPLATE_VERSION, QueryTemplate, RESULT_ID_PREFIX, ResultIdEntry, ResultIdRegistry,
     TemplateParam, TemplateStep, builtin_templates, compactify, parse_result_id, result_id,
 };

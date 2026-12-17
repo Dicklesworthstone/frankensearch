@@ -33379,9 +33379,7 @@ fn render_search_dashboard_frame(frame: &mut Frame, state: &SearchDashboardState
         let lexical_rank = hit
             .lexical_rank
             .map_or_else(|| "–".to_owned(), |rank| format_count_usize(rank + 1));
-        let hash_control = state
-            .latest_payload()
-            .is_some_and(|payload| payload.vector_generation_is_hash);
+        let hash_control = latest_payload.is_some_and(|payload| payload.vector_generation_is_hash);
         let source = search_hit_source_label(hit, hash_control);
         let vector_rank_label = if hash_control { "hash#" } else { "semantic#" };
         let vector_rank = search_hit_vector_rank(hit, hash_control)
@@ -33394,10 +33392,14 @@ fn render_search_dashboard_frame(frame: &mut Frame, state: &SearchDashboardState
             ui_fg(no_color, PackedRgba::rgb(224, 238, 255)).bold(),
         ))];
         if state.show_explanations {
+            let scores = crate::adapters::format_emitter::render_hit_scores(
+                hit,
+                latest_payload.and_then(|payload| payload.rerank.as_ref()),
+                false,
+            );
             lines.push(Line::from(Span::styled(
                 format!(
-                    "score={:.3}  source={}  lexical#={}  {vector_rank_label}={}",
-                    hit.score, source, lexical_rank, vector_rank
+                    "{scores}  source={source}  lexical#={lexical_rank}  {vector_rank_label}={vector_rank}"
                 ),
                 ui_fg(no_color, PackedRgba::rgb(173, 194, 229)),
             )));
@@ -33830,6 +33832,7 @@ fn render_search_dashboard_compact(
         )));
     }
     for (idx, hit) in state.latest_hits().iter().take(4).enumerate() {
+        let (score_label, score) = dashboard_hit_score(state.latest_payload(), hit);
         let marker = if idx == state.active_hit_index {
             "▸"
         } else {
@@ -33837,7 +33840,9 @@ fn render_search_dashboard_compact(
         };
         let path = truncate_middle(
             &hit_location(hit),
-            usize::from(area.width).saturating_sub(26).max(18),
+            usize::from(area.width)
+                .saturating_sub(21 + score_label.len())
+                .max(18),
         );
         lines.push(Line::from_spans(vec![
             Span::styled(
@@ -33845,9 +33850,10 @@ fn render_search_dashboard_compact(
                 ui_fg(no_color, PackedRgba::rgb(130, 179, 238)),
             ),
             Span::styled(path, ui_fg(no_color, PackedRgba::rgb(220, 236, 255))),
+            Span::raw("  "),
             Span::styled(
-                format!("  {:.3}", hit.score),
-                dashboard_score_style(hit.score, no_color, idx == state.active_hit_index),
+                score_label,
+                dashboard_score_style(score, no_color, idx == state.active_hit_index),
             ),
         ]));
         if let Some(snippet) = hit.snippet.as_deref() {
@@ -33988,7 +33994,10 @@ fn render_search_results_panel(
         let row_area = ftui_core::geometry::Rect::new(inner.x, y, inner.width, row_height);
         let hit = &hits[hit_idx];
         let is_active = hit_idx == state.active_hit_index;
-        let path_budget = usize::from(inner.width).saturating_sub(32).max(14);
+        let (score_label, score) = dashboard_hit_score(state.latest_payload(), hit);
+        let path_budget = usize::from(inner.width)
+            .saturating_sub(27 + score_label.len())
+            .max(14);
         let snippet_budget = usize::from(inner.width).saturating_sub(8).max(18);
         let path = truncate_middle(&hit_location(hit), path_budget);
         let source_label = search_hit_source_label(
@@ -34042,9 +34051,10 @@ fn render_search_results_panel(
             },
         );
         line_one_spans.extend(path_spans);
+        line_one_spans.push(Span::raw("  "));
         line_one_spans.push(Span::styled(
-            format!("  {:.3}", hit.score),
-            dashboard_score_style(hit.score, no_color, is_active),
+            score_label,
+            dashboard_score_style(score, no_color, is_active),
         ));
         line_one_spans.push(Span::styled(
             format!("  [{source_label}]"),
@@ -34386,6 +34396,24 @@ fn render_phase_chain(stages: &[DashboardSearchStage]) -> String {
         out.push_str(stage.label());
     }
     out
+}
+
+fn dashboard_hit_score(payload: Option<&SearchPayload>, hit: &SearchHitPayload) -> (String, f64) {
+    let Some(stage) = payload
+        .and_then(|page| page.rerank.as_ref())
+        .filter(|stage| stage.status == RerankStageStatus::Applied)
+    else {
+        return (format!("{:.3}", hit.score), hit.score);
+    };
+    let Some(row) = stage.score_for_hit(hit) else {
+        return (format!("fused={:.3}", hit.score), hit.score);
+    };
+    let label = if row.score > 0.0 && row.score < 0.001 {
+        format!("rerank={:.3e}", row.score)
+    } else {
+        format!("rerank={:.3}", row.score)
+    };
+    (label, f64::from(row.score))
 }
 
 fn dashboard_score_style(score: f64, no_color: bool, is_active: bool) -> Style {
@@ -50901,6 +50929,15 @@ mod tests {
                 assert_eq!(stage.reranked_hits, 3);
                 assert_eq!(stage.scores.len(), 3);
                 assert_eq!(stage.scores[0].original_rank, 3);
+                let page = &reranked[1].payload;
+                let (label, score) = super::dashboard_hit_score(Some(page), &page.hits[0]);
+                assert!(label.starts_with("rerank="), "{label}");
+                assert_eq!(score.to_bits(), f64::from(stage.scores[0].score).to_bits());
+                let table =
+                    crate::adapters::format_emitter::render_search_table_for_cli(page, None, true);
+                assert!(table.contains("Reranked 3 candidates"), "{table}");
+                assert_eq!(table.matches("[was #").count(), 1);
+                assert!(table.contains("[was #3]"), "{table}");
                 assert!(stage.scores.iter().all(|score| {
                     matches!(
                         Path::new(&score.path)

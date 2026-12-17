@@ -21,8 +21,8 @@ use serde::Serialize;
 use super::cli::OutputFormat;
 use crate::agent_ergonomics::{CompactLevel, compactify};
 use crate::output_schema::{
-    CompatibilityMode, OutputEnvelope, OutputMeta, RerankStageStatus, SearchHitPayload,
-    SearchPayload, encode_envelope_toon, validate_envelope,
+    CompatibilityMode, OutputEnvelope, OutputMeta, RerankStagePayload, RerankStageStatus,
+    SearchHitPayload, SearchPayload, encode_envelope_toon, validate_envelope,
 };
 use crate::stream_protocol::{
     StreamFrame, TOON_STREAM_RECORD_SEPARATOR_BYTE, encode_stream_frame_toon, validate_stream_frame,
@@ -606,24 +606,8 @@ fn render_search_table_with_options(
             timeout.elapsed_ms, timeout.budget_ms
         );
     }
-    // A requested rerank that did not run must not look like one that did.
-    if let Some(rerank) = payload
-        .rerank
-        .as_ref()
-        .filter(|rerank| rerank.status != RerankStageStatus::Applied)
-    {
-        let hint = if rerank.reason_code == "query.stage.rerank.timeout" {
-            ". Retry with a larger --rerank-timeout-ms value or raise search.rerank_timeout_ms"
-        } else {
-            ""
-        };
-        let _ = writeln!(
-            out,
-            "rerank: {} ({} after {} ms); results keep their fused order{hint}",
-            paint("not applied", "33", color_enabled),
-            terminal_safe(&rerank.reason_code),
-            rerank.elapsed_ms
-        );
+    if let Some(stage) = &payload.rerank {
+        write_rerank_summary(&mut out, stage, color_enabled);
     }
 
     if payload.is_empty() {
@@ -641,17 +625,13 @@ fn render_search_table_with_options(
             .line
             .map(|line| format!(":{}", paint(&line.to_string(), "32", color_enabled)))
             .unwrap_or_default();
-        let score = paint(
-            &format!("{:.3}", hit.score),
-            score_color_code(hit.score),
-            color_enabled,
-        );
+        let scores = render_hit_scores(hit, payload.rerank.as_ref(), color_enabled);
         let source_badge = source_badge(hit, payload.vector_generation_is_hash, color_enabled);
 
         let _ = write!(
             out,
-            "{:>3}. {}{}  score={}  {}",
-            hit.rank, path, line_segment, score, source_badge
+            "{:>3}. {}{}  {}  {}",
+            hit.rank, path, line_segment, scores, source_badge
         );
 
         if let (Some(lexical_rank), Some(vector_rank)) =
@@ -681,6 +661,64 @@ fn render_search_table_with_options(
 
     let _ = writeln!(out, "{} results in {total_ms}ms", payload.returned_hits);
     out
+}
+
+fn write_rerank_summary(out: &mut String, stage: &RerankStagePayload, color_enabled: bool) {
+    if stage.status == RerankStageStatus::Applied {
+        // The scored head can be larger than the page the user requested.
+        let model = terminal_safe(stage.model.as_deref().unwrap_or("cross-encoder"));
+        let noun = if stage.reranked_hits == 1 {
+            "candidate"
+        } else {
+            "candidates"
+        };
+        let _ = writeln!(
+            out,
+            "Reranked {} {noun} with {model} in {} ms",
+            stage.reranked_hits, stage.elapsed_ms
+        );
+        return;
+    }
+    let hint = if stage.reason_code == "query.stage.rerank.timeout" {
+        ". Retry with a larger --rerank-timeout-ms value or raise search.rerank_timeout_ms"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "rerank: {} ({} after {} ms); results keep their fused order{hint}",
+        paint("not applied", "33", color_enabled),
+        terminal_safe(&stage.reason_code),
+        stage.elapsed_ms
+    );
+}
+
+/// Show the score responsible for the current order alongside the earlier fusion score.
+pub(crate) fn render_hit_scores(
+    hit: &SearchHitPayload,
+    rerank: Option<&RerankStagePayload>,
+    color_enabled: bool,
+) -> String {
+    let fused = format!("{:.3}", hit.score);
+    let Some(stage) = rerank.filter(|stage| stage.status == RerankStageStatus::Applied) else {
+        return format!(
+            "score={}",
+            paint(&fused, score_color_code(hit.score), color_enabled)
+        );
+    };
+    let Some(row) = stage.score_for_hit(hit) else {
+        return format!("fused={fused}");
+    };
+    // Keep distinct small sigmoid scores visible even when both round to 0.000.
+    let value = paint(
+        &row.score.to_string(),
+        score_color_code(f64::from(row.score)),
+        color_enabled,
+    );
+    format!(
+        "rerank={value}  fused={fused}  [was #{}]",
+        row.original_rank
+    )
 }
 
 pub(crate) fn should_use_ansi_color() -> bool {
@@ -1528,9 +1566,99 @@ mod tests {
     }
 
     #[test]
-    fn render_search_table_says_when_a_requested_rerank_was_not_applied() {
-        use crate::output_schema::RerankStagePayload;
+    fn render_search_table_shows_what_reordered_the_page() {
+        // A signed fsfs 1.13.1 search for "how to handle a dropped connection".
+        // The third and fourth scores both round to zero at table precision.
+        let stage: RerankStagePayload = serde_json::from_str(
+            r#"{
+                "status":"applied", "reason_code":"query.stage.rerank.applied",
+                "candidate_budget":30, "reranked_hits":5, "elapsed_ms":20,
+                "model":"ms-marco-minilm-l-6-v2",
+                "scores":[
+                    {"rank":1,"path":"retry.txt","score":0.16281475,"original_rank":1},
+                    {"rank":2,"path":"bread.txt","score":0.0000116816445,"original_rank":2},
+                    {"rank":3,"path":"garden.txt","score":0.000011261787,"original_rank":5},
+                    {"rank":4,"path":"piano.txt","score":0.000011248756,"original_rank":4},
+                    {"rank":5,"path":"orbit.txt","score":0.000011223714,"original_rank":3}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let hits = [
+            ("retry.txt", 0.032_787),
+            ("bread.txt", 0.031_754),
+            ("garden.txt", 0.015_385),
+            ("piano.txt", 0.015_873),
+            ("orbit.txt", 0.016_129),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (path, score))| SearchHitPayload {
+            rank: index + 1,
+            path: path.to_owned(),
+            score,
+            line: None,
+            snippet: None,
+            lexical_rank: None,
+            semantic_rank: None,
+            hash_rank: None,
+            in_both_sources: false,
+        })
+        .collect();
+        let mut page = SearchPayload::new(
+            "how to handle a dropped connection",
+            SearchOutputPhase::Refined,
+            5,
+            hits,
+        );
+        page.rerank = Some(stage);
+        let table = render_search_table_with_options(&page, Some(80), false, 120);
+        assert!(table.contains("Reranked 5 candidates with ms-marco-minilm-l-6-v2 in 20 ms"));
+        assert!(
+            table.contains("3. garden.txt  rerank=0.000011261787  fused=0.015  [was #5]"),
+            "{table}"
+        );
+        assert!(
+            table.contains("4. piano.txt  rerank=0.000011248756  fused=0.016  [was #4]"),
+            "{table}"
+        );
+        assert!(!table.contains("not applied"));
+        assert!(!table.contains("--rerank-timeout-ms"));
+    }
 
+    #[test]
+    fn render_search_table_keeps_unscored_hits_and_rejects_mismatched_scores() {
+        let mut page = sample_search_payload();
+        let mut stage = RerankStagePayload::skipped("query.stage.rerank.applied", 3);
+        stage.status = RerankStageStatus::Applied;
+        stage.model = Some("model\x1b[2J\n".to_owned());
+        stage.reranked_hits = 1;
+        stage.scores.push(crate::output_schema::RerankHitScore {
+            rank: 1,
+            path: page.hits[0].path.clone(),
+            score: 0.625,
+            original_rank: 2,
+            logit: None,
+        });
+        page.rerank = Some(stage);
+        let table = render_search_table_with_options(&page, None, false, 120);
+        assert!(table.contains(r"Reranked 1 candidate with model\u{1b}[2J\n"));
+        assert!(!table.contains('\x1b'));
+        assert_eq!(table.matches("rerank=").count(), 1);
+        assert!(table.contains("login.rs:12  fused=0.811"), "{table}");
+        let hit = &page.hits[0];
+        let stage = page.rerank.as_mut().unwrap();
+        stage.scores[0].rank = 2;
+        assert_eq!(render_hit_scores(hit, Some(stage), false), "fused=0.923");
+        stage.scores[0].rank = 1;
+        stage.scores[0].path = "other.rs".to_owned();
+        assert_eq!(render_hit_scores(hit, Some(stage), false), "fused=0.923");
+        stage.status = RerankStageStatus::Failed;
+        assert_eq!(render_hit_scores(hit, Some(stage), false), "score=0.923");
+    }
+
+    #[test]
+    fn render_search_table_says_when_a_requested_rerank_was_not_applied() {
         let hit = SearchHitPayload {
             rank: 1,
             path: "src/lib.rs".to_owned(),
