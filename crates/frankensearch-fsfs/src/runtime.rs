@@ -31350,6 +31350,8 @@ Index Management:
 Global flags: --verbose/-v --quiet/-q --no-color --format --config --offline --online
 Search flags: --limit/-l <n|all> --filter \"lang:rust glob:src/** -path:generated/\" --fast-only --quality-only --ranking-priors --no-ranking-priors --rerank --expand
               --explain/-e --stream --compact --index-dir <dir> --daemon --no-daemon --daemon-socket <path>
+              --rerank-timeout-ms <50..120000> sets the search or serve deadline for reranking only.
+              Use --rerank to enable it. The default deadline is 300 ms.
               --generation ID --manifest-sha256 HASH --index-dir STORE searches an exact retained generation locally.
               Copy both values from one trusted publication receipt. The same selectors support the follow-up explain command.
               --previous --index-dir STORE searches the most recent distinct predecessor; also supported by explain.

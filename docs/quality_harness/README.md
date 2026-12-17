@@ -187,6 +187,27 @@ comparison. Ordinary Refined delivered 0.3403 nDCG@10 and the fallback
 delivered 0.3394. The ordered pages differed for 244 queries. The run
 provides no estimate of completed reranking quality.
 
+We repeated both depth-ten requests with the same binary, models, index
+and query order. We allowed 60 seconds each for refinement and reranking.
+All 323 requests in each arm completed. The ordered pages matched the
+earlier run for all 323 ordinary searches and all 323 comparisons of
+the order before reranking against the timeout fallback.
+
+| Depth-ten results | nDCG@10 | MRR@10 | Recall@10 |
+|---|---:|---:|---:|
+| Ordinary Refined | 0.3403 | 0.5654 | 0.1663 |
+| Same request before reranking | 0.3394 | 0.5537 | 0.1669 |
+| After reranking | 0.3583 | 0.5844 | 0.1690 |
+
+Enabling reranking gained 0.0180 nDCG@10 over ordinary Refined (113 wins,
+127 ties, 83 losses). Reordering the wider pool gained 0.0189 over its own
+starting order (112 wins, 121 ties, 90 losses). The descriptive 95%
+paired query intervals were +0.0053 to +0.0307 and +0.0059 to +0.0321,
+respectively. The same 318-query component limits both comparisons.
+On this shared host the reranked requests took 2.03 seconds at the median
+and 4.76 seconds at p95. The longer deadlines measure completed reranking
+on this workload. The shipping default remains 300 ms for reranking.
+
 ## Code search on fsfs 1.13.1
 
 The frozen judgments and the tree searched here have different revisions.

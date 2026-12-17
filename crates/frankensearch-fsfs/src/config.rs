@@ -34,8 +34,7 @@ pub const UPGRADE_REUSE_PROCESS_SCOPE_WARNING: &str =
 pub const DEFAULT_RERANK_TIMEOUT_MS: u64 = 300;
 /// Hits a search returns without `--limit` / `search.default_limit`.
 pub const DEFAULT_SEARCH_LIMIT: usize = 10;
-const MIN_RERANK_TIMEOUT_MS: u64 = 50;
-const MAX_RERANK_TIMEOUT_MS: u64 = 120_000;
+pub(crate) const RERANK_TIMEOUT_MS_RANGE: std::ops::RangeInclusive<u64> = 50..=120_000;
 
 /// Leading token of `storage.db_path` that stands for the resolved index root.
 ///
@@ -1715,6 +1714,7 @@ pub struct CliOverrides {
     pub allow_background_indexing: Option<bool>,
     pub explain: Option<bool>,
     pub rerank: Option<bool>,
+    pub rerank_timeout_ms: Option<u64>,
     pub profile: Option<PressureProfile>,
     pub degradation_override: Option<DegradationOverrideMode>,
     pub hard_pause_requested: Option<bool>,
@@ -1763,6 +1763,9 @@ impl CliOverrides {
         }
         if let Some(rerank) = self.rerank {
             flags.push(if rerank { "--rerank" } else { "--no-rerank" }.into());
+        }
+        if self.rerank_timeout_ms.is_some() {
+            flags.push("--rerank-timeout-ms".into());
         }
         if self.profile.is_some() {
             flags.push("--profile".into());
@@ -3103,6 +3106,10 @@ fn apply_cli_overrides(
         config.search.rerank = rerank;
         field_sources.insert("search.rerank".into(), "cli");
     }
+    if let Some(timeout) = cli.rerank_timeout_ms {
+        config.search.rerank_timeout_ms = timeout;
+        field_sources.insert("search.rerank_timeout_ms".into(), "cli");
+    }
 
     if let Some(profile) = cli.profile {
         config.pressure.profile = profile;
@@ -3369,11 +3376,11 @@ pub(crate) fn validate_search_policy(search: &SearchConfig) -> SearchResult<()> 
         });
     }
 
-    if !(MIN_RERANK_TIMEOUT_MS..=MAX_RERANK_TIMEOUT_MS).contains(&search.rerank_timeout_ms) {
+    if !RERANK_TIMEOUT_MS_RANGE.contains(&search.rerank_timeout_ms) {
         return Err(SearchError::InvalidConfig {
             field: "search.rerank_timeout_ms".into(),
             value: search.rerank_timeout_ms.to_string(),
-            reason: format!("must be within {MIN_RERANK_TIMEOUT_MS}..={MAX_RERANK_TIMEOUT_MS}"),
+            reason: format!("must be within {RERANK_TIMEOUT_MS_RANGE:?}"),
         });
     }
     Ok(())
@@ -5017,6 +5024,24 @@ mod tests {
             from_env.config.search.rerank_timeout_ms, 4_500,
             "environment outranks the config file"
         );
+        let cli = crate::adapters::cli::parse_cli_args([
+            "search",
+            "retry backoff",
+            "--rerank-timeout-ms",
+            "6000",
+        ])
+        .unwrap();
+        let from_cli = load_from_str(
+            Some("[search]\nrerank_timeout_ms = 20000\n"),
+            None,
+            &env,
+            &cli.overrides,
+            home(),
+        )
+        .unwrap();
+        assert_eq!(from_cli.config.search.rerank_timeout_ms, 6_000);
+        assert_eq!(from_cli.field_source("search.rerank_timeout_ms"), "cli");
+        assert!(!from_cli.config.search.rerank);
         assert_invalid_field(
             "[search]\nrerank_timeout_ms = 49\n",
             "search.rerank_timeout_ms",
@@ -6527,6 +6552,7 @@ mod tests {
             allow_background_indexing: Some(false),
             explain: Some(true),
             rerank: Some(true),
+            rerank_timeout_ms: Some(10_000),
             profile: Some(super::PressureProfile::Strict),
             degradation_override: Some(super::DegradationOverrideMode::ForcePaused),
             hard_pause_requested: Some(true),
@@ -6535,7 +6561,8 @@ mod tests {
             config_path: Some(Path::new("/tmp/config.toml").to_path_buf()),
         };
         let flags = cli.used_flags();
-        assert_eq!(flags.len(), 16);
+        assert_eq!(flags.len(), 17);
+        assert!(flags.contains(&"--rerank-timeout-ms".to_string()));
         assert!(flags.contains(&"--ranking-priors".to_string()));
         assert!(flags.contains(&"--upgrade-reuse".to_string()));
         assert!(flags.contains(&"--rerank".to_string()));

@@ -606,7 +606,7 @@ fn render_search_table_with_options(
         .filter(|rerank| rerank.status != RerankStageStatus::Applied)
     {
         let hint = if rerank.reason_code == "query.stage.rerank.timeout" {
-            "; raise search.rerank_timeout_ms to let it finish"
+            ". Retry with a larger --rerank-timeout-ms value or raise search.rerank_timeout_ms"
         } else {
             ""
         };
@@ -1535,6 +1535,7 @@ mod tests {
             "{output}"
         );
         assert!(output.contains("search.rerank_timeout_ms"), "{output}");
+        assert!(output.contains("--rerank-timeout-ms"), "{output}");
 
         let unavailable = render(Some(RerankStagePayload::skipped(
             "query.stage.rerank.disabled.unavailable",
@@ -1542,6 +1543,10 @@ mod tests {
         )));
         assert!(unavailable.contains("rerank: not applied"), "{unavailable}");
         assert!(!unavailable.contains("rerank_timeout_ms"), "{unavailable}");
+        assert!(
+            !unavailable.contains("--rerank-timeout-ms"),
+            "{unavailable}"
+        );
 
         let mut applied = RerankStagePayload::skipped("query.stage.rerank.applied", 15);
         applied.status = RerankStageStatus::Applied;

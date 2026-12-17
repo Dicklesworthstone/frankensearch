@@ -458,6 +458,7 @@ impl CliInput {
             || (self.command != CliCommand::Export && self.overrides.limit.is_some())
             || self.overrides.explain.is_some()
             || self.overrides.rerank.is_some()
+            || self.overrides.rerank_timeout_ms.is_some()
             || self.overrides.ranking_priors.is_some()
             || (self.overrides.fast_only.is_some()
                 && !((retained_build || repair_quality_completion || self.authority_check_models)
@@ -1405,6 +1406,38 @@ where
             "--no-rerank" => {
                 input.overrides.rerank = Some(false);
                 idx += 1;
+            }
+            "--rerank-timeout-ms" => {
+                use crate::config::RERANK_TIMEOUT_MS_RANGE;
+
+                if !matches!(command, CliCommand::Search | CliCommand::Serve) {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.flag".into(),
+                        value: flag.into(),
+                        reason: "--rerank-timeout-ms is only valid for search or serve".into(),
+                    });
+                }
+                if input.overrides.rerank_timeout_ms.is_some() {
+                    return Err(SearchError::InvalidConfig {
+                        field: "cli.flag".into(),
+                        value: flag.into(),
+                        reason: "specify --rerank-timeout-ms only once".into(),
+                    });
+                }
+                let value = expect_value(&tokens, idx, flag)?;
+                let timeout = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|ms| RERANK_TIMEOUT_MS_RANGE.contains(ms))
+                    .ok_or_else(|| SearchError::InvalidConfig {
+                        field: "cli.search.rerank_timeout_ms".into(),
+                        value: value.into(),
+                        reason: format!(
+                            "--rerank-timeout-ms expects a whole number of milliseconds within {RERANK_TIMEOUT_MS_RANGE:?}"
+                        ),
+                    })?;
+                input.overrides.rerank_timeout_ms = Some(timeout);
+                idx += 2;
             }
             "--offline" => {
                 input.overrides.offline = Some(true);
@@ -2609,6 +2642,7 @@ fn is_known_cli_flag(token: &str) -> bool {
                 | "--quality-only"
                 | "--rerank"
                 | "--no-rerank"
+                | "--rerank-timeout-ms"
                 | "--offline"
                 | "--online"
                 | "--watch-mode"
@@ -4340,6 +4374,45 @@ mod tests {
     }
 
     #[test]
+    fn rerank_timeout_accepts_both_forms_without_enabling_the_stage() {
+        let parsed = parse_cli_args(["search", "--rerank-timeout-ms=50", "--", "topic"]).unwrap();
+        assert_eq!(parsed.query.as_deref(), Some("topic"));
+        assert_eq!(parsed.overrides.rerank_timeout_ms, Some(50));
+        assert_eq!(parsed.overrides.rerank, None);
+        let serve = parse_cli_args(["serve", "--rerank-timeout-ms", "120000", "--rerank"]).unwrap();
+        assert_eq!(serve.overrides.rerank_timeout_ms, Some(120_000));
+        assert_eq!(serve.overrides.rerank, Some(true));
+        let literal = parse_cli_args(["search", "--", "--rerank-timeout-ms=50"]).unwrap();
+        assert_eq!(literal.query.as_deref(), Some("--rerank-timeout-ms=50"));
+        assert_eq!(literal.overrides.rerank_timeout_ms, None);
+    }
+
+    #[test]
+    fn rerank_timeout_rejects_invalid_or_ambiguous_flags() {
+        for args in [
+            vec!["search", "topic", "--rerank-timeout-ms"],
+            vec!["search", "topic", "--rerank-timeout-ms=49"],
+            vec!["serve", "--rerank-timeout-ms=120001"],
+            vec!["serve", "--rerank-timeout-ms=5s"],
+            vec!["serve", "--rerank-timeout-ms="],
+            vec!["search", "topic", "--rerank-timeout-ms=-500"],
+            vec![
+                "serve",
+                "--rerank-timeout-ms=300",
+                "--rerank-timeout-ms=500",
+            ],
+            vec!["index", "src", "--rerank-timeout-ms=500"],
+        ] {
+            let err = parse_cli_args(args).unwrap_err();
+            let output = crate::output_schema::output_error_from(&err);
+            assert!(output.message.contains("--rerank-timeout-ms"), "{err}");
+            let suggestion = output.suggestion.unwrap();
+            assert!(suggestion.contains("fsfs help"), "{suggestion}");
+            assert!(!suggestion.contains("config.toml"), "{suggestion}");
+        }
+    }
+
+    #[test]
     fn retained_selection_preserves_search_policy_and_uses_local_transport() {
         let id = format!("g-{}-{}-{}", "1".repeat(32), "2".repeat(8), "3".repeat(16));
         let digest = "a".repeat(64);
@@ -4355,6 +4428,7 @@ mod tests {
             "--quality-only",
             "--filter=path:src",
             "--rerank",
+            "--rerank-timeout-ms=7000",
             "--ranking-priors",
             "--explain",
             "--stream",
@@ -4368,6 +4442,7 @@ mod tests {
         );
         assert_eq!(input.filter.as_deref(), Some("path:src"));
         assert_eq!(input.overrides.rerank, Some(true));
+        assert_eq!(input.overrides.rerank_timeout_ms, Some(7_000));
         assert_eq!(input.overrides.ranking_priors, Some(true));
         assert_eq!(input.overrides.explain, Some(true));
         assert!(input.quality_only);

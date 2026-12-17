@@ -605,6 +605,24 @@ runs. If it times out, the fused order from that wider pool can differ
 from a search with reranking disabled. Check the returned rerank status
 before attributing an order change to the cross-encoder.
 
+If a search reports `query.stage.rerank.timeout`, the source checkout lets
+you retry with a longer deadline for that invocation.
+
+```bash
+fsfs search "retry backoff" --rerank --rerank-timeout-ms 10000 --format json
+```
+
+`--rerank-timeout-ms` accepts 50 through 120000 milliseconds on `search`
+and `serve`. It overrides the environment and config file for this process.
+The deadline applies only to reranking and defaults to 300 ms. Set
+`--rerank` or `search.rerank` separately to enable the stage. With the
+1.13.1 binary, use `FRANKENSEARCH_RERANK_TIMEOUT_MS=10000` before the
+search command.
+
+Check relevance on your own queries before increasing the deadline.
+In [two evaluations](#quality-and-evaluation-discipline), enabling
+reranking improved NFCorpus results and hurt code search.
+
 ### Fast semantic windows (on by default)
 
 The fast tier embeds up to 128 overlapping windows of each file, not just its
@@ -1232,7 +1250,7 @@ Common environment variables:
 | `FRANKENSEARCH_MODEL_DIR` | Override model location | `~/.cache/frankensearch/models` |
 | `FRANKENSEARCH_INDEXING_FAST_WINDOW_MAX_PER_FILE` | Maximum fast semantic windows per file; `1` keeps prefix indexing, `2..128` enables passages | `32` |
 | `FRANKENSEARCH_RERANK` | Re-score the refined head with the cross-encoder (same as `--rerank`); needs `fsfs download-models ms-marco-minilm-l-6-v2` once | `1` |
-| `FRANKENSEARCH_RERANK_TIMEOUT_MS` | Rerank-stage deadline (`search.rerank_timeout_ms`, default 300). The head is up to 30 documents, so abstract-length documents need about a second; at 300 ms the stage times out and the fused order stands | `1000` |
+| `FRANKENSEARCH_RERANK_TIMEOUT_MS` | Rerank deadline in milliseconds (`search.rerank_timeout_ms`, 50 to 120000, default 300). On timeout the fused order stands. Check [measured completion rates](#quality-and-evaluation-discipline) before choosing a budget. | `10000` |
 | `FRANKENSEARCH_FAST_ONLY` | Disable quality work; follows CLI > environment > config precedence. `false` requires a profile that permits quality | `true` |
 | `FRANKENSEARCH_QUALITY_WEIGHT` | Blend quality vs fast tier | `0.7` |
 | `FRANKENSEARCH_RRF_K` | RRF constant | `60` |
@@ -1622,17 +1640,24 @@ all 300 queries completed both phases. Lexical scored 0.6526, Initial
 0.5901 and Refined 0.6918. Compared with lexical, Refined improved 72
 queries, tied on 203 and lost on 25.
 
-With a raised `rerank_timeout_ms` and a limit of 10, the same experiment
+With a raised `rerank_timeout_ms` and a limit of 10, the September experiment
 reported nDCG@10 changes of +0.021 on SciFact, +0.016 on NFCorpus and
 −0.013 on ArguAna for `--rerank` (ms-marco-MiniLM-L-6-v2). Those changes
 do not establish how often reranking finishes at the default deadline of
 300 ms. Reranking remains opt-in.
 
-For [code search on fsfs 1.13.1](docs/quality_harness/README.md#code-search-on-fsfs-1131),
-all 253 rerank requests timed out at 300 ms on a busy shared host.
-With a 60-second deadline all completed, but enabling reranking reduced
-nDCG@10 from 0.5851 to 0.5176 at limit 10. The switch also changes the
-candidate pool. Test both quality and completion rates on your workload.
+On a shared host, we tested `fsfs` 1.13.1 at a limit of ten. Every rerank
+timed out at the 300 ms default. With 60 seconds allowed for each of
+refinement and reranking, every rerank completed. The scores below are
+nDCG@10 from the longer runs.
+
+| Workload | Completed at 300 ms | Completed at 60 s | Ordinary Refined | With `--rerank` |
+|---|---:|---:|---:|---:|
+| [NFCorpus](docs/quality_harness/README.md#nfcorpus-on-fsfs-1131) | 0/323 | 323/323 | 0.3403 | 0.3583 |
+| [Code search](docs/quality_harness/README.md#code-search-on-fsfs-1131) | 0/253 | 253/253 | 0.5851 | 0.5176 |
+
+The switch also changes the candidate pool. Test both quality and
+completion rates on your workload.
 
 ## Limits and Tradeoffs
 

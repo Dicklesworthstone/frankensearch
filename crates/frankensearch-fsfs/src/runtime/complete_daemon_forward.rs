@@ -210,6 +210,7 @@ impl SearchPolicy {
         runtime.cli_input.overrides.fast_only = Some(self.fast_only);
         runtime.cli_input.overrides.ranking_priors = Some(self.ranking_priors);
         runtime.cli_input.overrides.rerank = Some(self.rerank);
+        runtime.cli_input.overrides.rerank_timeout_ms = Some(self.rerank_timeout_ms);
         Ok(())
     }
 }
@@ -1313,6 +1314,7 @@ mod tests {
         assert_eq!(runtime.cli_input.overrides.ranking_priors, Some(true));
         assert!(runtime.ranking_priors_enabled());
         assert_eq!(runtime.cli_input.overrides.rerank, Some(true));
+        assert_eq!(runtime.cli_input.overrides.rerank_timeout_ms, Some(10_000));
         // Delivery includes both requested stages instead of inheriting the
         // five-second framing timeout. Disabled reranking contributes no wait.
         assert_eq!(policy.delivery_budget(), Duration::from_secs(42));
