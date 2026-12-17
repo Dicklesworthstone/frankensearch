@@ -7,6 +7,8 @@
 # one pass, and fails closed. Stages:
 #
 #   fmt        cargo fmt --check
+#   product-eval  fsfs scoring, source identity and failure accounting. Set
+#              FSFS_EVAL_BINARY to also exercise an installed offline product.
 #   check      cargo check --workspace --all-targets
 #   clippy     cargo clippy --workspace --all-targets -- -D warnings (pedantic+nursery lints),
 #              then the facade crate again on --features hybrid (the product feature set)
@@ -74,11 +76,11 @@ cd "$REPO_ROOT"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-16}"
 export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-never}"
 MODEL_DIR="${QUALITY_GATE_MODEL_DIR:-$HOME/.local/share/frankensearch/models}"
-STAGES="${QUALITY_GATE_STAGES:-fmt,check,clippy,cross,tests,proxy,installer,quill,fsfs,facade,e2e,quickstart,lite}"
+STAGES="${QUALITY_GATE_STAGES:-fmt,product-eval,check,clippy,cross,tests,proxy,installer,quill,fsfs,facade,e2e,quickstart,lite}"
 IFS=',' read -ra selected_stages <<< "$STAGES"
 for stage in "${selected_stages[@]}"; do
   case "$stage" in
-    fmt|check|clippy|cross|tests|proxy|installer|quill|quill-full|quill-probes|fsfs|facade|examples|perf|e2e|quickstart|lite) ;;
+    fmt|product-eval|check|clippy|cross|tests|proxy|installer|quill|quill-full|quill-probes|fsfs|facade|examples|perf|e2e|quickstart|lite) ;;
     *) printf '[quality-gate] FAIL unknown stage: %s\n' "$stage" >&2; exit 2 ;;
   esac
 done
@@ -117,6 +119,11 @@ echo "[quality-gate] repo=$REPO_ROOT rev=$(git rev-parse --short HEAD) dirty=$(g
 if want fmt; then
   run_stage fmt env FRANKENSEARCH_RUSTFMT="${RUSTFMT:-rustfmt}" \
     RUSTFMT="$REPO_ROOT/scripts/checked-rustfmt.sh" cargo fmt --check
+fi
+
+if want product-eval; then
+  run_stage product-eval env FRANKENSEARCH_MODEL_DIR="$MODEL_DIR" \
+    python3 -B docs/quality_harness/test_fsfs_product_eval.py -v
 fi
 
 # Keep every compilation and test on the registered gate host.

@@ -80,15 +80,37 @@ For A minus B, subtract B's upper bound from A's lower bound and vice versa.
 These bounds describe missing data. The paired bootstrap describes variation
 under query resampling. Shared relevant files can make those queries dependent.
 
-The selection digest covers FSFS-CURRENT when present. A null
-digest denotes a legacy root with no such pointer. Keep an independent
-corpus and index manifest for a decision run. Run the protocol checks from
-the repository root with
-`python3 -B -m unittest discover -s docs/quality_harness -p 'test_fsfs_product_eval.py'`.
+### Check the corpus and index
 
-To compare both evaluators with independent replies from an installed binary,
-set `FSFS_EVAL_BINARY` and `FRANKENSEARCH_MODEL_DIR` before running the same
-command. The offline test needs Potion, MiniLM and the MS MARCO reranker.
+Build a complete generation in a separate index directory. For code, point
+`--tree` at the dedicated materialized tree. For BEIR, keep `corpus.jsonl`
+alongside the queries and test judgments. Run the evaluators from this
+checkout so they can use the upgrade checker's generation verifier in
+`scripts/`.
+
+Before and after each arm, the evaluator checks the selected generation,
+artifact sizes and SHA-256 digests, both index manifests and each source hash
+in `FSFS-REUSE.json`. It checks unjudged files too, since they compete with
+relevant results. Code trees may contain unjudged blank files that indexing
+skips. Returned paths must belong to the verified corpus before conversion
+to document IDs. Legacy stores without a pointer or per-file hashes cannot
+establish identity. Rebuild those stores in a fresh directory for scoring.
+These checks apply to `--delivered` too.
+
+The arm header reports `verified_documents`, the digest of the filename to
+SHA-256 mapping (`corpus_sha256`), the `FSFS-CURRENT` digest
+(`selection_sha256`), `stored_fast_window_max_per_file` and
+`indexed_with_hash`. A search configuration alone cannot tell you which
+window cap the indexer used.
+
+### Run the checks
+
+The default host gate includes the protocol tests. Run them alone from the
+repository root with `QUALITY_GATE_STAGES=product-eval scripts/quality-gate.sh`.
+For independent replies from an installed product, set `FSFS_EVAL_BINARY`
+and `QUALITY_GATE_MODEL_DIR` before running the same command. The offline
+test needs Potion, MiniLM and the MS MARCO reranker. A supplied binary
+checks evaluator behavior and carries no claim about the checkout's build.
 It prints the location of its temporary store and raw synthetic evidence.
 The five documents and single judgment check accounting only. The test
 also checks fast-only and empty-model refusals for both evaluators, including
@@ -97,13 +119,13 @@ with the other request evidence, even when scoring fails.
 
 Use a fresh output directory for BEIR materialization. Document IDs must
 be single filenames and existing documents are never overwritten.
-When `corpus.jsonl` is present, the BEIR evaluator checks which positively
-judged document IDs appear in it. The `corpus_coverage` record counts queries
+The BEIR evaluator checks which positively judged document IDs appear in
+`corpus.jsonl`. The `corpus_coverage` record counts queries
 missing any relevant document and the subset missing every relevant document.
 For example, five of the 1,406 queries in the published ArguAna test split
 have no target in its 8,674-document corpus. They remain in the denominator.
-This check covers source documents only. Compare the indexed file manifest
-separately to catch exclusions during ingestion.
+Missing upstream targets stay distinct from documents present in the source
+but absent from the selected index. The latter invalidate the run.
 
 Both use the same metrics and paired bootstrap (10,000 resamples, seed
 20260922). Decide a comparison before running it, include a control arm that

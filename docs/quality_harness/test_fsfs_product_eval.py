@@ -261,6 +261,38 @@ class Protocol(unittest.TestCase):
         self.assertEqual(list(existing.iterdir()), [marker])
         self.assertEqual(marker.read_text(), "keep this text")
 
+    def test_source_identity_uses_the_materialized_bytes_and_rejects_duplicate_ids(self):
+        root = Path(tempfile.mkdtemp(prefix="fsfs-source-"))
+        doc = json.dumps(dict(_id="work.7", title="  title", text="  å\n"))
+        (root / "corpus.jsonl").write_text(doc + "\n")
+        tree = root / "documents"
+        with contextlib.redirect_stdout(io.StringIO()):
+            product.materialize(SimpleNamespace(dataset=root, out=tree))
+        expected = {"work.7.txt": product.digest(tree / "work.7.txt")}
+        self.assertEqual(product.beir_sources(root), expected)
+        with (root / "corpus.jsonl").open("a") as handle:
+            handle.write(doc + "\n")
+        with self.assertRaisesRegex(product.InvalidRun, "duplicate_corpus_id"):
+            product.beir_sources(root)
+
+    def test_code_source_requires_every_judged_file_and_ignores_only_blank_files(self):
+        tree = Path(tempfile.mkdtemp(prefix="fsfs-code-tree-"))
+        (tree / "main.rs").write_text("fn main() {}\n")
+        (tree / "other.rs").write_text("fn other() {}\n")
+        (tree / "blank.rs").write_text("\n")
+        actual = code_product.code_sources(tree, {"q": {"main.rs": 1}})
+        self.assertEqual(set(actual), {"main.rs", "other.rs"})
+        for name in ("blank.rs", "missing.rs"):
+            with self.assertRaisesRegex(product.InvalidRun, "missing_judged_source"):
+                code_product.code_sources(tree, {"q": {name: 1}})
+
+    def test_returned_paths_must_belong_to_the_verified_index(self):
+        identify = product.checked_ids({"work.7.txt": "digest"}, lambda p: Path(p).stem)
+        self.assertEqual(identify("work.7.txt"), "work.7")
+        for foreign in ("../work.7.txt", "nested/work.7.txt", "/tmp/work.7.txt", "work.7.md"):
+            with self.assertRaisesRegex(product.InvalidRun, "foreign_result"):
+                identify(foreign)
+
     def test_missing_score_bounds_keep_zeros_and_all_missing(self):
         with self.assertRaisesRegex(product.InvalidRun, "empty_exposure"):
             product.exposure([])
@@ -360,6 +392,13 @@ class InstalledProduct(unittest.TestCase):
 
     def check_results(self, name, result, case, command, phases, frames, requests):
         records = [json.loads(line) for line in result.stderr.splitlines()]
+        arms = [r for r in records if "requests" in r]
+        self.assertEqual(len(arms), 2 if command == "compare" else 1)
+        for arm in arms:
+            self.assertEqual(arm["verified_documents"], 5)
+            self.assertIs(arm["indexed_with_hash"], False)
+            self.assertGreaterEqual(arm["stored_fast_window_max_per_file"], 1)
+            self.assertRegex(arm["corpus_sha256"], r"^[a-f0-9]{64}$")
         rows = [r for r in records if r.get("warmup") is False and r["arm"] != "base"]
         indices = {"ablate": [0, 1], "compare": [1], "rerank": [2, 3]}[command]
         self.assertEqual([r.get("phases", []) for r in rows], [phases[i] for i in indices], name)
@@ -369,7 +408,7 @@ class InstalledProduct(unittest.TestCase):
             self.assertEqual(r.get("hits", []), [len(p["hits"]) for p in frames[i].get("payloads", [])])
             self.assertEqual(r["ideal_grades"], [1])
             self.assertEqual(r["grades"], {
-                p["phase"]: [int(Path(h["path"]).name == "retry.md") for h in p["hits"]]
+                p["phase"]: [int(Path(h["path"]).name == "retry.txt") for h in p["hits"]]
                 for p in frames[i].get("payloads", [])
             })
         if case == "full":
@@ -380,7 +419,7 @@ class InstalledProduct(unittest.TestCase):
                 original = sorted(frames[-1]["payloads"][-1]["rerank"]["scores"],
                                   key=lambda item: item["original_rank"])
                 self.assertEqual(rows[-1]["pre_rerank_grades"],
-                                 [int(Path(row["path"]).name == "retry.md") for row in original])
+                                 [int(Path(row["path"]).name == "retry.txt") for row in original])
                 self.assertIn("same request before reranking", result.stdout)
         else:
             self.assertEqual(result.stdout, "")
@@ -400,10 +439,12 @@ class InstalledProduct(unittest.TestCase):
         docs = {"retry": "Recover from a dropped connection with exponential backoff and bounded retries",
                 "bread": "Baking a sourdough loaf", "garden": "Plant tulips in autumn",
                 "piano": "Major and minor chords", "orbit": "The moon orbits the earth"}
-        for key, body in docs.items():
-            (tree / (key + ".md")).write_text(body + "\n")
+        with (self.root / "corpus.jsonl").open("x") as corpus:
+            for key, body in docs.items():
+                (tree / (key + ".txt")).write_text(body + "\n")
+                print(json.dumps(dict(_id=key, text=body)), file=corpus)
         query = "how to  handle a dropped connection"
-        (self.root / "code.jsonl").write_text(json.dumps(dict(id="q1", query=query, relevant=["retry.md"])))
+        (self.root / "code.jsonl").write_text(json.dumps(dict(id="q1", query=query, relevant=["retry.txt"])))
         (self.root / "queries.jsonl").write_text(json.dumps(dict(_id="q1", text=query)))
         (self.root / "qrels/test.tsv").write_text("query-id\tcorpus-id\tscore\nq1\tretry\t1\n")
         full, fast = self.root / "full.toml", self.root / "fast.toml"
@@ -413,6 +454,38 @@ class InstalledProduct(unittest.TestCase):
                               "--offline", "--format", "json"])
         self.assertTrue((store / "FSFS-CURRENT").is_file())
         here = Path(__file__).resolve().parent
+        for label, other, reason in (
+                ("changed", docs | {"bread": "different bytes"}, "index_source_mismatch"),
+                ("missing", {"retry": docs["retry"]}, "index_membership_mismatch")):
+            wrong = self.root / ("corpus-" + label)
+            wrong.mkdir()
+            (wrong / "qrels").mkdir()
+            for path in ("queries.jsonl", "qrels/test.tsv"):
+                (wrong / path).write_bytes((self.root / path).read_bytes())
+            with (wrong / "corpus.jsonl").open("x") as corpus:
+                for key, text in other.items():
+                    print(json.dumps(dict(_id=key, text=text)), file=corpus)
+            bad = self.invoke(label + "-source", [
+                sys.executable, "-B", product.__file__, "ablate", "--dataset", wrong,
+                "--fsfs", binary, "--index-dir", store, "--config", full,
+            ], expected=2)
+            self.assertEqual(bad.stdout, "")
+            self.assertEqual(json.loads(bad.stderr.splitlines()[-1]),
+                             dict(verdict="invalid", reason=reason))
+            self.assertNotIn(query, bad.stderr)
+            self.assertNotIn(str(tree), bad.stderr)
+        other_tree = self.root / "other-tree"
+        other_tree.mkdir()
+        for key, body in docs.items():
+            text = "Different content" if key == "orbit" else body
+            (other_tree / (key + ".txt")).write_text(text + "\n")
+        bad = self.invoke("stale-code", [
+            sys.executable, "-B", code_product.__file__, "ablate", "--tree", other_tree,
+            "--queries", "code.jsonl", "--fsfs", binary, "--index-dir", store,
+            "--config", full, "--delivered",
+        ], expected=2)
+        self.assertEqual(bad.stdout, "")
+        self.assertEqual(json.loads(bad.stderr), dict(verdict="invalid", reason="index_source_mismatch"))
         for case, config in (("full", full), ("fast", fast), ("missing", full)):
             missing = case == "missing"
             requests = [dict(query=query, mode=mode, limit=depth, rerank=rerank)
@@ -452,3 +525,7 @@ class InstalledProduct(unittest.TestCase):
                     result = self.invoke(name, [sys.executable, "-B", script, command, *data, *options],
                                          expected=0 if case == "full" else 2, missing=missing)
                     self.check_results(name, result, case, command, phases, frames, requests)
+
+
+if __name__ == "__main__":
+    unittest.main()

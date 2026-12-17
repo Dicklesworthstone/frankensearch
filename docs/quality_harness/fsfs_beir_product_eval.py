@@ -32,6 +32,7 @@ import hashlib
 import json
 import math
 import os
+from pathlib import Path
 import random
 import re
 import select
@@ -40,6 +41,9 @@ import shutil
 import subprocess
 import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_fsfs_upgrade as upgrade  # noqa: E402
 
 
 def load(dataset):
@@ -430,10 +434,9 @@ def compare(label, a, b):
     print(f"  {label}: {mean:+.4f} [{lo:+.4f}, {hi:+.4f}] (paired query bootstrap)")
 
 
-def materialize(args):
-    os.makedirs(args.out, exist_ok=True)
-    count = 0
-    with open(os.path.join(args.dataset, "corpus.jsonl")) as corpus:
+def documents(dataset):
+    """Use precisely the same bytes for materialization and for verification."""
+    with open(os.path.join(dataset, "corpus.jsonl"), encoding="utf-8") as corpus:
         for line in corpus:
             o = json.loads(line)
             if not isinstance(o, dict):
@@ -446,12 +449,30 @@ def materialize(args):
             if not isinstance(title, str) or not isinstance(text, str):
                 raise InvalidRun("invalid_corpus_document")
             body = (title.strip() + "\n\n" + text.strip()).strip() + "\n"
-            try:
-                with open(os.path.join(args.out, f"{key}.txt"), "x") as f:
-                    f.write(body)
-            except FileExistsError:
-                raise InvalidRun("document_already_exists") from None
-            count += 1
+            yield f"{key}.txt", body.encode("utf-8")
+
+
+def beir_sources(dataset):
+    if not (Path(dataset) / "corpus.jsonl").is_file():
+        raise InvalidRun("missing_corpus")
+    sources = {}
+    for name, body in documents(dataset):
+        if name in sources:
+            raise InvalidRun("duplicate_corpus_id")
+        sources[name] = hashlib.sha256(body).hexdigest()
+    return sources
+
+
+def materialize(args):
+    os.makedirs(args.out, exist_ok=True)
+    count = 0
+    for name, body in documents(args.dataset):
+        try:
+            with open(os.path.join(args.out, name), "xb") as f:
+                f.write(body)
+        except FileExistsError:
+            raise InvalidRun("document_already_exists") from None
+        count += 1
     print(f"wrote {count} documents to {args.out}")
 
 
@@ -551,15 +572,53 @@ def collect(serve, queries, qids, qrels, doc_id, label, lanes, depth, delivered)
     return results, incomplete
 
 
-def index_identity(index_dir):
-    pointer = os.path.join(index_dir, "FSFS-CURRENT")
-    if os.path.isfile(pointer):
-        return digest(pointer)
-    # A legacy root has no single authoritative selection. Label it explicitly.
-    return None
+def verified_index(index_dir, sources):
+    """Check the selected bundle and both manifests, then bind paths to content."""
+    store = Path(index_dir)
+    if not (store / "FSFS-CURRENT").is_file():
+        raise InvalidRun("missing_generation_pointer")
+    try:
+        state = upgrade.snapshot(store, sources)
+        if "FSFS-REUSE.json" not in state["files"]:
+            raise InvalidRun("missing_source_evidence")
+        root = store / "generations" / state["generation"]
+        checkpoint = upgrade.read(root / "FSFS-REUSE.json")["checkpoint"]
+        files = checkpoint["files"]
+        cap = checkpoint.get("fast_window_max_per_file")
+        uses_hash = checkpoint.get("embedder_is_hash_fallback")
+        if ((cap is not None and (type(cap) is not int or cap < 1))
+                or (uses_hash is not None and type(uses_hash) is not bool)):
+            raise InvalidRun("invalid_index_bundle")
+        if files.keys() != sources.keys():
+            raise InvalidRun("index_membership_mismatch")
+        for key, row in files.items():
+            if row["lexical_indexed"] is not True or row["semantic_indexed"] is not True:
+                raise InvalidRun("incomplete_index")
+            if row["content_hash_hex"] != sources[key]:
+                raise InvalidRun("index_source_mismatch")
+    except upgrade.Failure as exc:
+        if str(exc) == "corpus_coverage":
+            raise InvalidRun("index_membership_mismatch") from None
+        raise InvalidRun("invalid_index_bundle") from None
+    except (KeyError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
+        raise InvalidRun("invalid_index_bundle") from None
+    # An existing index retains its indexing settings even when a search
+    # points at a config with a different cap. Report what was actually built.
+    return dict(selection_sha256=state["pointer"], stored_fast_window_max_per_file=cap,
+                indexed_with_hash=uses_hash)
 
 
-def evaluate(args, queries, qids, qrels, doc_id):
+def checked_ids(sources, doc_id):
+    def identify(path):
+        # Check before stripping any suffix. A foreign basename can otherwise
+        # earn full relevance credit for a document that was never indexed.
+        if path not in sources:
+            raise InvalidRun("foreign_result")
+        return doc_id(path)
+    return identify
+
+
+def evaluate(args, queries, qids, qrels, doc_id, source_loader=None):
     if (not qids or len(qids) != len(set(qids))
             or any(not isinstance(q, str) or not q.strip() or not isinstance(queries.get(q), str)
                    or not queries[q].strip() or not qrels.get(q)
@@ -575,21 +634,30 @@ def evaluate(args, queries, qids, qrels, doc_id):
         arms = [("product", args.fsfs, args.index_dir, args.config)]
     if len({a[0] for a in arms}) != len(arms):
         raise InvalidRun("duplicate_arm")
+    if source_loader is None:
+        sources = beir_sources(args.dataset)
+    else:
+        sources = source_loader(qrels)
+    if not sources:
+        raise InvalidRun("empty_corpus")
+    identify = checked_ids(sources, doc_id)
+    corpus_sha256 = fingerprint(sources)
     workload = fingerprint([(q, queries[q], qrels[q]) for q in qids])
     results = {}
     invalid = False
     for label, binary, index_dir, config in arms:
-        selected = index_identity(index_dir)
-        emit(arm=label, requests=len(qids), delivered=args.delivered,
+        selected = verified_index(index_dir, sources)
+        emit(arm=label, requests=len(qids), delivered=args.delivered, **selected,
+             corpus_sha256=corpus_sha256, verified_documents=len(sources),
              workload_sha256=workload, binary_sha256=digest(shutil.which(binary) or binary),
-             config_sha256=digest(config), selection_sha256=selected)
+             config_sha256=digest(config))
         with Serve(binary, index_dir, config) as serve:
-            stages, incomplete = collect(serve, queries, qids, qrels, doc_id, label,
+            stages, incomplete = collect(serve, queries, qids, qrels, identify, label,
                                          lanes, depth, args.delivered)
             invalid |= incomplete
             for stage, runs in stages.items():
                 results[label, stage] = runs
-        if selected != index_identity(index_dir):
+        if selected != verified_index(index_dir, sources):
             raise InvalidRun("index_changed")
     if invalid and not args.delivered:
         raise InvalidRun("required_stage_missing_or_failed")
@@ -618,7 +686,7 @@ def evaluate(args, queries, qids, qrels, doc_id):
             compare(f"nDCG@10 {a} - {b}", scores[base, a]["ndcg10"], scores[base, b]["ndcg10"])
 
 
-def run(args, load_workload, doc_id):
+def run(args, load_workload, doc_id, source_loader=None):
     try:
         try:
             if args.command == "materialize":
@@ -626,7 +694,7 @@ def run(args, load_workload, doc_id):
             workload = load_workload()
         except (KeyError, ValueError, TypeError):
             raise InvalidRun("invalid_workload") from None
-        evaluate(args, *workload, doc_id)
+        evaluate(args, *workload, doc_id, source_loader)
     except InvalidRun as exc:
         emit(verdict="invalid", reason=str(exc))
         raise SystemExit(2) from None

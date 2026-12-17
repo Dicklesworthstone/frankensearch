@@ -26,8 +26,10 @@ Relevance is binary; nDCG@10, MRR@10 and Recall@100 as in fsfs_beir_product_eval
 `[search] quality_timeout_ms` high so host load does not decide which queries refine.
 """
 import argparse
+import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -108,6 +110,28 @@ def load(path):
             {row["id"]: {p: 1 for p in row["relevant"]} for row in rows})
 
 
+def code_sources(tree, qrels):
+    """Match the dedicated materialized tree, including unjudged distractors."""
+    root = Path(tree)
+    if not root.is_dir():
+        raise product.InvalidRun("missing_code_tree")
+    sources = {}
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            raise product.InvalidRun("invalid_code_file")
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise product.InvalidRun("invalid_code_file")
+        data = path.read_bytes()
+        # fsfs omits blank sources, including test_api.rs in be75d713.
+        if data.strip():
+            sources[path.relative_to(root).as_posix()] = hashlib.sha256(data).hexdigest()
+    if any(rel.keys() - sources.keys() for rel in qrels.values()):
+        raise product.InvalidRun("missing_judged_source")
+    return sources
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -139,10 +163,7 @@ def main():
         except FileExistsError:
             parser.error("output already exists, choose a fresh destination")
 
-    def doc_id(path):
-        return os.path.relpath(path, args.tree) if os.path.isabs(path) else path
-
-    product.run(args, lambda: load(args.queries), doc_id)
+    product.run(args, lambda: load(args.queries), str, lambda qrels: code_sources(args.tree, qrels))
 
 
 if __name__ == "__main__":
