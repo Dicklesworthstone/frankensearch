@@ -31688,16 +31688,17 @@ fn normalize_probe_path(path: &Path) -> PathBuf {
     }
 }
 
-#[must_use]
-fn nearest_existing_path(path: &Path) -> PathBuf {
+fn nearest_existing_path(path: &Path) -> std::io::Result<PathBuf> {
     let mut current = normalize_probe_path(path);
-    while !current.exists() {
-        let Some(parent) = current.parent().map(Path::to_path_buf) else {
-            break;
-        };
-        current = parent;
+    loop {
+        // Only a missing component permits us to walk up. Preserve broken
+        // links for the filesystem probe and propagate permission errors.
+        match current.symlink_metadata() {
+            Ok(_) => return Ok(current),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && current.pop() => {}
+            Err(error) => return Err(error),
+        }
     }
-    current
 }
 
 #[must_use]
@@ -31751,7 +31752,8 @@ fn inventory_available_space(
 }
 
 fn probe_available_space(path: &Path) -> Result<u64, String> {
-    let probe = nearest_existing_path(path);
+    let probe = nearest_existing_path(path)
+        .map_err(|error| format!("index disk path unavailable: {error}"))?;
     // The inventory can omit tmpfs and nested mounts. Ask the filesystem
     // directly, following symlinks and excluding blocks reserved for root.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -54682,6 +54684,13 @@ mod tests {
         assert!(matches!(check.verdict, super::DoctorVerdict::Warn));
         assert!(check.detail.contains("only 0 B available"));
         assert!(!target.exists());
+
+        let broken = temp.path().join("broken");
+        std::os::unix::fs::symlink(temp.path().join("absent"), &broken).unwrap();
+        let unavailable = super::probe_available_space(&broken.join("index"));
+        assert!(unavailable.is_err());
+        let check = super::disk_space_doctor_check(unavailable);
+        assert!(matches!(check.verdict, super::DoctorVerdict::Warn));
     }
 
     #[test]
