@@ -14,14 +14,14 @@ export const beir = [
   { corpus: "ArguAna", docs: 8674, queries: 1406, lexical: 0.315, initial: 0.336, refined: 0.363 },
 ];
 
-/** README § "Fast semantic windows": 253 judged code queries, docs/quality_harness/fsfs_code_product_eval.py. */
+/** fsfs 1.13.1 on be75d713 with both tiers present for every request. See docs/quality_harness/README.md. */
 export const code = {
   queries: 253,
-  keyword: 0.59,
-  prefix: { initial: 0.31, refined: 0.349 },
-  windows: { initial: 0.577, refined: 0.581 },
-  recall: { windows: 0.93, keyword: 0.89 },
-  cost: { indexMb: [89, 106], buildS: [23, 28], searchMs: [21, 26], files: 579, treeMb: 35 },
+  files: 581,
+  keyword: 0.5943,
+  prefix: { initial: 0.3093, refined: 0.3410 },
+  windows: { initial: 0.5931, refined: 0.5987 },
+  recall: { windows: 0.9347, keyword: 0.8943 },
 };
 
 /**

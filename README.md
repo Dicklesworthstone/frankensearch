@@ -600,6 +600,11 @@ surrounding context to the cross-encoder. When Quill holds the document body,
 this also preserves the indexed version after a source edit or deletion and
 uses extracted PDF text. Vector-only indexes use a bounded source-text read.
 
+Enabling reranking can widen the candidate pool before the cross-encoder
+runs. If it times out, the fused order from that wider pool can differ
+from a search with reranking disabled. Check the returned rerank status
+before attributing an order change to the cross-encoder.
+
 ### Fast semantic windows (on by default)
 
 The fast tier embeds up to 128 overlapping windows of each file, not just its
@@ -622,17 +627,21 @@ size. The quality tier keeps one bounded prefix per source file; for a
 windowed source its blend weight shrinks with the share of the file that
 prefix covers.
 
-Windows are why hybrid search is the default. On the repository's 253 judged
-code queries (`docs/quality_harness/fsfs_code_product_eval.py`), prefix-only
-vectors put hybrid search far below keyword-only search: nDCG@10 0.310
-Initial and 0.349 Refined against 0.590. With 128 windows hybrid matches it
-(0.577 and 0.581, within the confidence interval) and recalls more (R@100
-0.93 against 0.89). On BEIR SciFact, NFCorpus and ArguAna, Refined beats
-keyword-only search either way (0.690, 0.339 and 0.365 against 0.653, 0.305
-and 0.314), and windows change it by less than 0.002. On that 579-file,
-35 MB tree the index grows from 89 to 106 MB, a cold build takes about 28 s
-instead of 23 s, and a search answers in about 26 ms instead of 21 ms
-(median, both phases).
+On [253 judged code queries](docs/quality_harness/README.md#code-search-on-fsfs-1131),
+the Linux `fsfs` 1.13.1 binary returned both phases for every query with
+either cap. Both indexes covered the same 581 Rust files at `be75d713`.
+
+| Search | Initial nDCG@10 | Refined nDCG@10 | Final Recall@100 |
+|---|---:|---:|---:|
+| Keyword only | 0.5943 | — | 0.8943 |
+| Hybrid, prefix only | 0.3093 | 0.3410 | 0.9173 |
+| Hybrid, up to 128 windows | 0.5931 | 0.5987 | 0.9347 |
+
+Windows improved Refined nDCG@10 by 0.2577 over prefix-only search.
+The much smaller difference from keyword search (+0.0044) varied with
+the queries. Of the 253 queries, 229 were connected through shared relevant
+files. On the remaining 24, keyword search led by 0.1906. Test on your
+own workload before choosing a search mode.
 
 The index completion JSON includes `fast_window_coverage`: completed source
 and window counts, covered and total canonical characters, and the number of
@@ -1591,9 +1600,11 @@ The repository includes explicit quality harnesses and statistical checks:
 
 This keeps tuning decisions evidence-driven rather than anecdotal.
 
-nDCG@10 measured through the `fsfs` product (release build, `fsfs serve`
-modes, default settings, held-out BEIR test queries, 2026-09-22;
-`docs/quality_harness/fsfs_beir_product_eval.py`):
+The September 22, 2026 release-build experiment reported these nDCG@10
+scores on held-out BEIR test queries through `fsfs serve` at default settings.
+The [current evaluator](docs/quality_harness/README.md) requires complete
+phases and records reranker application per request. The historical table
+predates those checks.
 
 | Corpus (documents / queries) | Lexical only (Quill BM25) | Initial (BM25 + potion-128M, RRF) | Refined (+ MiniLM) |
 |---|---|---|---|
@@ -1601,17 +1612,16 @@ modes, default settings, held-out BEIR test queries, 2026-09-22;
 | NFCorpus (3,633 / 323) | 0.301 | 0.291 | 0.332 |
 | ArguAna (8,674 / 1,406) | 0.315 | 0.336 | 0.363 |
 
-Refined is significantly better than both lexical-only and Initial results on
-all three corpora (paired bootstrap, 95% intervals excluding zero). Initial
-against BM25 alone is mixed: significantly worse on SciFact, indistinguishable
-on NFCorpus and significantly better on ArguAna, so on some corpora the first
-results and `fast_only` search rank no better than plain lexical search.
+The reported Refined scores exceeded both lexical-only and Initial scores
+on all three corpora. Initial trailed lexical on SciFact and NFCorpus and
+led on ArguAna. The table alone cannot establish which queries completed
+refinement.
 
-The cross-encoder (`--rerank`, ms-marco-MiniLM-L-6-v2) applies to these
-abstract-length documents only with a raised `rerank_timeout_ms`. With it, at
-limit 10, reranking changed nDCG@10 by +0.021 on SciFact (not significant),
-+0.016 on NFCorpus (significant) and −0.013 on ArguAna (significantly worse),
-so reranking stays opt-in and its 300 ms default deadline is unchanged.
+With a raised `rerank_timeout_ms` and a limit of 10, the same experiment
+reported nDCG@10 changes of +0.021 on SciFact, +0.016 on NFCorpus and
+−0.013 on ArguAna for `--rerank` (ms-marco-MiniLM-L-6-v2). Those changes
+do not establish how often reranking finishes at the default deadline of
+300 ms. Reranking remains opt-in.
 
 ## Limits and Tradeoffs
 

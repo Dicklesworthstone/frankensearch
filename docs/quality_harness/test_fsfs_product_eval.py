@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -96,6 +97,9 @@ class Protocol(unittest.TestCase):
         for change in ({"reranked_hits": 2}, {"candidate_budget": 0}, {"model": ""},
                        {"scores": []}, {"scores": [dict(row, path="another")]},
                        {"scores": [dict(row, score=float("nan"))]},
+                       {"scores": [dict(row, original_rank=0)]},
+                       {"scores": [dict(row, original_rank=31)]},
+                       {"scores": [dict(row, original_rank=True)]},
                        {"scores": [dict(row, rank=True)]}):
             with self.subTest(change=change), self.assertRaises(product.InvalidRun):
                 self.observe(reply(self.initial, page("refined", "winner", rerank=stage | change)))
@@ -105,10 +109,43 @@ class Protocol(unittest.TestCase):
         stage["reranked_hits"] = 2
         self.assertEqual(self.observe(reply(self.initial, page("refined", "winner", rerank=stage)))[1],
                          "refined")
+        stage["scores"][1]["original_rank"] = 2
+        with self.assertRaisesRegex(product.InvalidRun, "invalid_rerank_evidence"):
+            self.observe(reply(self.initial, page("refined", "winner", rerank=stage)))
+
+    def test_pre_rerank_control_uses_the_same_request_and_requires_all_ranks(self):
+        stage = applied_head()
+        payload = page("refined", "winner", rerank=stage)
+        self.assertIsNone(product.original_page(payload, str))
+        stage["scores"].append(dict(rank=2, path="other", score=0.4, original_rank=1))
+        stage["reranked_hits"] = 2
+        self.assertEqual(product.original_page(payload, str), ["other"])
+        with self.assertRaisesRegex(product.InvalidRun, "invalid_document_ids"):
+            product.original_page(payload, lambda _: "collision")
+
+        warmup = "warm up the cross-encoder"
+        warm = dict(reply(dict(self.initial, query=warmup), dict(payload, query=warmup)), query=warmup)
+        rows = iter([warm, reply(self.initial, page("refined", "ordinary")), reply(self.initial, payload)])
+        evidence = io.StringIO()
+        with contextlib.redirect_stderr(evidence):
+            runs, failed = product.collect(SimpleNamespace(ask=lambda _: (next(rows), 0.1)),
+                                           {"q": "private query"}, ["q"], {"q": {"winner": 1}},
+                                           str, "arm", ["full", "rerank"], 10, False)
+        self.assertFalse(failed)
+        self.assertEqual(runs, {"refined": [["ordinary"]], "pre_rerank": [["other"]],
+                                "reranked": [["winner"]]})
+        measured = json.loads(evidence.getvalue().splitlines()[2])
+        self.assertEqual(measured["pre_rerank_grades"], [0])
+        self.assertEqual(measured["pre_rerank_sha256"], product.fingerprint(["other"]))
+        self.assertEqual(measured["grades"]["refined"], [1])
+        self.assertNotIn("other", evidence.getvalue())
 
     def test_pairing_and_depth(self):
         with self.assertRaises(ValueError):
             product.bootstrap([1], [])
+        for left, right in (([1], []), ([], []), ([0], [1, 0]), ([1, 0], [0])):
+            with self.assertRaisesRegex(product.InvalidRun, "unpaired_scores"):
+                product.compare("mismatch", left, right)
         with self.assertRaises(product.InvalidRun):
             product.evaluate(None, {"x": "a"}, ["x", "x"], {"x": {"y": 1}}, str)
         with self.assertRaises(product.InvalidRun):
@@ -163,22 +200,69 @@ class Protocol(unittest.TestCase):
         self.assertFalse((root / "outside.txt").exists())
         self.assertFalse((out / "broken.txt").exists())
 
+    def test_missing_corpus_documents_do_not_disappear_from_the_denominator(self):
+        root = Path(tempfile.mkdtemp(prefix="beir-coverage-"))
+        (root / "qrels").mkdir()
+        (root / "queries.jsonl").write_text("".join(
+            json.dumps(dict(_id=q, text="private query")) + "\n" for q in ("a", "b", "c")))
+        (root / "qrels/test.tsv").write_text(
+            "query-id\tcorpus-id\tscore\na\tpresent\t1\nb\tabsent\t1\n"
+            "c\tpresent\t1\nc\tabsent\t2\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            original = product.load(root)
+            (root / "corpus.jsonl").write_text('{"_id":"present","text":"private body"}\n')
+            checked = product.load(root)
+        self.assertEqual(checked, original)
+        self.assertEqual(checked[1], ["a", "b", "c"])
+        self.assertEqual(checked[2]["c"]["absent"], 2)
+        unchecked, coverage = map(json.loads, err.getvalue().splitlines())
+        self.assertEqual(unchecked["corpus_coverage"], "unverified")
+        self.assertEqual(coverage, dict(
+            corpus_coverage="checked", documents=1, judged_queries=3, missing_documents=1,
+            affected_queries=2, unreachable_queries=1,
+            affected_query_ids=[product.fingerprint(q) for q in ("b", "c")]))
+
+    def test_code_materialization_requires_a_new_root(self):
+        existing = Path(tempfile.mkdtemp(prefix="existing-code-"))
+        marker = existing / "source.rs"
+        marker.write_text("keep this text")
+        with self.assertRaises(FileExistsError):
+            code_product.materialize(SimpleNamespace(rev="HEAD", out=existing))
+        self.assertEqual(list(existing.iterdir()), [marker])
+        self.assertEqual(marker.read_text(), "keep this text")
+
+    def test_missing_score_bounds_keep_zeros_and_all_missing(self):
+        with self.assertRaisesRegex(product.InvalidRun, "empty_exposure"):
+            product.exposure([])
+        self.assertEqual(product.exposure([None, None])["ndcg10_bounds"], [0, 1])
+        self.assertEqual(product.exposure([1, None])["ndcg10_bounds"], [0.5, 1])
+        self.assertEqual(product.exposure([1, 0])["ndcg10_bounds"], [0.5, 0.5])
+
     def test_mixed_delivery_retains_denominator_and_redacts_text(self):
         rows = iter([reply(self.initial), reply(self.initial, self.empty),
                      dict(reply(), ok=False, error={"code": "unavailable"})])
         recorded = SimpleNamespace(ask=lambda _: (next(rows), 0.1))
         ids = ["a", "b", "c"]
+        qrels = {q: {"winner": 2, "unseen": 3} for q in ids}
         evidence = io.StringIO()
         with contextlib.redirect_stderr(evidence):
             runs, failed = product.collect(recorded, dict.fromkeys(ids, "private query"),
-                                           ids, str, "arm", ["full"], 100, True)
+                                           ids, qrels, str, "arm", ["full"], 100, True)
         self.assertTrue(failed)
         self.assertEqual(runs, {"delivered_full": [["winner"], [], []]})
         self.assertNotIn("private query", evidence.getvalue())
         self.assertNotIn("winner", evidence.getvalue())
-        summary = json.loads(evidence.getvalue().splitlines()[-1])
+        initial, empty, error, summary = map(json.loads, evidence.getvalue().splitlines())
+        self.assertEqual(initial["ideal_grades"], [3, 2])
+        self.assertEqual(initial["grades"], {"initial": [2]})
+        self.assertEqual(empty["grades"], {"initial": [2], "refined": []})
+        self.assertEqual(empty["ranking_sha256"]["refined"], product.fingerprint([]))
+        self.assertEqual(error["grades"], {})
         self.assertEqual(summary["counts"], {"initial": 1, "refined": 1, "error": 1})
         self.assertEqual(summary["expected"], 3)
+        self.assertEqual(summary["requested"], dict(observed=1, missing=2, ndcg10_bounds=[0, 2 / 3]))
+        self.assertAlmostEqual(summary["delivered_ndcg10"], (3 / (7 + 3 / math.log2(3))) / 3)
 
     def test_invalid_warmup_cannot_be_hidden_by_a_good_measurement(self):
         applied = applied_head()
@@ -187,7 +271,7 @@ class Protocol(unittest.TestCase):
         rows = iter([dict(reply(dict(self.initial, query=warmup)), query=warmup), measured])
         recorded = SimpleNamespace(ask=lambda _: (next(rows), 0.1))
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
-            runs, failed = product.collect(recorded, {"q": "private query"}, ["q"], str,
+            runs, failed = product.collect(recorded, {"q": "private query"}, ["q"], {"q": {"winner": 1}}, str,
                                            "arm", ["rerank"], 10, False)
         self.assertTrue(failed)
         self.assertEqual(runs, {"reranked": [["winner"]]})
@@ -254,11 +338,21 @@ class InstalledProduct(unittest.TestCase):
             self.assertEqual(r["query_id"], product.fingerprint("q1"))
             self.assertEqual(r["limit"], requests[i]["limit"])
             self.assertEqual(r.get("hits", []), [len(p["hits"]) for p in frames[i].get("payloads", [])])
+            self.assertEqual(r["ideal_grades"], [1])
+            self.assertEqual(r["grades"], {
+                p["phase"]: [int(Path(h["path"]).name == "retry.md") for h in p["hits"]]
+                for p in frames[i].get("payloads", [])
+            })
         if case == "full":
             self.assertIn("N=1", result.stdout)
             self.assertIn("R@10 " if command == "rerank" else "R@100 ", result.stdout)
             if command == "rerank":
                 self.assertNotIn("R@100", result.stdout)
+                original = sorted(frames[-1]["payloads"][-1]["rerank"]["scores"],
+                                  key=lambda item: item["original_rank"])
+                self.assertEqual(rows[-1]["pre_rerank_grades"],
+                                 [int(Path(row["path"]).name == "retry.md") for row in original])
+                self.assertIn("same request before reranking", result.stdout)
         else:
             self.assertEqual(result.stdout, "")
             self.assertEqual(records[-1]["reason"], "required_stage_missing_or_failed")
@@ -313,7 +407,7 @@ class InstalledProduct(unittest.TestCase):
             for suite, data in (("code", ["--tree", tree, "--queries", "code.jsonl"]),
                                 ("beir", ["--dataset", self.root])):
                 script = here / f"fsfs_{suite}_product_eval.py"
-                for command in (["ablate", "compare", "rerank"] if suite == "beir" else ["ablate", "compare"]):
+                for command in ("ablate", "compare", "rerank"):
                     if command == "compare":
                         options = ["--fsfs", binary] if suite == "beir" else []
                         for label, cfg in (("base", full), ("candidate", config)):

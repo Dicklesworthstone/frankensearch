@@ -14,7 +14,7 @@ export const windows: Chapter = {
   colour: "#5ad7e6",
   title: "Meaning from *all through* a file.",
   thesis:
-    "fsfs embeds a long file in up to 128 windows, from its first page to its last, and ranks it by its best one. Page twelve is as findable as page one. On by default.",
+    "The fast tier ranks each file by its best matching passage. By default it embeds up to 128 windows per file. On very long files, some text between windows can go unembedded.",
   glance: [
     ["128", "overlapping windows per file, at most"],
     [`${code.prefix.refined.toFixed(2)} → ${code.windows.refined.toFixed(2)}`, "nDCG@10 on code, refined: one opening vector → windows"],
@@ -69,7 +69,7 @@ const chart = figure({
   name: "codeeval",
   todo: "What windows add on a real code base.",
   kind: "measured",
-  note: `${code.queries} judged code queries over a ${code.cost.files}-file, ${code.cost.treeMb} MB tree, measured through fsfs by [the code evaluation harness](${repo}/blob/main/docs/quality_harness/fsfs_code_product_eval.py). nDCG@10 is the refined ranking; recall@100 counts the relevant files found in the top 100.`,
+  note: `fsfs 1.13.1 searched ${code.files} Rust files. All ${code.queries} queries completed both phases. Keyword-only nDCG@10 was ${code.keyword.toFixed(3)}. Most queries shared relevant files, and keyword search led on the 24 outside the largest group. [Results and method](${repo}/blob/main/docs/quality_harness/README.md#code-search-on-fsfs-1131).`,
   body: `<div class="beir code">${pair(
     "Ranking quality, nDCG@10",
     `+${lift}%`,
@@ -131,8 +131,8 @@ export const renderWindows = (ref: Refs, answers: Precision[], items: number, mo
   section({
     id: "code",
     eyebrow: "Measured on code",
-    title: `Windows lift code search *${lift}%*.`,
-    kicker: `On ${code.queries} judged code queries, windows took hybrid search from ${code.prefix.refined.toFixed(2)} to ${code.windows.refined.toFixed(2)} nDCG@10, and it finds more of the relevant files than keyword search does.`,
+    title: "What windows added *on this codebase*.",
+    kicker: `On ${code.queries} judged queries, windows raised refined nDCG@10 from ${code.prefix.refined.toFixed(2)} to ${code.windows.refined.toFixed(2)} compared with embedding just the opening. The top 100 also included more relevant files on average than keyword search alone.`,
     body: chart,
     layout: "split",
     ref,

@@ -63,6 +63,26 @@ def load(dataset):
             if int(rel) > 0:
                 qrels.setdefault(q, {})[doc] = int(rel)
     qids = sorted(qrels, key=lambda q: (len(q), q))
+    # Some published test splits judge documents absent from corpus.jsonl.
+    # Keep their grades in the ideal ranking and keep every query in scope.
+    corpus_path = os.path.join(dataset, "corpus.jsonl")
+    if os.path.isfile(corpus_path):
+        missing = {doc for rel in qrels.values() for doc in rel}
+        documents = 0
+        with open(corpus_path) as corpus:
+            for line in corpus:
+                document = json.loads(line)
+                if not isinstance(document, dict) or not isinstance(document.get("_id"), str):
+                    raise InvalidRun("invalid_corpus_document")
+                missing.discard(document["_id"])
+                documents += 1
+        affected = [q for q in qids if not missing.isdisjoint(qrels[q])]
+        emit(corpus_coverage="checked", documents=documents, judged_queries=len(qids),
+             missing_documents=len(missing), affected_queries=len(affected),
+             unreachable_queries=sum(missing.issuperset(qrels[q]) for q in affected),
+             affected_query_ids=[fingerprint(q) for q in affected])
+    else:
+        emit(corpus_coverage="unverified", judged_queries=len(qids))
     return queries, qids, qrels
 
 
@@ -208,13 +228,30 @@ def check_rerank(stage, hits):
             or not isinstance(stage.get("model"), str) or not stage["model"].strip()):
         raise InvalidRun("invalid_rerank_evidence")
     seen = set()
+    positions = set()
     for rank, row in enumerate(scores, 1):
         if (not isinstance(row, dict) or type(row.get("rank")) is not int or row["rank"] != rank
+                or type(row.get("original_rank")) is not int or not 1 <= row["original_rank"] <= budget
+                or row["original_rank"] in positions
                 or not isinstance(row.get("path"), str) or not row["path"] or row["path"] in seen
                 or type(row.get("score")) not in (int, float) or not 0 <= row["score"] <= 1
                 or (rank <= len(hits) and hits[rank - 1]["path"] != row["path"])):
             raise InvalidRun("invalid_rerank_evidence")
         seen.add(row["path"])
+        positions.add(row["original_rank"])
+
+
+def original_page(payload, doc_id):
+    """Reconstruct the same request before scoring, only if every rank is present."""
+    scores = payload["rerank"]["scores"]
+    by_rank = {row["original_rank"]: doc_id(row["path"]) for row in scores}
+    if not all(by_rank.values()) or len(set(by_rank.values())) != len(scores):
+        raise InvalidRun("invalid_document_ids")
+    ranks = range(1, len(payload["hits"]) + 1)
+    # Candidates without readable text can be absent from the scored head.
+    if not all(rank in by_rank for rank in ranks):
+        return None
+    return [by_rank[rank] for rank in ranks]
 
 
 def observe(reply, request, doc_id):
@@ -305,12 +342,13 @@ def report(label, runs, qids, qrels, depth):
 
 
 def compare(label, a, b):
-    if len(a) < 2:
+    if not a or len(a) != len(b):
+        raise InvalidRun("unpaired_scores")
+    if len(a) == 1:
         print(f"  {label}: single-query control, no inference")
         return
     mean, lo, hi = bootstrap(a, b)
-    verdict = "significant" if lo > 0 or hi < 0 else "not significant"
-    print(f"  {label}: {mean:+.4f} [{lo:+.4f}, {hi:+.4f}] {verdict}")
+    print(f"  {label}: {mean:+.4f} [{lo:+.4f}, {hi:+.4f}] (paired query bootstrap)")
 
 
 def materialize(args):
@@ -338,11 +376,24 @@ def materialize(args):
     print(f"wrote {count} documents to {args.out}")
 
 
-def collect(serve, queries, qids, doc_id, label, lanes, depth, delivered):
+def exposure(scores):
+    """Observed nDCG mass over *all* requests, with missing scores in [0, 1]."""
+    if not scores:
+        raise InvalidRun("empty_exposure")
+    known = [score for score in scores if score is not None]
+    missing = len(scores) - len(known)
+    total = math.fsum(known)
+    return dict(observed=len(known), missing=missing,
+                ndcg10_bounds=[total / len(scores), (total + missing) / len(scores)])
+
+
+def collect(serve, queries, qids, qrels, doc_id, label, lanes, depth, delivered):
     """Keep the original interleaved order and exclude warm-up from all denominators."""
     counts = {lane: Counter() for lane in lanes}
     reasons = {lane: Counter() for lane in lanes}
-    results, times = {}, []
+    requested_scores = {lane: [] for lane in lanes}
+    delivered_scores = {lane: [] for lane in lanes}
+    results, times, original_pages = {}, [], []
     incomplete = False
     order = [(None, "rerank")] if "rerank" in lanes else []
     order.extend((q, lane) for q in qids for lane in lanes)
@@ -356,12 +407,28 @@ def collect(serve, queries, qids, doc_id, label, lanes, depth, delivered):
         try:
             reply, seconds = serve.ask(request)
             rankings, outcome, detail = observe(reply, request, doc_id)
+            before = (original_page(reply["payloads"][-1], doc_id)
+                      if detail.get("rerank_applied") else None)
         except (InvalidRun, OSError) as exc:
             reason = str(exc) if isinstance(exc, InvalidRun) else "transport_failure"
             emit(**meta, outcome="invalid", reason=reason, expected_per_lane=len(qids),
                  completed={key: value.total() for key, value in counts.items()},
                  unanswered={key: len(qids) - value.total() for key, value in counts.items()})
             raise InvalidRun(reason) from None
+        if q is not None:
+            # Retain enough evidence to recompute all three metrics even if
+            # strict scoring fails later. An absent phase differs from [].
+            rel = qrels[q]
+            detail["ideal_grades"] = sorted(rel.values(), reverse=True)
+            detail["grades"] = {phase: [rel.get(doc, 0) for doc in ids]
+                                for phase, ids in rankings.items()}
+            detail["ranking_sha256"] = {phase: fingerprint(ids)
+                                        for phase, ids in rankings.items()}
+            if rerank:
+                original_pages.append(before)
+                if before is not None:
+                    detail["pre_rerank_grades"] = [rel.get(doc, 0) for doc in before]
+                    detail["pre_rerank_sha256"] = fingerprint(before)
         emit(**meta, **detail, outcome=outcome, seconds=round(seconds, 6))
         valid = outcome == ("lexical" if lexical else "refined")
         if q is None:
@@ -373,11 +440,14 @@ def collect(serve, queries, qids, doc_id, label, lanes, depth, delivered):
         incomplete |= not valid
         if rerank:
             times.append(seconds)
+        page = rankings.get("refined", rankings.get("initial", []))
+        score = ndcg(page, qrels[q])
+        delivered_scores[lane].append(score)
+        requested_scores[lane].append(score if valid else None)
         # No answer contributes zero only in the explicitly requested service report.
         # Strict results are withheld for the entire comparison if any arm is incomplete.
         if delivered:
-            results.setdefault("delivered_" + lane, []).append(
-                rankings.get("refined", rankings.get("initial", [])))
+            results.setdefault("delivered_" + lane, []).append(page)
         elif lexical:
             results.setdefault("lexical", []).append(rankings.get("initial"))
         elif rerank:
@@ -387,10 +457,16 @@ def collect(serve, queries, qids, doc_id, label, lanes, depth, delivered):
                 results.setdefault("initial", []).append(rankings.get("initial"))
             results.setdefault("refined", []).append(rankings.get("refined"))
     for lane in lanes:
-        emit(arm=label, lane=lane, expected=len(qids), counts=counts[lane], reasons=reasons[lane])
+        emit(arm=label, lane=lane, expected=len(qids), counts=counts[lane], reasons=reasons[lane],
+             requested=exposure(requested_scores[lane]),
+             delivered_ndcg10=math.fsum(delivered_scores[lane]) / len(qids))
     if times:
         times.sort()
+        complete = sum(page is not None for page in original_pages)
+        if not delivered and complete == len(qids):
+            results["pre_rerank"] = original_pages
         emit(arm=label, rerank_reason_codes=reasons["rerank"],
+             pre_rerank_pages=complete,
              rerank_request_s={"p50": round(times[len(times) // 2], 3),
                                "p95": round(times[int(0.95 * len(times))], 3)})
     return results, incomplete
@@ -429,7 +505,7 @@ def evaluate(args, queries, qids, qrels, doc_id):
              workload_sha256=workload, binary_sha256=digest(shutil.which(binary) or binary),
              config_sha256=digest(config), selection_sha256=selected)
         with Serve(binary, index_dir, config) as serve:
-            stages, incomplete = collect(serve, queries, qids, doc_id, label,
+            stages, incomplete = collect(serve, queries, qids, qrels, doc_id, label,
                                          lanes, depth, args.delivered)
             invalid |= incomplete
             for stage, runs in stages.items():
@@ -453,8 +529,11 @@ def evaluate(args, queries, qids, qrels, doc_id):
                             scores[label, stage][metric], scores[base, stage][metric])
     elif args.command == "rerank":
         for metric, name in (("ndcg10", "nDCG@10"), ("mrr10", "MRR@10")):
-            compare(f"{name} reranked - refined", scores[base, "reranked"][metric],
+            compare(f"{name} reranked - ordinary refined", scores[base, "reranked"][metric],
                     scores[base, "refined"][metric])
+            if (base, "pre_rerank") in scores:
+                compare(f"{name} reranked - same request before reranking",
+                        scores[base, "reranked"][metric], scores[base, "pre_rerank"][metric])
     else:
         for a, b in (("initial", "lexical"), ("refined", "initial"), ("refined", "lexical")):
             compare(f"nDCG@10 {a} - {b}", scores[base, a]["ndcg10"], scores[base, b]["ndcg10"])

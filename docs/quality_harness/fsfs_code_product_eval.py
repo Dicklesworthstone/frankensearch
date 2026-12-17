@@ -11,11 +11,14 @@ only; serving, metrics and the paired bootstrap come from fsfs_beir_product_eval
   fsfs_code_product_eval.py materialize --rev REV --out TREE
   fsfs index TREE --index-dir IDX --config CFG --format json
   fsfs_code_product_eval.py ablate --fsfs BIN --tree TREE --index-dir IDX --config CFG
+  fsfs_code_product_eval.py rerank --fsfs BIN --tree TREE --index-dir IDX --config CFG
   fsfs_code_product_eval.py compare --tree TREE --arm LABEL BIN IDX CFG --arm ...
   fsfs_code_product_eval.py build --out QUERIES    # regenerate the set from history
 
-`materialize` writes the Rust files tracked under crates/ and frankensearch/ at REV.
+`materialize` writes the Rust files tracked under crates/ and frankensearch/ at REV
+to a new directory. Use a fresh destination for `build` too.
 `ablate` compares lexical_only, the full-mode Initial payload and Refined (limit 100).
+`rerank` compares Refined with the applied cross-encoder at limit 10.
 `compare` pairs every arm with the first; each arm names its binary, so the same call serves
 a two-binary A/B on one index and a one-binary comparison of indexes. When a change should be
 neutral somewhere, add that control arm (or the baseline twice as an A/A) and require 0.0000.
@@ -49,12 +52,13 @@ def rust_files(rev):
 
 def materialize(args):
     files = rust_files(args.rev)
+    os.makedirs(args.out, exist_ok=False)
     for path in files:
         target = os.path.join(args.out, path)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         blob = subprocess.run(["git", "-C", ROOT, "show", f"{args.rev}:{path}"],
                               check=True, capture_output=True).stdout
-        with open(target, "wb") as handle:
+        with open(target, "xb") as handle:
             handle.write(blob)
     print(f"{len(files)} files at {git('rev-parse', '--short', args.rev).strip()} -> {args.out}")
 
@@ -85,7 +89,7 @@ def build(args):
         query = re.sub(r"\s+", " ", query).strip(" :-")
         if len(query.split()) >= 5:
             rows.append({"id": bead, "query": query, "relevant": sorted(files)})
-    with open(args.out, "w") as out:
+    with open(args.out, "x") as out:
         for row in rows:
             out.write(json.dumps(row) + "\n")
     print(f"{len(rows)} queries over {len(corpus)} files")
@@ -113,11 +117,12 @@ def main():
     b = sub.add_parser("build")
     b.add_argument("--rev", default="HEAD")
     b.add_argument("--out", required=True)
-    a = sub.add_parser("ablate")
-    a.add_argument("--delivered", action="store_true")
-    for flag in ("--fsfs", "--tree", "--index-dir", "--config"):
-        a.add_argument(flag, required=True)
-    a.add_argument("--queries", default=FROZEN)
+    for command in ("ablate", "rerank"):
+        a = sub.add_parser(command)
+        a.add_argument("--delivered", action="store_true")
+        for flag in ("--fsfs", "--tree", "--index-dir", "--config"):
+            a.add_argument(flag, required=True)
+        a.add_argument("--queries", default=FROZEN)
     c = sub.add_parser("compare")
     c.add_argument("--delivered", action="store_true")
     c.add_argument("--tree", required=True)
@@ -129,7 +134,10 @@ def main():
     if args.command == "compare" and len(args.arm) < 2:
         parser.error("compare needs at least two --arm")
     if args.command in ("build", "materialize"):
-        return {"materialize": materialize, "build": build}[args.command](args)
+        try:
+            return {"materialize": materialize, "build": build}[args.command](args)
+        except FileExistsError:
+            parser.error("output already exists, choose a fresh destination")
 
     def doc_id(path):
         return os.path.relpath(path, args.tree) if os.path.isabs(path) else path

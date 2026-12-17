@@ -32,7 +32,7 @@ const quality = figure({
   name: "beir",
   todo: "Refined ranking against keyword-only BM25, per dataset.",
   kind: "measured",
-  note: `nDCG@10 on held-out BEIR test queries through the release \`fsfs\` binary with default settings, 2026-09-22, measured by [the BEIR evaluation harness](${repo}/blob/main/docs/quality_harness/fsfs_beir_product_eval.py). Every gain is significant under a paired bootstrap.`,
+  note: `Historical nDCG@10 on held-out BEIR queries through the release \`fsfs\` binary on September 22, 2026. The original runs don’t show how often refinement finished. [How the current evaluator checks each phase](${repo}/blob/main/docs/quality_harness/README.md).`,
   body: `<div class="beir">${beir
     .map(
       (b) =>
@@ -72,8 +72,8 @@ export const renderEvidence = (ref: Refs) =>
   section({
     id: "quality",
     eyebrow: "Ranking quality",
-    title: `Up to *${Math.round(gain(best))}% better* than BM25.`,
-    kicker: "On all three public datasets, the refined ranking beats keyword-only BM25, each by a significant margin.",
+    title: "Keyword and hybrid rankings *on BEIR*.",
+    kicker: "The September experiment reported higher refined scores than keyword-only BM25 on all three datasets. Initial results trailed BM25 on two of them.",
     more: ["The evaluation in the manual", "Quality and Evaluation Discipline"],
     body: quality,
     ref,

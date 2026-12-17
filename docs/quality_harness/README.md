@@ -22,9 +22,10 @@ use the Python 3.10+ standard library and POSIX pipes.
 - `fsfs_code_product_eval.py`: code search judged by this repo's history.
   `code_queries.jsonl` holds the frozen 253 queries (closed-bead titles; the
   relevant documents are the Rust files changed by commits naming the bead).
-  Materialize the tree at a revision, index it, then `ablate` (lexical vs
-  Initial vs Refined) or `compare` arms that each name their own binary, index
-  and config. The historical default run on be75d713 reported lexical 0.569,
+  Materialize the tree into a new directory and index it. Run `ablate`
+  (lexical, Initial and Refined), `rerank` (Refined and reranked at depth 10)
+  or `compare` arms that each name their own binary, index and config.
+  The historical default run on be75d713 reported lexical 0.569,
   Initial 0.305 and Refined 0.348 nDCG@10. Earlier scripts could substitute
   Initial for an absent or empty Refined page. Those aggregates alone cannot
   establish phase coverage.
@@ -37,6 +38,16 @@ empty Refined ranking earns zero. Missing stages or service errors invalidate
 the comparison and return exit 2. The rerank comparison uses depth ten,
 including recall. The other commands request 100 hits.
 
+The `rerank` command reports two different comparisons. Ordinary Refined
+versus reranked measures the effect of switching on the feature. That
+switch can widen the candidate pool, so even a timeout can leave a
+different page from the ordinary request. To isolate reordering, the
+evaluator also reconstructs the same request's original page from the
+scored candidates' `original_rank` values. It reports this second comparison
+only when every requested page can be reconstructed. Look for
+`pre_rerank_pages` in the summary and `pre_rerank_grades` in the request
+records. A skipped reranker never counts as an applied rerank.
+
 Use `--delivered` on an evaluation command to measure the page a user
 received. A failed refinement retains Initial. An explicit service error
 contributes zero in that report. All judged queries stay in the denominator.
@@ -46,8 +57,22 @@ and mode without a request ID, so the evaluator sends one request at a time.
 It limits each frame to 16 MiB and each request to 120 seconds.
 
 Save stderr separately as JSONL. It includes hashed query IDs, phase counts,
-policy and model fingerprints, warm-up status and reason codes. Use opaque
-arm labels. The selection digest covers FSFS-CURRENT when present. A null
+policy and model fingerprints, warm-up status and reason codes. Each measured
+reply includes sorted positive `ideal_grades`, `grades` in returned order by
+phase and a digest of each ordered list of document IDs. An empty list means
+the phase ran and found nothing. An absent key means the phase was missing.
+Check `rerank_applied` before crediting the reranker. Exclude warm-ups and pair
+the remaining rows by query ID within each lane. Use opaque arm labels.
+
+For a completed lane, `delivered_ndcg10` includes fallback pages and counts
+service errors as zero. The `requested` field counts observed and missing
+target stages. Its `ndcg10_bounds` give each missing stage zero at the lower
+end and one at the upper end, always dividing by the full request count.
+For A minus B, subtract B's upper bound from A's lower bound and vice versa.
+These bounds describe missing data. The paired bootstrap describes variation
+under query resampling. Shared relevant files can make those queries dependent.
+
+The selection digest covers FSFS-CURRENT when present. A null
 digest denotes a legacy root with no such pointer. Keep an independent
 corpus and index manifest for a decision run. Run the protocol checks from
 the repository root with
@@ -64,11 +89,53 @@ with the other request evidence, even when scoring fails.
 
 Use a fresh output directory for BEIR materialization. Document IDs must
 be single filenames and existing documents are never overwritten.
+When `corpus.jsonl` is present, the BEIR evaluator checks which positively
+judged document IDs appear in it. The `corpus_coverage` record counts queries
+missing any relevant document and the subset missing every relevant document.
+For example, five of the 1,406 queries in the published ArguAna test split
+have no target in its 8,674-document corpus. They remain in the denominator.
+This check covers source documents only. Compare the indexed file manifest
+separately to catch exclusions during ingestion.
 
 Both use the same metrics and paired bootstrap (10,000 resamples, seed
 20260922). Decide a comparison before running it, include a control arm that
 must come out at 0.0000 when a change should be neutral somewhere, and do not
 retune on these judgments.
+
+## Code search on fsfs 1.13.1
+
+On 2026-12-17 UTC we ran the default Linux x86-64 release at `8bb81d0c`
+offline with potion-multilingual-128M and all-MiniLM-L6-v2. Use
+`fsfs_code_product_eval.py materialize --rev be75d713 --out TREE`, then
+index that tree twice with separate stores. The only setting in each TOML
+file was `indexing.fast_window_max_per_file` set to 1 or 128. Run `ablate`
+on each store with the frozen `code_queries.jsonl`, then `compare` with
+the prefix store followed by the window store twice. Keep the default
+search deadlines for this comparison.
+
+Both indexes included 581 of 582 files and all 164 judged targets.
+`crates/frankensearch-rerank/src/test_api.rs` contained only a newline.
+The 11,878 windows covered 21,370,742 of 26,917,490 canonical characters.
+All 25 files at the 128-window limit had gaps. Each lexical and full
+run answered 253 queries at depth 100. Every full request produced
+Initial and Refined. The two window arms agreed on the ordered IDs
+of all 506 pages. Lexical rankings were identical across indexes.
+
+| Refined nDCG@10 contrast | Mean difference | Descriptive 95% paired query interval |
+|---|---:|---:|
+| Windows minus lexical (primary) | +0.0044 | −0.0315 to +0.0403 |
+| Windows minus prefix | +0.2577 | +0.2113 to +0.3057 |
+
+Against lexical, windows won on 95 queries, tied on 71 and lost on 87.
+Connecting queries that share any relevant file produces 17 components.
+The largest contains 229 queries. Excluding it leaves 24 queries where
+Refined averaged 0.4932 against 0.6838 lexical. The query intervals ignore
+that dependence and cannot establish equivalence or a general advantage.
+
+The earlier September window experiment reported 579 files and Refined
+nDCG@10 of 0.349 with prefixes and 0.581 with windows, versus 0.590 lexical.
+Its per-request phase coverage is unknown. The release run above measures
+the frozen queries on a different binary and file selection.
 
 ## Historical reproduction environment
 
