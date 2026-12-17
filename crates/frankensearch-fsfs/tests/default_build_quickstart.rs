@@ -4657,6 +4657,39 @@ mod loader_only {
     }
 
     #[test]
+    fn version_is_available_before_config_and_model_setup() {
+        let temp = tempfile::tempdir().unwrap();
+        let fsfs = IsolatedFsfs::new(temp.path(), temp.path().join("models"));
+        fs::write(temp.path().join("broken.toml"), "[search\n").unwrap();
+        let expected = format!("fsfs {}\n", env!("CARGO_PKG_VERSION"));
+        for spelling in ["version", "ver", "--version", "-V"] {
+            let outcome = fsfs.run(
+                temp.path(),
+                spelling,
+                [spelling, "--config", "broken.toml"],
+                FAILURE_TIMEOUT,
+            );
+            assert_finished_successfully(spelling, &outcome);
+            assert_eq!(outcome.stdout, expected, "{spelling}");
+            assert!(outcome.stderr.is_empty(), "{spelling}: {}", outcome.stderr);
+        }
+        assert!(fs::read_dir(&fsfs.model_root).unwrap().next().is_none());
+
+        // An explicit search must still load the same file, even for a query
+        // that looks like a version flag.
+        let search = fsfs.run(
+            temp.path(),
+            "literal-version-query",
+            ["search", "--version", "--config", "broken.toml"],
+            FAILURE_TIMEOUT,
+        );
+        assert!(!search.timed_out);
+        assert_eq!(search.status.code(), Some(2));
+        let error: Value = serde_json::from_str(&search.stdout).unwrap();
+        assert_eq!(error["error"]["code"], "invalid_config");
+    }
+
+    #[test]
     fn config_inspection_honors_valid_overrides_of_incomplete_source_layers() {
         let temp = tempfile::tempdir().unwrap();
         let fsfs = IsolatedFsfs::new(temp.path(), temp.path().join("models"));
