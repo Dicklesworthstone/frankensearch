@@ -601,7 +601,6 @@ impl QueryPlanner {
         capabilities: QueryExecutionCapabilities,
     ) -> QueryExecutionPlan {
         let mode = resolve_execution_mode(&decision, &budget, capabilities);
-        let quality_timeout_ms = self.config.quality_timeout_ms.clamp(180, 2_000);
 
         let lexical_enabled = matches!(
             mode,
@@ -665,7 +664,9 @@ impl QueryPlanner {
             StageDirective {
                 enabled: true,
                 candidate_budget: budget.semantic_fanout.min(budget.limit.saturating_mul(3)),
-                timeout_ms: quality_timeout_ms,
+                // The initial retrieval target is bounded in budget_for_decision.
+                // Refinement runs under the full with_quality_deadline budget.
+                timeout_ms: self.config.quality_timeout_ms,
                 reason_code: "query.stage.quality.enabled",
             }
         } else {
@@ -3441,33 +3442,34 @@ mod tests {
         assert_eq!(plan.reason_code, "query.execution.mode.hybrid.lexical_bias");
     }
 
-    // --- quality_timeout_ms clamping ---
-
     #[test]
-    fn quality_timeout_ms_clamped_low() {
+    fn quality_timeout_ms_below_the_initial_retrieval_floor() {
         let mut cfg = FsfsConfig::default();
-        cfg.search.quality_timeout_ms = 10; // Below 180
-        let planner = QueryPlanner::from_fsfs(&cfg);
-        let plan = planner.execution_plan_for_query(
-            "how does this work",
-            Some(10),
-            QueryExecutionCapabilities::all_enabled(),
-        );
-        // quality_stage timeout should be clamped to at least 180
-        assert!(plan.quality_stage.timeout_ms >= 180);
+        for deadline in [10, 50, 179, 180] {
+            cfg.search.quality_timeout_ms = deadline;
+            let plan = QueryPlanner::from_fsfs(&cfg).execution_plan_for_query(
+                "where can I find dense vector embeddings",
+                Some(10),
+                QueryExecutionCapabilities::all_enabled(),
+            );
+            assert_eq!(plan.semantic_stage.timeout_ms, 180);
+            assert_eq!(plan.quality_stage.timeout_ms, deadline);
+        }
     }
 
     #[test]
-    fn quality_timeout_ms_clamped_high() {
+    fn quality_timeout_ms_above_the_initial_retrieval_ceiling() {
         let mut cfg = FsfsConfig::default();
-        cfg.search.quality_timeout_ms = 10_000; // Above 2000
-        let planner = QueryPlanner::from_fsfs(&cfg);
-        let plan = planner.execution_plan_for_query(
-            "how does this work",
-            Some(10),
-            QueryExecutionCapabilities::all_enabled(),
-        );
-        assert!(plan.quality_stage.timeout_ms <= 2_000);
+        for deadline in [2_000, 2_001, 10_000] {
+            cfg.search.quality_timeout_ms = deadline;
+            let plan = QueryPlanner::from_fsfs(&cfg).execution_plan_for_query(
+                "where can I find dense vector embeddings",
+                Some(10),
+                QueryExecutionCapabilities::all_enabled(),
+            );
+            assert_eq!(plan.semantic_stage.timeout_ms, 2_000);
+            assert_eq!(plan.quality_stage.timeout_ms, deadline);
+        }
     }
 
     #[test]

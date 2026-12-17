@@ -208,6 +208,7 @@ impl SearchPolicy {
         crate::config::validate_search_policy(&search)?;
         runtime.config.search = search;
         runtime.cli_input.overrides.fast_only = Some(self.fast_only);
+        runtime.cli_input.overrides.quality_timeout_ms = Some(self.quality_timeout_ms);
         runtime.cli_input.overrides.ranking_priors = Some(self.ranking_priors);
         runtime.cli_input.overrides.rerank = Some(self.rerank);
         runtime.cli_input.overrides.rerank_timeout_ms = Some(self.rerank_timeout_ms);
@@ -1311,6 +1312,7 @@ mod tests {
         policy.apply_to(&mut runtime).unwrap();
         assert_eq!(SearchPolicy::of(&runtime.config), policy);
         assert_eq!(runtime.cli_input.overrides.fast_only, Some(true));
+        assert_eq!(runtime.cli_input.overrides.quality_timeout_ms, Some(2_000));
         assert_eq!(runtime.cli_input.overrides.ranking_priors, Some(true));
         assert!(runtime.ranking_priors_enabled());
         assert_eq!(runtime.cli_input.overrides.rerank, Some(true));

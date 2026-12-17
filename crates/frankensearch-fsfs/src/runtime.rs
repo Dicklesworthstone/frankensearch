@@ -11085,13 +11085,7 @@ impl FsfsRuntime {
             runtime.config.search.quality_weight = weight;
         }
         if let Some(timeout_ms) = request.quality_timeout_ms {
-            if timeout_ms < 50 {
-                return Err(SearchError::InvalidConfig {
-                    field: "search.quality_timeout_ms".to_owned(),
-                    value: timeout_ms.to_string(),
-                    reason: "expected at least 50 milliseconds".to_owned(),
-                });
-            }
+            // Validate with the rest of the policy below, as for the CLI and config file.
             runtime.config.search.quality_timeout_ms = timeout_ms;
         }
         if let Some(k) = request.rrf_k {
@@ -31350,6 +31344,7 @@ Index Management:
 Global flags: --verbose/-v --quiet/-q --no-color --format --config --offline --online
 Search flags: --limit/-l <n|all> --filter \"lang:rust glob:src/** -path:generated/\" --fast-only --quality-only --ranking-priors --no-ranking-priors --rerank --expand
               --explain/-e --stream --compact --index-dir <dir> --daemon --no-daemon --daemon-socket <path>
+              --quality-timeout-ms <ms> sets the search or serve quality deadline (minimum 50, default 500).
               --rerank-timeout-ms <50..120000> sets the search or serve deadline for reranking only.
               Use --rerank to enable it. The default deadline is 300 ms.
               --generation ID --manifest-sha256 HASH --index-dir STORE searches an exact retained generation locally.
@@ -41201,16 +41196,23 @@ mod tests {
             });
             let mut resources = disagreeing_blend_resources(temp.path());
             let mut cache = HashMap::new();
-            for timeout_ms in [0, 49, 120_001, u64::MAX] {
+            for (quality, rerank, expected) in [
+                (None, Some(0), "search.rerank_timeout_ms"),
+                (None, Some(49), "search.rerank_timeout_ms"),
+                (None, Some(120_001), "search.rerank_timeout_ms"),
+                (None, Some(u64::MAX), "search.rerank_timeout_ms"),
+                (Some(0), None, "search.quality_timeout_ms"),
+                (Some(49), Some(500), "search.quality_timeout_ms"),
+            ] {
                 let request = SearchServeRequest {
                     query: "recover network".to_owned(),
                     limit: Some(10),
                     mode: Some("full".to_owned()),
                     filter: None,
                     rerank: Some(true),
-                    rerank_timeout_ms: Some(timeout_ms),
+                    rerank_timeout_ms: rerank,
                     quality_weight: None,
-                    quality_timeout_ms: None,
+                    quality_timeout_ms: quality,
                     rrf_k: None,
                     fast_only: None,
                     ranking_priors: None,
@@ -41234,8 +41236,8 @@ mod tests {
                     .await;
                 assert!(
                     matches!(result, Err(SearchError::InvalidConfig { ref field, .. })
-                        if field == "search.rerank_timeout_ms"),
-                    "invalid deadline {timeout_ms}: {result:?}"
+                        if field == expected),
+                    "invalid deadlines {quality:?} {rerank:?}: {result:?}"
                 );
                 assert!(
                     frames.is_empty(),
@@ -49941,6 +49943,19 @@ mod tests {
         );
 
         changed.config.search.rerank_timeout_ms = 20_000;
+        changed.config.search.quality_timeout_ms = 10_000;
+        let longer = changed
+            .search_cache_key(query, 2, SearchExecutionMode::Full)
+            .unwrap();
+        assert!(!hot_cache.contains_key(&longer));
+        assert!(
+            changed
+                .try_load_search_payload_cache(&longer, fingerprint)
+                .unwrap()
+                .is_none(),
+            "a quality retry must not reuse the original short deadline's response"
+        );
+        changed.config.search.quality_timeout_ms = runtime.config.search.quality_timeout_ms;
         let restored = changed
             .search_cache_key(query, 2, SearchExecutionMode::Full)
             .unwrap();

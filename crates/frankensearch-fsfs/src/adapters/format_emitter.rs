@@ -599,6 +599,13 @@ fn render_search_table_with_options(
             paint(&terminal_safe(skip_reason), "33", color_enabled)
         );
     }
+    if let Some(timeout) = &payload.quality_timeout {
+        let _ = writeln!(
+            out,
+            "Quality refinement timed out after {} ms (budget {} ms). Retry with a larger --quality-timeout-ms value.",
+            timeout.elapsed_ms, timeout.budget_ms
+        );
+    }
     // A requested rerank that did not run must not look like one that did.
     if let Some(rerank) = payload
         .rerank
@@ -1500,6 +1507,24 @@ mod tests {
             "{output:?}"
         );
         assert!(output.contains("a\\u{1b}]0;x\\u{7}b\nrun fsfs index"));
+    }
+
+    #[test]
+    fn quality_timeout_table_names_only_the_expired_deadline() {
+        let mut payload =
+            SearchPayload::new("drain", SearchOutputPhase::RefinementFailed, 0, vec![]);
+        payload.quality_timeout = Some(crate::output_schema::QualityTimeoutPayload {
+            budget_ms: 500,
+            elapsed_ms: 567,
+            reason_code: "query.quality.timeout".to_owned(),
+        });
+        let table = render_search_table_with_options(&payload, Some(600), false, 120);
+        assert!(table.contains("567 ms (budget 500 ms)"), "{table}");
+        assert!(table.contains("--quality-timeout-ms"), "{table}");
+        assert!(!table.contains("--rerank-timeout-ms"), "{table}");
+        payload.quality_timeout = None;
+        let failed = render_search_table_with_options(&payload, Some(600), false, 120);
+        assert!(!failed.contains("--quality-timeout-ms"), "{failed}");
     }
 
     #[test]

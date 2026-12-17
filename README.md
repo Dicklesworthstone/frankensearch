@@ -1209,9 +1209,24 @@ Configuration precedence, highest first
 4. built-in defaults
 
 `--config PATH` selects a single file. Run `fsfs config get search.quality_timeout_ms`
-to see the effective budget and its source, or `fsfs config validate --format json`
-to see the file paths. `FRANKENSEARCH_SEARCH_QUALITY_TIMEOUT_MS` overrides the
-file setting and takes precedence over `FSFS_SEARCH_QUALITY_TIMEOUT_MS`.
+to see the configured budget and its source, or `fsfs config validate --format json`
+to see the file paths.
+
+If quality refinement times out, a hybrid search keeps its initial results.
+A `--quality-only` search needs the quality tier and returns an error on
+timeout. To retry either search with more time in a source build, add
+`--quality-timeout-ms` to that invocation.
+
+```bash
+fsfs search "dense vector embeddings" --quality-only --quality-timeout-ms 10000
+```
+
+The default is 500 ms and the minimum is 50 ms. On `serve` the flag sets
+the default for requests that omit their own quality budget. It leaves
+the search mode and the separate reranking deadline unchanged. With the
+1.13.1 binary, prefix the command with
+`FRANKENSEARCH_SEARCH_QUALITY_TIMEOUT_MS=10000` instead. This variable
+overrides the file setting and takes precedence over `FSFS_SEARCH_QUALITY_TIMEOUT_MS`.
 
 `--fast-only`, `FRANKENSEARCH_FAST_ONLY=true`, and `[search] fast_only = true`
 disable quality work under the default `performance` pressure profile. The
@@ -1248,6 +1263,7 @@ Common environment variables:
 |---|---|---|
 | `FRANKENSEARCH_INDEX_DIR` | Override index/data directory | `~/.local/share/frankensearch` |
 | `FRANKENSEARCH_MODEL_DIR` | Override model location | `~/.cache/frankensearch/models` |
+| `FRANKENSEARCH_SEARCH_QUALITY_TIMEOUT_MS` | Quality deadline in milliseconds (`search.quality_timeout_ms`, minimum 50, default 500). The CLI flag takes precedence. | `10000` |
 | `FRANKENSEARCH_INDEXING_FAST_WINDOW_MAX_PER_FILE` | Maximum fast semantic windows per file; `1` keeps prefix indexing, `2..128` enables passages | `32` |
 | `FRANKENSEARCH_RERANK` | Re-score the refined head with the cross-encoder (same as `--rerank`); needs `fsfs download-models ms-marco-minilm-l-6-v2` once | `1` |
 | `FRANKENSEARCH_RERANK_TIMEOUT_MS` | Rerank deadline in milliseconds (`search.rerank_timeout_ms`, 50 to 120000, default 300). On timeout the fused order stands. Check [measured completion rates](#quality-and-evaluation-discipline) before choosing a budget. | `10000` |
@@ -2368,7 +2384,7 @@ host-specific env var drift.
 | `quality_weight` | `TwoTierConfig`, `FRANKENSEARCH_QUALITY_WEIGHT` | Blend balance | Favor quality-tier ranking signal | Favor fast-tier ranking signal |
 | `rrf_k` | `TwoTierConfig`, `FRANKENSEARCH_RRF_K` | RRF rank sensitivity | Flatten rank differences across sources | Emphasize top ranks more strongly |
 | `candidate_multiplier` | `TwoTierConfig` | Candidate pool size | Improve recall headroom, increase latency/work | Reduce latency/work, may reduce recall |
-| `quality_timeout_ms` | CLI `FRANKENSEARCH_SEARCH_QUALITY_TIMEOUT_MS`, library `TwoTierConfig` and `FRANKENSEARCH_QUALITY_TIMEOUT` | Phase 2 budget | More chances to finish refinement | More `RefinementFailed` timeouts |
+| `quality_timeout_ms` | CLI `--quality-timeout-ms` or `FRANKENSEARCH_SEARCH_QUALITY_TIMEOUT_MS`, library `TwoTierConfig` and `FRANKENSEARCH_QUALITY_TIMEOUT` | Quality budget | More chances to finish refinement | More `RefinementFailed` timeouts |
 | `fast_only` | `TwoTierConfig`, `FRANKENSEARCH_FAST_ONLY` | Phase behavior | Skip Phase 2 entirely (`true`) | Enable Phase 2 when quality embedder exists (`false`) |
 | `hnsw_threshold` | `TwoTierConfig`, `FRANKENSEARCH_HNSW_THRESHOLD` | ANN activation point | Use brute-force for more corpus sizes | Use ANN earlier for large corpora |
 | `hnsw_ef_search` | `TwoTierConfig` | ANN query beam width | Better ANN recall, more latency | Lower latency, potentially lower recall |

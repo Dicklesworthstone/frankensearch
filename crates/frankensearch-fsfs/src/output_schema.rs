@@ -1143,6 +1143,11 @@ pub fn output_error_from(err: &frankensearch_core::SearchError) -> OutputError {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        // The library Display recommends TwoTierConfig, which the CLI does not expose.
+        SearchError::SearchTimeout {
+            elapsed_ms,
+            budget_ms,
+        } => format!("Search timed out after {elapsed_ms} ms (budget {budget_ms} ms)."),
         // Keep the established structured/local diagnostics unchanged. Spell
         // out the remaining variants so adding another opaque source requires
         // an explicit public-output decision instead of inheriting Display.
@@ -1152,7 +1157,6 @@ pub fn output_error_from(err: &frankensearch_core::SearchError) -> OutputError {
         | SearchError::IndexVersionMismatch { .. }
         | SearchError::DimensionMismatch { .. }
         | SearchError::QueryParseError { .. }
-        | SearchError::SearchTimeout { .. }
         | SearchError::FederatedInsufficientResponses { .. }
         | SearchError::RerankerUnavailable { .. }
         | SearchError::InvalidConfig { .. }
@@ -1304,8 +1308,8 @@ fn suggestion_for_error(err: &frankensearch_core::SearchError) -> Option<String>
         // fast results; an error here means the whole operation had no answer.
         SearchError::SearchTimeout { budget_ms, .. } => Some(format!(
             "The operation stopped at its {budget_ms} ms budget.\n\
-             Retry when the host is less busy; `fsfs status` shows whether indexing is running.\n\
-             Read the effective search refinement budget with `fsfs config get search.quality_timeout_ms`."
+             Retry when the host is less busy. For quality searches, use a larger `--quality-timeout-ms` value.\n\
+             Inspect the configured deadline with `fsfs config get search.quality_timeout_ms`."
         )),
         SearchError::HashMismatch { path, .. } => Some(format!(
             "The file at {} may be corrupted or tampered with.\n\
@@ -2696,13 +2700,15 @@ mod tests {
         );
         assert!(input.contains("unknown flag"), "the reason stays: {input}");
 
-        let timeout = output_error_from(&SearchError::SearchTimeout {
+        let error = output_error_from(&SearchError::SearchTimeout {
             elapsed_ms: 900,
             budget_ms: 500,
-        })
-        .suggestion
-        .unwrap();
+        });
+        assert!(error.message.contains("900 ms"));
+        assert!(!error.message.contains("TwoTierConfig"));
+        let timeout = error.suggestion.unwrap();
         assert!(timeout.contains("500 ms"), "{timeout}");
+        assert!(timeout.contains("--quality-timeout-ms"), "{timeout}");
         assert!(
             timeout.contains("fsfs config get search.quality_timeout_ms"),
             "{timeout}"

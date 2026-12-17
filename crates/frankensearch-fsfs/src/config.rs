@@ -34,6 +34,7 @@ pub const UPGRADE_REUSE_PROCESS_SCOPE_WARNING: &str =
 pub const DEFAULT_RERANK_TIMEOUT_MS: u64 = 300;
 /// Hits a search returns without `--limit` / `search.default_limit`.
 pub const DEFAULT_SEARCH_LIMIT: usize = 10;
+pub(crate) const MIN_QUALITY_TIMEOUT_MS: u64 = 50;
 pub(crate) const RERANK_TIMEOUT_MS_RANGE: std::ops::RangeInclusive<u64> = 50..=120_000;
 
 /// Leading token of `storage.db_path` that stands for the resolved index root.
@@ -1708,6 +1709,7 @@ pub struct CliOverrides {
     pub exclude_patterns: Option<Vec<String>>,
     pub limit: Option<usize>,
     pub fast_only: Option<bool>,
+    pub quality_timeout_ms: Option<u64>,
     pub ranking_priors: Option<bool>,
     pub offline: Option<bool>,
     pub upgrade_reuse: Option<UpgradeReusePolicy>,
@@ -1738,6 +1740,9 @@ impl CliOverrides {
         }
         if self.fast_only.is_some() {
             flags.push("--fast-only".into());
+        }
+        if self.quality_timeout_ms.is_some() {
+            flags.push("--quality-timeout-ms".into());
         }
         if let Some(enabled) = self.ranking_priors {
             flags.push(
@@ -3077,6 +3082,10 @@ fn apply_cli_overrides(
         config.search.fast_only = fast_only;
         field_sources.insert("search.fast_only".into(), "cli");
     }
+    if let Some(timeout) = cli.quality_timeout_ms {
+        config.search.quality_timeout_ms = timeout;
+        field_sources.insert("search.quality_timeout_ms".into(), "cli");
+    }
     if let Some(enabled) = cli.ranking_priors {
         config.search.ranking_priors = enabled;
         field_sources.insert("search.ranking_priors".into(), "cli");
@@ -3368,11 +3377,11 @@ pub(crate) fn validate_search_policy(search: &SearchConfig) -> SearchResult<()> 
         });
     }
 
-    if search.quality_timeout_ms < 50 {
+    if search.quality_timeout_ms < MIN_QUALITY_TIMEOUT_MS {
         return Err(SearchError::InvalidConfig {
             field: "search.quality_timeout_ms".into(),
             value: search.quality_timeout_ms.to_string(),
-            reason: "must be >= 50".into(),
+            reason: format!("must be >= {MIN_QUALITY_TIMEOUT_MS}"),
         });
     }
 
@@ -5053,6 +5062,30 @@ mod tests {
     }
 
     #[test]
+    fn quality_timeout_cli_overrides_the_environment_and_file_for_one_request() {
+        let env = HashMap::from([(
+            "FRANKENSEARCH_SEARCH_QUALITY_TIMEOUT_MS".to_owned(),
+            "975".to_owned(),
+        )]);
+        let file = Some("[search]\nquality_timeout_ms = 5000\nrerank_timeout_ms = 750\n");
+        let cli = crate::adapters::cli::parse_cli_args([
+            "search",
+            "--quality-only",
+            "retry backoff",
+            "--quality-timeout-ms",
+            "10000",
+        ])
+        .unwrap();
+        let loaded = load_from_str(file, None, &env, &cli.overrides, home()).unwrap();
+        assert_eq!(loaded.config.search.quality_timeout_ms, 10_000);
+        assert_eq!(loaded.field_source("search.quality_timeout_ms"), "cli");
+        assert_eq!(loaded.config.search.rerank_timeout_ms, 750);
+        assert!(!loaded.config.search.rerank);
+        let next = load_from_str(file, None, &env, &CliOverrides::default(), home()).unwrap();
+        assert_eq!(next.config.search.quality_timeout_ms, 975);
+    }
+
+    #[test]
     fn quality_timeout_environment_overrides_files_and_preserves_validation() {
         let legacy = "FSFS_SEARCH_QUALITY_TIMEOUT_MS";
         let canonical = "FRANKENSEARCH_SEARCH_QUALITY_TIMEOUT_MS";
@@ -6546,6 +6579,7 @@ mod tests {
             exclude_patterns: Some(vec!["target".into()]),
             limit: Some(20),
             fast_only: Some(true),
+            quality_timeout_ms: Some(2_000),
             ranking_priors: Some(true),
             offline: Some(true),
             upgrade_reuse: Some(super::UpgradeReusePolicy::SameExecutable),
@@ -6561,7 +6595,8 @@ mod tests {
             config_path: Some(Path::new("/tmp/config.toml").to_path_buf()),
         };
         let flags = cli.used_flags();
-        assert_eq!(flags.len(), 17);
+        assert_eq!(flags.len(), 18);
+        assert!(flags.contains(&"--quality-timeout-ms".to_string()));
         assert!(flags.contains(&"--rerank-timeout-ms".to_string()));
         assert!(flags.contains(&"--ranking-priors".to_string()));
         assert!(flags.contains(&"--upgrade-reuse".to_string()));
