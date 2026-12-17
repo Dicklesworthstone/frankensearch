@@ -158,6 +158,35 @@ tied lexical on both. The complete replay matched the ordered document IDs
 of all 411 earlier pages. Only the complete run contributes to the table.
 Two further runs of the full arm matched all 600 Initial and Refined pages.
 
+## NFCorpus on fsfs 1.13.1
+
+On 2026-12-17 UTC we repeated the offline SciFact procedure on
+[NFCorpus](https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/nfcorpus.zip)
+(archive SHA-256 `efe5be03f8c5b86a5870102d0599d227c8c6e2484328e68c6522560385671b0b`).
+The 4,203 windows covered all 5,779,224 canonical characters in 3,633
+documents. All 12,334 positive test judgments had a target in the corpus.
+Each of two repeat runs at depth 100 matched all 646 ordered Initial
+and Refined pages from the first run.
+
+| Stage | Completed | nDCG@10 | MRR@10 | Recall@100 |
+|---|---:|---:|---:|---:|
+| Lexical | 323 | 0.3051 | 0.5157 | 0.2346 |
+| Initial | 323 | 0.2930 | 0.4869 | 0.2392 |
+| Refined | 323 | 0.3428 | 0.5567 | 0.3107 |
+
+Relative to lexical, Initial lost 0.0121 nDCG@10. Refined gained 0.0378
+(128 wins, 139 ties, 56 losses). With linear gains for the 11,758 grade-one
+and 576 grade-two judgments, the Refined gain was 0.0380. The table uses
+`2^grade − 1`. The descriptive 95% paired query interval for the Refined
+gain (+0.0248 to +0.0514) ignores shared judgments. Connecting queries
+that share a relevant document puts 318 of 323 in one component.
+
+At depth ten on this shared host, all 323 calls with `--rerank` reached
+the default 300 ms reranking timeout. The evaluator refused the strict
+comparison. Ordinary Refined delivered 0.3403 nDCG@10 and the fallback
+delivered 0.3394. The ordered pages differed for 244 queries. The run
+provides no estimate of completed reranking quality.
+
 ## Code search on fsfs 1.13.1
 
 On 2026-12-17 UTC we ran the default Linux x86-64 release at `8bb81d0c`
