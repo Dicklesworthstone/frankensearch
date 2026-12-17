@@ -4656,6 +4656,41 @@ mod loader_only {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn doctor_disk_space_checks_the_selected_index_mount() {
+        let temp = tempfile::tempdir().unwrap();
+        let fsfs = IsolatedFsfs::new(temp.path(), temp.path().join("models"));
+        // procfs has zero available blocks regardless of free space in cwd.
+        let doctor = fsfs.run(
+            temp.path(),
+            "doctor-index-mount",
+            [
+                "doctor",
+                "--index-dir",
+                "/proc/self/missing-fsfs-index",
+                "--offline",
+                "--format",
+                "json",
+            ],
+            FAILURE_TIMEOUT,
+        );
+        let envelope = parse_success_envelope("doctor on another mount", &doctor);
+        let disk = envelope["data"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "disk_space")
+            .expect("disk space check");
+        assert_eq!(disk["verdict"], "warn", "{disk}");
+        assert!(
+            disk["detail"]
+                .as_str()
+                .unwrap()
+                .contains("only 0 B available")
+        );
+    }
+
     #[test]
     fn version_is_available_before_config_and_model_setup() {
         let temp = tempfile::tempdir().unwrap();
