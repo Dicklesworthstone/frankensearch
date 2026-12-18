@@ -279,26 +279,31 @@ two spaces are combined.
 ### Opt-in smaller fast models
 
 The fast tier defaults to `potion-multilingual-128M` (256 dimensions, 512 MB of
-weights, a 500k-piece tokenizer). Two English-only Model2Vec models are
-registered as smaller, explicitly selected alternatives: `potion-base-8M`
+weights, a 500k-piece tokenizer). Three Model2Vec models are registered as
+smaller, explicitly selected alternatives: `blink-multilingual-64M`
+(multilingual, 100+ languages, 256 dimensions, 256 MB of weights, 250k-piece
+WordPiece tokenizer), plus two English-only models: `potion-base-8M`
 (256 dimensions, 30 MB) and `potion-base-32M` (512 dimensions, 129 MB). Like
 the opt-in quality models, they are never downloaded or selected implicitly:
 
 ```bash
+fsfs download-models blink-multilingual-64m
+fsfs download-models blink-multilingual-64m --verify
+# or English-only smaller models:
 fsfs download-models potion-base-8m
 fsfs download-models potion-base-8m --verify
 ```
 
 ```toml
 [indexing]
-fast_model = "potion-base-8M"
+fast_model = "blink-multilingual-64M" # or "potion-base-8M" / "potion-base-32M"
 ```
 
 Then rebuild the index with that configuration. Each model is a distinct
 vector space with its own producer identity: an index built with one is refused
 by another, and an unrecognized `fast_model` is a configuration error rather
-than a fallback. Both apply the reference `model2vec` rule of dropping the
-WordPiece `[UNK]` token before pooling.
+than a fallback. All three opt-in WordPiece models apply the reference
+`model2vec` rule of dropping the WordPiece `[UNK]` token before pooling.
 
 Cold `fsfs search --no-daemon` on a 56-file corpus, release build, both tiers
 delivering REFINED, models installed with verification receipts (as
@@ -329,7 +334,8 @@ not tested, and it is what the multilingual default is for. The comparison
 is `docs/quality_harness/fsfs_beir_product_eval.py compare`.
 
 Library callers select one with
-`Model2VecEmbedder::load_registered(dir, &RegisteredModel2Vec::potion_base_8m()?)`.
+`Model2VecEmbedder::load_registered(dir, &RegisteredModel2Vec::blink_multilingual_64m()?)`
+(or `RegisteredModel2Vec::potion_base_8m()?` / `potion_base_32m()?`).
 
 To build the full binary profile with Potion and MiniLM embedded, provision the
 revision-pinned inputs and select the feature explicitly:

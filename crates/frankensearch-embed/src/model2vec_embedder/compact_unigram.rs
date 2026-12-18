@@ -756,6 +756,17 @@ impl<'de> Deserialize<'de> for CompactUnigram {
 /// Whether a `tokenizer.json` document's model is a Unigram, without
 /// materializing its vocabulary.
 pub(super) fn is_unigram_tokenizer(content: &str) -> bool {
+    tokenizer_model_kind(content).as_deref() == Some("Unigram")
+}
+
+/// Whether a `tokenizer.json` document explicitly declares a non-Unigram model
+/// (e.g., `WordPiece`, `BPE`, `WordLevel`), allowing the loader to skip the
+/// Unigram deserialization attempt without double-building `added_tokens`.
+pub(super) fn is_explicit_non_unigram_tokenizer(content: &str) -> bool {
+    tokenizer_model_kind(content).is_some_and(|kind| kind != "Unigram")
+}
+
+fn tokenizer_model_kind(content: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct Document {
         model: ModelTag,
@@ -766,7 +777,8 @@ pub(super) fn is_unigram_tokenizer(content: &str) -> bool {
         kind: Option<String>,
     }
     serde_json::from_str::<Document>(content)
-        .is_ok_and(|document| document.model.kind.as_deref() == Some("Unigram"))
+        .ok()
+        .and_then(|document| document.model.kind)
 }
 
 #[cfg(test)]

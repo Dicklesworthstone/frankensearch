@@ -14738,6 +14738,7 @@ impl FsfsRuntime {
             ModelArtifactManifestV1::potion_128m_native()?,
             ModelArtifactManifestV1::potion_base_8m_native()?,
             ModelArtifactManifestV1::potion_base_32m_native()?,
+            ModelArtifactManifestV1::blink_multilingual_64m_native()?,
             ModelArtifactManifestV1::minilm_fastembed()?,
             ModelArtifactManifestV1::snowflake_fastembed()?,
             ModelArtifactManifestV1::nomic_fastembed()?,
@@ -21764,6 +21765,7 @@ impl FsfsRuntime {
             "potion-multilingual-128m" => "potion-multilingual-128M".to_owned(),
             "potion-base-8m" => "potion-base-8M".to_owned(),
             "potion-base-32m" => "potion-base-32M".to_owned(),
+            "blink-multilingual-64m" => "blink-multilingual-64M".to_owned(),
             "all-minilm-l6-v2" => "all-MiniLM-L6-v2".to_owned(),
             FSFS_NATIVE_QUALITY_MODEL_ID => "all-MiniLM-L6-v2-native".to_owned(),
             "paraphrase-multilingual-minilm-l12-v2" => {
@@ -38289,6 +38291,10 @@ mod tests {
                 "potion-base-32m",
                 vec!["potion-base-32M", " POTION-BASE-32m "],
             ),
+            (
+                "blink-multilingual-64m",
+                vec!["blink-multilingual-64M", " BLINK-MULTILINGUAL-64m "],
+            ),
         ] {
             let mut config = FsfsConfig::default();
             config.storage.index_dir = temp.path().display().to_string();
@@ -38343,6 +38349,9 @@ mod tests {
             "potion-base-8m!",
             "potion_base_8m",
             "potion-base-2M",
+            "blink",
+            "blink-64m",
+            "blink_multilingual_64m",
         ] {
             let mut config = FsfsConfig::default();
             config.indexing.fast_model = name.to_owned();
@@ -67137,9 +67146,13 @@ mod tests {
                 .await
                 .expect("list payload");
             assert_eq!(payload.operation, "list");
-            // 6 qualified defaults + 5 opt-in entries (including unavailable FlashRank).
-            assert_eq!(payload.models.len(), 11);
-            for opt_in in ["potion-base-8m", "potion-base-32m"] {
+            // 6 qualified defaults + 6 opt-in entries (including unavailable FlashRank).
+            assert_eq!(payload.models.len(), 12);
+            for opt_in in [
+                "potion-base-8m",
+                "potion-base-32m",
+                "blink-multilingual-64m",
+            ] {
                 let entry = payload
                     .models
                     .iter()
@@ -70614,12 +70627,21 @@ mod tests {
             ("potion-base-8M", "potion-base-8m", 256),
             ("POTION-BASE-8M", "potion-base-8m", 256),
             (" potion-base-32m ", "potion-base-32m", 512),
+            ("blink-multilingual-64M", "blink-multilingual-64m", 256),
+            (" BLINK-MULTILINGUAL-64m ", "blink-multilingual-64m", 256),
         ] {
             let selected = super::select_fast_model(name).expect("registered fast model");
             assert_eq!(selected.download_manifest().id, expected_id, "{name:?}");
             assert_eq!(selected.dimension(), dimension, "{name:?}");
         }
-        for unknown in ["potion-base-2M", "potion", "all-MiniLM-L6-v2", "hash"] {
+        for unknown in [
+            "potion-base-2M",
+            "potion",
+            "blink",
+            "blink-64m",
+            "all-MiniLM-L6-v2",
+            "hash",
+        ] {
             match super::select_fast_model(unknown) {
                 Err(SearchError::InvalidConfig { field, value, .. }) => {
                     assert_eq!(field, "indexing.fast_model");
@@ -70633,9 +70655,18 @@ mod tests {
             "potion-base-8M"
         );
         assert_eq!(
+            FsfsRuntime::manifest_install_dir_name(&ModelManifest::blink_multilingual_64m()),
+            "blink-multilingual-64M"
+        );
+        assert_eq!(
             FsfsRuntime::registered_manifest_for_model("fast", "potion-base-32M")
                 .map(|manifest| manifest.id),
             Some("potion-base-32m".to_owned())
+        );
+        assert_eq!(
+            FsfsRuntime::registered_manifest_for_model("fast", "blink-multilingual-64M")
+                .map(|manifest| manifest.id),
+            Some("blink-multilingual-64m".to_owned())
         );
     }
 

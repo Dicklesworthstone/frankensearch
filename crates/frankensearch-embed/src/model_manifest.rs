@@ -468,6 +468,21 @@ impl ModelArtifactManifestV1 {
         )
     }
 
+    /// Frozen native `Model2Vec` contract for the opt-in multilingual
+    /// `blink-multilingual-64M` fast tier (GH #79).
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidConfig` if the pinned download manifest drifts from the
+    /// registered execution contract.
+    pub fn blink_multilingual_64m_native() -> SearchResult<Self> {
+        Self::model2vec_native(
+            &ModelManifest::blink_multilingual_64m(),
+            MODEL2VEC_PREPROCESSING_V2,
+            "c1ed0100abedcee16ef04573aeddba844078ea17f8d7a3c472ad8c9bfac6b780",
+        )
+    }
+
     /// The one native `Model2Vec` execution contract: every registered potion
     /// model runs the same tokenizer/row-gather/mean/L2 backend, so only its
     /// pinned artifacts, its preprocessing rule and its exact output
@@ -2094,6 +2109,57 @@ impl ModelManifest {
         }
     }
 
+    /// Opt-in manifest for the multilingual `blink-multilingual-64M` `Model2Vec`
+    /// fast tier (GH #79).
+    ///
+    /// Deliberately absent from [`Self::builtin_catalog`]: it is a distinct
+    /// 256-dimensional vector space from `potion-multilingual-128M`, so it is
+    /// acquired and selected only explicitly. Supports 100+ languages with a
+    /// 250k-piece `WordPiece` tokenizer (including 30k CJK word tokens) and a
+    /// 256 MB float32 embedding table.
+    #[must_use]
+    pub fn blink_multilingual_64m() -> Self {
+        const REVISION: &str = "6107aafa513a61d25f7604a2f392f1c0caeca0c9";
+        const REPO: &str = "minishlab/blink-multilingual-64M";
+        Self {
+            id: "blink-multilingual-64m".to_owned(),
+            version: "v1".to_owned(),
+            display_name: Some("Blink Multilingual 64M (fast tier, multilingual)".to_owned()),
+            description: Some(
+                "Multilingual Model2Vec static embedding model (100+ languages, 256-dim) for the fast tier"
+                    .to_owned(),
+            ),
+            repo: REPO.to_owned(),
+            revision: REVISION.to_owned(),
+            files: vec![
+                ModelFile {
+                    name: "tokenizer.json".to_owned(),
+                    sha256: "ef35c27d219591f17dede1e0c14f4c5b9ccf5240faad4b1bb24bcbf51470b97d"
+                        .to_owned(),
+                    size: 11_647_800,
+                    url: Some(
+                        "https://huggingface.co/minishlab/blink-multilingual-64M/resolve/6107aafa513a61d25f7604a2f392f1c0caeca0c9/tokenizer.json"
+                            .to_owned(),
+                    ),
+                },
+                ModelFile {
+                    name: "model.safetensors".to_owned(),
+                    sha256: "e5709f744dde2ccdff6799e608308765cb55f7ca9287f33f38bfe2d4a965b3d0"
+                        .to_owned(),
+                    size: 256_000_088,
+                    url: Some(
+                        "https://huggingface.co/minishlab/blink-multilingual-64M/resolve/6107aafa513a61d25f7604a2f392f1c0caeca0c9/model.safetensors"
+                            .to_owned(),
+                    ),
+                },
+            ],
+            license: "MIT".to_owned(),
+            dimension: Some(256),
+            tier: Some(ModelTier::Fast),
+            download_size_bytes: 267_647_888,
+        }
+    }
+
     /// Unavailable catalog entry for the `FlashRank` `TinyBERT` archive.
     ///
     /// Upstream distributes a ZIP, not the flat ONNX bundle previously described
@@ -2478,6 +2544,7 @@ impl ModelManifest {
                 Self::minilm_v2_native(),
                 Self::potion_base_8m(),
                 Self::potion_base_32m(),
+                Self::blink_multilingual_64m(),
                 Self::flashrank_nano(),
             ],
         }
@@ -5358,6 +5425,11 @@ mod tests {
                 ModelArtifactManifestV1::potion_base_32m_native().unwrap(),
                 512,
             ),
+            (
+                ModelManifest::blink_multilingual_64m(),
+                ModelArtifactManifestV1::blink_multilingual_64m_native().unwrap(),
+                256,
+            ),
         ];
         let mut logical_ids = std::collections::BTreeSet::new();
         let mut spaces = std::collections::BTreeSet::new();
@@ -5386,11 +5458,11 @@ mod tests {
         }
         assert_eq!(
             logical_ids.len(),
-            3,
+            4,
             "logical model ids must differ: {logical_ids:?}"
         );
-        assert_eq!(spaces.len(), 3, "vector spaces must differ");
-        assert_eq!(producers.len(), 3, "producer identities must differ");
+        assert_eq!(spaces.len(), 4, "vector spaces must differ");
+        assert_eq!(producers.len(), 4, "producer identities must differ");
 
         // Opt-in only: never part of default bulk acquisition.
         let default_ids = ModelManifest::builtin_catalog()
@@ -5403,7 +5475,11 @@ mod tests {
             .into_iter()
             .map(|manifest| manifest.id)
             .collect::<Vec<_>>();
-        for id in ["potion-base-8m", "potion-base-32m"] {
+        for id in [
+            "potion-base-8m",
+            "potion-base-32m",
+            "blink-multilingual-64m",
+        ] {
             assert!(
                 !default_ids.iter().any(|known| known == id),
                 "{id} is opt-in"
@@ -7138,6 +7214,7 @@ mod tests {
                 ModelManifest::minilm_v2_native(),
                 ModelManifest::potion_base_8m(),
                 ModelManifest::potion_base_32m(),
+                ModelManifest::blink_multilingual_64m(),
                 ModelManifest::flashrank_nano(),
             ]
         );

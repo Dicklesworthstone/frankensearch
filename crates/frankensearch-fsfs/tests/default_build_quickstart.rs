@@ -3133,6 +3133,7 @@ mod loader_only {
                         ModelArtifactManifestV1::potion_128m_native().unwrap(),
                         ModelArtifactManifestV1::potion_base_8m_native().unwrap(),
                         ModelArtifactManifestV1::potion_base_32m_native().unwrap(),
+                        ModelArtifactManifestV1::blink_multilingual_64m_native().unwrap(),
                         ModelArtifactManifestV1::minilm_fastembed().unwrap(),
                         ModelArtifactManifestV1::snowflake_fastembed().unwrap(),
                         ModelArtifactManifestV1::nomic_fastembed().unwrap(),
