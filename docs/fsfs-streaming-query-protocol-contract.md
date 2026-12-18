@@ -60,6 +60,25 @@ failure code), `completed_units` = hits the cross-encoder scored and
 `total_units` = the head budget. Streams without a rerank request carry no
 such frame.
 
+Two optional fields on the frame carry evidence for the current phase.
+These fields have the same meaning in direct and daemon-forwarded searches
+and in JSONL and TOON.
+
+- When quality refinement exceeds its deadline, the retrieval progress
+  frame includes `quality_timeout` with `budget_ms`, `elapsed_ms` and
+  `reason_code`. An expanded query can retain the timeout alongside the
+  available rankings. Use `--quality-timeout-ms` to change this budget.
+- On a result that the cross-encoder scored, `rerank.score` is its relevance
+  in the inclusive range 0 to 1. Compare `rerank.original_rank` with
+  `payload.rank` to see how the result moved. Both are one-based. The
+  previous rank can exceed the requested page size. `payload.item.score`
+  remains the retrieval score. Unscored results omit `rerank`. The stream
+  omits raw logits and off-page scores. A rerank timeout is reported on the
+  rerank progress frame and has its own `--rerank-timeout-ms` budget.
+
+For example, a result with `payload.rank` equal to 3 and
+`"rerank":{"score":0.75,"original_rank":5}` moved up two positions.
+
 ## Frame Envelope
 
 Each frame MUST include:

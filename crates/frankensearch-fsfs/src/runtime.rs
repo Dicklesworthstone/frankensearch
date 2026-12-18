@@ -167,8 +167,9 @@ use crate::query_planning::{
 };
 use crate::shutdown::{ShutdownCoordinator, ShutdownReason};
 use crate::stream_protocol::{
-    StreamEvent, StreamFrame, StreamProgressEvent, StreamResultEvent, StreamStartedEvent,
-    StreamWarningEvent, is_retryable_error, terminal_event_completed, terminal_event_from_error,
+    StreamEvent, StreamFrame, StreamProgressEvent, StreamRerankScore, StreamResultEvent,
+    StreamStartedEvent, StreamWarningEvent, is_retryable_error, terminal_event_completed,
+    terminal_event_from_error,
 };
 use crate::tracing_setup::current_unicode_environment;
 use crate::watcher::{FsWatcher, WatchIngestOp, WatchIngestPipeline};
@@ -12444,16 +12445,16 @@ impl FsfsRuntime {
         });
         let timeout_message = payload.quality_timeout.as_ref().map(|timeout| {
             let fallback = if stage_override.is_some() {
-                "using the available expanded-query rankings"
+                "Using the available expanded-query rankings"
             } else {
-                "returning initial results"
+                "Returning initial results"
             };
             format!(
-                "quality refinement exceeded {}ms (observed {}ms); {fallback}; increase search.quality_timeout_ms; running backend work remains owned until completion",
+                "quality refinement exceeded {}ms (observed {}ms). {fallback}. Retry with a larger --quality-timeout-ms value or raise search.quality_timeout_ms. Running backend work remains owned until completion.",
                 timeout.budget_ms, timeout.elapsed_ms,
             )
         });
-        let progress_frame = StreamFrame::new(
+        let mut progress_frame = StreamFrame::new(
             stream_id.to_owned(),
             *seq,
             iso_timestamp_now(),
@@ -12468,6 +12469,9 @@ impl FsfsRuntime {
                 recovery_plans: payload.recovery_plans.clone(),
             }),
         );
+        progress_frame
+            .quality_timeout
+            .clone_from(&payload.quality_timeout);
         emit_stream_frame(&progress_frame, self.cli_input.format, writer)?;
         *seq = seq.saturating_add(1);
 
@@ -12502,6 +12506,10 @@ impl FsfsRuntime {
                     rerank.reranked_hits
                 ),
                 RerankStageStatus::Skipped => "rerank stage skipped; fused order kept".to_owned(),
+                RerankStageStatus::Failed if rerank.reason_code == REASON_RERANK_TIMEOUT => format!(
+                    "reranking timed out after {}ms. Results keep their fused order. Retry with a larger --rerank-timeout-ms value or raise search.rerank_timeout_ms.",
+                    rerank.elapsed_ms
+                ),
                 RerankStageStatus::Failed => "rerank stage failed; fused order kept".to_owned(),
             };
             let rerank_frame = StreamFrame::new(
@@ -12524,7 +12532,7 @@ impl FsfsRuntime {
         }
 
         for hit in &payload.hits {
-            let result_frame = StreamFrame::new(
+            let mut result_frame = StreamFrame::new(
                 stream_id.to_owned(),
                 *seq,
                 iso_timestamp_now(),
@@ -12534,6 +12542,14 @@ impl FsfsRuntime {
                     item: hit.clone(),
                 }),
             );
+            result_frame.rerank = payload
+                .rerank
+                .as_ref()
+                .and_then(|stage| stage.score_for_hit(hit))
+                .map(|row| StreamRerankScore {
+                    score: row.score,
+                    original_rank: row.original_rank,
+                });
             emit_stream_frame(&result_frame, self.cli_input.format, writer)?;
             *seq = seq.saturating_add(1);
         }
@@ -13267,7 +13283,7 @@ impl FsfsRuntime {
                 let rerank_hit = payload
                     .rerank
                     .as_ref()
-                    .and_then(|stage| stage.scores.iter().find(|score| score.path == hit.path));
+                    .and_then(|stage| stage.score_for_hit(source));
                 hit.rerank_score = rerank_hit.map(|score| score.score);
                 hit.rerank_logit = rerank_hit.and_then(|score| score.logit);
             }
@@ -13352,7 +13368,7 @@ impl FsfsRuntime {
         let rerank = payload
             .rerank
             .as_ref()
-            .and_then(|stage| stage.scores.iter().find(|score| score.path == hit.path));
+            .and_then(|stage| stage.score_for_hit(hit));
         let detail = ExplainSessionHit {
             result_id: result_id(hit.rank.saturating_sub(1)),
             rank: hit.rank,
@@ -52281,6 +52297,7 @@ mod tests {
         let text = String::from_utf8(bytes).unwrap();
         let frame: StreamFrame<SearchHitPayload> =
             decode_stream_frame_ndjson(text.lines().next().unwrap()).unwrap();
+        assert_eq!(frame.quality_timeout, fused.quality_timeout);
         let StreamEvent::Progress(progress) = frame.event else {
             panic!("expected expanded progress");
         };
@@ -52289,6 +52306,8 @@ mod tests {
         assert_eq!(progress.recovery_plans, fused.recovery_plans);
         assert_eq!(progress.zero_signal, fused.zero_signal);
         assert!(progress.message.contains("100ms (observed 125ms)"));
+        assert!(progress.message.contains("--quality-timeout-ms"));
+        assert!(!progress.message.contains("--rerank-timeout-ms"));
         assert!(
             progress
                 .message
@@ -66478,6 +66497,20 @@ mod tests {
             "query.stage.rerank.disabled.unavailable"
         );
         assert_eq!(skipped[0].completed_units, 0);
+        assert!(!skipped[0].message.contains("--rerank-timeout-ms"));
+
+        let mut failure = RerankStagePayload::skipped("query.stage.rerank.failed", 4);
+        failure.status = RerankStageStatus::Failed;
+        payload.rerank = Some(failure);
+        assert!(
+            !rerank_progress_frames(&payload)[0]
+                .message
+                .contains("--rerank-timeout-ms")
+        );
+        payload.rerank.as_mut().unwrap().reason_code = "query.stage.rerank.timeout".to_owned();
+        let timeout = rerank_progress_frames(&payload);
+        assert!(timeout[0].message.contains("--rerank-timeout-ms"));
+        assert!(!timeout[0].message.contains("--quality-timeout-ms"));
     }
 
     #[test]
@@ -70718,7 +70751,8 @@ mod tests {
         payload.rerank = Some(RerankStagePayload {
             status: RerankStageStatus::Applied,
             reason_code: "query.stage.rerank.applied".to_owned(),
-            candidate_budget: 1,
+            // Both candidates were eligible, but only the second had usable text.
+            candidate_budget: 2,
             reranked_hits: 1,
             elapsed_ms: 3,
             model: Some("ms-marco-minilm-l-6-v2".to_owned()),
@@ -70761,6 +70795,25 @@ mod tests {
         assert!(
             rerank_components(&explain_json(&index_root, "R1")).is_empty(),
             "a hit outside the reranked head has no rerank component"
+        );
+
+        // A stale ranking can still contain the same path. Never carry its
+        // model score or logit into the follow-up explanation.
+        payload.rerank.as_mut().unwrap().scores[0].rank = 2;
+        let stale = runtime
+            .explain_session_with_payload(
+                &index_root,
+                "cross encoder",
+                SearchOutputPhase::Refined,
+                &fused,
+                Some(&payload),
+            )
+            .unwrap();
+        assert!(
+            stale
+                .hits
+                .iter()
+                .all(|hit| hit.rerank_score.is_none() && hit.rerank_logit.is_none())
         );
 
         payload.rerank = Some(RerankStagePayload::skipped(

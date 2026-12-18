@@ -328,16 +328,18 @@ fn make_request(
 ) -> SearchResult<ForwardedSearch> {
     let mode = runtime.search_mode_for_query(query, runtime.requested_search_mode())?;
     runtime.validate_semantic_model_selection(mode)?;
-    if runtime
-        .cli_input
-        .overrides
+    let overrides = &runtime.cli_input.overrides;
+    let search = &runtime.config.search;
+    if overrides
         .fast_only
-        .is_some_and(|value| value != runtime.config.search.fast_only)
-        || runtime
-            .cli_input
-            .overrides
-            .rerank
-            .is_some_and(|value| value != runtime.config.search.rerank)
+        .is_some_and(|value| value != search.fast_only)
+        || overrides.rerank.is_some_and(|value| value != search.rerank)
+        || overrides
+            .quality_timeout_ms
+            .is_some_and(|value| value != search.quality_timeout_ms)
+        || overrides
+            .rerank_timeout_ms
+            .is_some_and(|value| value != search.rerank_timeout_ms)
     {
         return Err(complete_cli_error(
             "daemon_config",
@@ -1013,6 +1015,28 @@ mod tests {
         let runtime = FsfsRuntime::new(FsfsConfig::default());
         let request = make_request(&runtime, root, "sharedtoken", 10).unwrap();
         (runtime, request)
+    }
+
+    #[test]
+    fn forwarded_search_rejects_unresolved_quality_timeout_and_rerank_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut runtime, _) = request(root.path());
+        let forward = |runtime: &FsfsRuntime| make_request(runtime, root.path(), "sharedtoken", 10);
+        runtime.cli_input.overrides.quality_timeout_ms = Some(2_000);
+        assert!(forward(&runtime).is_err());
+        runtime.config.search.quality_timeout_ms = 2_000;
+        assert_eq!(
+            forward(&runtime).unwrap().search.policy.quality_timeout_ms,
+            2_000
+        );
+
+        runtime.cli_input.overrides.rerank_timeout_ms = Some(9_000);
+        assert!(forward(&runtime).is_err());
+        runtime.config.search.rerank_timeout_ms = 9_000;
+        let request = forward(&runtime).unwrap();
+        assert_eq!(request.search.policy.rerank_timeout_ms, 9_000);
+        assert!(!request.search.policy.rerank);
+        assert_eq!(request.search.delivery_budget(), Duration::from_secs(32));
     }
 
     #[test]

@@ -16,8 +16,8 @@ use frankensearch_core::{SearchError, SearchResult};
 use serde::{Deserialize, Serialize};
 
 use super::super::super::super::{
-    SearchOutputPhase, SearchServeFrame, SearchServeOptions, SearchStreamResources,
-    SearchStreamWriter,
+    REASON_RERANK_APPLIED, SearchOutputPhase, SearchServeFrame, SearchServeOptions,
+    SearchStreamResources, SearchStreamWriter,
 };
 use super::super::{FSFS_DAEMON_REQUEST_MAX_BYTES, IO_POLL_INTERVAL, admission, streaming};
 use super::{
@@ -312,6 +312,8 @@ struct ReceiveState {
     next_sequence: u64,
     started: bool,
     expansion: ExpansionState,
+    // Scored hits and original candidate budget for the current phase only.
+    scored_head: Option<(u64, u64)>,
     terminal: Option<Frame>,
     // Conservative: a Write error may have followed a partially written frame.
     // No other envelope or terminal may then be appended to that partial record.
@@ -382,16 +384,32 @@ impl ReceiveState {
                 self.terminal = Some(frame);
                 return Ok(None);
             }
-            StreamEvent::Result(result) if result.rank == 0 => {
+            StreamEvent::Result(result)
+                if result.rank == 0
+                    || u64::try_from(result.item.rank).ok() != Some(result.rank)
+                    || frame.rerank.is_some_and(|row| {
+                        !self.scored_head.is_some_and(|(scored, budget)| {
+                            result.rank <= scored
+                                && u64::try_from(row.original_rank).is_ok_and(|rank| rank <= budget)
+                        })
+                    }) =>
+            {
                 return Err(complete_cli_error(
                     "daemon_stream",
-                    "result rank must be positive",
+                    "result rank or rerank score inconsistent with the current phase",
                 ));
             }
-            StreamEvent::Progress(progress)
-                if progress.reason_code == "query.stream.initial_ready" =>
-            {
-                if self.expansion == ExpansionState::BeforeInitial {
+            StreamEvent::Progress(progress) => {
+                self.scored_head = progress.total_units.and_then(|budget| {
+                    (request.search.policy.rerank
+                        && progress.stage == "rerank"
+                        && progress.reason_code == REASON_RERANK_APPLIED
+                        && progress.completed_units <= budget)
+                        .then_some((progress.completed_units, budget))
+                });
+                if progress.reason_code == "query.stream.initial_ready"
+                    && self.expansion == ExpansionState::BeforeInitial
+                {
                     self.expansion = ExpansionState::InitialReady;
                 }
             }
@@ -1164,6 +1182,133 @@ mod tests {
         for field in [",\"explain\":false}", ",\"query\":\"legacy bypass\"}"] {
             assert!(parse_request(format!("{}{field}", &raw[..raw.len() - 1]).as_bytes()).is_err());
         }
+    }
+
+    fn check_forwarded_score_bounds(request: &ForwardedSearch, json: &str) {
+        let mut state = ReceiveState::default();
+        for line in json.lines() {
+            let mut frame: Frame = serde_json::from_str(line).unwrap();
+            if let Some(mut score) = frame.rerank {
+                let mut outside = frame.clone();
+                score.original_rank = 4;
+                outside.rerank = Some(score);
+                assert!(state.accept(outside, request).is_err());
+                let mut wrong_rank = frame.clone();
+                let StreamEvent::Result(result) = &mut wrong_rank.event else {
+                    panic!("a score belongs to a result");
+                };
+                result.rank = 2;
+                assert!(state.accept(wrong_rank, request).is_err());
+
+                // Even a formerly valid score cannot cross into a new phase.
+                let mut next_phase = initial(request);
+                next_phase.seq = frame.seq;
+                state.accept(next_phase, request).unwrap();
+                frame.seq += 1;
+                assert!(state.accept(frame, request).is_err());
+                return;
+            }
+            state.accept(frame, request).unwrap();
+        }
+        panic!("expected a scored result");
+    }
+
+    #[test]
+    fn forwarded_stream_keeps_only_matching_rerank_scores_in_jsonl_and_toon() {
+        use crate::output_schema::{RerankHitScore, RerankStagePayload, RerankStageStatus};
+        use crate::stream_protocol::{StreamRerankScore, decode_stream_frame_toon};
+
+        asupersync::test_utils::run_test_with_cx(|cx| async move {
+            let mut request = request();
+            request.search.policy.rerank = true;
+            let runtime = FsfsRuntime::new(FsfsConfig::default()).with_cli_input(crate::CliInput {
+                command: CliCommand::Search,
+                format: OutputFormat::Jsonl,
+                stream: true,
+                ..crate::CliInput::default()
+            });
+            let hit = SearchHitPayload {
+                rank: 1,
+                path: "visible.md".to_owned(),
+                line: None,
+                score: 0.125,
+                snippet: None,
+                lexical_rank: Some(2),
+                semantic_rank: None,
+                hash_rank: None,
+                in_both_sources: false,
+            };
+            let mut page = SearchPayload::new("query", SearchOutputPhase::Refined, 3, vec![hit]);
+            let mut stage = RerankStagePayload::skipped("query.stage.rerank.applied", 3);
+            stage.status = RerankStageStatus::Applied;
+            stage.model = Some("cross-encoder".to_owned());
+            stage.reranked_hits = 2;
+            stage.scores = vec![
+                RerankHitScore {
+                    rank: 1,
+                    path: "visible.md".to_owned(),
+                    score: 0.75,
+                    original_rank: 3,
+                    logit: Some(1.25),
+                },
+                RerankHitScore {
+                    rank: 2,
+                    path: "off-page.md".to_owned(),
+                    score: 0.25,
+                    original_rank: 1,
+                    logit: Some(-1.25),
+                },
+            ];
+            for matched in [true, false] {
+                let mut staged = stage.clone();
+                if !matched {
+                    staged.scores[0].rank = 2;
+                }
+                page.rerank = Some(staged);
+                let mut wire = frames_bytes(&[started(&request)]);
+                let mut seq = 1;
+                runtime
+                    .emit_search_stream_payload(&page, &request.request_id, &mut seq, &mut wire)
+                    .unwrap();
+                wire.extend(frames_bytes(&[Frame {
+                    seq,
+                    ..completed(&request)
+                }]));
+                let (jsonl, status) = read(&cx, &request, &wire, OutputFormat::Jsonl).await;
+                status.unwrap();
+                assert_eq!(jsonl, wire);
+                let json = String::from_utf8(jsonl).unwrap();
+                assert!(!json.contains("off-page.md") && !json.contains("logit"));
+                assert_eq!(json.contains("\"rerank\":{"), matched);
+                if matched {
+                    check_forwarded_score_bounds(&request, &json);
+                    request.search.policy.rerank = false;
+                    let (output, status) = read(&cx, &request, &wire, OutputFormat::Jsonl).await;
+                    assert!(status.is_err());
+                    assert!(!String::from_utf8(output).unwrap().contains("visible.md"));
+                    request.search.policy.rerank = true;
+                }
+                let (toon, status) = read(&cx, &request, &wire, OutputFormat::Toon).await;
+                status.unwrap();
+                let text = String::from_utf8(toon).unwrap();
+                let results = text
+                    .split('\u{001e}')
+                    .filter(|record| !record.trim().is_empty())
+                    .map(|record| {
+                        decode_stream_frame_toon::<SearchHitPayload>(record.trim()).unwrap()
+                    })
+                    .filter_map(|frame| match frame.event {
+                        StreamEvent::Result(result) => Some((result.item, frame.rerank)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let evidence = matched.then_some(StreamRerankScore {
+                    score: 0.75,
+                    original_rank: 3,
+                });
+                assert_eq!(results, vec![(page.hits[0].clone(), evidence)]);
+            }
+        });
     }
 
     #[test]
@@ -2244,9 +2389,11 @@ mod generation_tests {
                 selected.as_ref().unwrap().id()
             );
             assert!(
-                FsfsRuntime::load_complete_explain_session_at_root(selected.as_ref().unwrap().path())
-                    .unwrap()
-                    .is_none()
+                FsfsRuntime::load_complete_explain_session_at_root(
+                    selected.as_ref().unwrap().path()
+                )
+                .unwrap()
+                .is_none()
             );
         });
     }

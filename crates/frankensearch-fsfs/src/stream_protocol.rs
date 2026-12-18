@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::evidence::{ValidationResult, ValidationViolation};
 use crate::explanation_payload::FsfsExplanationPayload;
 use crate::output_schema::{
-    OutputError, OutputErrorCode, OutputWarning, SemanticZeroSignals, exit_code_for,
-    output_error_from,
+    OutputError, OutputErrorCode, OutputWarning, QualityTimeoutPayload, SemanticZeroSignals,
+    exit_code_for, output_error_from,
 };
 
 const SUBSYSTEM: &str = "fsfs_stream_protocol";
@@ -222,6 +222,16 @@ impl<T> StreamEvent<T> {
     }
 }
 
+/// Cross-encoder evidence for one displayed result. The retrieval score stays
+/// on the item. No other candidate or raw logit crosses this boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StreamRerankScore {
+    /// Sigmoid-activated relevance in the inclusive range 0 to 1.
+    pub score: f32,
+    /// One-based rank before reranking, which can exceed the displayed limit.
+    pub original_rank: usize,
+}
+
 /// Canonical stream frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StreamFrame<T> {
@@ -240,6 +250,12 @@ pub struct StreamFrame<T> {
     /// Retained native selection and candidate evidence for this progress frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_authority: Option<serde_json::Value>,
+    /// Quality deadline observed by the phase reported in this progress frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_timeout: Option<QualityTimeoutPayload>,
+    /// Present only on a result the cross-encoder actually scored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank: Option<StreamRerankScore>,
     /// Event payload.
     #[serde(flatten)]
     pub event: StreamEvent<T>,
@@ -263,6 +279,8 @@ impl<T> StreamFrame<T> {
             ts: ts.into(),
             command: command.into(),
             native_authority: None,
+            quality_timeout: None,
+            rerank: None,
             event,
         }
     }
@@ -587,6 +605,28 @@ pub fn validate_stream_frame<T>(frame: &StreamFrame<T>) -> ValidationResult {
             field: "command".into(),
             code: "stream.command.empty".into(),
             message: "command must be non-empty".into(),
+        });
+    }
+
+    if frame.quality_timeout.is_some()
+        && !matches!(&frame.event, StreamEvent::Progress(progress) if progress.stage.starts_with("retrieve."))
+    {
+        violations.push(ValidationViolation {
+            field: "quality_timeout".into(),
+            code: "stream.quality_timeout.wrong_phase".into(),
+            message: "quality timeout requires a retrieval progress frame".into(),
+        });
+    }
+    if let Some(rerank) = frame.rerank
+        && (!matches!(&frame.event, StreamEvent::Result(_))
+            || rerank.original_rank == 0
+            || !(0.0..=1.0).contains(&rerank.score))
+    {
+        violations.push(ValidationViolation {
+            field: "rerank".into(),
+            code: "stream.rerank.invalid_score".into(),
+            message: "rerank requires a result with a positive original rank and a score in [0, 1]"
+                .into(),
         });
     }
 
@@ -1001,10 +1041,61 @@ mod tests {
 
         let encoded = encode_stream_frame_ndjson(&frame).expect("encode ndjson");
         assert!(encoded.ends_with('\n'));
+        assert!(!encoded.contains("\"rerank\""));
+        assert!(!encoded.contains("\"quality_timeout\""));
 
         let decoded: StreamFrame<Vec<String>> =
             decode_stream_frame_ndjson(&encoded).expect("decode ndjson");
         assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn stream_rerank_scores_and_quality_timeout_belong_to_distinct_events() {
+        let mut result = sample_frame(StreamEvent::Result(StreamResultEvent {
+            rank: 1,
+            item: vec!["visible".to_owned()],
+        }));
+        for (original_rank, score, valid) in [
+            (4, 0.0, true),
+            (1, 1.0, true),
+            (0, 0.5, false),
+            (1, -0.1, false),
+            (1, 1.1, false),
+            (1, f32::NAN, false),
+        ] {
+            result.rerank = Some(StreamRerankScore {
+                score,
+                original_rank,
+            });
+            assert_eq!(validate_stream_frame(&result).valid, valid);
+        }
+        result.rerank = None;
+        result.quality_timeout = Some(QualityTimeoutPayload {
+            budget_ms: 50,
+            elapsed_ms: 62,
+            reason_code: "query.quality.timeout".to_owned(),
+        });
+        assert!(!validate_stream_frame(&result).valid);
+        result.event = StreamEvent::Progress(StreamProgressEvent {
+            stage: "retrieve.refinement_failed".to_owned(),
+            completed_units: 1,
+            total_units: Some(3),
+            reason_code: "query.stream.refinement_failed".to_owned(),
+            message: "initial results retained".to_owned(),
+            recovery_plans: BTreeMap::new(),
+            zero_signal: BTreeMap::new(),
+        });
+        assert!(validate_stream_frame(&result).valid);
+        let toon = encode_stream_frame_toon(&result).unwrap();
+        assert_eq!(
+            decode_stream_frame_toon::<Vec<String>>(&toon).unwrap(),
+            result
+        );
+        result.rerank = Some(StreamRerankScore {
+            score: 0.5,
+            original_rank: 1,
+        });
+        assert!(!validate_stream_frame(&result).valid);
     }
 
     #[test]

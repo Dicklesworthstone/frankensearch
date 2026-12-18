@@ -359,13 +359,13 @@ pub use runtime::{
 pub use shutdown::{FORCE_EXIT_WINDOW, ShutdownCoordinator, ShutdownReason, ShutdownState};
 pub use stream_protocol::{
     STREAM_PROTOCOL_VERSION, STREAM_SCHEMA_VERSION, StreamEvent, StreamEventKind,
-    StreamExplainEvent, StreamFailureCategory, StreamFrame, StreamProgressEvent, StreamResultEvent,
-    StreamRetryDirective, StreamStartedEvent, StreamTerminalEvent, StreamTerminalStatus,
-    StreamWarningEvent, TOON_STREAM_RECORD_SEPARATOR, TOON_STREAM_RECORD_SEPARATOR_BYTE,
-    decode_stream_frame_ndjson, decode_stream_frame_toon, encode_stream_frame_ndjson,
-    encode_stream_frame_toon, failure_category_for_error, is_retryable_error, retry_backoff_ms,
-    terminal_event_completed, terminal_event_from_error, terminal_event_from_output_error,
-    validate_stream_frame,
+    StreamExplainEvent, StreamFailureCategory, StreamFrame, StreamProgressEvent, StreamRerankScore,
+    StreamResultEvent, StreamRetryDirective, StreamStartedEvent, StreamTerminalEvent,
+    StreamTerminalStatus, StreamWarningEvent, TOON_STREAM_RECORD_SEPARATOR,
+    TOON_STREAM_RECORD_SEPARATOR_BYTE, decode_stream_frame_ndjson, decode_stream_frame_toon,
+    encode_stream_frame_ndjson, encode_stream_frame_toon, failure_category_for_error,
+    is_retryable_error, retry_backoff_ms, terminal_event_completed, terminal_event_from_error,
+    terminal_event_from_output_error, validate_stream_frame,
 };
 pub use tracing_setup::{
     LogFilterResolution, LogFilterSource, Verbosity, current_unicode_environment, init_subscriber,

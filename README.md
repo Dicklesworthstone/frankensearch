@@ -2450,6 +2450,14 @@ a separate `rerank_score`. Compact output omits the rest of the candidate
 list and raw logits. Use full JSON for these details or to inspect the
 stage outcome on 1.13.1.
 
+For progressive results in a source build, use `--stream --format jsonl`
+or `--stream --format toon`. On a scored result frame, `rerank.score` is
+the cross-encoder score and `rerank.original_rank` is the one-based
+position before reranking. The retrieval score stays in `payload.item.score`.
+If refinement times out, the progress frame includes `quality_timeout`
+with the budget and observed time in milliseconds. See the
+[streaming protocol](docs/fsfs-streaming-query-protocol-contract.md#phase-progress-reason-codes).
+
 ### Is this tied to Tokio?
 No. Async/concurrency is built around `asupersync` and `Cx`.
 
