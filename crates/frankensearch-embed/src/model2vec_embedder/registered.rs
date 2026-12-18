@@ -144,17 +144,34 @@ impl RegisteredModel2Vec {
         })
     }
 
+    /// Select the pinned multilingual `blink-multilingual-64M` model (GH #79):
+    /// 256-d, 256 MB matrix, 250k `WordPiece` vocabulary (100+ languages), V2
+    /// preprocessing that drops `[UNK]` before pooling. A distinct space from
+    /// `potion-multilingual-128M`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidConfig` if the built-in pinned registration is inconsistent.
+    pub fn blink_multilingual_64m() -> SearchResult<Self> {
+        Ok(Self {
+            download_manifest: ModelManifest::blink_multilingual_64m(),
+            artifact_manifest: ModelArtifactManifestV1::blink_multilingual_64m_native()?,
+        })
+    }
+
     /// Download-manifest ids of the built-in registrations, default first.
-    pub const BUILTIN_IDS: [&'static str; 3] = [
+    pub const BUILTIN_IDS: [&'static str; 4] = [
         "potion-multilingual-128m",
         "potion-base-8m",
         "potion-base-32m",
+        "blink-multilingual-64m",
     ];
 
     /// Look up a built-in registration by download-manifest id, ignoring ASCII
-    /// case (so the install-directory spelling `potion-base-8M` also matches).
-    /// `None` for any other name: callers must refuse it rather than fall back
-    /// to the default model, since every registration is a distinct space.
+    /// case (so the install-directory spelling `potion-base-8M` or
+    /// `blink-multilingual-64M` also matches). `None` for any other name:
+    /// callers must refuse it rather than fall back to the default model, since
+    /// every registration is a distinct space.
     #[must_use]
     pub fn builtin(name: &str) -> Option<SearchResult<Self>> {
         let name = name.trim();
@@ -164,6 +181,8 @@ impl RegisteredModel2Vec {
             Some(Self::potion_base_8m())
         } else if name.eq_ignore_ascii_case(Self::BUILTIN_IDS[2]) {
             Some(Self::potion_base_32m())
+        } else if name.eq_ignore_ascii_case(Self::BUILTIN_IDS[3]) {
+            Some(Self::blink_multilingual_64m())
         } else {
             None
         }
@@ -804,6 +823,8 @@ mod tests {
             ("potion-multilingual-128M", "potion-multilingual-128m", 256),
             ("potion-base-8M", "potion-base-8m", 256),
             (" POTION-BASE-32m ", "potion-base-32m", 512),
+            ("blink-multilingual-64M", "blink-multilingual-64m", 256),
+            (" BLINK-MULTILINGUAL-64m ", "blink-multilingual-64m", 256),
         ] {
             let registration = RegisteredModel2Vec::builtin(name)
                 .expect("built-in name")
@@ -811,7 +832,15 @@ mod tests {
             assert_eq!(registration.download_manifest().id, id);
             assert_eq!(registration.dimension(), dimension);
         }
-        for unknown in ["potion", "potion-base-2M", "all-minilm-l6-v2", ""] {
+        for unknown in [
+            "potion",
+            "potion-base-2M",
+            "blink",
+            "blink-64m",
+            "minishlab/blink-multilingual-64M",
+            "all-minilm-l6-v2",
+            "",
+        ] {
             assert!(
                 RegisteredModel2Vec::builtin(unknown).is_none(),
                 "{unknown:?}"
@@ -915,5 +944,276 @@ mod tests {
                 "the reference must exercise the [UNK] rule"
             );
         }
+    }
+
+    /// Synthetic offline qualification of the `blink-multilingual-64M` tokenizer
+    /// contract: `WordPiece` with `BertNormalizer` (`strip_accents: false`),
+    /// `Sequence([BertPreTokenizer, FixedLength { length: 100 }])`, `truncation`
+    /// (`max_length: 8192`), `padding: null`, non-special CJK `added_tokens`,
+    /// and V2 `[UNK]` (id 1) dropping before mean pooling and L2 normalization.
+    #[test]
+    fn synthetic_blink_wordpiece_fixed_length_and_added_tokens_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokenizer = serde_json::json!({
+            "version": "1.0",
+            "truncation": {
+                "direction": "Right",
+                "max_length": 8192,
+                "strategy": "LongestFirst",
+                "stride": 0
+            },
+            "padding": null,
+            "added_tokens": [
+                {"id": 0, "content": "[PAD]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 1, "content": "[UNK]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 5, "content": "一个", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false}
+            ],
+            "normalizer": {
+                "type": "BertNormalizer",
+                "clean_text": true,
+                "handle_chinese_chars": true,
+                "strip_accents": false,
+                "lowercase": true
+            },
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {"type": "BertPreTokenizer"},
+                    {"type": "FixedLength", "length": 100}
+                ]
+            },
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": {
+                    "[PAD]": 0,
+                    "[UNK]": 1,
+                    "hello": 2,
+                    "world": 3,
+                    "café": 4
+                }
+            }
+        });
+        fs::write(
+            dir.path().join("tokenizer.json"),
+            serde_json::to_vec(&tokenizer).unwrap(),
+        )
+        .unwrap();
+
+        // 6 rows x 4 dims: row 1 ([UNK]) has huge magnitude on dim 3 so any
+        // failure to drop [UNK] under V2 is immediately observable.
+        let rows: [[f32; 4]; 6] = [
+            [0.0, 0.0, 0.0, 0.0],    // 0: [PAD]
+            [0.0, 0.0, 0.0, 1000.0], // 1: [UNK]
+            [1.0, 0.0, 0.0, 0.0],    // 2: hello
+            [0.0, 1.0, 0.0, 0.0],    // 3: world
+            [0.0, 0.0, 1.0, 0.0],    // 4: café
+            [0.6, 0.8, 0.0, 0.0],    // 5: added token 一个
+        ];
+        let mut raw = Vec::with_capacity(6 * 4 * 4);
+        for row in rows {
+            for value in row {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let header = serde_json::json!({
+            "embeddings": {
+                "dtype": "F32",
+                "shape": [6, 4],
+                "data_offsets": [0, raw.len()]
+            }
+        })
+        .to_string();
+        let mut safetensors = Vec::with_capacity(8 + header.len() + raw.len());
+        safetensors.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        safetensors.extend_from_slice(header.as_bytes());
+        safetensors.extend_from_slice(&raw);
+        fs::write(dir.path().join("model.safetensors"), &safetensors).unwrap();
+
+        let tok_bytes = fs::read(dir.path().join("tokenizer.json")).unwrap();
+        let st_bytes = fs::read(dir.path().join("model.safetensors")).unwrap();
+        let download = ModelManifest {
+            id: "blink-synthetic-fixture".to_owned(),
+            version: "v1".to_owned(),
+            display_name: Some("Synthetic Blink Fixture".to_owned()),
+            description: Some("Synthetic Blink tokenizer/matrix contract fixture".to_owned()),
+            repo: "example/blink-synthetic-fixture".to_owned(),
+            revision: "a".repeat(40),
+            files: vec![
+                ModelFile {
+                    name: "tokenizer.json".to_owned(),
+                    sha256: sha256_hex(&tok_bytes),
+                    size: u64::try_from(tok_bytes.len()).unwrap(),
+                    url: Some("https://huggingface.co/example/blink-synthetic-fixture/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/tokenizer.json".to_owned()),
+                },
+                ModelFile {
+                    name: "model.safetensors".to_owned(),
+                    sha256: sha256_hex(&st_bytes),
+                    size: u64::try_from(st_bytes.len()).unwrap(),
+                    url: Some("https://huggingface.co/example/blink-synthetic-fixture/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/model.safetensors".to_owned()),
+                },
+            ],
+            license: "MIT".to_owned(),
+            dimension: Some(4),
+            tier: Some(ModelTier::Fast),
+            download_size_bytes: u64::try_from(tok_bytes.len() + st_bytes.len()).unwrap(),
+        };
+        let mut execution = ModelArtifactManifestV1::blink_multilingual_64m_native()
+            .unwrap()
+            .execution;
+        // Expected conformance vectors under V2 ([UNK] dropped):
+        // "hello world" -> mean([1,0,0,0],[0,1,0,0]) normalized -> [1/sqrt(2), 1/sqrt(2), 0, 0]
+        // other 3 conformance texts tokenize exclusively to [UNK] -> zero vectors.
+        let mut hw = vec![0.5_f32, 0.5, 0.0, 0.0];
+        let inv = 1.0_f32 / (0.5_f32 * 0.5 + 0.5 * 0.5).sqrt();
+        for v in &mut hw {
+            *v *= inv;
+        }
+        let expected_conformance = vec![hw, vec![0.0; 4], vec![0.0; 4], vec![0.0; 4]];
+        execution.golden_vectors = GoldenVectorCertificateV1::from_exact_f32(
+            &MODEL_CONFORMANCE_TEXTS_V1,
+            &expected_conformance,
+        )
+        .unwrap();
+        let artifact =
+            ModelArtifactManifestV1::from_download_manifest(&download, PROVIDER, execution)
+                .unwrap();
+        let registration = RegisteredModel2Vec {
+            download_manifest: download,
+            artifact_manifest: artifact,
+        };
+        let embedder = Model2VecEmbedder::load_registered(dir.path(), &registration)
+            .expect("synthetic blink tokenizer/matrix loads under V2");
+        assert_eq!(embedder.dropped_token_id, Some(1));
+
+        // 1. Unknown tokens are dropped so [UNK]'s huge row (1000.0 on dim 3) never pollutes output.
+        let with_unk = embedder.embed_sync("hello unknown_emoji_🦀").unwrap();
+        assert_eq!(with_unk, vec![1.0, 0.0, 0.0, 0.0]);
+        // 2. All-[UNK] input yields exact zero vector.
+        let only_unk = embedder.embed_sync("🦀🚀🧬").unwrap();
+        assert_eq!(only_unk, vec![0.0; 4]);
+        // 3. Accented token preserved (`strip_accents: false`).
+        let accented = embedder.embed_sync("Café").unwrap();
+        assert_eq!(accented, vec![0.0, 0.0, 1.0, 0.0]);
+        // 4. Non-special CJK added_token (id 5) resolves cleanly.
+        let cjk = embedder.embed_sync("一个").unwrap();
+        assert!((cjk[0] - 0.6).abs() < 1e-6 && (cjk[1] - 0.8).abs() < 1e-6);
+    }
+
+    /// Real-artifact qualification of `blink-multilingual-64M` (GH #79):
+    /// `load_registered` proves the pinned bytes match their exact golden
+    /// certificate and every other built-in registration refuses them.
+    ///
+    /// When `M2V_PYTHON_REFERENCE_JSON` names vectors produced by upstream
+    /// Python `model2vec` (`StaticModel.encode(texts, max_length=None)`), every
+    /// text (English, French, Japanese, Chinese, Arabic, Thai, and `[UNK]`
+    /// probes) must match within 1e-5 per component.
+    #[test]
+    #[ignore = "requires pinned blink-multilingual-64M dir via BLINK_MULTILINGUAL_64M_FIXTURE_DIR"]
+    fn blink_multilingual_64m_qualifies_real_artifacts_and_matches_reference() {
+        let dir = std::env::var("BLINK_MULTILINGUAL_64M_FIXTURE_DIR")
+            .expect("set BLINK_MULTILINGUAL_64M_FIXTURE_DIR");
+        let dir = Path::new(&dir);
+        let registration = RegisteredModel2Vec::blink_multilingual_64m().unwrap();
+
+        let embedder = Model2VecEmbedder::load_registered(dir, &registration).expect(
+            "pinned blink-multilingual-64M bytes qualify against the registered certificate",
+        );
+        assert_eq!(embedder.dimension(), 256);
+        assert_eq!(embedder.vocab_size(), 250_000);
+        assert_eq!(embedder.dropped_token_id, Some(1));
+
+        // Every other built-in registration must refuse blink-multilingual-64M bytes.
+        for other in RegisteredModel2Vec::BUILTIN_IDS
+            .into_iter()
+            .filter(|id| *id != registration.download_manifest().id)
+        {
+            let other = RegisteredModel2Vec::builtin(other).unwrap().unwrap();
+            assert!(
+                Model2VecEmbedder::load_registered(dir, &other).is_err(),
+                "blink-multilingual-64M bytes must not load as {}",
+                other.download_manifest().id
+            );
+        }
+
+        // Cross-lingual determinism, finite normalized vectors, and similarity ordering.
+        let en = embedder
+            .embed_sync("semantic search finds related ideas")
+            .unwrap();
+        let en_repeat = embedder
+            .embed_sync("semantic search finds related ideas")
+            .unwrap();
+        assert_eq!(
+            en, en_repeat,
+            "embeddings must be bit-for-bit deterministic"
+        );
+        let fr = embedder
+            .embed_sync("La recherche sémantique rapide en français")
+            .unwrap();
+        let ja = embedder
+            .embed_sync("東京で高速な多言語セマンティック検索を実行する")
+            .unwrap();
+        let zh = embedder
+            .embed_sync("一个可以使用的多语言向量搜索系统")
+            .unwrap();
+        let unrelated = embedder.embed_sync("hello world").unwrap();
+        let dot = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
+        for v in [&en, &fr, &ja, &zh, &unrelated] {
+            assert_eq!(v.len(), 256);
+            assert!(v.iter().all(|x| x.is_finite()));
+            let norm = dot(v, v).sqrt();
+            assert!((norm - 1.0).abs() < 1e-5, "expected unit norm, got {norm}");
+        }
+        assert!(dot(&en, &fr) > dot(&en, &unrelated));
+        assert!(dot(&en, &ja) > dot(&en, &unrelated));
+        assert!(dot(&en, &zh) > dot(&en, &unrelated));
+
+        let Some(ref_path) = std::env::var("M2V_PYTHON_REFERENCE_JSON").ok() else {
+            return;
+        };
+        let reference: serde_json::Value =
+            serde_json::from_slice(&fs::read(&ref_path).expect("read Python reference vectors"))
+                .expect("parse Python reference vectors");
+        let unknown = embedder
+            .dropped_token_id
+            .expect("V2 drops the WordPiece [UNK]");
+        let texts = reference["texts"].as_array().expect("reference texts");
+        let vectors = reference["models"]["blink-multilingual-64M"]["vectors"]
+            .as_array()
+            .expect("reference vectors for blink-multilingual-64M");
+        let mut unknown_bearing = 0_usize;
+        let mut worst_abs = 0.0_f64;
+        for (text, expected) in texts.iter().zip(vectors) {
+            let text = text.as_str().expect("reference text");
+            let ids = embedder
+                .tokenizer
+                .encode_fast(text, false)
+                .expect("tokenize")
+                .get_ids()
+                .to_vec();
+            unknown_bearing += usize::from(ids.contains(&unknown));
+            let max_abs = embedder
+                .embed_sync(text)
+                .expect("embed")
+                .iter()
+                .zip(expected.as_array().expect("vector"))
+                .map(|(a, e)| (f64::from(*a) - e.as_f64().expect("f64")).abs())
+                .fold(0.0_f64, f64::max);
+            worst_abs = worst_abs.max(max_abs);
+            assert!(
+                max_abs < 1e-5,
+                "blink-multilingual-64M diverges from Python model2vec on {text:?}: {max_abs:.3e}"
+            );
+        }
+        eprintln!(
+            "blink-multilingual-64M: {} texts ({unknown_bearing} with [UNK]) match Python model2vec (worst_abs={worst_abs:.3e} < 1e-5)",
+            texts.len()
+        );
+        assert!(texts.len() >= 12);
+        assert!(unknown_bearing >= 2);
     }
 }

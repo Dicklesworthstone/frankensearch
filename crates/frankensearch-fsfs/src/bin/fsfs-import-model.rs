@@ -74,7 +74,8 @@ Options:
   --authorization FILE Execute the exact standalone acquisition authorization in FILE
   --help, -h          Show this help
 
-Registered fast models: potion-multilingual-128m, potion-base-8m, potion-base-32m.
+Registered fast models: potion-multilingual-128m, potion-base-8m, potion-base-32m,
+blink-multilingual-64m.
 Registered quality models: all-minilm-l6-v2, snowflake-arctic-embed-s,
 nomic-embed-text-v1.5, all-minilm-l6-v2-native, paraphrase-multilingual-minilm-l12-v2.
 The executable must include the selected model's inference backend. Native English
@@ -276,6 +277,7 @@ impl SelectedModel {
             "potion-multilingual-128m",
             "potion-base-8m",
             "potion-base-32m",
+            "blink-multilingual-64m",
         ]
         .iter()
         .any(|id| name.trim().eq_ignore_ascii_case(id))
@@ -319,6 +321,7 @@ impl SelectedModel {
                 "potion-multilingual-128m" => "potion-multilingual-128M",
                 "potion-base-8m" => "potion-base-8M",
                 "potion-base-32m" => "potion-base-32M",
+                "blink-multilingual-64m" => "blink-multilingual-64M",
                 // Only tests supply a custom registration to this private type.
                 id => id,
             },
@@ -1118,8 +1121,23 @@ mod tests {
             Options::parse(&approved).unwrap().authorization.as_deref(),
             Some(Path::new("consent.json"))
         );
-        for name in ["all", "*", "potion", "MiniLM-L6", "ms-marco-minilm-l-6-v2"] {
+        for name in [
+            "all",
+            "*",
+            "potion",
+            "blink",
+            "blink-64m",
+            "MiniLM-L6",
+            "ms-marco-minilm-l-6-v2",
+        ] {
             assert!(SelectedModel::resolve(name).is_err());
+        }
+        #[cfg(feature = "semantic-support")]
+        {
+            let blink = SelectedModel::resolve("blink-multilingual-64M").unwrap();
+            assert_eq!(blink.tier(), frankensearch_core::ModelTier::Fast);
+            assert_eq!(blink.download_manifest().id, "blink-multilingual-64m");
+            assert_eq!(blink.install_directory(), "blink-multilingual-64M");
         }
     }
 

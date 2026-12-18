@@ -66,7 +66,7 @@ mod compact_unigram;
 mod registered;
 use compact_unigram::{
     CompactUnigramTokenizer, UNIGRAM_TRIE_SIDECAR_FILENAME, deserialize_unigram_tokenizer,
-    is_unigram_tokenizer,
+    is_explicit_non_unigram_tokenizer, is_unigram_tokenizer,
 };
 pub use registered::RegisteredModel2Vec;
 
@@ -82,6 +82,9 @@ enum Model2VecTokenizer {
 impl Model2VecTokenizer {
     fn from_file(path: &Path) -> tokenizers::Result<Self> {
         let content = std::fs::read_to_string(path)?;
+        if is_explicit_non_unigram_tokenizer(&content) {
+            return Ok(Self::Library(serde_json::from_str(&content)?));
+        }
         let sidecar_path = path
             .parent()
             .map(|dir| dir.join(UNIGRAM_TRIE_SIDECAR_FILENAME));
