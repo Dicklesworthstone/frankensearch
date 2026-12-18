@@ -233,10 +233,23 @@ def checked_hits(result, query, hashes, fast, quality):
     """A successful fallback cannot establish cross-version hybrid compatibility."""
     require(result["phase"] == "refined" and result["query"] == query
             and result.get("quality_timeout") is None and result.get("skip_reason") is None, "no_refinement")
-    paths = [hit["path"] for hit in result["hits"]]
-    require(set(paths) <= hashes.keys() and type(result["returned_hits"]) is int
-            and 0 < len(paths) == result["returned_hits"] <= 10,
+    hits = result.get("hits")
+    require(isinstance(hits, list) and type(result.get("returned_hits")) is int
+            and 0 < len(hits) == result["returned_hits"] <= 10,
             "unexpected_hits")
+    # nDCG uses array order. Cross-check the published ranks before grading,
+    # without sorting by fused score (which need not determine final order).
+    paths = []
+    lexical_paths = set()
+    for rank, hit in enumerate(hits, 1):
+        require(isinstance(hit, dict) and isinstance(hit.get("path"), str)
+                and hit["path"] in hashes and hit["path"] not in paths, "unexpected_hits")
+        require(type(hit.get("rank")) is int and hit["rank"] == rank, "invalid_hit_rank")
+        require(finite_score(hit.get("score")), "invalid_hit_score")
+        paths.append(hit["path"])
+        if hit.get("lexical_rank") is not None:
+            require(type(hit["lexical_rank"]) is int and hit["lexical_rank"] >= 0, "invalid_lexical_rank")
+            lexical_paths.add(hit["path"])
     blend = result.get("semantic_blend") or {}
     # 1.12.3 spells the MiniLM model ID with mixed case.
     require(isinstance(fast, str) and fast and isinstance(quality, str) and quality
@@ -253,13 +266,14 @@ def checked_hits(result, query, hashes, fast, quality):
                 and finite_score(component.get("weight")) and component["weight"] > 0,
                 "missing_quality_scores")
     scores = result.get("lexical_scores") or {}
-    require(isinstance(scores, dict)
-            and any(finite_score(scores.get(path)) and scores[path] > 0 for path in paths),
+    require(isinstance(scores, dict) and scores.keys() == lexical_paths
+            and all(finite_score(score) for score in scores.values())
+            and any(score > 0 for score in scores.values()),
             "missing_lexical_scores")
     return paths
 
 
-def observe(root, source, hashes, models, binary, version, step, *, build, quality=None):
+def observe(root, source, hashes, models, binary, version, step, *, build, quality=None, index_runs=None):
     receipt = root / step
     receipt.mkdir()
     started_ns = time.monotonic_ns()
@@ -272,7 +286,7 @@ def observe(root, source, hashes, models, binary, version, step, *, build, quali
     def run(name, *args):
         usage = receipt / f"{name}.rss"
         deadline = 1800 if name == "index" else 90
-        command = ["time", "-f", "%M", "-o", usage, "timeout", "-k", "5",
+        command = ["time", "-q", "-f", "%M", "-o", usage, "timeout", "-k", "5",
                    str(deadline), binary, *args, *arguments(root)]
         start = time.monotonic()
         result = subprocess.run(command, cwd=root, env=environment(root, models, True),
@@ -281,10 +295,20 @@ def observe(root, source, hashes, models, binary, version, step, *, build, quali
         stdout = receipt / f"{name}.out"
         stdout.write_bytes(result.stdout)
         (receipt / f"{name}.err").write_bytes(result.stderr)
+        # Keep a failed predecessor build distinct from a measured migration.
+        # GNU time -q leaves just the RSS value even on a nonzero exit.
+        measurement = dict(seconds=runtime, exit_code=result.returncode)
+        if name == "index" and index_runs is not None:
+            index_runs[step] = measurement
+        if usage.is_file():
+            rss = usage.read_text().strip()
+            if rss.isdecimal():
+                measurement["peak_bytes"] = int(rss) * 1024
         require(result.returncode == 0, f"{step}.{name}.exit_{result.returncode}")
+        require("peak_bytes" in measurement, f"{step}.{name}.missing_rss")
         payload = read(stdout)
         require(payload["ok"] is True, f"{step}.{name}.failed")
-        metrics[name] = dict(seconds=runtime, peak_bytes=int(usage.read_text()) * 1024)
+        metrics[name] = measurement
         return payload["data"]
 
     if build:
@@ -415,12 +439,26 @@ def matrix(root, models, binaries, old, new, rollback, soak=None):
         source.mkdir()
         for name, text in DOCUMENTS.items():
             (source / name).write_text(text)
-    else:
-        source = soak
+        return measure_steps(root, source, models, binaries, old, new, rollback)
+
+    # Always retain the attempted lane, even when it fails before indexing.
+    # Only a verified candidate contributes top-level migration measurements.
+    metrics = dict(index_runs={})
+    try:
+        steps = measure_steps(root, soak.resolve(strict=True), models, binaries, old, new, rollback, metrics)
+        metrics.update(metrics["index_runs"]["upgrade"])
+        check_soak(metrics)
+        return steps
+    finally:
+        write(root.parent / "migration_soak_metrics.json", metrics)
+
+
+def measure_steps(root, source, models, binaries, old, new, rollback, soak_metrics=None):
     files = corpus_files(source)
     sizes = {name: path.stat().st_size for name, path in files.items()}
-    if soak is not None:
-        require(sum(sizes.values()) >= SOAK_BYTES, "undersized_soak")
+    if soak_metrics is not None:
+        soak_metrics["corpus_bytes"] = sum(sizes.values())
+        require(soak_metrics["corpus_bytes"] >= SOAK_BYTES, "undersized_soak")
         require(all(name in files and files[name].read_bytes() == text.encode("utf-8")
                     for name, text in DOCUMENTS.items()),
                 "missing_soak_judgments")
@@ -432,6 +470,7 @@ def matrix(root, models, binaries, old, new, rollback, soak=None):
                           ("restart1", new), ("restart2", new)):
         steps.append(observe(root, source, hashes, models, binaries[version], version, step,
                              build=step in ("baseline", "upgrade"),
+                             index_runs=soak_metrics["index_runs"] if soak_metrics is not None else None,
                              quality=steps[-1]["quality_embedder"] if steps else None))
     if rollback:
         copy = root / "isolated"
@@ -444,7 +483,7 @@ def matrix(root, models, binaries, old, new, rollback, soak=None):
     validate_steps(steps, rollback)
     require(corpus_files(source) == files
             and all(dsr.digest_file(files[name]) == digest for name, digest in hashes.items()), "source_drift")
-    return steps, sum(sizes.values())
+    return steps
 
 
 def check_catalog(root, models, binaries, old, new, rollback):
@@ -486,8 +525,10 @@ def check_catalog(root, models, binaries, old, new, rollback):
 
 def check_soak(metrics):
     require(metrics is not None, "missing_soak")
-    require(metrics["corpus_bytes"] >= SOAK_BYTES and 0 < metrics["seconds"] <= 1800
-            and 0 < metrics["peak_bytes"] <= 8 * 1024**3, "upgrade.migration.soak_budget_exceeded")
+    require(type(metrics.get("corpus_bytes")) is int and metrics["corpus_bytes"] >= SOAK_BYTES
+            and finite_score(metrics.get("seconds")) and 0 < metrics["seconds"] <= 1800
+            and type(metrics.get("peak_bytes")) is int and 0 < metrics["peak_bytes"] <= 8 * 1024**3,
+            "upgrade.migration.soak_budget_exceeded")
 
 
 def main():
@@ -521,7 +562,7 @@ def main():
         schemas = set()
         for lane, old in zip(("fresh", "n-1", "n-2"), reversed(versions)):
             try:
-                steps, _ = matrix(out / lane, models, binaries, old, new, lane == "n-1")
+                steps = matrix(out / lane, models, binaries, old, new, lane == "n-1")
                 quality[lane] = {s["step"]: s["ndcg"] for s in steps}
                 schema = check_catalog(out / f"{lane}-db", models, binaries, old, new, lane == "n-1")
                 schemas.add(schema)
@@ -537,16 +578,15 @@ def main():
             results["soak"] = dict(passed=None, reason="unrun")
             status = 2
         else:
-            source = args.soak.resolve(strict=True)
-            steps, size = matrix(out / "soak", models, binaries, versions[1], new, False, source)
-            metrics = dict(corpus_bytes=size, **steps[2]["metrics"]["index"])
-            write(out / "migration_soak_metrics.json", metrics)
-            check_soak(metrics)
+            results["soak"] = dict(passed=False)
+            matrix(out / "soak", models, binaries, versions[1], new, False, args.soak)
             results["soak"] = dict(passed=True)
             status = 0
     except (Failure, OSError, ValueError, KeyError, TypeError, OverflowError, subprocess.SubprocessError, ProbeError,
             tarfile.TarError, dsr.ReleaseError) as exc:
         results["failure"] = str(exc)
+        if "soak" in results:
+            results["soak"]["reason"] = str(exc)
         print(exc, file=sys.stderr)
     finally:
         write(out / "migration_matrix_report.json", dict(target=TARGET, results=results, passed=status == 0))

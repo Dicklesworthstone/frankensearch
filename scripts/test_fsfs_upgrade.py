@@ -2,6 +2,7 @@
 
 import hashlib
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -117,7 +118,8 @@ class UpgradeTests(unittest.TestCase):
         sources = {"fruit.md": hashlib.sha256(b"fruit").hexdigest()}
         hit = dict(path="fruit.md", quality=dict(raw_score=0.23, weight=1.0))
         blend = dict(fast_embedder="fast", quality_embedder="all-MiniLM-L6-v2", hits=[hit])
-        result = dict(phase="refined", query=query, returned_hits=1, hits=[dict(path="fruit.md")],
+        returned = dict(path="fruit.md", rank=1, score=0.03, lexical_rank=0)
+        result = dict(phase="refined", query=query, returned_hits=1, hits=[returned],
                       semantic_blend=blend, vector_generation_id="fast",
                       index_freshness=dict(degraded=False), lexical_scores={"fruit.md": 1.2})
         args = query, sources, "fast", "all-minilm-l6-v2"
@@ -127,6 +129,14 @@ class UpgradeTests(unittest.TestCase):
             (dict(quality_timeout={}), "no_refinement"),
             (dict(skip_reason="quality_disabled"), "no_refinement"),
             (dict(returned_hits=True), "unexpected_hits"),
+            (dict(hits=[None]), "unexpected_hits"),
+            (dict(hits=[dict(returned, rank=True)]), "invalid_hit_rank"),
+            (dict(hits=[dict(returned, rank=0)]), "invalid_hit_rank"),
+            (dict(hits=[dict(returned, score=None)]), "invalid_hit_score"),
+            (dict(hits=[dict(returned, score=True)]), "invalid_hit_score"),
+            (dict(hits=[dict(returned, score=float("inf"))]), "invalid_hit_score"),
+            (dict(hits=[dict(returned, lexical_rank=False)]), "invalid_lexical_rank"),
+            (dict(hits=[dict(returned, lexical_rank=None)]), "missing_lexical_scores"),
             (dict(semantic_blend=None), "wrong_search_embedder"),
             (dict(semantic_blend=dict(blend, quality_embedder=1)), "wrong_search_embedder"),
             (dict(semantic_blend=dict(blend, quality_embedder="hash")), "wrong_search_embedder"),
@@ -144,6 +154,29 @@ class UpgradeTests(unittest.TestCase):
         ]:
             with self.subTest(change=change), self.assertRaisesRegex(upgrade.Failure, reason):
                 upgrade.checked_hits(result | change, *args)
+
+    def test_grade_the_declared_order_and_bind_lexical_scores_to_returned_hits(self):
+        query = "BM25 ranking"
+        first = dict(path="ranking.md", rank=1, score=0.015)
+        second = dict(path="search.md", rank=2, score=0.032, lexical_rank=0)
+        blend = dict(fast_embedder="fast", quality_embedder="quality", hits=[
+            dict(path=row["path"], quality=dict(raw_score=0.5, weight=1.0))
+            for row in (first, second)
+        ])
+        result = dict(phase="refined", query=query, returned_hits=2, hits=[first, second],
+                      semantic_blend=blend, vector_generation_id="fast",
+                      index_freshness=dict(degraded=False), lexical_scores={"search.md": 1.0})
+        args = query, upgrade.DOCUMENTS, "fast", "quality"
+        self.assertEqual(upgrade.checked_hits(result, *args), ["ranking.md", "search.md"])
+        for hits, reason in [
+            ([second, first], "invalid_hit_rank"),
+            ([first, dict(second, rank=1)], "invalid_hit_rank"),
+            ([first, dict(second, path="ranking.md")], "unexpected_hits"),
+        ]:
+            with self.subTest(hits=hits), self.assertRaisesRegex(upgrade.Failure, reason):
+                upgrade.checked_hits(dict(result, hits=hits), *args)
+        with self.assertRaisesRegex(upgrade.Failure, "missing_lexical_scores"):
+            upgrade.checked_hits(dict(result, lexical_scores={"ranking.md": 1.0}), *args)
 
     def test_output_under_soak_is_rejected_before_any_write(self):
         root = Path(tempfile.mkdtemp(prefix="fsfs-source-"))
@@ -212,9 +245,38 @@ class UpgradeTests(unittest.TestCase):
         limit = dict(corpus_bytes=2**31, seconds=1800, peak_bytes=2**33)
         upgrade.check_soak(limit)
         for bad in (None, dict(limit, corpus_bytes=2**31 - 1), dict(limit, seconds=1800.01),
-                    dict(limit, peak_bytes=2**33 + 1), dict(limit, peak_bytes=0)):
+                    dict(limit, peak_bytes=2**33 + 1), dict(limit, peak_bytes=0),
+                    dict(limit, peak_bytes=True), dict(limit, seconds=True)):
             with self.subTest(metrics=bad), self.assertRaises(upgrade.Failure):
                 upgrade.check_soak(bad)
+
+    def test_failed_soak_keeps_measured_size_without_inventing_an_upgrade(self):
+        root = Path(tempfile.mkdtemp(prefix="fsfs-soak-"))
+        source = root / "source"
+        source.mkdir()
+        (source / "tiny.md").write_bytes(b"too small")
+        with self.assertRaisesRegex(upgrade.Failure, "undersized_soak"):
+            upgrade.matrix(root / "soak", root, {}, "old", "new", False, source)
+        metrics = upgrade.read(root / "migration_soak_metrics.json")
+        self.assertEqual(metrics, dict(corpus_bytes=9, index_runs={}))
+        with self.assertRaisesRegex(upgrade.Failure, "soak_budget_exceeded"):
+            upgrade.check_soak(metrics)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("time") and shutil.which("timeout"),
+                         "the published Linux runner requires GNU time and timeout")
+    def test_failed_index_keeps_exit_status_and_measured_usage(self):
+        root = Path(tempfile.mkdtemp(prefix="fsfs-index-failure-"))
+        runs = {}
+        with self.assertRaisesRegex(upgrade.Failure, r"baseline\.index\.exit_1"):
+            upgrade.observe(root, root, {}, root, "false", "old", "baseline",
+                            build=True, index_runs=runs)
+        self.assertEqual(set(runs), {"baseline"})
+        measured = runs["baseline"]
+        self.assertEqual(measured["exit_code"], 1)
+        self.assertGreater(measured["seconds"], 0)
+        rss = (root / "baseline" / "index.rss").read_text()
+        self.assertEqual(measured["peak_bytes"], int(rss) * 1024)
+        self.assertFalse((root / "baseline" / "observation.json").exists())
 
 
 if __name__ == "__main__":

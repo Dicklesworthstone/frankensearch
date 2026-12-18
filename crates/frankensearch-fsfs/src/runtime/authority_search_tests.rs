@@ -2563,7 +2563,8 @@ fn authority_rerank_uses_its_own_deadline_after_quality_is_delivered() {
 }
 
 #[test]
-fn authority_visibility_scope_matches_independent_eligible_only_generation_and_isolates_bm25_and_explanations() {
+fn authority_visibility_scope_matches_independent_eligible_only_generation_and_isolates_bm25_and_explanations()
+ {
     run_test_with_cx(|cx| async move {
         let eligible = vec![
             IndexableDocument::new("public/alpha.rs", "ordinary-anchor retry backoff alpha")
