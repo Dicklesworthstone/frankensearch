@@ -10,9 +10,9 @@ rust-version.workspace = true
 [dependencies]
 asupersync = { workspace = true }
 frankensearch-core = { workspace = true, features = ["fsvi"] }
-fsqlite-core = { version = "0.5.0", default-features = false, features = ["native"] }
-fsqlite-error = "0.5.0"
-fsqlite-types = { version = "0.5.0", features = ["native"] }
+fsqlite-core = { version = "0.6.0", default-features = false, features = ["native"] }
+fsqlite-error = "0.6.0"
+fsqlite-types = { version = "0.6.0", features = ["native"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

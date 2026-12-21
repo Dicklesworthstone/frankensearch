@@ -1075,9 +1075,13 @@ pub(crate) fn fetch_queue_depth(conn: &AsyncConnection) -> SearchResult<QueueDep
 
     let now_ms = unix_timestamp_ms()?;
     let ready_params = [SqliteValue::Integer(now_ms)];
+    // Evaluate `submitted_at <= ?1` in the aggregate expression rather than as a
+    // second WHERE conjunct alongside `status = 'pending'`, avoiding a partial-index
+    // COUNT(*) conjunct double-count bug in fsqlite 0.6.0 on `idx_jobs_pending`.
     let ready_rows = conn
         .query_with_params_sync(
-            "SELECT COUNT(*) FROM embedding_jobs WHERE status = 'pending' AND submitted_at <= ?1;",
+            "SELECT COALESCE(SUM(CASE WHEN submitted_at <= ?1 THEN 1 ELSE 0 END), 0) \
+             FROM embedding_jobs WHERE status = 'pending';",
             &ready_params,
         )
         .map_err(map_storage_error)?;

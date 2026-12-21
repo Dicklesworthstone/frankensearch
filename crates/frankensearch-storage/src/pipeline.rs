@@ -544,8 +544,14 @@ impl StorageBackedJobRunner {
             }
 
             let ready_params = [SqliteValue::Integer(now_ms)];
-            let ready_rows = conn.query_with_params_sync("SELECT COUNT(*) FROM embedding_jobs WHERE status = 'pending' AND submitted_at <= ?1;",
-            &ready_params,)
+            // Avoid `SELECT COUNT(*) FROM embedding_jobs WHERE status = 'pending' AND submitted_at <= ?1`
+            // until upstream fsqlite fixes its partial-index COUNT(*) conjunct double-count bug on
+            // `idx_jobs_pending` (WHERE status = 'pending'), which dropped `submitted_at <= ?1`.
+            let ready_rows = conn.query_with_params_sync(
+                "SELECT COALESCE(SUM(CASE WHEN submitted_at <= ?1 THEN 1 ELSE 0 END), 0) \
+                 FROM embedding_jobs WHERE status = 'pending';",
+                &ready_params,
+            )
                 .map_err(map_storage_error)?;
             let ready_pending = if let Some(row) = ready_rows.first() {
                 usize::try_from(row_i64(row, 0, "embedding_jobs.ready_pending")?)
