@@ -97,6 +97,12 @@ Install the current supported x64 package if the required `MSVCP140` or
 `VCRUNTIME140` DLLs are missing. Keep the archive's `DirectML.dll` beside
 `fsfs.exe`; that runtime and its license are included in the archive.
 
+### Companion skill
+
+The [frankensearch-integration-for-rust-projects skill](https://jeffreys-skills.md/skills/frankensearch-integration-for-rust-projects?utm_source=github&utm_campaign=frankensearch) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to add frankensearch hybrid search to a Rust project or repair an existing integration.
+It needs a paid subscription; frankensearch works without it.
+
 ## Cargo Install (Developer Path)
 
 ### Pinned source checkout
